@@ -1,0 +1,17 @@
+[package]
+name = "rawexporter"
+version = "0.1.0"
+edition = "2024"
+description = "Extract camera-rendered JPEGs embedded in Sony ARW files"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.100"
+clap = { version = "4.6.0", features = ["derive"] }
+exif = { package = "kamadak-exif", version = "0.6.1" }
+walkdir = "2.5.0"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
