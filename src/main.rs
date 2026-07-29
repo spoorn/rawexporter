@@ -16,7 +16,8 @@ use walkdir::WalkDir;
 #[command(
     version,
     about = "Extract camera-rendered JPEGs embedded in Sony ARW files",
-    long_about = "Extracts the largest camera-rendered JPEG embedded in each Sony ARW file. No RAW development or JPEG recompression is performed."
+    long_about = "Extracts the largest camera-rendered JPEG embedded in each Sony ARW file. \
+                  No RAW development or JPEG recompression is performed."
 )]
 struct Cli {
     /// ARW files or folders to scan recursively

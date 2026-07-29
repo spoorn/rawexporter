@@ -70,14 +70,9 @@ cargo build --release
 
 The executable is written to `target\release\rawexporter.exe`.
 
-From a Linux or WSL environment with the MinGW Rust target installed:
+Routine development checks can run natively on Linux:
 
 ```bash
-cargo build --release --target x86_64-pc-windows-gnu
-```
-
-Run the test suite with:
-
-```bash
+cargo build
 cargo test
 ```
