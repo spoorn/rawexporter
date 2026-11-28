@@ -2,6 +2,8 @@
 //! and file operations. It has no GUI dependencies, so it builds and tests in WSL.
 
 mod arw;
+pub mod browse;
 pub mod export;
+pub mod format;
 mod jpeg;
 mod metadata;

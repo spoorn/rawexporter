@@ -33,6 +33,12 @@ tool has been removed, and its code is the start of `core`:
 - `crates/core/src/export.rs` writes an ARW's embedded JPEG to a file of its
   own. Nothing calls it yet; it becomes the app's ARW → JPEG action.
 
+For the explorer, `core` also has:
+
+- `crates/core/src/format.rs`: the four formats, recognized by extension.
+- `crates/core/src/browse/`: the drive list, folder listings and sort orders.
+  The app doesn't use them yet.
+
 ## Layout
 
 A virtual Cargo workspace: the root `Cargo.toml` holds only the member list,
@@ -67,7 +73,13 @@ mean rewriting `crates/app`.
 
 - Browser: folder tree, path bar and a virtualized thumbnail grid. The tree's
   roots are the drives, including removable ones such as the camera's SD
-  card. Sort by name, date or size; multi-select with mouse and keyboard.
+  card. Sort by name, date, size or type; multi-select with mouse and
+  keyboard.
+- Sorting keeps folders first in either direction. Names compare naturally
+  (`DSC2` before `DSC10`) and ignore case.
+- Listings leave out names starting with a dot, which includes the `._` files
+  macOS writes on camera cards, and on Windows anything with the hidden or
+  system attribute. Links and junctions show as what they point to.
 - Double-click or Enter opens the viewer: fit and 100% zoom, wheel zoom, drag
   to pan, Left/Right for the previous/next image, Esc back to the grid with
   the selection kept.
@@ -130,6 +142,9 @@ These are original photos. Every action follows these rules:
   `unwrap` or `expect` on data read from files.
 - Parsers never panic on malformed or truncated files. Bounds-check every
   offset (see `checked_slice` in `arw.rs`) and return an error.
+- `unsafe` is only for Win32 calls through `windows-sys`, kept in
+  platform modules such as `core/src/browse/windows.rs`, each with a
+  `// SAFETY:` comment.
 
 ## Build and test
 
@@ -159,8 +174,10 @@ the repo root:
 
 Plain `cargo build` or `cargo test` at the root builds every member, the app
 included, and the app is only built on Windows. In WSL, always pass
-`-p rawexporter-core`. From a Windows terminal, `cargo run -p rawexporter`
-builds and opens the app.
+`-p rawexporter-core`. Code in `core` behind `cfg(windows)`, such as the drive
+list, only compiles in the Windows commands; the WSL checks never see it, so
+run the Windows ones too when changing it. From a Windows terminal,
+`cargo run -p rawexporter` builds and opens the app.
 
 HEIF needs libheif with libde265, installed separately on each side:
 

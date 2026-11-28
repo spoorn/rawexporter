@@ -1,0 +1,83 @@
+//! The places the folder tree starts from.
+
+use std::path::PathBuf;
+
+/// A drive at the top of the folder tree, or on systems without drive letters, the root folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// The root folder, such as `C:\`.
+    pub path: PathBuf,
+    /// The name to show, such as `Windows (C:)` or `Removable Disk (E:)`.
+    pub name: String,
+    pub kind: RootKind,
+    /// False when there is nothing to read, such as a card reader without a card.
+    pub ready: bool,
+}
+
+/// The kind of drive a root is, to pick its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootKind {
+    Fixed,
+    Removable,
+    Network,
+    Optical,
+    Other,
+}
+
+/// The drives in use, in drive-letter order, including removable drives with nothing in them.
+///
+/// Each drive is asked for its label, which can take a moment, so call this off the UI thread.
+/// Network drives aren't asked, since a disconnected one can take many seconds to answer; they
+/// are shown as ready and without a label.
+#[cfg(windows)]
+pub fn roots() -> Vec<Root> {
+    super::windows::drives()
+}
+
+/// The file system root. The app targets Windows; this exists so `core` builds and tests
+/// elsewhere.
+#[cfg(not(windows))]
+pub fn roots() -> Vec<Root> {
+    vec![Root {
+        path: PathBuf::from("/"),
+        name: "/".to_owned(),
+        kind: RootKind::Fixed,
+        ready: true,
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn lists_the_system_drive_as_ready() {
+        let system_drive = std::env::var("SystemDrive").unwrap();
+        let system_root = format!("{system_drive}\\");
+
+        let roots = roots();
+
+        let system = roots
+            .iter()
+            .find(|root| root.path.as_os_str() == system_root.as_str())
+            .expect("the system drive is listed");
+        assert!(system.ready);
+        assert_eq!(system.kind, RootKind::Fixed);
+        assert!(
+            system.name.ends_with(&format!("({system_drive})")),
+            "{}",
+            system.name
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn starts_at_the_file_system_root() {
+        let roots = roots();
+
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, PathBuf::from("/"));
+        assert!(roots[0].ready);
+    }
+}

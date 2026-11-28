@@ -1,0 +1,161 @@
+//! Windows-specific browsing: drive letters, hidden files, and keeping Windows from asking the
+//! user to insert a disk.
+
+use std::fs::Metadata;
+use std::iter;
+use std::os::windows::fs::MetadataExt;
+use std::path::PathBuf;
+use std::ptr;
+
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, GetDriveTypeW, GetLogicalDrives,
+    GetVolumeInformationW,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+};
+use windows_sys::Win32::System::WindowsProgramming::{
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
+};
+
+use super::roots::{Root, RootKind};
+
+/// Whether Windows hides the entry from users: it has the hidden or the system attribute.
+pub(super) fn is_hidden_or_system(metadata: &Metadata) -> bool {
+    metadata.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+}
+
+/// While alive, keeps Windows from showing the "There is no disk in the drive" dialog on this
+/// thread, so reading an empty card reader or disc drive fails with an error instead.
+pub(super) struct CriticalErrorDialogsOff {
+    previous: u32,
+}
+
+impl CriticalErrorDialogsOff {
+    pub(super) fn new() -> Self {
+        // SAFETY: these only read and set this thread's error mode.
+        let previous = unsafe { GetThreadErrorMode() };
+        unsafe { SetThreadErrorMode(previous | SEM_FAILCRITICALERRORS, ptr::null_mut()) };
+        Self { previous }
+    }
+}
+
+impl Drop for CriticalErrorDialogsOff {
+    fn drop(&mut self) {
+        // SAFETY: restores the error mode `new` found; only this thread's mode changes.
+        unsafe { SetThreadErrorMode(self.previous, ptr::null_mut()) };
+    }
+}
+
+/// The drive letters in use, in order.
+pub(super) fn drives() -> Vec<Root> {
+    let _no_dialogs = CriticalErrorDialogsOff::new();
+    // SAFETY: takes no arguments and returns a bit mask of drive letters.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26_u8)
+        .filter(|index| mask & (1_u32 << index) != 0)
+        .map(|index| drive(char::from(b'A' + index)))
+        .collect()
+}
+
+fn drive(letter: char) -> Root {
+    let path = format!("{letter}:\\");
+    let wide_path: Vec<u16> = path.encode_utf16().chain(iter::once(0)).collect();
+    // SAFETY: `wide_path` is a NUL-terminated UTF-16 string that outlives the call.
+    let kind = match unsafe { GetDriveTypeW(wide_path.as_ptr()) } {
+        DRIVE_FIXED | DRIVE_RAMDISK => RootKind::Fixed,
+        DRIVE_REMOVABLE => RootKind::Removable,
+        DRIVE_REMOTE => RootKind::Network,
+        DRIVE_CDROM => RootKind::Optical,
+        _ => RootKind::Other,
+    };
+    // A disconnected network drive can take many seconds to answer, so don't ask it.
+    let (label, ready) = if kind == RootKind::Network {
+        (None, true)
+    } else {
+        volume_label(&wide_path)
+    };
+    Root {
+        name: drive_name(letter, label.as_deref(), kind),
+        path: PathBuf::from(path),
+        kind,
+        ready,
+    }
+}
+
+/// The volume label of the drive at `root` (a NUL-terminated wide string) and whether the drive
+/// answered at all. A card reader or disc drive with nothing in it doesn't.
+fn volume_label(root: &[u16]) -> (Option<String>, bool) {
+    let mut buffer = [0_u16; 261];
+    // SAFETY: `root` is NUL-terminated, `buffer` is writable for the length passed, and the
+    // outputs we don't need are optional and passed as null.
+    let answered = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if answered == 0 {
+        return (None, false);
+    }
+    let length = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    let label = String::from_utf16_lossy(&buffer[..length]);
+    ((!label.is_empty()).then_some(label), true)
+}
+
+/// Names a drive the way Explorer does: its label, or what kind of drive it is, then the letter.
+fn drive_name(letter: char, label: Option<&str>, kind: RootKind) -> String {
+    let label = label.unwrap_or(match kind {
+        RootKind::Fixed => "Local Disk",
+        RootKind::Removable => "Removable Disk",
+        RootKind::Network => "Network Drive",
+        RootKind::Optical => "CD Drive",
+        RootKind::Other => "Drive",
+    });
+    format!("{label} ({letter}:)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_drives_like_explorer() {
+        assert_eq!(
+            drive_name('C', Some("Windows"), RootKind::Fixed),
+            "Windows (C:)"
+        );
+        assert_eq!(drive_name('D', None, RootKind::Fixed), "Local Disk (D:)");
+        assert_eq!(
+            drive_name('E', None, RootKind::Removable),
+            "Removable Disk (E:)"
+        );
+        assert_eq!(
+            drive_name('Z', None, RootKind::Network),
+            "Network Drive (Z:)"
+        );
+    }
+
+    #[test]
+    fn restores_the_thread_error_mode() {
+        // SAFETY: only reads this thread's error mode.
+        let before = unsafe { GetThreadErrorMode() };
+        {
+            let _off = CriticalErrorDialogsOff::new();
+            // SAFETY: as above.
+            let during = unsafe { GetThreadErrorMode() };
+            assert_ne!(during & SEM_FAILCRITICALERRORS, 0);
+        }
+        // SAFETY: as above.
+        assert_eq!(unsafe { GetThreadErrorMode() }, before);
+    }
+}
