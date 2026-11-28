@@ -27,3 +27,6 @@ rustc-ice-*.txt
 *.arw
 *.HIF
 *.hif
+
+# Local sample photos for tests (see AGENTS.md)
+/samples/

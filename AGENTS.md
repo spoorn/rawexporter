@@ -1,0 +1,194 @@
+# AGENTS.md
+
+## Goal
+
+A desktop photo browser and viewer in Rust, built around a Sony a6700
+(ILCE-6700) workflow, targeting Windows. It works like FastStone Image Viewer
+or XnView MP: browse the filesystem like a file explorer, see ARW raws and HIF
+files next to JPEG and PNG in one place, double-click a photo to focus on it,
+and run actions on it. Actions are added over time, starting with move, copy
+and convert.
+
+Scope for now:
+
+- Formats: JPEG (`.jpg`, `.jpeg`), PNG, HEIF (`.hif`, `.heif`, `.heic`) and
+  Sony RAW (`.arw`). Extensions match case-insensitively; the camera writes
+  `.ARW` and `.HIF`. The browser shows folders and these files only.
+- ARW displays the camera's embedded JPEG. No RAW development (demosaicing).
+- Not yet: pixel editing or a catalog database.
+
+## Current state
+
+The repo still holds the original `rawexporter` CLI, which is being folded into
+the app. Its modules are the start of `core`:
+
+- `src/arw.rs` walks the ARW's TIFF IFD chain and picks the largest embedded
+  JPEG. An a6700 ARW holds a small thumbnail, an HD preview and a full-size
+  6192x4128 JPEG.
+- `src/jpeg.rs` reads JPEG frame dimensions and inserts an EXIF segment,
+  replacing any existing one, without touching the image data.
+- `src/metadata.rs` copies the ARW's standard EXIF fields with `kamadak-exif`,
+  dropping MakerNotes.
+- `src/main.rs` is the clap CLI. Its `export` function becomes the app's
+  ARW → JPEG action; the CLI itself goes away.
+
+## Layout (target)
+
+A Cargo workspace. Update this section as code moves:
+
+- `crates/core` (package `rawexporter-core`): everything that isn't UI. Format
+  detection, decoding, embedded previews, metadata, thumbnail cache, file
+  operations, conversions. No GUI dependencies, so it builds and tests in WSL.
+- `crates/app` (package `rawexporter`): the desktop app. Views, UI state,
+  actions and keybindings. All decoding and file I/O goes through `core`.
+
+Nothing UI-specific goes into `core`. Replacing the UI framework should only
+mean rewriting `crates/app`.
+
+## UI: GPUI through GPUI Kit
+
+- Depend on `gpui-kit` alone. It pins its own GPUI build and re-exports it;
+  adding `gpui` directly brings in a second, incompatible copy.
+- Pin exact versions (`gpui-kit = "=0.11.0"`) and upgrade in a change of its
+  own.
+- These APIs change between releases and likely differ from what you
+  remember. Before using one, check it in the pinned source (`cargo fetch`,
+  then look under `~/.cargo/registry/src/`) or the docs for that exact version
+  (gpui-kit.com, docs.rs). Don't guess signatures.
+- Use GPUI Kit's components (virtual list, tree, menus, dialogs) before
+  writing your own.
+- Keep the UI thread free. Folder scans, decoding, thumbnails and file
+  operations run in the background; the UI only receives results.
+
+## Browsing and viewing
+
+- Browser: folder tree, path bar and a virtualized thumbnail grid. The tree's
+  roots are the drives, including removable ones such as the camera's SD
+  card. Sort by name, date or size; multi-select with mouse and keyboard.
+- Double-click or Enter opens the viewer: fit and 100% zoom, wheel zoom, drag
+  to pan, Left/Right for the previous/next image, Esc back to the grid with
+  the selection kept.
+- Actions apply to the selection in both views, from a context menu and a
+  shortcut. Register each in one place (name, shortcut, formats, one or many
+  files) so adding one is cheap.
+- The camera writes RAW+HEIF pairs with the same base name (`DSC01234.ARW`,
+  `DSC01234.HIF`). Keep it possible to treat a pair as one item later.
+
+## Image pipeline
+
+- Pick the decoder from the file's magic bytes; extensions only decide what
+  the browser lists.
+- ARW: show the full-size embedded JPEG. Thumbnails use the smallest embedded
+  preview that covers the cell; extend `arw.rs` to list every candidate.
+- HEIF: libheif through `libheif-rs`, decoding HEVC with libde265. a6700 HIF
+  is 10-bit HEVC in 4:2:0 or 4:2:2. With HLG Still Image on, it is BT.2020
+  with an HLG curve and needs tone mapping. Test both chroma modes and an HLG
+  file.
+- JPEG and PNG: the `image` crate.
+- Color: display as 8-bit sRGB, converting from the file's color information
+  (ICC profile, HEIF color profile, EXIF color space). The a6700 can also
+  record Adobe RGB.
+- Orientation: apply EXIF orientation to JPEG and ARW (the embedded JPEG is
+  stored unrotated). libheif applies HEIF's `irot`/`imir` transforms itself;
+  check how Sony HIFs store rotation before also applying EXIF orientation, or
+  they get rotated twice.
+- Thumbnails: prefer embedded previews to full decodes. Cache them on disk in
+  the OS cache directory, keyed by path, file size, modified time and
+  thumbnail size. Load visible cells first and cancel work for cells that
+  scroll away.
+- Memory: a decoded 6192x4128 RGBA frame is about 100 MB. Keep only the
+  current image and its prefetched neighbors, and make sure textures that
+  leave the screen are freed (check how the pinned GPUI releases them).
+
+## File operations
+
+These are original photos. Every action follows these rules:
+
+- Never modify a source file unless that is the action's purpose. Conversions
+  write new files.
+- Never overwrite an existing file without an explicit choice: skip, rename or
+  replace.
+- Delete sends files to the Recycle Bin (`trash` crate). Permanent deletion
+  happens only on explicit request.
+- Write to a temp file in the destination folder and rename it into place, as
+  `export` in `src/main.rs` does. A move across volumes copies, verifies, then
+  removes the source.
+- Copies and conversions keep the source's modified time.
+- Actions run in the background with progress and cancel. A failing file is
+  reported and the rest of the batch continues.
+- ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
+  EXIF, GPS included, with an option to strip metadata. Re-encoding
+  conversions copy EXIF too, and reset orientation if they rotate pixels.
+
+## Code conventions
+
+- `cargo fmt` (`max_width = 100`) and clippy with `-D warnings` must pass.
+- Errors use `anyhow` with context that names the file. Outside tests, no
+  `unwrap` or `expect` on data read from files.
+- Parsers never panic on malformed or truncated files. Bounds-check every
+  offset (see `checked_slice` in `arw.rs`) and return an error.
+
+## Build and test
+
+The checkout is on the Windows drive (`C:\workspace\rawexporter`); from WSL
+(Ubuntu 24.04) it is `/mnt/c/workspace/rawexporter`. The app targets Windows
+(`x86_64-pc-windows-msvc`).
+
+`core` builds and tests in WSL. Use a separate target dir: it keeps WSL builds
+out of the Windows `target/` and off the slow `/mnt/c` filesystem.
+
+```bash
+export CARGO_TARGET_DIR=~/.cache/cargo-target/rawexporter
+cargo fmt --all --check
+cargo clippy -p rawexporter-core --all-targets -- -D warnings
+cargo test -p rawexporter-core
+```
+
+The app builds on Windows. From a Windows shell, run `cargo` directly. From
+WSL, where Windows `cargo` isn't on the PATH, call it through `cmd.exe` from
+the repo root:
+
+```bash
+/mnt/c/Windows/System32/cmd.exe /d /c "cargo clippy --workspace --all-targets -- -D warnings"
+/mnt/c/Windows/System32/cmd.exe /d /c "cargo test --workspace"
+/mnt/c/Windows/System32/cmd.exe /d /c "cargo build -p rawexporter --release"
+```
+
+Until the workspace split lands, the repo is a single crate named
+`rawexporter`: leave out `-p rawexporter-core`.
+
+HEIF needs libheif with libde265, installed separately on each side:
+
+- WSL: `sudo apt install libheif-dev libheif-plugin-libde265`. Ubuntu 24.04
+  ships libheif 1.17.6, so enable `libheif-rs`'s `v1_17` feature.
+- Windows: vcpkg, either `cargo vcpkg build` or a vcpkg install that
+  `VCPKG_ROOT` points to. The `vcpkg` crate looks for the
+  `x64-windows-static-md` triplet by default. Decoding needs only libde265;
+  the port's default features also build the x265 encoder (GPL):
+  `vcpkg install "libheif[core,libde265]:x64-windows-static-md"`.
+
+Neither GPUI nor libheif has been built on this machine yet. Record any extra
+setup here once they are.
+
+Running the app opens a window that can take focus. Check UI behavior with
+GPUI Kit's headless test windows, and ask before launching the app for a
+visual check.
+
+## Tests
+
+- Unit tests sit next to the code and use synthetic bytes, like `fake_arw` and
+  `fake_jpeg` in `arw.rs`.
+- Never commit photos. Real samples go in the git-ignored `samples/` folder.
+  Tests that read them are `#[ignore]` and run with `cargo test -- --ignored`.
+  A missing sample fails the test with its file name; it never passes
+  silently.
+- Samples should cover ARW, HIF 4:2:0 and 4:2:2, an HLG HIF, JPEG, PNG, and a
+  portrait (rotated) shot.
+- Tests, scripts and manual checks only touch temp directories, never real
+  photo folders.
+
+## Docs
+
+Update this file when the layout, commands or conventions change, and
+`README.md` when user-facing behavior changes. The README still describes the
+CLI.
