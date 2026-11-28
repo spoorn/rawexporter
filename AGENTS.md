@@ -20,10 +20,11 @@ Scope for now:
 ## Current state
 
 The app is a browse-only explorer so far: a folder tree, a path bar, the open
-folder in a Details table, and a status bar. Selection, thumbnails and the
-viewer come next. The repo started as a command-line tool that extracted the
-embedded JPEG from ARW files. The tool has been removed, and its code is the
-start of `core`:
+folder in a Details table with multi-selection and keyboard navigation, and a
+status bar. Thumbnails and the viewer come next.
+
+The repo started as a command-line tool that extracted the embedded JPEG from
+ARW files. The tool has been removed, and its code is the start of `core`:
 
 - `crates/core/src/arw.rs` walks the ARW's TIFF IFD chain and picks the
   largest embedded JPEG. An a6700 ARW holds a small thumbnail, an HD preview
@@ -45,7 +46,10 @@ ties the parts together and lists folders off the UI thread, and its modules
 in `crates/app/src/browser/`:
 
 - `state.rs`: `BrowserState`, which holds the open folder, its history, its
-  contents and their sort order. It has no UI code and is unit-tested.
+  contents, their sort order and the selection. It has no UI code and is
+  unit-tested.
+- `selection.rs`: `Selection`, the selected entries by path, with the rules
+  for clicks, Ctrl and Shift clicks and keyboard moves. Also UI-free.
 - `folder_tree.rs`, `path_bar.rs`, `details_table.rs`, `toolbar.rs` and
   `status_bar.rs`: the views. The tree's logic is the UI-free `TreeModel`.
 
@@ -82,9 +86,15 @@ mean rewriting `crates/app`.
   about 100 Lucide icons listed in `default-icons.txt` of the pinned
   `gpui-kit-assets`. An icon outside it needs `icon_assets!` plus an asset
   source that combines both.
-- `DataTable`: keep `row_selectable` on while the table's own selection is in
-  use; with it off, the table ignores row clicks, double-clicks included.
-  Don't call `TableState::refresh` for new data, since it resets column
+- `DataTable`: its own row selection is off (`row_selectable(false)`), which
+  also makes it ignore row clicks. `render_tr` paints the browser's selection
+  as overlays, so the table's hover color can't hide it, and handles each
+  row's clicks, double-clicks included.
+- The table binds the arrow, Home, End and page keys in the `DataTable` key
+  context. The browser binds its own in `Browser > DataTable`, after
+  `gpui_kit::init`; at equal depth the later binding wins. The table keeps
+  the keyboard focus, so it is always drawn, with notices on top of it.
+- Don't call `TableState::refresh` for new data, since it resets column
   widths. Notify the table instead; it reads `rows_count` on every render.
 
 ## Browsing and viewing
@@ -95,6 +105,13 @@ mean rewriting `crates/app`.
   keyboard.
 - Sorting keeps folders first in either direction. Names compare naturally
   (`DSC2` before `DSC10`) and ignore case.
+- Selection works as in Explorer. Ctrl+click toggles an entry and
+  Shift+click selects a range from the anchor. The arrows, Page Up and Down,
+  Home and End move it, extending it with Shift, and Ctrl+A selects all. It is
+  kept by path, so it survives re-sorting and refreshing.
+- Enter or a double-click opens the focused folder. Backspace or Alt+Up goes
+  up, Alt+Left and Alt+Right go back and forward, and F5 refreshes. Going up
+  or back to a parent selects the folder the user came from.
 - Listings leave out names starting with a dot, which includes the `._` files
   macOS writes on camera cards, and on Windows anything with the hidden or
   system attribute. Links and junctions show as what they point to.

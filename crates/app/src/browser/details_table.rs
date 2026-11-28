@@ -1,16 +1,22 @@
 //! Details mode: the current folder as a table of Name, Type, Size and Date modified. Clicking a
 //! column header sorts by it.
+//!
+//! The table's own row selection is off. Rows are selected through the browser's
+//! [`Selection`](super::selection::Selection), which handles Ctrl and Shift clicks; each row
+//! paints whether it's selected and handles its own clicks.
 
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, Entity, SharedString, Window, div, px};
+use gpui_kit::{App, ClickEvent, Context, Div, Entity, SharedString, Stateful, Window, div, px};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rawexporter_core::browse::{SortDirection, SortKey, SortOrder};
 
+use super::selection::Click;
 use super::state::BrowserState;
 
 /// The columns in order: key, header, what the header sorts by, and starting width.
@@ -21,14 +27,18 @@ const COLUMNS: [(&str, &str, SortKey, f32); 4] = [
     ("modified", "Date modified", SortKey::Modified, 170.),
 ];
 
+/// Opens the entry in a row, for a double-click.
+pub type OpenRow = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
 /// Shows the browser's entries; the rows are read from its state each time they're drawn.
 pub struct DetailsTable {
     state: Entity<BrowserState>,
+    open_row: OpenRow,
 }
 
 impl DetailsTable {
-    pub fn new(state: Entity<BrowserState>) -> Self {
-        Self { state }
+    pub fn new(state: Entity<BrowserState>, open_row: OpenRow) -> Self {
+        Self { state, open_row }
     }
 }
 
@@ -81,6 +91,62 @@ impl TableDelegate for DetailsTable {
         });
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let state = self.state.read(cx);
+        let selected = state
+            .entries()
+            .get(row_ix)
+            .is_some_and(|entry| state.selection().is_selected(&entry.path));
+        let focused = state.focus_index() == Some(row_ix);
+        let theme = cx.theme();
+        let (selected_color, focus_color) = (theme.table_active, theme.table_active_border);
+
+        let browser_state = self.state.clone();
+        let open_row = self.open_row.clone();
+        // The selection is painted as overlays, under the cells but above the row background,
+        // so the table's hover color can't hide it.
+        div()
+            .id(("row", row_ix))
+            .relative()
+            .when(selected, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(selected_color),
+                )
+            })
+            .when(focused, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .border_1()
+                        .border_color(focus_color),
+                )
+            })
+            .on_click(move |event: &ClickEvent, window, cx| {
+                let modifiers = event.modifiers();
+                let click = Click::from_modifiers(modifiers.secondary(cx), modifiers.shift);
+                browser_state.update(cx, |state, cx| {
+                    state.click(row_ix, click);
+                    cx.notify();
+                });
+                if click == Click::Only && event.click_count() == 2 {
+                    open_row(row_ix, window, cx);
+                }
+            })
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
@@ -124,7 +190,7 @@ impl TableDelegate for DetailsTable {
 }
 
 /// A file size in binary units, the way Explorer counts them: `820 KB`, `31.4 MB`.
-fn format_size(bytes: u64) -> String {
+pub(super) fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.;
     const MB: f64 = KB * 1024.;
     const GB: f64 = MB * 1024.;

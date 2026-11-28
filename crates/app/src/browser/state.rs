@@ -1,4 +1,5 @@
-//! The browser's model: the current folder, the history around it, its contents and their order.
+//! The browser's model: the current folder, the history around it, its contents, their order and
+//! the selection.
 //!
 //! It contains no UI code, so its behavior is tested directly. The `Browser` view asks it for a
 //! [`LoadRequest`] whenever the folder changes, lists that folder off the UI thread, and hands the
@@ -7,6 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use rawexporter_core::browse::{Entry, Listing, SortOrder, sort_entries};
+
+use super::selection::{Click, Movement, Selection};
 
 /// What the content pane shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +42,11 @@ pub struct BrowserState {
     contents: Contents,
     sort: SortOrder,
     generation: u64,
+    selection: Selection,
+    /// The entry to select once the listing arrives: the folder the user just came from.
+    select_on_load: Option<PathBuf>,
+    /// A row the view should scroll into view.
+    reveal: Option<usize>,
 }
 
 impl BrowserState {
@@ -62,6 +70,15 @@ impl BrowserState {
         self.sort
     }
 
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// The row of the focused entry, which the keyboard moves from.
+    pub fn focus_index(&self) -> Option<usize> {
+        self.selection.focus_index(self.entries())
+    }
+
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
     }
@@ -78,29 +95,32 @@ impl BrowserState {
     /// again refreshes it instead.
     pub fn navigate(&mut self, path: PathBuf) -> LoadRequest {
         if self.location.as_ref() == Some(&path) {
-            return self.request(path, false);
+            return self.reload(path);
         }
-        if let Some(current) = self.location.replace(path.clone()) {
-            self.back.push(current);
+        let previous = self.location.replace(path.clone());
+        if let Some(previous) = &previous {
+            self.back.push(previous.clone());
         }
         self.forward.clear();
-        self.request(path, true)
+        self.open(path, previous)
     }
 
     pub fn back(&mut self) -> Option<LoadRequest> {
-        let previous = self.back.pop()?;
-        if let Some(current) = self.location.replace(previous.clone()) {
-            self.forward.push(current);
+        let path = self.back.pop()?;
+        let previous = self.location.replace(path.clone());
+        if let Some(previous) = &previous {
+            self.forward.push(previous.clone());
         }
-        Some(self.request(previous, true))
+        Some(self.open(path, previous))
     }
 
     pub fn forward(&mut self) -> Option<LoadRequest> {
-        let next = self.forward.pop()?;
-        if let Some(current) = self.location.replace(next.clone()) {
-            self.back.push(current);
+        let path = self.forward.pop()?;
+        let previous = self.location.replace(path.clone());
+        if let Some(previous) = &previous {
+            self.back.push(previous.clone());
         }
-        Some(self.request(next, true))
+        Some(self.open(path, previous))
     }
 
     /// Opens the parent folder as a new step in the history; `None` at the top of a drive.
@@ -109,10 +129,11 @@ impl BrowserState {
         Some(self.navigate(parent))
     }
 
-    /// Lists the current folder again. What's shown stays until the new listing arrives.
+    /// Lists the current folder again. What's shown, and what's selected, stay until the new
+    /// listing arrives.
     pub fn refresh(&mut self) -> Option<LoadRequest> {
         let path = self.location.clone()?;
-        Some(self.request(path, false))
+        Some(self.reload(path))
     }
 
     /// Shows a finished listing. Returns false, changing nothing, when the request is out of
@@ -121,10 +142,19 @@ impl BrowserState {
         if generation != self.generation {
             return false;
         }
+        let select = self.select_on_load.take();
         self.contents = match result {
             Ok(listing) => {
                 let mut entries = listing.entries;
                 sort_entries(&mut entries, self.sort);
+                self.selection.retain(&entries);
+                if let Some(index) = select
+                    .as_deref()
+                    .and_then(|path| entries.iter().position(|entry| entry.path == path))
+                {
+                    self.selection.click(&entries, index, Click::Only);
+                    self.reveal = Some(index);
+                }
                 Contents::Loaded {
                     entries,
                     unreadable: listing.unreadable,
@@ -135,23 +165,60 @@ impl BrowserState {
         true
     }
 
-    /// Changes the sort order, re-sorting what's shown.
+    /// Changes the sort order, re-sorting what's shown. The selection stays with its entries.
     pub fn set_sort(&mut self, sort: SortOrder) {
         self.sort = sort;
         if let Contents::Loaded { entries, .. } = &mut self.contents {
             sort_entries(entries, sort);
         }
+        self.reveal = self.focus_index();
+    }
+
+    /// Changes the selection the way a click on the row at `index` does.
+    pub fn click(&mut self, index: usize, click: Click) {
+        if let Contents::Loaded { entries, .. } = &self.contents {
+            self.selection.click(entries, index, click);
+        }
+    }
+
+    /// Moves the focus with the keyboard, selecting what it lands on, or extending the selection
+    /// to it. Returns the new focused row.
+    pub fn move_focus(&mut self, movement: Movement, page: usize, extend: bool) -> Option<usize> {
+        let Contents::Loaded { entries, .. } = &self.contents else {
+            return None;
+        };
+        let row = self.selection.move_focus(entries, movement, page, extend)?;
+        self.reveal = Some(row);
+        Some(row)
+    }
+
+    pub fn select_all(&mut self) {
+        if let Contents::Loaded { entries, .. } = &self.contents {
+            self.selection.select_all(entries);
+        }
+    }
+
+    /// The row the view should scroll into view, once.
+    pub fn take_reveal(&mut self) -> Option<usize> {
+        self.reveal.take()
     }
 
     fn parent(&self) -> Option<&Path> {
         self.location.as_deref()?.parent()
     }
 
-    fn request(&mut self, path: PathBuf, show_loading: bool) -> LoadRequest {
+    /// Starts listing a newly opened folder. Whatever was shown and selected goes; if the folder
+    /// holds the one the user came from, that gets selected once listed.
+    fn open(&mut self, path: PathBuf, came_from: Option<PathBuf>) -> LoadRequest {
+        self.contents = Contents::Loading;
+        self.selection.clear();
+        self.select_on_load = came_from;
+        self.reveal = None;
+        self.reload(path)
+    }
+
+    fn reload(&mut self, path: PathBuf) -> LoadRequest {
         self.generation += 1;
-        if show_loading {
-            self.contents = Contents::Loading;
-        }
         LoadRequest {
             path,
             generation: self.generation,
@@ -180,6 +247,16 @@ mod tests {
         }
     }
 
+    fn folder(parent: &str, name: &str) -> Entry {
+        Entry {
+            path: Path::new(parent).join(name),
+            name: name.to_owned(),
+            kind: EntryKind::Folder,
+            size: None,
+            modified: None,
+        }
+    }
+
     fn listing(entries: Vec<Entry>) -> Result<Listing, String> {
         Ok(Listing {
             entries,
@@ -193,6 +270,29 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect()
+    }
+
+    fn selected(state: &BrowserState) -> Vec<&str> {
+        state
+            .selection()
+            .selected_entries(state.entries())
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    /// A state showing `C:\Photos` with images a.jpg (size 1), b.jpg (2) and c.jpg (3).
+    fn photos() -> BrowserState {
+        let mut state = BrowserState::default();
+        let request = state.navigate(path(r"C:\Photos"));
+        state.finish_load(
+            request.generation,
+            listing(vec![
+                image("c.jpg", 3),
+                image("a.jpg", 1),
+                image("b.jpg", 2),
+            ]),
+        );
+        state
     }
 
     #[test]
@@ -313,20 +413,15 @@ mod tests {
 
     #[test]
     fn sorts_listings_and_resorts_on_request() {
-        let mut state = BrowserState::default();
-        let request = state.navigate(path(r"C:\Photos"));
-        state.finish_load(
-            request.generation,
-            listing(vec![image("b.jpg", 2), image("a.jpg", 1)]),
-        );
-        assert_eq!(names(&state), ["a.jpg", "b.jpg"]);
+        let mut state = photos();
+        assert_eq!(names(&state), ["a.jpg", "b.jpg", "c.jpg"]);
 
         state.set_sort(SortOrder {
             key: SortKey::Size,
             direction: SortDirection::Descending,
         });
 
-        assert_eq!(names(&state), ["b.jpg", "a.jpg"]);
+        assert_eq!(names(&state), ["c.jpg", "b.jpg", "a.jpg"]);
     }
 
     #[test]
@@ -344,5 +439,91 @@ mod tests {
             &Contents::Failed("the device is not ready".to_owned())
         );
         assert!(state.entries().is_empty());
+    }
+
+    #[test]
+    fn the_selection_survives_a_re_sort() {
+        let mut state = photos();
+        state.click(0, Click::Only);
+        state.click(1, Click::Toggle);
+        assert_eq!(selected(&state), ["a.jpg", "b.jpg"]);
+        assert_eq!(state.focus_index(), Some(1));
+
+        state.set_sort(SortOrder {
+            key: SortKey::Size,
+            direction: SortDirection::Descending,
+        });
+
+        assert_eq!(selected(&state), ["b.jpg", "a.jpg"]);
+        // The focus moved with its entry, and the view is asked to keep it in sight.
+        assert_eq!(state.focus_index(), Some(1));
+        assert_eq!(state.take_reveal(), Some(1));
+        assert_eq!(state.take_reveal(), None);
+    }
+
+    #[test]
+    fn the_keyboard_moves_the_selection_and_asks_to_reveal_it() {
+        let mut state = photos();
+
+        assert_eq!(state.move_focus(Movement::Next, 10, false), Some(0));
+        assert_eq!(state.move_focus(Movement::Next, 10, true), Some(1));
+
+        assert_eq!(selected(&state), ["a.jpg", "b.jpg"]);
+        assert_eq!(state.take_reveal(), Some(1));
+    }
+
+    #[test]
+    fn select_all_selects_every_entry() {
+        let mut state = photos();
+
+        state.select_all();
+
+        assert_eq!(selected(&state), ["a.jpg", "b.jpg", "c.jpg"]);
+    }
+
+    #[test]
+    fn opening_another_folder_clears_the_selection() {
+        let mut state = photos();
+        state.click(0, Click::Only);
+
+        state.navigate(path(r"C:\Other"));
+
+        assert!(state.selection().is_empty());
+    }
+
+    #[test]
+    fn refreshing_keeps_the_selection_of_entries_still_there() {
+        let mut state = photos();
+        state.click(0, Click::Only);
+        state.click(2, Click::Toggle);
+
+        let request = state.refresh().unwrap();
+        assert_eq!(selected(&state), ["a.jpg", "c.jpg"]);
+        state.finish_load(
+            request.generation,
+            listing(vec![image("a.jpg", 1), image("b.jpg", 2)]),
+        );
+
+        assert_eq!(selected(&state), ["a.jpg"]);
+    }
+
+    #[test]
+    fn going_up_selects_the_folder_the_user_came_from() {
+        let mut state = BrowserState::default();
+        state.navigate(path(r"C:\Photos\2026"));
+
+        let request = state.up().unwrap();
+        state.finish_load(
+            request.generation,
+            listing(vec![
+                folder(r"C:\Photos", "2025"),
+                folder(r"C:\Photos", "2026"),
+                image("a.jpg", 1),
+            ]),
+        );
+
+        assert_eq!(selected(&state), ["2026"]);
+        assert_eq!(state.focus_index(), Some(1));
+        assert_eq!(state.take_reveal(), Some(1));
     }
 }

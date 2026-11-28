@@ -18,6 +18,7 @@ impl Browser {
         );
         let border = cx.theme().border;
 
+        // Each button hands the keyboard back to the contents, as Explorer does.
         h_flex()
             .flex_none()
             .gap_1()
@@ -28,30 +29,42 @@ impl Browser {
             .child(nav_button(
                 "back",
                 IconName::ArrowLeft,
-                "Back",
+                "Back (Alt+Left)",
                 can_go_back,
-                cx.listener(|browser, _: &ClickEvent, _, cx| browser.go_back(cx)),
+                cx.listener(|browser, _: &ClickEvent, window, cx| {
+                    browser.go_back(cx);
+                    browser.focus_contents(window, cx);
+                }),
             ))
             .child(nav_button(
                 "forward",
                 IconName::ArrowRight,
-                "Forward",
+                "Forward (Alt+Right)",
                 can_go_forward,
-                cx.listener(|browser, _: &ClickEvent, _, cx| browser.go_forward(cx)),
+                cx.listener(|browser, _: &ClickEvent, window, cx| {
+                    browser.go_forward(cx);
+                    browser.focus_contents(window, cx);
+                }),
             ))
             .child(nav_button(
                 "up",
                 IconName::ArrowUp,
-                "Up to the parent folder",
+                "Up to the parent folder (Alt+Up)",
                 can_go_up,
-                cx.listener(|browser, _: &ClickEvent, _, cx| browser.go_up(cx)),
+                cx.listener(|browser, _: &ClickEvent, window, cx| {
+                    browser.go_up(cx);
+                    browser.focus_contents(window, cx);
+                }),
             ))
             .child(nav_button(
                 "refresh",
                 IconName::RefreshCw,
-                "Refresh",
+                "Refresh (F5)",
                 has_folder,
-                cx.listener(|browser, _: &ClickEvent, _, cx| browser.refresh(cx)),
+                cx.listener(|browser, _: &ClickEvent, window, cx| {
+                    browser.refresh(cx);
+                    browser.focus_contents(window, cx);
+                }),
             ))
             .child(div().flex_1().min_w_0().child(self.path_bar.clone()))
     }

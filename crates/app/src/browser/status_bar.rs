@@ -1,18 +1,22 @@
-//! The line at the bottom: what the open folder holds.
+//! The line at the bottom: what the open folder holds, and what's selected.
 
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Role, SharedString, TestSupportExt as _, div, px};
 
 use super::Browser;
-use super::state::Contents;
+use super::details_table::format_size;
+use super::state::{BrowserState, Contents};
 
 impl Browser {
     pub(super) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let summary = SharedString::from(summary(self.state.read(cx).contents()));
+        let state = self.state.read(cx);
+        let summary = SharedString::from(summary(state.contents()));
+        let selection = SharedString::from(selection_summary(state));
         let theme = cx.theme();
         h_flex()
             .flex_none()
+            .justify_between()
             .h(px(26.))
             .px_3()
             .border_t_1()
@@ -27,6 +31,13 @@ impl Browser {
                     .test_support()
                     .aria_label(summary.clone())
                     .child(summary),
+            )
+            .child(
+                div()
+                    .id("status-selection")
+                    .test_support()
+                    .aria_label(selection.clone())
+                    .child(selection),
             )
     }
 }
@@ -56,6 +67,24 @@ fn summary(contents: &Contents) -> String {
     }
 }
 
+/// Describes the selection, such as `2 selected (62.8 MB)`; empty when nothing is selected.
+/// Folders have no size, so only the images count toward it.
+fn selection_summary(state: &BrowserState) -> String {
+    let selection = state.selection();
+    if selection.is_empty() {
+        return String::new();
+    }
+    let bytes: u64 = selection
+        .selected_entries(state.entries())
+        .filter_map(|entry| entry.size)
+        .sum();
+    if bytes == 0 {
+        format!("{} selected", selection.len())
+    } else {
+        format!("{} selected ({})", selection.len(), format_size(bytes))
+    }
+}
+
 fn count(number: usize, one: &str, many: &str) -> String {
     if number == 1 {
         format!("1 {one}")
@@ -68,17 +97,18 @@ fn count(number: usize, one: &str, many: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use rawexporter_core::browse::{Entry, EntryKind};
+    use rawexporter_core::browse::{Entry, EntryKind, Listing};
     use rawexporter_core::format::ImageFormat;
 
     use super::*;
+    use crate::browser::selection::Click;
 
-    fn entry(name: &str, kind: EntryKind) -> Entry {
+    fn entry(name: &str, kind: EntryKind, size: Option<u64>) -> Entry {
         Entry {
             path: PathBuf::from(name),
             name: name.to_owned(),
             kind,
-            size: None,
+            size,
             modified: None,
         }
     }
@@ -88,9 +118,9 @@ mod tests {
         let image = EntryKind::Image(ImageFormat::Arw);
         let contents = Contents::Loaded {
             entries: vec![
-                entry("Selects", EntryKind::Folder),
-                entry("a.arw", image),
-                entry("b.arw", image),
+                entry("Selects", EntryKind::Folder, None),
+                entry("a.arw", image, Some(1)),
+                entry("b.arw", image, Some(1)),
             ],
             unreadable: 0,
         };
@@ -109,5 +139,31 @@ mod tests {
             summary(&contents),
             "0 folders, 0 images, 3 couldn't be read"
         );
+    }
+
+    #[test]
+    fn sums_the_size_of_the_selected_images() {
+        let image = EntryKind::Image(ImageFormat::Arw);
+        let mut state = BrowserState::default();
+        let request = state.navigate(PathBuf::from(r"C:\Photos"));
+        let entries = vec![
+            entry("Selects", EntryKind::Folder, None),
+            entry("a.arw", image, Some(30 * 1024 * 1024)),
+            entry("b.arw", image, Some(2 * 1024 * 1024)),
+        ];
+        state.finish_load(
+            request.generation,
+            Ok(Listing {
+                entries,
+                unreadable: 0,
+            }),
+        );
+        assert_eq!(selection_summary(&state), "");
+
+        state.click(0, Click::Only);
+        assert_eq!(selection_summary(&state), "1 selected");
+
+        state.select_all();
+        assert_eq!(selection_summary(&state), "3 selected (32.0 MB)");
     }
 }
