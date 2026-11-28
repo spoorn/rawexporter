@@ -32,6 +32,10 @@ the app. Its modules are the start of `core`:
 - `src/main.rs` is the clap CLI. Its `export` function becomes the app's
   ARW → JPEG action; the CLI itself goes away.
 
+The repo is a Cargo workspace whose root package is still the CLI. The app is
+in `crates/app` as package `rawexporter-app`, and so far it opens an empty
+window. It becomes package `rawexporter` once the CLI is gone.
+
 ## Layout (target)
 
 A Cargo workspace. Update this section as code moves:
@@ -154,8 +158,12 @@ the repo root:
 /mnt/c/Windows/System32/cmd.exe /d /c "cargo build -p rawexporter --release"
 ```
 
-Until the workspace split lands, the repo is a single crate named
-`rawexporter`: leave out `-p rawexporter-core`.
+Until the workspace split lands, the root package is still the CLI and the
+app is `rawexporter-app`. In WSL, leave out `-p rawexporter-core`; on Windows,
+build the app with `-p rawexporter-app`. Without `-p` or `--workspace`, cargo
+builds only the root package, so WSL never compiles GPUI. The app is only
+built on Windows; from a Windows terminal, `cargo run -p rawexporter-app`
+builds and opens it.
 
 HEIF needs libheif with libde265, installed separately on each side:
 
@@ -167,12 +175,28 @@ HEIF needs libheif with libde265, installed separately on each side:
   the port's default features also build the x265 encoder (GPL):
   `vcpkg install "libheif[core,libde265]:x64-windows-static-md"`.
 
-Neither GPUI nor libheif has been built on this machine yet. Record any extra
-setup here once they are.
+GPUI needed no extra setup on this machine: the MSVC toolchain and the Windows
+SDK (10.0.22621) were enough. Release builds compile GPUI's shaders with the
+SDK's `fxc.exe`, which is found automatically (`GPUI_FXC_PATH` overrides it).
+From clean, the app's debug build takes about 2 minutes and its release build
+about 6 (the release profile uses full LTO). libheif hasn't been built yet;
+record its setup here once it is.
 
-Running the app opens a window that can take focus. Check UI behavior with
-GPUI Kit's headless test windows, and ask before launching the app for a
-visual check.
+Running the app opens a window. Check UI behavior with GPUI Kit's headless
+test windows, and ask before launching the app for a visual check. For such a
+launch, set `RAWEXPORTER_NO_FOCUS=1`: the window then opens without taking
+keyboard focus, though it may still appear on top of other windows. From WSL,
+pass the variable through `WSLENV`. The launch command waits until the app
+exits, so run it in the background. The app quits when its window closes, so
+close it from a script by sending the close request the close button sends:
+
+```bash
+RAWEXPORTER_NO_FOCUS=1 WSLENV=RAWEXPORTER_NO_FOCUS /mnt/c/Windows/System32/cmd.exe /d /c "target\debug\rawexporter-app.exe"
+/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "(Get-Process rawexporter-app).CloseMainWindow()"
+```
+
+Debug builds are console programs, so logs and panics print to the terminal
+that started them. Release builds have no console.
 
 ## Tests
 

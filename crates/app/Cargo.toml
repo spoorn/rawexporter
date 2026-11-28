@@ -1,0 +1,13 @@
+[package]
+name = "rawexporter-app"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop browser and viewer for Sony a6700 photos"
+license = "MIT"
+publish = false
+
+[dependencies]
+gpui-kit = "=0.11.0"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.11.0", features = ["test-support"] }

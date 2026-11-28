@@ -5,6 +5,9 @@ edition = "2024"
 description = "Extract camera-rendered JPEGs embedded in Sony ARW files"
 license = "MIT"
 
+[workspace]
+members = ["crates/app"]
+
 [dependencies]
 anyhow = "1.0.100"
 clap = { version = "4.6.0", features = ["derive"] }
