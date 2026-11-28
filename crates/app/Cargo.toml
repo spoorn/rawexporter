@@ -1,13 +1,14 @@
 [package]
-name = "rawexporter-app"
-version = "0.1.0"
-edition = "2024"
+name = "rawexporter"
 description = "Desktop browser and viewer for Sony a6700 photos"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
-gpui-kit = "=0.11.0"
+gpui-kit.workspace = true
+rawexporter-core.workspace = true
 
 [dev-dependencies]
-gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["test-support"] }

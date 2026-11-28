@@ -1,78 +1,35 @@
 # rawexporter
 
-`rawexporter` extracts the largest camera-rendered JPEG stored inside a Sony
-ARW file. It does not demosaic the RAW sensor data, apply a third-party camera
-profile, or recompress the embedded JPEG. The result therefore retains the
-camera's own color rendering, white balance, tone curve, Creative Look, DRO,
-sharpening, and noise reduction.
+A Windows desktop photo browser and viewer, written in Rust on GPUI, built
+around a Sony a6700 workflow. It shows ARW raws and HIF files next to JPEG and
+PNG in one place, like FastStone Image Viewer or XnView MP.
 
-Sony a6700 ARW files normally contain a full-resolution `6192x4128` JPEG in
-addition to the small thumbnail and HD preview. `rawexporter` validates all
-top-level embedded JPEGs and selects the one with the largest pixel area.
+The app is in early development: so far it opens an empty window, and the
+folder browser comes next. `AGENTS.md` describes the goal, the layout and the
+conventions.
 
-## Usage
+## Build and run
 
-Process one or more files:
+On Windows, with the Rust MSVC toolchain and the Windows SDK installed:
 
 ```powershell
-rawexporter.exe DSC00001.ARW DSC00002.ARW
+cargo run -p rawexporter
 ```
 
-Recursively process a folder. JPEGs are written beside their ARW files:
+For an optimized build, run `cargo build -p rawexporter --release`. The
+executable is `target\release\rawexporter.exe`.
 
-```powershell
-rawexporter.exe C:\Photos
-```
+## Layout
 
-Write the same relative folder structure under a separate output directory:
+- `crates/core` (`rawexporter-core`): everything that isn't UI, such as image
+  formats, metadata and file operations. It builds and tests in WSL as well as
+  on Windows.
+- `crates/app` (`rawexporter`): the desktop app, built on GPUI Kit.
 
-```powershell
-rawexporter.exe C:\Photos --output-dir C:\Exports
-```
+## The former command-line tool
 
-Existing JPEGs are skipped by default. Replace them explicitly:
-
-```powershell
-rawexporter.exe C:\Photos --overwrite
-```
-
-By default, standard EXIF fields such as orientation, capture time, exposure,
-lens, color space, and GPS are copied into the JPEG. To produce the exact bare
-JPEG byte stream stored in the ARW, without metadata:
-
-```powershell
-rawexporter.exe DSC00001.ARW --no-metadata
-```
-
-Run `rawexporter.exe --help` for the complete command reference.
-
-## Important Details
-
-- Image pixels and JPEG entropy data are copied byte-for-byte from the ARW.
-- Sony MakerNotes, RAW image offsets, embedded thumbnails, and XMP are not
-  copied into the output JPEG. Their offsets are only meaningful inside the
-  original ARW, and MakerNotes can exceed JPEG's EXIF size limit.
-- The output is the camera's embedded 8-bit JPEG. It does not gain the 10-bit
-  depth, wider gamut, or HDR behavior that may be present in a camera HIF.
-- JPEG quality is fixed by the camera when the ARW is written. A quality flag
-  would require recompression and therefore is intentionally not provided.
-- The source ARW is opened read-only and is never modified.
-- GPS is copied when present. Use `--no-metadata` when location privacy is more
-  important than retaining capture metadata.
-
-## Build
-
-Build on Windows with the Rust toolchain:
-
-```powershell
-cargo build --release
-```
-
-The executable is written to `target\release\rawexporter.exe`.
-
-Routine development checks can run natively on Linux:
-
-```bash
-cargo build
-cargo test
-```
+This repository started as a command-line tool that extracted the camera's own
+full-size JPEG from ARW files, without RAW development or recompression. The
+tool has been removed. Its extraction code is in `crates/core/src/export.rs`
+and will return as an action in the app. Commit `5d779f1` is the last one that
+includes the tool.

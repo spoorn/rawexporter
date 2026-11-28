@@ -19,26 +19,25 @@ Scope for now:
 
 ## Current state
 
-The repo still holds the original `rawexporter` CLI, which is being folded into
-the app. Its modules are the start of `core`:
+The app opens an empty window; the explorer is being built. The repo started
+as a command-line tool that extracted the embedded JPEG from ARW files. The
+tool has been removed, and its code is the start of `core`:
 
-- `src/arw.rs` walks the ARW's TIFF IFD chain and picks the largest embedded
-  JPEG. An a6700 ARW holds a small thumbnail, an HD preview and a full-size
-  6192x4128 JPEG.
-- `src/jpeg.rs` reads JPEG frame dimensions and inserts an EXIF segment,
-  replacing any existing one, without touching the image data.
-- `src/metadata.rs` copies the ARW's standard EXIF fields with `kamadak-exif`,
-  dropping MakerNotes.
-- `src/main.rs` is the clap CLI. Its `export` function becomes the app's
-  ARW → JPEG action; the CLI itself goes away.
+- `crates/core/src/arw.rs` walks the ARW's TIFF IFD chain and picks the
+  largest embedded JPEG. An a6700 ARW holds a small thumbnail, an HD preview
+  and a full-size 6192x4128 JPEG.
+- `crates/core/src/jpeg.rs` reads JPEG frame dimensions and inserts an EXIF
+  segment, replacing any existing one, without touching the image data.
+- `crates/core/src/metadata.rs` copies the ARW's standard EXIF fields with
+  `kamadak-exif`, dropping MakerNotes.
+- `crates/core/src/export.rs` writes an ARW's embedded JPEG to a file of its
+  own. Nothing calls it yet; it becomes the app's ARW → JPEG action.
 
-The repo is a Cargo workspace whose root package is still the CLI. The app is
-in `crates/app` as package `rawexporter-app`, and so far it opens an empty
-window. It becomes package `rawexporter` once the CLI is gone.
+## Layout
 
-## Layout (target)
-
-A Cargo workspace. Update this section as code moves:
+A virtual Cargo workspace: the root `Cargo.toml` holds only the member list,
+shared dependency versions (`[workspace.dependencies]`) and build profiles.
+Update this section as code moves:
 
 - `crates/core` (package `rawexporter-core`): everything that isn't UI. Format
   detection, decoding, embedded previews, metadata, thumbnail cache, file
@@ -53,8 +52,8 @@ mean rewriting `crates/app`.
 
 - Depend on `gpui-kit` alone. It pins its own GPUI build and re-exports it;
   adding `gpui` directly brings in a second, incompatible copy.
-- Pin exact versions (`gpui-kit = "=0.11.0"`) and upgrade in a change of its
-  own.
+- Pin exact versions (`gpui-kit = "=0.11.0"` in the root `Cargo.toml`) and
+  upgrade in a change of its own.
 - These APIs change between releases and likely differ from what you
   remember. Before using one, check it in the pinned source (`cargo fetch`,
   then look under `~/.cargo/registry/src/`) or the docs for that exact version
@@ -115,8 +114,8 @@ These are original photos. Every action follows these rules:
 - Delete sends files to the Recycle Bin (`trash` crate). Permanent deletion
   happens only on explicit request.
 - Write to a temp file in the destination folder and rename it into place, as
-  `export` in `src/main.rs` does. A move across volumes copies, verifies, then
-  removes the source.
+  `export_embedded_jpeg` in `crates/core/src/export.rs` does. A move across
+  volumes copies, verifies, then removes the source.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues.
@@ -158,12 +157,10 @@ the repo root:
 /mnt/c/Windows/System32/cmd.exe /d /c "cargo build -p rawexporter --release"
 ```
 
-Until the workspace split lands, the root package is still the CLI and the
-app is `rawexporter-app`. In WSL, leave out `-p rawexporter-core`; on Windows,
-build the app with `-p rawexporter-app`. Without `-p` or `--workspace`, cargo
-builds only the root package, so WSL never compiles GPUI. The app is only
-built on Windows; from a Windows terminal, `cargo run -p rawexporter-app`
-builds and opens it.
+Plain `cargo build` or `cargo test` at the root builds every member, the app
+included, and the app is only built on Windows. In WSL, always pass
+`-p rawexporter-core`. From a Windows terminal, `cargo run -p rawexporter`
+builds and opens the app.
 
 HEIF needs libheif with libde265, installed separately on each side:
 
@@ -186,13 +183,14 @@ Running the app opens a window. Check UI behavior with GPUI Kit's headless
 test windows, and ask before launching the app for a visual check. For such a
 launch, set `RAWEXPORTER_NO_FOCUS=1`: the window then opens without taking
 keyboard focus, though it may still appear on top of other windows. From WSL,
-pass the variable through `WSLENV`. The launch command waits until the app
-exits, so run it in the background. The app quits when its window closes, so
+pass the variable through `WSLENV`. The launch command below runs the debug
+build, so build it first with `cargo build -p rawexporter`. It waits until the
+app exits, so run it in the background. The app quits when its window closes, so
 close it from a script by sending the close request the close button sends:
 
 ```bash
-RAWEXPORTER_NO_FOCUS=1 WSLENV=RAWEXPORTER_NO_FOCUS /mnt/c/Windows/System32/cmd.exe /d /c "target\debug\rawexporter-app.exe"
-/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "(Get-Process rawexporter-app).CloseMainWindow()"
+RAWEXPORTER_NO_FOCUS=1 WSLENV=RAWEXPORTER_NO_FOCUS /mnt/c/Windows/System32/cmd.exe /d /c "target\debug\rawexporter.exe"
+/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "(Get-Process rawexporter).CloseMainWindow()"
 ```
 
 Debug builds are console programs, so logs and panics print to the terminal
@@ -201,7 +199,8 @@ that started them. Release builds have no console.
 ## Tests
 
 - Unit tests sit next to the code and use synthetic bytes, like `fake_arw` and
-  `fake_jpeg` in `arw.rs`.
+  `fake_jpeg` in `arw.rs`, which other modules' tests reuse through
+  `crate::arw::tests`. Tests that need files use `tempfile` temp folders.
 - Never commit photos. Real samples go in the git-ignored `samples/` folder.
   Tests that read them are `#[ignore]` and run with `cargo test -- --ignored`.
   A missing sample fails the test with its file name; it never passes
@@ -214,5 +213,4 @@ that started them. Release builds have no console.
 ## Docs
 
 Update this file when the layout, commands or conventions change, and
-`README.md` when user-facing behavior changes. The README still describes the
-CLI.
+`README.md` when user-facing behavior changes.

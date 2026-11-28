@@ -1,18 +1,18 @@
-[package]
-name = "rawexporter"
+[workspace]
+members = ["crates/core", "crates/app"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Extract camera-rendered JPEGs embedded in Sony ARW files"
 license = "MIT"
 
-[workspace]
-members = ["crates/app"]
-
-[dependencies]
+[workspace.dependencies]
 anyhow = "1.0.100"
-clap = { version = "4.6.0", features = ["derive"] }
 exif = { package = "kamadak-exif", version = "0.6.1" }
-walkdir = "2.5.0"
+gpui-kit = "=0.11.0"
+rawexporter-core = { path = "crates/core" }
+tempfile = "3.27.0"
 
 [profile.release]
 strip = true

@@ -138,7 +138,7 @@ fn checked_slice(data: &[u8], offset: usize, length: usize) -> Result<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -165,7 +165,8 @@ mod tests {
         assert!(error.to_string().contains("no valid embedded JPEG"));
     }
 
-    fn fake_arw(jpegs: &[&[u8]]) -> Vec<u8> {
+    /// Builds a TIFF-structured ARW with one IFD per JPEG, in the given order.
+    pub(crate) fn fake_arw(jpegs: &[&[u8]]) -> Vec<u8> {
         let ifd_size = 2 + 2 * 12 + 4;
         let mut data = vec![0; 8 + ifd_size * jpegs.len()];
         data[0..2].copy_from_slice(b"II");
@@ -199,7 +200,8 @@ mod tests {
         data[offset + 8..offset + 12].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn fake_jpeg(width: u16, height: u16) -> Vec<u8> {
+    /// Builds a minimal JPEG: SOI, a frame header with the given size, EOI.
+    pub(crate) fn fake_jpeg(width: u16, height: u16) -> Vec<u8> {
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
         jpeg.extend_from_slice(&height.to_be_bytes());
         jpeg.extend_from_slice(&width.to_be_bytes());
