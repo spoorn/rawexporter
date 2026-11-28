@@ -1,4 +1,5 @@
-//! The line at the bottom: what the open folder holds, and what's selected.
+//! The line at the bottom: what the open folder holds, how many thumbnails are left to make, and
+//! what's selected.
 
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::*;
@@ -6,12 +7,16 @@ use gpui_kit::{Context, Role, SharedString, TestSupportExt as _, div, px};
 
 use super::Browser;
 use super::details_table::format_size;
-use super::state::{BrowserState, Contents};
+use super::state::{BrowserState, Contents, ViewMode};
 
 impl Browser {
     pub(super) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let summary = SharedString::from(summary(state.contents()));
+        let progress = SharedString::from(match state.view() {
+            ViewMode::Thumbnails => thumbnail_progress(self.grid.read(cx).pending()),
+            ViewMode::Details => String::new(),
+        });
         let selection = SharedString::from(selection_summary(state));
         let theme = cx.theme();
         h_flex()
@@ -33,12 +38,33 @@ impl Browser {
                     .child(summary),
             )
             .child(
-                div()
-                    .id("status-selection")
-                    .test_support()
-                    .aria_label(selection.clone())
-                    .child(selection),
+                h_flex()
+                    .gap_4()
+                    .child(
+                        div()
+                            .id("status-thumbnails")
+                            .test_support()
+                            .aria_label(progress.clone())
+                            .child(progress),
+                    )
+                    .child(
+                        div()
+                            .id("status-selection")
+                            .test_support()
+                            .aria_label(selection.clone())
+                            .child(selection),
+                    ),
             )
+    }
+}
+
+/// How many thumbnails are left to make, such as `Loading thumbnails: 12 left`; empty when there
+/// are none.
+fn thumbnail_progress(pending: usize) -> String {
+    if pending == 0 {
+        String::new()
+    } else {
+        format!("Loading thumbnails: {pending} left")
     }
 }
 
@@ -139,6 +165,12 @@ mod tests {
             summary(&contents),
             "0 folders, 0 images, 3 couldn't be read"
         );
+    }
+
+    #[test]
+    fn counts_the_thumbnails_left_to_make() {
+        assert_eq!(thumbnail_progress(0), "");
+        assert_eq!(thumbnail_progress(12), "Loading thumbnails: 12 left");
     }
 
     #[test]

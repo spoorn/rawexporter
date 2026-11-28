@@ -1,11 +1,17 @@
-//! The bar above the panes: back, forward, up and refresh, then the path.
+//! The bar above the panes: back, forward, up and refresh, the path, then the thumbnail size and
+//! the Thumbnails and Details toggle.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex};
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::slider::Slider;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
+};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClickEvent, Context, Window, div};
+use gpui_kit::{App, ClickEvent, Context, Window, div, px};
 
 use super::Browser;
+use super::state::ViewMode;
 use crate::commands;
 
 impl Browser {
@@ -17,6 +23,7 @@ impl Browser {
             state.can_go_up(),
             state.location().is_some(),
         );
+        let thumbnails = state.view() == ViewMode::Thumbnails;
         let border = cx.theme().border;
 
         // Each button hands the keyboard back to the contents, as Explorer does.
@@ -68,6 +75,50 @@ impl Browser {
                 }),
             ))
             .child(div().flex_1().min_w_0().child(self.path_bar.clone()))
+            .when(thumbnails, |bar| bar.child(self.render_size_slider(cx)))
+            .child(
+                ButtonGroup::new("view-mode")
+                    .ghost()
+                    .small()
+                    .child(
+                        Button::new("view-thumbnails")
+                            .icon(Lucide::LayoutGrid)
+                            .tooltip(commands::tooltip("Thumbnails"))
+                            .selected(thumbnails),
+                    )
+                    .child(
+                        Button::new("view-details")
+                            .icon(Lucide::List)
+                            .tooltip(commands::tooltip("Details"))
+                            .selected(!thumbnails),
+                    )
+                    .on_click(cx.listener(|browser, clicked: &Vec<usize>, window, cx| {
+                        let view = if clicked.contains(&1) {
+                            ViewMode::Details
+                        } else {
+                            ViewMode::Thumbnails
+                        };
+                        browser.show_view(view, window, cx);
+                    })),
+            )
+    }
+
+    /// The thumbnail size slider, between a small and a large picture icon.
+    fn render_size_slider(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .flex_none()
+            .gap_2()
+            .px_2()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(Lucide::Image).size_3())
+            .child(
+                div().w(px(100.)).child(
+                    Slider::new(&self.size_slider)
+                        .tab_stop(false)
+                        .accessibility_label("Thumbnail size"),
+                ),
+            )
+            .child(Icon::new(Lucide::Image).size_4())
     }
 }
 

@@ -10,6 +10,9 @@ publish = false
 anyhow.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
+# GPUI draws pictures from `image` frames and doesn't re-export the crate. Cargo unifies this with
+# GPUI's own `image` 0.25.
+image.workspace = true
 jiff.workspace = true
 imangoe-core.workspace = true
 serde.workspace = true
@@ -17,4 +20,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+# The encoders make test photos.
+image = { workspace = true, features = ["jpeg", "png"] }
 tempfile.workspace = true

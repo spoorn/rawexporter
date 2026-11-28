@@ -4,11 +4,16 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
-/// A thumbnail to make: an image file, at most `max_side` pixels on its longer side.
+/// A thumbnail to make: an image file as listed, at most `max_side` pixels on its longer side.
+/// The file's size and modified time are part of the request, so a file that has changed since
+/// is a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ThumbnailRequest {
     pub path: PathBuf,
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
     pub max_side: u32,
 }
 
@@ -106,6 +111,8 @@ mod tests {
     fn request(name: &str) -> ThumbnailRequest {
         ThumbnailRequest {
             path: PathBuf::from(name),
+            size: Some(1),
+            modified: None,
             max_side: 256,
         }
     }
@@ -160,6 +167,22 @@ mod tests {
         assert_eq!(next_name(&mut queue).as_deref(), Some("c"));
         assert_eq!(next_name(&mut queue), None);
         assert_eq!(queue.running(), 2);
+    }
+
+    #[test]
+    fn a_file_that_changed_is_a_new_request() {
+        let mut queue = ThumbnailQueue::new(4);
+        queue.want(requests(&["a"]));
+        assert_eq!(next_name(&mut queue).as_deref(), Some("a"));
+
+        // A refresh lists the file with another size while the old job still runs.
+        let changed = ThumbnailRequest {
+            size: Some(2),
+            ..request("a")
+        };
+        queue.want([changed]);
+
+        assert_eq!(queue.waiting(), 1);
     }
 
     #[test]

@@ -9,14 +9,20 @@ gpui_kit::actions!(
     browser,
     [
         OpenSelected,
+        /// The entry before, as Left in Thumbnails mode.
         SelectPrevious,
+        /// The entry after, as Right in Thumbnails mode.
         SelectNext,
+        SelectUp,
+        SelectDown,
         SelectPageUp,
         SelectPageDown,
         SelectFirst,
         SelectLast,
         ExtendPrevious,
         ExtendNext,
+        ExtendUp,
+        ExtendDown,
         ExtendPageUp,
         ExtendPageDown,
         ExtendFirst,
@@ -26,6 +32,8 @@ gpui_kit::actions!(
         GoForward,
         GoUp,
         Refresh,
+        ShowThumbnails,
+        ShowDetails,
     ]
 );
 
@@ -46,6 +54,12 @@ pub const BROWSER_CONTEXT: &str = "Browser";
 /// The key context of the table inside the browser. The table binds the arrow, Home, End and
 /// page keys to its own selection, which is off; bindings here are added after it, so they win.
 pub const TABLE_CONTEXT: &str = "Browser > DataTable";
+/// The thumbnail grid's own key context.
+pub const GRID_KEY_CONTEXT: &str = "ThumbnailGrid";
+/// The key context of the thumbnail grid inside the browser.
+pub const GRID_CONTEXT: &str = "Browser > ThumbnailGrid";
+/// Where the selection keys work: in either view of the folder.
+const CONTENTS: &[&str] = &[TABLE_CONTEXT, GRID_CONTEXT];
 
 /// The menus in the menu bar, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +85,8 @@ impl MenuName {
     }
 }
 
-/// What can run right now, to grey out the menu items that can't.
+/// What can run right now, to grey out the menu items that can't, and which view is on, for the
+/// View menu's check mark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Availability {
     /// The focused entry is a folder.
@@ -83,18 +98,22 @@ pub struct Availability {
     pub folder: bool,
     /// The open folder has entries.
     pub entries: bool,
+    /// The folder shows as thumbnails rather than details.
+    pub thumbnails: bool,
 }
 
 pub struct Command {
     pub label: &'static str,
     /// The keys that run it. The first is the one the menus show.
     pub keys: &'static [&'static str],
-    pub context: &'static str,
+    /// Where the keys work.
+    pub contexts: &'static [&'static str],
     /// The menu it's in, and its group there; groups are separated by a line.
     pub menu: Option<(MenuName, u8)>,
     action: fn() -> Box<dyn Action>,
     bind: fn(&'static str, Option<&'static str>) -> KeyBinding,
     available: fn(&Availability) -> bool,
+    checked: fn(&Availability) -> bool,
 }
 
 impl Command {
@@ -102,11 +121,12 @@ impl Command {
         Self {
             label,
             keys: &[],
-            context: BROWSER_CONTEXT,
+            contexts: &[BROWSER_CONTEXT],
             menu: None,
             action: || Box::new(A::default()),
             bind: |keys, context| KeyBinding::new(keys, A::default(), context),
             available: |_| true,
+            checked: |_| false,
         }
     }
 
@@ -115,8 +135,15 @@ impl Command {
         self
     }
 
-    fn in_table(mut self) -> Self {
-        self.context = TABLE_CONTEXT;
+    /// The keys work in either view of the folder, Details or Thumbnails.
+    fn in_contents(mut self) -> Self {
+        self.contexts = CONTENTS;
+        self
+    }
+
+    /// The keys work in Thumbnails mode only.
+    fn in_grid(mut self) -> Self {
+        self.contexts = &[GRID_CONTEXT];
         self
     }
 
@@ -130,12 +157,22 @@ impl Command {
         self
     }
 
+    /// The menu item has a check mark when `checked` says so.
+    fn checked_when(mut self, checked: fn(&Availability) -> bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
     pub fn action(&self) -> Box<dyn Action> {
         (self.action)()
     }
 
     pub fn is_available(&self, availability: &Availability) -> bool {
         (self.available)(availability)
+    }
+
+    pub fn is_checked(&self, availability: &Availability) -> bool {
+        (self.checked)(availability)
     }
 }
 
@@ -153,12 +190,22 @@ pub fn commands() -> Vec<Command> {
         Command::new::<Exit>("Exit").keys(&["alt-f4"]).menu(File, 2),
         Command::new::<SelectAll>("Select All")
             .keys(&["ctrl-a"])
-            .in_table()
+            .in_contents()
             .menu(Edit, 0)
             .available_when(|available| available.entries),
+        // Not Explorer's Ctrl+Shift+2 and Ctrl+Shift+6: GPUI on Windows reads Shift with a digit as
+        // the character it types, such as `@`, which depends on the keyboard layout.
+        Command::new::<ShowThumbnails>("Thumbnails")
+            .keys(&["ctrl-1"])
+            .menu(View, 0)
+            .checked_when(|available| available.thumbnails),
+        Command::new::<ShowDetails>("Details")
+            .keys(&["ctrl-2"])
+            .menu(View, 0)
+            .checked_when(|available| !available.thumbnails),
         Command::new::<Refresh>("Refresh")
             .keys(&["f5"])
-            .menu(View, 0)
+            .menu(View, 1)
             .available_when(|available| available.folder),
         Command::new::<GoBack>("Back")
             .keys(&["alt-left"])
@@ -173,43 +220,56 @@ pub fn commands() -> Vec<Command> {
             .menu(Go, 0)
             .available_when(|available| available.up),
         Command::new::<ShowShortcuts>("Keyboard Shortcuts").menu(Help, 0),
-        // Moving the selection has keys but no menu items; the Edit menu mentions them.
+        // Moving the selection has keys but no menu items; the Edit menu mentions them. Left and
+        // Right only move it in Thumbnails mode, where entries sit side by side.
         Command::new::<SelectPrevious>("Select previous")
-            .keys(&["up"])
-            .in_table(),
+            .keys(&["left"])
+            .in_grid(),
         Command::new::<SelectNext>("Select next")
+            .keys(&["right"])
+            .in_grid(),
+        Command::new::<SelectUp>("Select up")
+            .keys(&["up"])
+            .in_contents(),
+        Command::new::<SelectDown>("Select down")
             .keys(&["down"])
-            .in_table(),
+            .in_contents(),
         Command::new::<SelectPageUp>("Select a page up")
             .keys(&["pageup"])
-            .in_table(),
+            .in_contents(),
         Command::new::<SelectPageDown>("Select a page down")
             .keys(&["pagedown"])
-            .in_table(),
+            .in_contents(),
         Command::new::<SelectFirst>("Select first")
             .keys(&["home"])
-            .in_table(),
+            .in_contents(),
         Command::new::<SelectLast>("Select last")
             .keys(&["end"])
-            .in_table(),
+            .in_contents(),
         Command::new::<ExtendPrevious>("Extend to previous")
-            .keys(&["shift-up"])
-            .in_table(),
+            .keys(&["shift-left"])
+            .in_grid(),
         Command::new::<ExtendNext>("Extend to next")
+            .keys(&["shift-right"])
+            .in_grid(),
+        Command::new::<ExtendUp>("Extend up")
+            .keys(&["shift-up"])
+            .in_contents(),
+        Command::new::<ExtendDown>("Extend down")
             .keys(&["shift-down"])
-            .in_table(),
+            .in_contents(),
         Command::new::<ExtendPageUp>("Extend a page up")
             .keys(&["shift-pageup"])
-            .in_table(),
+            .in_contents(),
         Command::new::<ExtendPageDown>("Extend a page down")
             .keys(&["shift-pagedown"])
-            .in_table(),
+            .in_contents(),
         Command::new::<ExtendFirst>("Extend to first")
             .keys(&["shift-home"])
-            .in_table(),
+            .in_contents(),
         Command::new::<ExtendLast>("Extend to last")
             .keys(&["shift-end"])
-            .in_table(),
+            .in_contents(),
     ]
 }
 
@@ -237,11 +297,13 @@ pub fn init(cx: &mut App) {
     let bindings: Vec<KeyBinding> = commands
         .iter()
         .flat_map(|command| {
-            command
-                .keys
-                .iter()
-                .rev()
-                .map(|keys| (command.bind)(keys, Some(command.context)))
+            command.contexts.iter().flat_map(move |&context| {
+                command
+                    .keys
+                    .iter()
+                    .rev()
+                    .map(move |keys| (command.bind)(keys, Some(context)))
+            })
         })
         .collect();
     cx.bind_keys(bindings);
@@ -283,7 +345,7 @@ pub fn menus(availability: &Availability) -> Vec<OwnedMenu> {
                     name: command.label.into(),
                     action: command.action(),
                     os_action: None,
-                    checked: false,
+                    checked: command.is_checked(availability),
                     disabled: !command.is_available(availability),
                 });
             }
@@ -315,7 +377,8 @@ mod tests {
 
     use super::*;
 
-    /// The items of a menu as text: `---` for a separator, `(x)` around a disabled item.
+    /// The items of a menu as text: `---` for a separator, `(x)` around a disabled item and a
+    /// `✓ ` before a checked one.
     fn items(menus: &[OwnedMenu], name: &str) -> Vec<String> {
         let menu = menus
             .iter()
@@ -326,6 +389,7 @@ mod tests {
             .map(|item| match item {
                 OwnedMenuItem::Separator => "---".to_owned(),
                 OwnedMenuItem::Action { name, disabled, .. } if *disabled => format!("({name})"),
+                OwnedMenuItem::Action { name, checked, .. } if *checked => format!("✓ {name}"),
                 OwnedMenuItem::Action { name, .. } => name.clone(),
                 _ => "?".to_owned(),
             })
@@ -340,6 +404,7 @@ mod tests {
             up: true,
             folder: true,
             entries: true,
+            thumbnails: true,
         }
     }
 
@@ -347,11 +412,14 @@ mod tests {
     fn no_two_commands_share_a_key_in_the_same_context() {
         let mut seen = HashSet::new();
         for command in commands() {
-            for key in command.keys {
+            for (key, context) in command
+                .keys
+                .iter()
+                .flat_map(|key| command.contexts.iter().map(move |context| (key, context)))
+            {
                 assert!(
-                    seen.insert((command.context, *key)),
-                    "{key} is bound twice in {}",
-                    command.context
+                    seen.insert((context, key)),
+                    "{key} is bound twice in {context}"
                 );
             }
         }
@@ -367,8 +435,41 @@ mod tests {
             items(&menus, "File"),
             ["Open", "---", "Settings…", "---", "Exit"]
         );
+        assert_eq!(
+            items(&menus, "View"),
+            ["✓ Thumbnails", "Details", "---", "Refresh"]
+        );
         assert_eq!(items(&menus, "Go"), ["Back", "Forward", "Up"]);
         assert_eq!(items(&menus, "Help"), ["Keyboard Shortcuts"]);
+    }
+
+    #[test]
+    fn checks_the_mode_that_is_on() {
+        let details = Availability {
+            thumbnails: false,
+            ..everything_available()
+        };
+
+        assert_eq!(
+            items(&menus(&details), "View")[..2],
+            ["Thumbnails", "✓ Details"]
+        );
+    }
+
+    #[test]
+    fn the_selection_keys_work_in_both_views_and_left_and_right_in_the_grid() {
+        let contexts_of = |key: &str| -> Vec<&str> {
+            commands()
+                .into_iter()
+                .filter(|command| command.keys.contains(&key))
+                .flat_map(|command| command.contexts.iter().copied())
+                .collect()
+        };
+
+        assert_eq!(contexts_of("down"), [TABLE_CONTEXT, GRID_CONTEXT]);
+        assert_eq!(contexts_of("ctrl-a"), [TABLE_CONTEXT, GRID_CONTEXT]);
+        assert_eq!(contexts_of("right"), [GRID_CONTEXT]);
+        assert_eq!(contexts_of("shift-left"), [GRID_CONTEXT]);
     }
 
     #[test]
@@ -394,7 +495,7 @@ mod tests {
         let menus = menus(&availability);
 
         assert_eq!(items(&menus, "Go"), ["Back", "(Forward)", "(Up)"]);
-        assert_eq!(items(&menus, "View"), ["Refresh"]);
+        assert_eq!(items(&menus, "View")[3], "Refresh");
         assert_eq!(items(&menus, "File")[0], "(Open)");
         assert_eq!(items(&menus, "Edit")[0], "(Select All)");
     }

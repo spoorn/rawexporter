@@ -1,0 +1,631 @@
+//! Thumbnails mode: the open folder as a grid of thumbnails, folders first, in rows that fill the
+//! pane's width. Only the rows in view are drawn. Their thumbnails are made first, in the
+//! background, then those of the rows around them, and kept in a [`ThumbnailStore`] within its
+//! memory budget. Only the thumbnails in view have a copy on the GPU.
+//!
+//! As in Details mode, the tiles paint the browser's
+//! [`Selection`](super::selection::Selection) and handle their own clicks, and the browser handles
+//! the keys.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ImageId, Pixels,
+    Point, RenderImage, ScrollStrategy, SharedString, Size, TestSupportExt as _,
+    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, img, px,
+    transparent_black, uniform_list,
+};
+use imangoe_core::browse::{Entry, EntryKind};
+use imangoe_core::thumbnail::{Job, ThumbnailQueue, ThumbnailRequest, can_thumbnail};
+
+use super::OpenEntry;
+use super::selection::{Click, InView, Layout};
+use super::state::BrowserState;
+use crate::commands::GRID_KEY_CONTEXT;
+use crate::thumbnails::{self, FileVersion, MEMORY_BUDGET, Made, ThumbnailStore};
+
+/// The side of the square each thumbnail is fitted into, in logical pixels: the size the grid
+/// starts with, and the size slider's range.
+pub const DEFAULT_TILE_SIZE: f32 = 160.;
+pub const MIN_TILE_SIZE: f32 = 96.;
+pub const MAX_TILE_SIZE: f32 = 320.;
+
+/// Space at the grid's left and right.
+const GRID_PADDING: f32 = 8.;
+/// More space at the right, where the scrollbar is drawn over the grid.
+const SCROLLBAR_ROOM: f32 = 8.;
+/// Space around each tile, between it and its neighbors.
+const TILE_MARGIN: f32 = 3.;
+/// Space inside a tile, around its picture and name.
+const TILE_PADDING: f32 = 6.;
+/// Space between a tile's picture and its name.
+const NAME_GAP: f32 = 4.;
+/// The height of a tile's name: one line.
+const NAME_HEIGHT: f32 = 20.;
+
+pub struct ThumbnailGrid {
+    state: Entity<BrowserState>,
+    open_entry: OpenEntry,
+    focus_handle: FocusHandle,
+    scroll: UniformListScrollHandle,
+    tile_size: f32,
+    /// The content pane's size, which the browser measures on every frame, in either mode.
+    pane: Size<Pixels>,
+    /// Entries per row, as the grid was last drawn.
+    drawn_columns: usize,
+    /// The size thumbnails are made at, for the tile size and the display's scale.
+    side: u32,
+    /// The rows in view, and the entries in them, as the grid was last drawn.
+    visible_rows: Range<usize>,
+    visible_entries: Range<usize>,
+    store: ThumbnailStore,
+    queue: ThumbnailQueue,
+    /// The pictures the frame being drawn shows so far.
+    drawing: HashMap<ImageId, Weak<RenderImage>>,
+    /// The pictures the last frame showed, which have a copy on the GPU. Those the store has let
+    /// go no longer upgrade; their copies went with them.
+    on_gpu: HashMap<ImageId, Weak<RenderImage>>,
+}
+
+impl ThumbnailGrid {
+    pub fn new(state: Entity<BrowserState>, open_entry: OpenEntry, cx: &mut Context<Self>) -> Self {
+        Self {
+            state,
+            open_entry,
+            focus_handle: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            tile_size: DEFAULT_TILE_SIZE,
+            pane: Size::default(),
+            drawn_columns: 1,
+            side: thumbnail_side(DEFAULT_TILE_SIZE, 1.),
+            visible_rows: 0..0,
+            visible_entries: 0..0,
+            store: ThumbnailStore::new(MEMORY_BUDGET),
+            queue: ThumbnailQueue::new(workers()),
+            drawing: HashMap::new(),
+            on_gpu: HashMap::new(),
+        }
+    }
+
+    /// How the keys move through the grid: a row is a row of tiles, and a page what fits in the
+    /// pane, less a row to keep some context.
+    pub fn layout(&self) -> Layout {
+        Layout {
+            columns: self.columns(),
+            page_rows: self.rows_in_view().saturating_sub(1).max(1),
+        }
+    }
+
+    /// What the grid shows: the first entry in view, and the focus if it's in view.
+    pub fn in_view(&self, cx: &App) -> InView {
+        let focus = self
+            .state
+            .read(cx)
+            .focus_index()
+            .filter(|focus| self.visible_entries.contains(focus));
+        InView {
+            first: self.visible_entries.start,
+            focus,
+        }
+    }
+
+    /// How many thumbnails wait to be made or are being made.
+    pub fn pending(&self) -> usize {
+        self.queue.waiting() + self.queue.running()
+    }
+
+    /// Scrolls the entry at `index` into view, unless it already is.
+    pub fn reveal(&self, index: usize) {
+        self.scroll
+            .scroll_to_item(index / self.columns(), ScrollStrategy::Nearest);
+    }
+
+    /// Scrolls so the entries `in_view` describes are in view, after the layout changed.
+    pub fn show(&self, in_view: InView) {
+        let top = in_view.top_row(self.columns(), self.rows_in_view());
+        // Strict, or a row already partly in view would stay where it is.
+        self.scroll.scroll_to_item_strict(top, ScrollStrategy::Top);
+    }
+
+    /// Frees the GPU copies of the thumbnails shown, as the grid is hidden. They come back when
+    /// they're drawn again.
+    pub fn hide(&mut self, window: &mut Window) {
+        self.drawing.clear();
+        for image in self.on_gpu.drain().filter_map(|(_, image)| image.upgrade()) {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    /// Starts over for another folder: back to the top, and the thumbnails still being made for
+    /// the last one are dropped when they're done.
+    pub fn folder_changed(&mut self) {
+        self.queue.reset();
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.visible_rows = 0..0;
+        self.visible_entries = 0..0;
+    }
+
+    /// Gives the files that couldn't be shown another try, as on a refresh.
+    pub fn retry_failures(&mut self) {
+        self.store.forget_failures();
+    }
+
+    /// Changes the tile size, keeping the same entries in view.
+    pub fn set_tile_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let size = size.clamp(MIN_TILE_SIZE, MAX_TILE_SIZE);
+        if size == self.tile_size {
+            return;
+        }
+        let in_view = self.in_view(cx);
+        self.tile_size = size;
+        self.show(in_view);
+        cx.notify();
+    }
+
+    /// Takes the pane's size, which the browser measures while drawing. When that changes how
+    /// many tiles fit in a row, the grid is drawn again with the same entries in view.
+    pub fn set_pane_size(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
+        if size == self.pane {
+            return;
+        }
+        let columns = self.columns();
+        self.pane = size;
+        if self.columns() != columns {
+            // What's in view comes from the last frame drawn, before this size.
+            let in_view = self.in_view(cx);
+            self.show(in_view);
+            cx.notify();
+        }
+    }
+
+    /// Entries per row, for the pane's width and the tile size.
+    fn columns(&self) -> usize {
+        columns_for(self.pane.width.as_f32(), self.tile_size)
+    }
+
+    /// How many whole rows fit in the pane.
+    fn rows_in_view(&self) -> usize {
+        let rows = (self.pane.height.as_f32() / row_height(self.tile_size)).floor();
+        (rows as usize).max(1)
+    }
+
+    /// Takes the rows the list drew: frees the GPU copies of the thumbnails no longer in view, and
+    /// asks for those the rows need.
+    fn rows_drawn(&mut self, rows: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn = std::mem::take(&mut self.drawing);
+        for (id, image) in self.on_gpu.drain() {
+            if !drawn.contains_key(&id)
+                && let Some(image) = image.upgrade()
+            {
+                let _ = window.drop_image(image);
+            }
+        }
+        self.on_gpu = drawn;
+
+        let len = self.state.read(cx).entries().len();
+        let columns = self.drawn_columns;
+        self.visible_entries = (rows.start * columns).min(len)..(rows.end * columns).min(len);
+        self.visible_rows = rows;
+        self.request_thumbnails(cx);
+    }
+
+    /// Asks for the thumbnails still missing: those of the rows in view first, then those of a
+    /// screenful of rows below and above, as far as half the memory budget goes. What was asked
+    /// for before and isn't among them is dropped, unless it's already being made.
+    fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let entries = self.state.read(cx).entries();
+        let columns = self.drawn_columns.max(1);
+        let rows = self.visible_rows.clone();
+        let screen = rows.len().max(1);
+        let below = rows.end..(rows.end + screen).min(entries.len().div_ceil(columns));
+        let above = (rows.start.saturating_sub(screen)..rows.start).rev();
+        // The rows in view are always asked for, however small the budget.
+        let room = (self.store.capacity(self.side) / 2).max(rows.len() * columns);
+        let mut wanted = Vec::new();
+        let mut counted = 0;
+        'rows: for row in rows.chain(below).chain(above) {
+            let start = (row * columns).min(entries.len());
+            let end = (start + columns).min(entries.len());
+            for entry in &entries[start..end] {
+                if !matches!(entry.kind, EntryKind::Image(format) if can_thumbnail(format)) {
+                    continue;
+                }
+                counted += 1;
+                if counted > room {
+                    break 'rows;
+                }
+                if self.store.needs(&entry.path, version_of(entry), self.side) {
+                    wanted.push(ThumbnailRequest {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        modified: entry.modified,
+                        max_side: self.side,
+                    });
+                }
+            }
+        }
+        self.queue.want(wanted);
+        self.start_jobs(cx);
+    }
+
+    /// Starts making as many of the wanted thumbnails as the workers allow.
+    fn start_jobs(&mut self, cx: &mut Context<Self>) {
+        while let Some(job) = self.queue.next_job() {
+            let request = job.request.clone();
+            let made = cx.background_spawn(async move { thumbnails::make(&request) });
+            cx.spawn(async move |grid, cx| {
+                let made = made.await;
+                let _ = grid.update(cx, |grid, cx| grid.finish(&job, made, cx));
+            })
+            .detach();
+        }
+    }
+
+    /// Keeps a finished thumbnail, unless another folder has opened since, frees the GPU copies
+    /// of those the store let go, and starts the next.
+    fn finish(&mut self, job: &Job, made: Made, cx: &mut Context<Self>) {
+        if self.queue.finish(job) {
+            for image in self.store.insert(&job.request, made) {
+                cx.drop_image(image, None);
+            }
+        }
+        self.start_jobs(cx);
+        cx.notify();
+    }
+
+    fn render_rows(
+        &mut self,
+        rows: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let state = self.state.read(cx);
+        let (entries, selection) = (state.entries(), state.selection());
+        let columns = self.drawn_columns;
+        let scale = window.scale_factor();
+        let height = row_height(self.tile_size);
+        let mut drawn = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut tiles = Vec::with_capacity(columns);
+            for index in row * columns..(row + 1) * columns {
+                tiles.push(match entries.get(index) {
+                    Some(entry) => {
+                        let looks = Looks {
+                            selected: selection.is_selected(&entry.path),
+                            focused: selection.is_focused(&entry.path),
+                            scale,
+                        };
+                        self.render_tile(index, entry, looks, cx)
+                    }
+                    // Fills out the last row, so its tiles line up with those above.
+                    None => div().flex_1().min_w_0().into_any_element(),
+                });
+            }
+            drawn.push(
+                h_flex()
+                    .id(("thumbnail-row", row))
+                    .w_full()
+                    .h(px(height))
+                    .pl(px(GRID_PADDING))
+                    .pr(px(GRID_PADDING + SCROLLBAR_ROOM))
+                    .children(tiles)
+                    .into_any_element(),
+            );
+        }
+        drawn
+    }
+
+    fn render_tile(
+        &mut self,
+        index: usize,
+        entry: &Entry,
+        looks: Looks,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tile = self.tile_size;
+        // What the tile shows, what it says it shows, and the tooltip that explains it.
+        let (picture, description, tooltip): (AnyElement, SharedString, Option<SharedString>) =
+            match entry.kind {
+                EntryKind::Folder => (
+                    Icon::new(Lucide::Folder)
+                        .size(px(tile * 0.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element(),
+                    "Folder".into(),
+                    None,
+                ),
+                EntryKind::Image(format) if !can_thumbnail(format) => {
+                    let message = SharedString::from(format!(
+                        "{} thumbnails aren't supported yet",
+                        format.label()
+                    ));
+                    (
+                        placeholder(Lucide::Image, Some(format.label()), tile, cx),
+                        message.clone(),
+                        Some(message),
+                    )
+                }
+                EntryKind::Image(_) => {
+                    let found = self.store.lookup(&entry.path, version_of(entry));
+                    match (found.picture, found.failure) {
+                        (Some(image), _) => {
+                            self.drawing.insert(image.id, Arc::downgrade(&image));
+                            (picture(image, tile, looks.scale), "Thumbnail".into(), None)
+                        }
+                        (None, Some(failure)) => {
+                            let message =
+                                SharedString::from(format!("Can't show this image: {failure}"));
+                            (
+                                placeholder(Lucide::ImageOff, None, tile, cx),
+                                message.clone(),
+                                Some(message),
+                            )
+                        }
+                        (None, None) => (
+                            placeholder(Lucide::Image, None, tile, cx),
+                            "Loading thumbnail".into(),
+                            None,
+                        ),
+                    }
+                }
+            };
+
+        let theme = cx.theme();
+        let (selected_color, focus_color, hover_color) = (
+            theme.table_active,
+            theme.table_active_border,
+            theme.table_hover,
+        );
+        let name = SharedString::from(entry.name.clone());
+        let browser_state = self.state.clone();
+        let open_entry = self.open_entry.clone();
+        div()
+            .id(("tile", index))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p(px(TILE_MARGIN))
+            .test_support()
+            .aria_label(name.clone())
+            .aria_description(description)
+            .aria_selected(looks.selected)
+            .when_some(tooltip, |tile, tooltip| {
+                tile.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            })
+            .on_click(move |event: &ClickEvent, window, cx| {
+                let modifiers = event.modifiers();
+                let click = Click::from_modifiers(modifiers.secondary(cx), modifiers.shift);
+                browser_state.update(cx, |state, cx| {
+                    state.click(index, click);
+                    cx.notify();
+                });
+                if click == Click::Only && event.click_count() == 2 {
+                    open_entry(index, window, cx);
+                }
+            })
+            .child(
+                v_flex()
+                    .size_full()
+                    .p(px(TILE_PADDING))
+                    .gap(px(NAME_GAP))
+                    .rounded(theme.radius)
+                    // Always a border, so the focus doesn't move the tile's contents.
+                    .border_1()
+                    .border_color(if looks.focused {
+                        focus_color
+                    } else {
+                        transparent_black()
+                    })
+                    .when(looks.selected, |tile| tile.bg(selected_color))
+                    .when(!looks.selected, |tile| {
+                        tile.hover(|tile| tile.bg(hover_color))
+                    })
+                    // At the bottom of its square, as in Explorer, so the name sits right under it.
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(tile))
+                            .flex()
+                            .items_end()
+                            .justify_center()
+                            .child(picture),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(NAME_HEIGHT))
+                            .text_sm()
+                            .text_center()
+                            .truncate()
+                            .child(name),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Lets a test give the store a smaller budget, before any thumbnails are made.
+    #[cfg(test)]
+    pub fn set_memory_budget(&mut self, budget: usize) {
+        self.store = ThumbnailStore::new(budget);
+    }
+
+    /// The picture the store has for the file at `path`, for a test.
+    #[cfg(test)]
+    pub fn thumbnail_of(&self, path: &std::path::Path) -> Option<Arc<RenderImage>> {
+        self.store.picture(path)
+    }
+}
+
+/// How a tile is drawn besides its entry.
+#[derive(Clone, Copy)]
+struct Looks {
+    selected: bool,
+    focused: bool,
+    /// The display's device pixels per logical pixel.
+    scale: f32,
+}
+
+impl Focusable for ThumbnailGrid {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for ThumbnailGrid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.side = thumbnail_side(self.tile_size, window.scale_factor());
+        self.drawn_columns = self.columns();
+        let rows = self
+            .state
+            .read(cx)
+            .entries()
+            .len()
+            .div_ceil(self.drawn_columns);
+        if rows == 0 {
+            // Nothing to draw, as while a folder loads, so the list won't report what it drew:
+            // the last folder's thumbnails leave the GPU here.
+            self.hide(window);
+        }
+        div()
+            .id("thumbnail-grid")
+            .key_context(GRID_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .child(
+                uniform_list(
+                    "thumbnail-rows",
+                    rows,
+                    cx.processor(|grid, rows: Range<usize>, window, cx| {
+                        grid.render_rows(rows, window, cx)
+                    }),
+                )
+                .track_scroll(&self.scroll)
+                .with_decoration(WatchRows(cx.weak_entity()))
+                .size_full(),
+            )
+            .child(Scrollbar::vertical(&self.scroll))
+    }
+}
+
+/// Tells the grid which rows the list drew, once the list knows: after it has laid itself out
+/// and applied any scroll asked for. The rows the list draws itself, to measure them, would mislead.
+struct WatchRows(WeakEntity<ThumbnailGrid>);
+
+impl UniformListDecoration for WatchRows {
+    fn compute(
+        &self,
+        visible_range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: Point<Pixels>,
+        _: Pixels,
+        _: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let _ = self
+            .0
+            .update(cx, |grid, cx| grid.rows_drawn(visible_range, window, cx));
+        div().into_any_element()
+    }
+}
+
+/// A file's size and modified time as listed.
+fn version_of(entry: &Entry) -> FileVersion {
+    FileVersion {
+        size: entry.size,
+        modified: entry.modified,
+    }
+}
+
+/// A thumbnail, shrunk to fit the tile but never enlarged past its pixels.
+fn picture(image: Arc<RenderImage>, tile: f32, scale: f32) -> AnyElement {
+    let size = image.size(0);
+    let (width, height) = (size.width.0 as f32 / scale, size.height.0 as f32 / scale);
+    let shrink = (tile / width.max(height).max(1.)).min(1.);
+    img(image)
+        .w(px(width * shrink))
+        .h(px(height * shrink))
+        .into_any_element()
+}
+
+/// A stand-in for a thumbnail: an icon in a muted box shaped like a 3:2 photo, with an optional
+/// label such as the format.
+fn placeholder(icon: Lucide, label: Option<&'static str>, tile: f32, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .w(px(tile * 0.9))
+        .h(px(tile * 0.6))
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .rounded(theme.radius)
+        .bg(theme.muted)
+        .text_color(theme.muted_foreground)
+        .child(Icon::new(icon).size(px((tile * 0.2).clamp(16., 40.))))
+        .children(label.map(|label| div().text_xs().child(label)))
+        .into_any_element()
+}
+
+/// How many tiles of `tile_size` fit side by side in a pane `width` wide; at least one.
+fn columns_for(width: f32, tile_size: f32) -> usize {
+    let room = width - 2. * GRID_PADDING - SCROLLBAR_ROOM;
+    let tile_width = tile_size + 2. * (TILE_MARGIN + TILE_PADDING);
+    // A negative count becomes zero.
+    ((room / tile_width).floor() as usize).max(1)
+}
+
+/// The height of a row of tiles of `tile_size`, with their names.
+fn row_height(tile_size: f32) -> f32 {
+    tile_size + 2. * (TILE_MARGIN + TILE_PADDING) + NAME_GAP + NAME_HEIGHT
+}
+
+/// The size to make thumbnails at for tiles of `tile_size` on a display with `scale` device
+/// pixels per logical pixel: 256 pixels on the longer side, or 512 where that would look soft.
+fn thumbnail_side(tile_size: f32, scale: f32) -> u32 {
+    if tile_size * scale <= 256. { 256 } else { 512 }
+}
+
+/// How many thumbnails are made at once: one per processor core but one, kept for the UI, from
+/// 2 to 8.
+fn workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |cores| cores.get())
+        .saturating_sub(1)
+        .clamp(2, 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_as_many_tiles_as_the_width_allows() {
+        // A 160-pixel tile takes 178 with its margins, and the grid keeps 24 to its sides.
+        assert_eq!(columns_for(24. + 4. * 178., 160.), 4);
+        assert_eq!(columns_for(24. + 4. * 178. - 1., 160.), 3);
+        // However narrow the pane, a row holds a tile.
+        assert_eq!(columns_for(50., 160.), 1);
+        assert_eq!(columns_for(0., 160.), 1);
+    }
+
+    #[test]
+    fn a_row_holds_the_tiles_and_their_names() {
+        assert_eq!(row_height(160.), 202.);
+    }
+
+    #[test]
+    fn makes_thumbnails_sharp_enough_for_the_display() {
+        assert_eq!(thumbnail_side(160., 1.), 256);
+        assert_eq!(thumbnail_side(160., 1.5), 256);
+        assert_eq!(thumbnail_side(160., 2.), 512);
+        assert_eq!(thumbnail_side(320., 1.), 512);
+    }
+}

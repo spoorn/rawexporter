@@ -34,12 +34,66 @@ impl Click {
 /// A keyboard movement of the focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Movement {
+    /// To the entry before, as Left does in Thumbnails mode.
     Previous,
+    /// To the entry after, as Right does in Thumbnails mode.
     Next,
+    /// A row up. In Details mode a row is one entry.
+    Up,
+    /// A row down.
+    Down,
     PageUp,
     PageDown,
     First,
     Last,
+}
+
+/// How a view lays out the entries, which decides where the keys move the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// Entries per row: one in Details mode.
+    pub columns: usize,
+    /// How many rows Page Up and Page Down move.
+    pub page_rows: usize,
+}
+
+impl Layout {
+    /// One entry per row, as in Details mode.
+    pub fn list(page_rows: usize) -> Self {
+        Self {
+            columns: 1,
+            page_rows,
+        }
+    }
+}
+
+/// What a view of the folder showed: the first entry in view, and the focused entry if it was in
+/// view too. Taken before the layout changes, as when switching modes, so the same entries stay
+/// in view after.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InView {
+    pub first: usize,
+    pub focus: Option<usize>,
+}
+
+impl InView {
+    /// The row to scroll to the top of a view with `columns` entries per row and room for `rows`
+    /// whole rows. The row of the first entry goes to the top, unless that would hide the focus;
+    /// then the view moves just far enough to show it.
+    pub fn top_row(self, columns: usize, rows: usize) -> usize {
+        let (columns, rows) = (columns.max(1), rows.max(1));
+        let top = self.first / columns;
+        let Some(focus) = self.focus.map(|focus| focus / columns) else {
+            return top;
+        };
+        if focus < top {
+            focus
+        } else if focus >= top + rows {
+            focus + 1 - rows
+        } else {
+            top
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,6 +106,12 @@ pub struct Selection {
 impl Selection {
     pub fn is_selected(&self, path: &Path) -> bool {
         self.selected.contains(path)
+    }
+
+    /// Whether the entry at `path` has the focus. Cheaper than finding the focus among all the
+    /// entries, for drawing the ones in view.
+    pub fn is_focused(&self, path: &Path) -> bool {
+        self.focus.as_deref() == Some(path)
     }
 
     pub fn len(&self) -> usize {
@@ -93,16 +153,16 @@ impl Selection {
     }
 
     /// Moves the focus with the keyboard and selects what it lands on. With `extend`, as with
-    /// Shift held, the selection runs from the anchor to the new focus. `page` is how far Page Up
-    /// and Page Down move. Returns the new focus.
+    /// Shift held, the selection runs from the anchor to the new focus. `layout` is how the view
+    /// arranges the entries. Returns the new focus.
     pub fn move_focus(
         &mut self,
         entries: &[Entry],
         movement: Movement,
-        page: usize,
+        layout: Layout,
         extend: bool,
     ) -> Option<usize> {
-        let target = target_index(self.focus_index(entries), entries.len(), movement, page)?;
+        let target = target_index(self.focus_index(entries), entries.len(), movement, layout)?;
         if extend {
             self.select_range(entries, target, false);
         } else {
@@ -192,22 +252,42 @@ fn index_of(entries: &[Entry], path: &Path) -> Option<usize> {
 }
 
 /// Where a movement takes the focus. Without a focus, any movement but End starts at the top.
+///
+/// Up and Down stay in the column, and do nothing on the first and last rows. When the row below
+/// is too short to have that column, Down goes to its last entry, as in Explorer; so do Page Down
+/// and the last row.
 fn target_index(
     focus: Option<usize>,
     len: usize,
     movement: Movement,
-    page: usize,
+    layout: Layout,
 ) -> Option<usize> {
     let last = len.checked_sub(1)?;
-    let page = page.max(1);
-    Some(match (movement, focus) {
-        (Movement::First, _) => 0,
-        (Movement::Last, _) => last,
-        (_, None) => 0,
-        (Movement::Previous, Some(index)) => index.saturating_sub(1),
-        (Movement::Next, Some(index)) => (index + 1).min(last),
-        (Movement::PageUp, Some(index)) => index.saturating_sub(page),
-        (Movement::PageDown, Some(index)) => (index + page).min(last),
+    let columns = layout.columns.max(1);
+    let page = columns * layout.page_rows.max(1);
+    let Some(index) = focus.map(|index| index.min(last)) else {
+        return Some(if movement == Movement::Last { last } else { 0 });
+    };
+    // The same column `rows` rows down, or the last entry if that's past it but on a lower row.
+    let down = |rows: usize| {
+        let target = index + rows * columns;
+        if target <= last {
+            target
+        } else if index / columns < last / columns {
+            (last - last % columns + index % columns).min(last)
+        } else {
+            index
+        }
+    };
+    Some(match movement {
+        Movement::First => 0,
+        Movement::Last => last,
+        Movement::Previous => index.saturating_sub(1),
+        Movement::Next => (index + 1).min(last),
+        Movement::Up => index.checked_sub(columns).unwrap_or(index),
+        Movement::Down => down(1),
+        Movement::PageUp => index.checked_sub(page).unwrap_or(index % columns),
+        Movement::PageDown => down(layout.page_rows.max(1)),
     })
 }
 
@@ -248,6 +328,8 @@ mod tests {
 
         assert_eq!(selected(&selection, &entries), ["c"]);
         assert_eq!(selection.focus_index(&entries), Some(2));
+        assert!(selection.is_focused(&entries[2].path));
+        assert!(!selection.is_focused(&entries[0].path));
     }
 
     #[test]
@@ -300,47 +382,103 @@ mod tests {
         assert_eq!(selected(&selection, &entries), ["b"]);
     }
 
+    /// Moves the focus by each movement in turn, returning where it landed each time.
+    fn moves(
+        selection: &mut Selection,
+        entries: &[Entry],
+        layout: Layout,
+        movements: &[Movement],
+    ) -> Vec<Option<usize>> {
+        movements
+            .iter()
+            .map(|&movement| selection.move_focus(entries, movement, layout, false))
+            .collect()
+    }
+
     #[test]
     fn the_keyboard_moves_the_focus_within_bounds() {
+        use Movement::{Down, First, Last, PageDown, PageUp, Up};
         let entries = entries(&["a", "b", "c", "d", "e", "f"]);
         let mut selection = Selection::default();
 
-        assert_eq!(
-            selection.move_focus(&entries, Movement::Next, 2, false),
-            Some(0)
+        let landed = moves(
+            &mut selection,
+            &entries,
+            Layout::list(2),
+            &[
+                Down, Up, PageDown, PageDown, PageDown, Down, PageUp, First, Last,
+            ],
         );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::Previous, 2, false),
-            Some(0)
-        );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::PageDown, 2, false),
-            Some(2)
-        );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::PageDown, 9, false),
-            Some(5)
-        );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::Next, 2, false),
-            Some(5)
-        );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::PageUp, 2, false),
-            Some(3)
-        );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::First, 2, false),
-            Some(0)
-        );
-        assert_eq!(
-            selection.move_focus(&entries, Movement::Last, 2, false),
-            Some(5)
-        );
+
+        let landed: Vec<usize> = landed.into_iter().flatten().collect();
+        assert_eq!(landed, [0, 0, 2, 4, 5, 5, 3, 0, 5]);
         assert_eq!(selected(&selection, &entries), ["f"]);
         assert_eq!(
-            Selection::default().move_focus(&[], Movement::Next, 2, false),
+            Selection::default().move_focus(&[], Movement::Down, Layout::list(2), false),
             None
+        );
+    }
+
+    #[test]
+    fn the_arrow_keys_move_through_a_grid() {
+        use Movement::{Down, Next, Previous, Up};
+        // Four to a row: a b c d / e f g h / i j
+        let entries = entries(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let grid = Layout {
+            columns: 4,
+            page_rows: 2,
+        };
+        let mut selection = Selection::default();
+        selection.click(&entries, 1, Click::Only);
+
+        let landed = moves(
+            &mut selection,
+            &entries,
+            grid,
+            &[Down, Down, Down, Up, Up, Up, Next, Next, Next, Previous],
+        );
+
+        // Down and Up stop at the last and first rows; Right from d goes on to e.
+        let landed: Vec<usize> = landed.into_iter().flatten().collect();
+        assert_eq!(landed, [5, 9, 9, 5, 1, 1, 2, 3, 4, 3]);
+    }
+
+    #[test]
+    fn down_goes_to_the_last_entry_when_the_row_below_is_short() {
+        let entries = entries(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let grid = Layout {
+            columns: 4,
+            page_rows: 2,
+        };
+        let mut selection = Selection::default();
+        selection.click(&entries, 7, Click::Only);
+
+        assert_eq!(
+            selection.move_focus(&entries, Movement::Down, grid, false),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn page_keys_move_a_screenful_of_rows_and_keep_the_column() {
+        use Movement::{PageDown, PageUp};
+        let entries = entries(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let grid = Layout {
+            columns: 4,
+            page_rows: 2,
+        };
+        let mut selection = Selection::default();
+        selection.click(&entries, 1, Click::Only);
+
+        let landed = moves(&mut selection, &entries, grid, &[PageDown, PageUp, PageUp]);
+
+        // b to j two rows down, back two rows to b, and the first row stays.
+        let landed: Vec<usize> = landed.into_iter().flatten().collect();
+        assert_eq!(landed, [9, 1, 1]);
+        selection.click(&entries, 6, Click::Only);
+        assert_eq!(
+            selection.move_focus(&entries, Movement::PageUp, grid, false),
+            Some(2)
         );
     }
 
@@ -350,12 +488,39 @@ mod tests {
         let mut selection = Selection::default();
         selection.click(&entries, 1, Click::Only);
 
-        selection.move_focus(&entries, Movement::Next, 1, true);
-        selection.move_focus(&entries, Movement::Next, 1, true);
+        selection.move_focus(&entries, Movement::Down, Layout::list(1), true);
+        selection.move_focus(&entries, Movement::Down, Layout::list(1), true);
         assert_eq!(selected(&selection, &entries), ["b", "c", "d"]);
 
-        selection.move_focus(&entries, Movement::First, 1, true);
+        selection.move_focus(&entries, Movement::First, Layout::list(1), true);
         assert_eq!(selected(&selection, &entries), ["a", "b"]);
+    }
+
+    #[test]
+    fn keeps_the_first_entry_in_view_at_the_top() {
+        let in_view = InView {
+            first: 10,
+            focus: None,
+        };
+
+        // Ten to a row puts entry 10 on row 1; one to a row, on row 10.
+        assert_eq!(in_view.top_row(10, 3), 1);
+        assert_eq!(in_view.top_row(1, 3), 10);
+    }
+
+    #[test]
+    fn keeps_the_focus_in_view_too() {
+        let in_view = |focus| InView {
+            first: 10,
+            focus: Some(focus),
+        };
+
+        // In view with the first entry at the top: nothing moves.
+        assert_eq!(in_view(12).top_row(1, 3), 10);
+        // Below that: just far enough to show it at the bottom.
+        assert_eq!(in_view(20).top_row(1, 3), 18);
+        // Four to a row, with room for two rows: entry 22 is on row 5, so rows 4 and 5 show.
+        assert_eq!(in_view(22).top_row(4, 2), 4);
     }
 
     #[test]

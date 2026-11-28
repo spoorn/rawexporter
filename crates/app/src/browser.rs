@@ -1,5 +1,5 @@
 //! The explorer: the menu bar, a toolbar with the path, the folder tree, the open folder's
-//! contents in Details mode, and a status bar.
+//! contents as thumbnails or in Details mode, and a status bar.
 
 mod details_table;
 mod folder_tree;
@@ -7,12 +7,14 @@ mod path_bar;
 mod selection;
 mod state;
 mod status_bar;
+mod thumbnail_grid;
 mod toolbar;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, FocusableExt as _, GlobalState, Icon, IconName, h_resizable, resizable_panel,
@@ -20,30 +22,40 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Focusable as _, SharedString, Subscription, Task, Window,
-    div, px,
+    AnyElement, App, Context, Entity, Focusable as _, ScrollStrategy, SharedString, Subscription,
+    Task, Window, canvas, div, px,
 };
 use imangoe_core::browse::{ListOptions, list_folder};
 
 use crate::commands::{
-    self, Availability, BROWSER_CONTEXT, Exit, ExtendFirst, ExtendLast, ExtendNext, ExtendPageDown,
-    ExtendPageUp, ExtendPrevious, GoBack, GoForward, GoUp, OpenSelected, OpenSettings, Refresh,
-    SelectAll, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrevious,
-    ShowShortcuts,
+    self, Availability, BROWSER_CONTEXT, Exit, ExtendDown, ExtendFirst, ExtendLast, ExtendNext,
+    ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, GoBack, GoForward, GoUp, OpenSelected,
+    OpenSettings, Refresh, SelectAll, SelectDown, SelectFirst, SelectLast, SelectNext,
+    SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowShortcuts,
+    ShowThumbnails,
 };
 use crate::dialogs;
 use crate::settings::{self, AppSettings, Settings};
-use details_table::{DetailsTable, OpenRow};
+use details_table::DetailsTable;
 use folder_tree::{FolderTree, FolderTreeEvent};
 use path_bar::{PathBar, PathBarEvent};
-use selection::Movement;
-use state::{BrowserState, Contents, LoadRequest};
+use selection::{InView, Layout, Movement};
+use state::{BrowserState, Contents, LoadRequest, ViewMode};
+use thumbnail_grid::{DEFAULT_TILE_SIZE, MAX_TILE_SIZE, MIN_TILE_SIZE, ThumbnailGrid};
+
+/// Opens the entry at an index in the open folder, for a double-click in either view.
+type OpenEntry = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// How far each step of the thumbnail size slider goes, in logical pixels.
+const TILE_SIZE_STEP: f32 = 8.;
 
 pub struct Browser {
     state: Entity<BrowserState>,
     tree: Entity<FolderTree>,
     path_bar: Entity<PathBar>,
     table: Entity<TableState<DetailsTable>>,
+    grid: Entity<ThumbnailGrid>,
+    size_slider: Entity<SliderState>,
     menu_bar: Entity<AppMenuBar>,
     /// What the menus last showed as available, to rebuild them only when that changes.
     availability: Option<Availability>,
@@ -67,13 +79,25 @@ impl Browser {
         let tree = cx.new(|cx| FolderTree::new(list_options(&settings), cx));
         let path_bar = cx.new(|cx| PathBar::new(window, cx));
         let browser = cx.weak_entity();
-        let open_row: OpenRow = Rc::new(move |row, _, cx| {
-            let _ = browser.update(cx, |browser, cx| browser.open_row(row, cx));
+        let open_entry: OpenEntry = Rc::new(move |index, _, cx| {
+            let _ = browser.update(cx, |browser, cx| browser.open_entry(index, cx));
         });
         let table = cx.new(|cx| {
-            TableState::new(DetailsTable::new(state.clone(), open_row), window, cx)
-                .row_selectable(false)
-                .col_selectable(false)
+            TableState::new(
+                DetailsTable::new(state.clone(), open_entry.clone()),
+                window,
+                cx,
+            )
+            .row_selectable(false)
+            .col_selectable(false)
+        });
+        let grid = cx.new(|cx| ThumbnailGrid::new(state.clone(), open_entry, cx));
+        let size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_TILE_SIZE)
+                .max(MAX_TILE_SIZE)
+                .step(TILE_SIZE_STEP)
+                .default_value(DEFAULT_TILE_SIZE)
         });
         GlobalState::global_mut(cx).set_app_menus(commands::menus(&Availability::default()));
         let menu_bar = AppMenuBar::new(cx);
@@ -84,8 +108,11 @@ impl Browser {
             }),
             cx.observe_global::<AppSettings>(Self::on_settings_changed),
             cx.observe(&state, Self::on_state_changed),
+            // The status bar shows how many thumbnails are left to make.
+            cx.observe(&grid, |_, _, cx| cx.notify()),
             cx.subscribe_in(&tree, window, Self::on_tree_event),
             cx.subscribe_in(&path_bar, window, Self::on_path_bar_event),
+            cx.subscribe_in(&size_slider, window, Self::on_size_slider_event),
         ];
 
         let mut browser = Self {
@@ -93,6 +120,8 @@ impl Browser {
             tree,
             path_bar,
             table,
+            grid,
+            size_slider,
             menu_bar,
             availability: None,
             settings,
@@ -108,9 +137,13 @@ impl Browser {
         browser
     }
 
-    /// Gives the keyboard to the contents, so the arrow keys move the selection.
+    /// Gives the keyboard to the contents, in the mode that's on, so the arrow keys move the
+    /// selection.
     fn focus_contents(&self, window: &mut Window, cx: &mut App) {
-        let handle = self.table.read(cx).focus_handle(cx);
+        let handle = match self.state.read(cx).view() {
+            ViewMode::Thumbnails => self.grid.read(cx).focus_handle(cx),
+            ViewMode::Details => self.table.read(cx).focus_handle(cx),
+        };
         window.focus(&handle, cx);
     }
 
@@ -153,6 +186,7 @@ impl Browser {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, _| grid.retry_failures());
         let request = self.state.update(cx, |state, cx| {
             cx.notify();
             state.refresh()
@@ -181,13 +215,13 @@ impl Browser {
         }));
     }
 
-    /// Opens the entry in a row if it's a folder. Opening images comes with the viewer.
-    fn open_row(&mut self, row: usize, cx: &mut Context<Self>) {
+    /// Opens the entry at `index` if it's a folder. Opening images comes with the viewer.
+    fn open_entry(&mut self, index: usize, cx: &mut Context<Self>) {
         let folder = self
             .state
             .read(cx)
             .entries()
-            .get(row)
+            .get(index)
             .filter(|entry| entry.is_folder())
             .map(|entry| entry.path.clone());
         if let Some(folder) = folder {
@@ -196,25 +230,85 @@ impl Browser {
     }
 
     fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(row) = self.state.read(cx).focus_index() {
-            self.open_row(row, cx);
+        if let Some(index) = self.state.read(cx).focus_index() {
+            self.open_entry(index, cx);
         }
     }
 
     fn move_selection(&mut self, movement: Movement, extend: bool, cx: &mut Context<Self>) {
-        // Page Up and Page Down move by a screenful of rows, less one to keep some context.
-        let page = self
-            .table
-            .read(cx)
-            .visible_range()
-            .rows()
-            .len()
-            .saturating_sub(1);
+        let layout = match self.state.read(cx).view() {
+            ViewMode::Thumbnails => self.grid.read(cx).layout(),
+            // Page Up and Page Down move by a screenful of rows, less one to keep some context.
+            ViewMode::Details => Layout::list(
+                self.table
+                    .read(cx)
+                    .visible_range()
+                    .rows()
+                    .len()
+                    .saturating_sub(1),
+            ),
+        };
         self.state.update(cx, |state, cx| {
-            if state.move_focus(movement, page, extend).is_some() {
+            if state.move_focus(movement, layout, extend).is_some() {
                 cx.notify();
             }
         });
+    }
+
+    /// Switches to another mode, with the same entries in view and the keyboard in the contents.
+    fn show_view(&mut self, view: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).view() != view {
+            let in_view = self.in_view(cx);
+            self.state.update(cx, |state, cx| {
+                state.set_view(view);
+                cx.notify();
+            });
+            match view {
+                ViewMode::Thumbnails => self.grid.read(cx).show(in_view),
+                ViewMode::Details => {
+                    self.grid.update(cx, |grid, _| grid.hide(window));
+                    // The last row the table drew may be cut off. One it never drew shows no
+                    // rows; then the focus goes to the top.
+                    let rows = self.table.read(cx).visible_range().rows().len();
+                    let top = in_view.top_row(1, rows.saturating_sub(1));
+                    self.table.update(cx, |table, cx| {
+                        // Strict, or a row already partly in view would stay where it is.
+                        table
+                            .vertical_scroll_handle
+                            .scroll_to_item_strict(top, ScrollStrategy::Top);
+                        cx.notify();
+                    });
+                }
+            }
+        }
+        self.focus_contents(window, cx);
+    }
+
+    /// What the mode that's on shows: the first entry in view, and the focus if it's in view.
+    fn in_view(&self, cx: &App) -> InView {
+        match self.state.read(cx).view() {
+            ViewMode::Thumbnails => self.grid.read(cx).in_view(cx),
+            ViewMode::Details => {
+                let rows = self.table.read(cx).visible_range().rows().clone();
+                let focus = self
+                    .state
+                    .read(cx)
+                    .focus_index()
+                    .filter(|focus| rows.contains(focus));
+                InView {
+                    first: rows.start,
+                    focus,
+                }
+            }
+        }
+    }
+
+    /// Scrolls the entry at `index` into view in the mode that's on, unless it already is.
+    fn reveal(&self, index: usize, cx: &mut Context<Self>) {
+        match self.state.read(cx).view() {
+            ViewMode::Thumbnails => self.grid.read(cx).reveal(index),
+            ViewMode::Details => self.reveal_row(index, cx),
+        }
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -255,6 +349,7 @@ impl Browser {
             up: state.can_go_up(),
             folder: state.location().is_some(),
             entries: !state.entries().is_empty(),
+            thumbnails: state.view() == ViewMode::Thumbnails,
         }
     }
 
@@ -280,16 +375,36 @@ impl Browser {
                 .update(cx, |tree, cx| tree.reveal(location.clone(), cx));
             self.table
                 .update(cx, |table, cx| table.scroll_to_row(0, cx));
+            self.grid.update(cx, |grid, _| grid.folder_changed());
             if let Some(folder) = location {
                 AppSettings::update(cx, |settings| settings.last_folder = Some(folder));
             }
         }
-        if let Some(row) = state.update(cx, |state, _| state.take_reveal()) {
-            self.reveal_row(row, cx);
+        if let Some(index) = state.update(cx, |state, _| state.take_reveal()) {
+            self.reveal(index, cx);
         }
         self.update_menus(cx);
         self.table.update(cx, |_, cx| cx.notify());
+        self.grid.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    fn on_size_slider_event(
+        &mut self,
+        _: &Entity<SliderState>,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SliderEvent::Change(size) => {
+                let size = size.end();
+                self.grid
+                    .update(cx, |grid, cx| grid.set_tile_size(size, cx));
+            }
+            // The keyboard goes back to the thumbnails, as after a click on a toolbar button.
+            SliderEvent::Release(_) => self.focus_contents(window, cx),
+        }
     }
 
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
@@ -361,16 +476,31 @@ impl Browser {
             }
             Contents::Loaded { .. } => None,
         };
-        // The table stays while a notice shows over it, so it keeps the keyboard focus.
+        // The mode that's on stays while a notice shows over it, so it keeps the keyboard focus.
+        let view = match self.state.read(cx).view() {
+            ViewMode::Thumbnails => self.grid.clone().into_any_element(),
+            ViewMode::Details => DataTable::new(&self.table)
+                .stripe(false)
+                .bordered(false)
+                .focus_ring(false)
+                .into_any_element(),
+        };
+        // Measures the pane for the grid on every frame, in either mode, so the grid knows how
+        // many tiles fit in a row before it first shows.
+        let grid = self.grid.clone();
+        let measure = canvas(
+            move |bounds, _, cx| grid.update(cx, |grid, cx| grid.set_pane_size(bounds.size, cx)),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         div()
             .relative()
             .size_full()
-            .child(
-                DataTable::new(&self.table)
-                    .stripe(false)
-                    .bordered(false)
-                    .focus_ring(false),
-            )
+            .child(measure)
+            .child(view)
             .children(
                 notice.map(|notice| div().absolute().top_0().left_0().size_full().child(notice)),
             )
@@ -419,6 +549,12 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
                 this.move_selection(Movement::Next, false, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| {
+                this.move_selection(Movement::Up, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| {
+                this.move_selection(Movement::Down, false, cx);
+            }))
             .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
                 this.move_selection(Movement::PageUp, false, cx);
             }))
@@ -437,6 +573,12 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| {
                 this.move_selection(Movement::Next, true, cx);
             }))
+            .on_action(cx.listener(|this, _: &ExtendUp, _, cx| {
+                this.move_selection(Movement::Up, true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExtendDown, _, cx| {
+                this.move_selection(Movement::Down, true, cx);
+            }))
             .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| {
                 this.move_selection(Movement::PageUp, true, cx);
             }))
@@ -454,6 +596,12 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
             .on_action(cx.listener(|this, _: &GoUp, _, cx| this.go_up(cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &ShowThumbnails, window, cx| {
+                this.show_view(ViewMode::Thumbnails, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowDetails, window, cx| {
+                this.show_view(ViewMode::Details, window, cx);
+            }))
             .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
                 dialogs::open_settings(window, cx);
             }))
@@ -485,23 +633,27 @@ impl Render for Browser {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use gpui_kit::component::table::{ColumnSort, TableDelegate as _};
     use gpui_kit::component::{GlobalState, WindowExt as _};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, OwnedMenuItem, TestAppContext,
-        WindowBounds, WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, OwnedMenuItem, RenderImage,
+        TestAppContext, WindowBounds, WindowOptions, point, px, size,
     };
+    use image::{Rgba, RgbaImage};
     use tempfile::TempDir;
 
     use super::Browser;
-    use crate::commands::{self, OpenSettings, ShowShortcuts};
+    use super::state::ViewMode;
+    use crate::commands::{self, OpenSettings, ShowDetails, ShowShortcuts};
     use crate::settings::AppSettings;
 
-    /// Opens a browser in a test window on `start`, with the folder listed. The settings are
-    /// kept in memory, so the test never touches the real settings file.
+    /// Opens a browser in a test window on `start`, with the folder listed and the thumbnails in
+    /// view made. The settings are kept in memory, so the test never touches the real settings
+    /// file.
     fn open(start: &Path, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Browser>) {
         let start = start.to_path_buf();
         cx.update(|cx| {
@@ -509,7 +661,7 @@ mod tests {
             AppSettings::init(None, cx);
             commands::init(cx);
         });
-        let opened = cx.update(|cx| {
+        let (window, browser) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     point(px(0.), px(0.)),
@@ -522,8 +674,31 @@ mod tests {
             })
             .expect("open the browser in a test window")
         });
+        settle(window, cx);
+        (window, browser)
+    }
+
+    /// Opens a browser as [`open`] does, in Details mode.
+    fn open_in_details(
+        start: &Path,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
+        let (window, browser) = open(start, cx);
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(ShowDetails), cx);
+        });
+        (window, browser)
+    }
+
+    /// Lets the browser finish the work it started, such as a listing, and make the thumbnails
+    /// that shows. The grid asks for thumbnails as it's drawn, so this draws a few times.
+    fn settle(window: AnyWindowHandle, cx: &mut TestAppContext) {
         cx.run_until_parked();
-        opened
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("draw the window");
+            cx.run_until_parked();
+        }
     }
 
     fn names(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<String> {
@@ -537,6 +712,10 @@ mod tests {
         })
     }
 
+    fn focus(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<usize> {
+        cx.read(|cx| browser.read(cx).state.read(cx).focus_index())
+    }
+
     /// The text of a status bar element, read the way assistive technology reads it.
     fn label(id: &'static str, window: AnyWindowHandle, cx: &mut TestAppContext) -> String {
         cx.update_window(window, |_, window, cx| {
@@ -546,7 +725,22 @@ mod tests {
         .expect("read the status bar")
     }
 
-    /// Runs `act` in the window, then lets the browser finish any listing it started.
+    /// What a thumbnail tile shows, read the way assistive technology reads it: the entry's name,
+    /// then what the tile has for it.
+    fn tile(index: usize, window: AnyWindowHandle, cx: &mut TestAppContext) -> String {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let tile = window.find(("tile", index));
+            format!(
+                "{}: {}",
+                tile.label().unwrap_or_default(),
+                tile.description().unwrap_or_default()
+            )
+        })
+        .expect("read a tile")
+    }
+
+    /// Runs `act` in the window, then lets the browser finish what that started.
     fn act(
         window: AnyWindowHandle,
         cx: &mut TestAppContext,
@@ -554,22 +748,25 @@ mod tests {
     ) {
         cx.update_window(window, |_, window, cx| act(window, cx))
             .expect("act in the window");
-        cx.run_until_parked();
+        settle(window, cx);
     }
 
-    /// The items of the Go menu, with `(x)` around the greyed-out ones.
-    fn go_menu(cx: &TestAppContext) -> Vec<String> {
+    /// The items of a menu, with `(x)` around the greyed-out ones and `✓ ` before a checked one.
+    fn menu(name: &str, cx: &TestAppContext) -> Vec<String> {
         cx.read(|cx| {
             let menus = GlobalState::global(cx).app_menus();
-            let go = menus
+            let menu = menus
                 .iter()
-                .find(|menu| menu.name.as_ref() == "Go")
+                .find(|menu| menu.name.as_ref() == name)
                 .unwrap();
-            go.items
+            menu.items
                 .iter()
                 .filter_map(|item| match item {
                     OwnedMenuItem::Action { name, disabled, .. } if *disabled => {
                         Some(format!("({name})"))
+                    }
+                    OwnedMenuItem::Action { name, checked, .. } if *checked => {
+                        Some(format!("✓ {name}"))
                     }
                     OwnedMenuItem::Action { name, .. } => Some(name.clone()),
                     _ => None,
@@ -589,10 +786,29 @@ mod tests {
         dir
     }
 
+    /// Saves a small PNG of one color.
+    fn png(path: &Path, width: u32, height: u32) {
+        RgbaImage::from_pixel(width, height, Rgba([200, 60, 30, 255]))
+            .save(path)
+            .unwrap();
+    }
+
+    /// A folder with a subfolder, two small PNGs, a file that only claims to be a JPEG, and a
+    /// HEIF file.
+    fn photos() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        png(&dir.path().join("a.png"), 30, 20);
+        png(&dir.path().join("b.png"), 20, 30);
+        fs::write(dir.path().join("broken.jpg"), "not a photo").unwrap();
+        fs::write(dir.path().join("c.hif"), "not read yet").unwrap();
+        dir
+    }
+
     #[gpui_kit::test]
     fn browses_and_sorts_a_folder(cx: &mut TestAppContext) {
         let dir = folder();
-        let (window, browser) = open(dir.path(), cx);
+        let (window, browser) = open_in_details(dir.path(), cx);
 
         assert_eq!(label("status-summary", window, cx), "1 folder, 3 images");
         assert_eq!(names(&browser, cx), ["Selects", "a.jpg", "b.jpg", "c.jpg"]);
@@ -636,7 +852,7 @@ mod tests {
     #[gpui_kit::test]
     fn selects_with_the_mouse_and_the_keyboard(cx: &mut TestAppContext) {
         let dir = folder();
-        let (window, _) = open(dir.path(), cx);
+        let (window, _) = open_in_details(dir.path(), cx);
         // Rows: Selects, a.jpg (4 bytes), b.jpg (2 bytes), c.jpg (1 byte).
 
         act(window, cx, |window, cx| window.click(("row", 1_usize), cx));
@@ -692,15 +908,15 @@ mod tests {
         let (window, _) = open(dir.path(), cx);
 
         // Just opened: nowhere to go back or forward to yet.
-        assert_eq!(go_menu(cx), ["(Back)", "(Forward)", "Up"]);
+        assert_eq!(menu("Go", cx), ["(Back)", "(Forward)", "Up"]);
 
         act(window, cx, |window, cx| {
-            window.double_click(("row", 0_usize), cx)
+            window.double_click(("tile", 0_usize), cx)
         });
-        assert_eq!(go_menu(cx), ["Back", "(Forward)", "Up"]);
+        assert_eq!(menu("Go", cx), ["Back", "(Forward)", "Up"]);
 
         act(window, cx, |window, cx| window.press("alt-left", cx));
-        assert_eq!(go_menu(cx), ["(Back)", "Forward", "Up"]);
+        assert_eq!(menu("Go", cx), ["(Back)", "Forward", "Up"]);
     }
 
     #[gpui_kit::test]
@@ -742,11 +958,169 @@ mod tests {
         let dir = folder();
         let (window, _) = open(dir.path(), cx);
         act(window, cx, |window, cx| {
-            window.double_click(("row", 0_usize), cx)
+            window.double_click(("tile", 0_usize), cx)
         });
 
         let last_folder = cx.read(|cx| AppSettings::get(cx).last_folder.clone());
 
         assert_eq!(last_folder, Some(dir.path().join("Selects")));
+    }
+
+    #[gpui_kit::test]
+    fn shows_thumbnails_of_the_folder(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _) = open(dir.path(), cx);
+
+        assert_eq!(label("status-summary", window, cx), "1 folder, 4 images");
+        assert_eq!(tile(0, window, cx), "Selects: Folder");
+        assert_eq!(tile(1, window, cx), "a.png: Thumbnail");
+        assert_eq!(tile(2, window, cx), "b.png: Thumbnail");
+        assert_eq!(
+            tile(3, window, cx),
+            "broken.jpg: Can't show this image: not a JPEG, PNG, HEIF or ARW image"
+        );
+        assert_eq!(
+            tile(4, window, cx),
+            "c.hif: HEIF thumbnails aren't supported yet"
+        );
+        // All made, so nothing is left to report.
+        assert_eq!(label("status-thumbnails", window, cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn the_arrow_keys_move_through_the_thumbnails(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            png(&dir.path().join(format!("{name}.png")), 8, 8);
+        }
+        let (window, browser) = open(dir.path(), cx);
+        let columns = cx.read(|cx| browser.read(cx).grid.read(cx).layout().columns);
+        // The window has room for more than one tile in a row, and fewer than all nine.
+        assert!((2..9).contains(&columns), "{columns} to a row");
+
+        act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
+        assert_eq!(focus(&browser, cx), Some(0));
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(focus(&browser, cx), Some(1));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(focus(&browser, cx), Some(1 + columns));
+        act(window, cx, |window, cx| window.press("left", cx));
+        assert_eq!(focus(&browser, cx), Some(columns));
+
+        // Shift+End selects from there to the last entry.
+        act(window, cx, |window, cx| window.press("shift-end", cx));
+        let selected = cx.read(|cx| browser.read(cx).state.read(cx).selection().len());
+        assert_eq!(selected, 9 - columns);
+    }
+
+    #[gpui_kit::test]
+    fn switching_modes_keeps_the_selection(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        act(window, cx, |window, cx| {
+            let control = Modifiers::secondary_key(cx);
+            window.click_with_modifiers(("tile", 2_usize), control, cx);
+        });
+        let selection = label("status-selection", window, cx);
+        assert!(selection.starts_with("2 selected"), "{selection}");
+        assert_eq!(menu("View", cx)[..2], ["✓ Thumbnails", "Details"]);
+
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(ShowDetails), cx);
+        });
+
+        assert_eq!(label("status-selection", window, cx), selection);
+        assert_eq!(menu("View", cx)[..2], ["Thumbnails", "✓ Details"]);
+        // The table has the keyboard: Down goes from b.png, the focused entry, to broken.jpg.
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(focus(&browser, cx), Some(3));
+
+        act(window, cx, |window, cx| window.press("ctrl-1", cx));
+        let view = cx.read(|cx| browser.read(cx).state.read(cx).view());
+        assert_eq!(view, ViewMode::Thumbnails);
+        // And the grid has it back: Left goes to b.png.
+        act(window, cx, |window, cx| window.press("left", cx));
+        assert_eq!(focus(&browser, cx), Some(2));
+    }
+
+    #[gpui_kit::test]
+    fn frees_thumbnails_beyond_the_memory_budget(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let photos_in = |folder: &str| -> Vec<PathBuf> {
+            (1..=3)
+                .map(|n| dir.path().join(folder).join(format!("{n}.png")))
+                .collect()
+        };
+        for folder in ["A", "B"] {
+            fs::create_dir(dir.path().join(folder)).unwrap();
+            for path in photos_in(folder) {
+                png(&path, 40, 30);
+            }
+        }
+        let (window, browser) = open(dir.path(), cx);
+        let grid = cx.read(|cx| browser.read(cx).grid.clone());
+        // Room for three 40x30 thumbnails.
+        cx.update(|cx| grid.update(cx, |grid, _| grid.set_memory_budget(3 * 40 * 30 * 4)));
+        let thumbnails_of = |folder: &str, cx: &TestAppContext| -> Vec<Option<Arc<RenderImage>>> {
+            cx.read(|cx| {
+                let grid = grid.read(cx);
+                photos_in(folder)
+                    .iter()
+                    .map(|path| grid.thumbnail_of(path))
+                    .collect()
+            })
+        };
+        let on_gpu = |image: &RenderImage, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.has_image_atlas_entry(image))
+                .expect("read the window's atlas")
+        };
+
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        let a: Vec<Arc<RenderImage>> = thumbnails_of("A", cx).into_iter().flatten().collect();
+        assert_eq!(a.len(), 3, "A's thumbnails");
+        assert!(a.iter().all(|image| on_gpu(image, cx)));
+
+        // Out of view, they leave the GPU but stay in memory.
+        act(window, cx, |window, cx| window.press("backspace", cx));
+        assert!(thumbnails_of("A", cx).iter().all(Option::is_some));
+        assert!(a.iter().all(|image| !on_gpu(image, cx)));
+
+        // Going on to B makes three more, which leaves no room for A's.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+
+        assert!(thumbnails_of("A", cx).iter().all(Option::is_none));
+        let b: Vec<Arc<RenderImage>> = thumbnails_of("B", cx).into_iter().flatten().collect();
+        assert_eq!(b.len(), 3, "B's thumbnails");
+        assert!(b.iter().all(|image| on_gpu(image, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn details_mode_frees_the_thumbnails_on_the_gpu(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        let a_png = cx.read(|cx| {
+            let grid = browser.read(cx).grid.read(cx);
+            grid.thumbnail_of(&dir.path().join("a.png"))
+                .expect("a.png's thumbnail")
+        });
+        let on_gpu = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.has_image_atlas_entry(&a_png))
+                .expect("read the window's atlas")
+        };
+        assert!(on_gpu(cx));
+
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(ShowDetails), cx);
+        });
+        assert!(!on_gpu(cx));
+
+        act(window, cx, |window, cx| window.press("ctrl-1", cx));
+        assert!(on_gpu(cx));
     }
 }

@@ -20,9 +20,10 @@ Scope for now:
 ## Current state
 
 The app is a browse-only explorer so far: a menu bar, a folder tree, a path
-bar, the open folder in a Details table with multi-selection and keyboard
-navigation, and a status bar, plus Settings and Keyboard Shortcuts dialogs.
-Thumbnails and the viewer come next.
+bar, the open folder as a grid of thumbnails or in a Details table, with
+multi-selection and keyboard navigation in both, and a status bar, plus
+Settings and Keyboard Shortcuts dialogs. HEIF thumbnails, a disk cache for
+thumbnails and the viewer come next.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -44,22 +45,33 @@ For the explorer, `core` also has:
   by their first bytes.
 - `crates/core/src/browse/`: the drive list, folder listings and sort orders.
 - `crates/core/src/thumbnail/`: thumbnails of JPEG, PNG and ARW files, and
-  the queue that decides which to make next. The app doesn't use them yet.
+  the queue that decides which to make next. A request names the file with
+  its listed size and modified time, so a changed file is a new request.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, and its modules
 in `crates/app/src/browser/`:
 
 - `state.rs`: `BrowserState`, which holds the open folder, its history, its
-  contents, their sort order and the selection. It has no UI code and is
-  unit-tested.
+  contents, their sort order, the view mode and the selection. It has no UI
+  code and is unit-tested.
 - `selection.rs`: `Selection`, the selected entries by path, with the rules
-  for clicks, Ctrl and Shift clicks and keyboard moves. Also UI-free.
+  for clicks, Ctrl and Shift clicks and keyboard moves through a list or a
+  grid (`Layout`), and `InView`, which keeps the same entries in view when
+  the layout changes. Also UI-free.
+- `thumbnail_grid.rs`: Thumbnails mode, rows of tiles on `uniform_list`,
+  which asks for the thumbnails of the rows in view and around them.
 - `folder_tree.rs`, `path_bar.rs`, `details_table.rs`, `toolbar.rs` and
-  `status_bar.rs`: the views. The tree's logic is the UI-free `TreeModel`.
+  `status_bar.rs`: the other views. The tree's logic is the UI-free
+  `TreeModel`.
 
 Around the explorer, in `crates/app/src/`:
 
+- `thumbnails.rs`: `ThumbnailStore`, the thumbnails in memory within a
+  256 MB budget, dropping the least recently shown first, and `make`, which
+  turns a thumbnail into a picture GPUI can draw. The store is unit-tested.
+- `assets.rs`: the icons, GPUI Kit's default bundle plus the extra ones the
+  app uses.
 - `commands.rs`: every command, listed once with its label, keys, key
   context, menu and when it's available. The key bindings, the menu bar, the
   toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
@@ -101,18 +113,39 @@ mean rewriting `crates/app`.
   writing your own.
 - Keep the UI thread free. Folder scans, decoding, thumbnails and file
   operations run in the background; the UI only receives results.
-- Icons: the app registers `gpui_kit::assets::Assets`, the default bundle of
-  about 100 Lucide icons listed in `default-icons.txt` of the pinned
-  `gpui-kit-assets`. An icon outside it needs `icon_assets!` plus an asset
-  source that combines both.
+- Icons: `gpui_kit::assets::Assets` is the default bundle of about 100
+  Lucide icons, listed in `default-icons.txt` of the pinned
+  `gpui-kit-assets`. The app registers `AppAssets` from `assets.rs`, which
+  adds the icons in its `icon_assets!` list; add any other icon there. Use
+  `gpui_kit::assets::IconName` for the full Lucide catalog.
+- `uniform_list` calls its row callback for row 0 to measure the row height,
+  besides the rows in view, so that callback can't tell which rows are in
+  view. A `UniformListDecoration` gets the drawn range after layout and any
+  pending scroll; the thumbnail grid uses one to load thumbnails.
+- `scroll_to_item` with `ScrollStrategy::Top` does nothing when the row is
+  already partly in view; use `scroll_to_item_strict` to put a row at the
+  top. `TableState::scroll_to_row` is the non-strict kind.
+- A layout that depends on the pane's width, like the grid's column count,
+  learns it from a `canvas` measured while drawing, so it lags one frame
+  behind a resize and redraws.
+- Pictures: `img(Arc<RenderImage>)`, built from `image::Frame`s of BGRA
+  pixels with straight alpha. GPUI keeps a copy on the GPU from the first
+  time one is drawn until `drop_image`. The grid frees the copies of
+  thumbnails that leave the view, and the store frees what it evicts.
+  `App::drop_image(image, None)` misses the window being drawn; during a
+  draw, call `Window::drop_image`.
+- Keys: GPUI on Windows turns Shift with a digit into the character it types,
+  such as `@`, so a binding like `ctrl-shift-2` never fires. Pick keys
+  without Shift and a digit.
 - `DataTable`: its own row selection is off (`row_selectable(false)`), which
   also makes it ignore row clicks. `render_tr` paints the browser's selection
   as overlays, so the table's hover color can't hide it, and handles each
   row's clicks, double-clicks included.
 - The table binds the arrow, Home, End and page keys in the `DataTable` key
   context. The browser binds its own in `Browser > DataTable`, after
-  `gpui_kit::init`; at equal depth the later binding wins. The table keeps
-  the keyboard focus, so it is always drawn, with notices on top of it.
+  `gpui_kit::init`; at equal depth the later binding wins. The thumbnail
+  grid's context is `Browser > ThumbnailGrid`. Whichever view is on keeps the
+  keyboard focus, so it is always drawn, with notices on top of it.
 - Don't call `TableState::refresh` for new data, since it resets column
   widths. Notify the table instead; it reads `rows_count` on every render.
 - The menu bar is GPUI Kit's `AppMenuBar`, fed through
@@ -126,16 +159,26 @@ mean rewriting `crates/app`.
 
 ## Browsing and viewing
 
-- Browser: folder tree, path bar and a virtualized thumbnail grid. The tree's
-  roots are the drives, including removable ones such as the camera's SD
-  card. Sort by name, date, size or type; multi-select with mouse and
-  keyboard.
+- Browser: folder tree, path bar, and the folder as a virtualized thumbnail
+  grid or a Details table, switched with Ctrl+1 and Ctrl+2, the View menu or
+  the toolbar. Thumbnails mode is the default; a toolbar slider sets the
+  thumbnail size. Both modes show the same entries and selection, and
+  switching keeps the same ones in view. The tree's roots are the drives,
+  including removable ones such as the camera's SD card. Sort by name, date,
+  size or type; multi-select with mouse and keyboard.
+- Thumbnail tiles: a placeholder while loading, a broken-image icon with the
+  reason in a tooltip for a file that can't be shown, a "not supported yet"
+  tile for HEIF until its thumbnails are done, and a folder icon for
+  folders. The status bar counts the thumbnails left to make. F5 retries the
+  files that failed.
 - Sorting keeps folders first in either direction. Names compare naturally
   (`DSC2` before `DSC10`) and ignore case.
 - Selection works as in Explorer. Ctrl+click toggles an entry and
   Shift+click selects a range from the anchor. The arrows, Page Up and Down,
-  Home and End move it, extending it with Shift, and Ctrl+A selects all. It is
-  kept by path, so it survives re-sorting and refreshing.
+  Home and End move it, extending it with Shift, and Ctrl+A selects all. In
+  the grid, Left and Right go to the entry before and after, and Up and Down
+  stay in the column; Down onto a shorter last row goes to its last entry. It
+  is kept by path, so it survives re-sorting and refreshing.
 - Enter or a double-click opens the focused folder. Backspace or Alt+Up goes
   up, Alt+Left and Alt+Right go back and forward, and F5 refreshes. Going up
   or back to a parent selects the folder the user came from.
@@ -189,6 +232,11 @@ mean rewriting `crates/app`.
   scroll away. `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels,
   the right way up, plus the full image's size; `ThumbnailQueue` orders the
   work, without threads of its own.
+- The grid makes thumbnails at 256 pixels on the longer side, or 512 when the
+  tile times the display scale is larger, with one job per core but one,
+  from 2 to 8. It asks for the rows in view, then a screenful below and
+  above, as far as half the memory budget. In memory they take up to 256 MB
+  of pixels; only those in view also have a GPU copy.
 - Memory: a decoded 6192x4128 RGBA frame is about 100 MB. Keep only the
   current image and its prefetched neighbors, and make sure textures that
   leave the screen are freed (check how the pinned GPUI releases them).

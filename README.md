@@ -5,8 +5,9 @@ around a Sony a6700 workflow. It shows ARW raws and HIF files next to JPEG and
 PNG in one place, like FastStone Image Viewer or XnView MP.
 
 The app is in early development. It browses folders like a file explorer, with
-a folder tree, a Details list, multi-selection and a menu bar; thumbnails and
-the viewer come next. `AGENTS.md` describes the goal, the layout and the
+a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
+Thumbnails show for JPEG, PNG and ARW files so far; HEIF thumbnails and the
+viewer come next. `AGENTS.md` describes the goal, the layout and the
 conventions.
 
 ## Build and run

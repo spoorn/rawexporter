@@ -5,7 +5,6 @@
 //! [`Selection`](super::selection::Selection), which handles Ctrl and Shift clicks; each row
 //! paints whether it's selected and handles its own clicks.
 
-use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
@@ -16,6 +15,7 @@ use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use super::OpenEntry;
 use super::selection::Click;
 use super::state::BrowserState;
 
@@ -27,18 +27,15 @@ const COLUMNS: [(&str, &str, SortKey, f32); 4] = [
     ("modified", "Date modified", SortKey::Modified, 170.),
 ];
 
-/// Opens the entry in a row, for a double-click.
-pub type OpenRow = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-
 /// Shows the browser's entries; the rows are read from its state each time they're drawn.
 pub struct DetailsTable {
     state: Entity<BrowserState>,
-    open_row: OpenRow,
+    open_entry: OpenEntry,
 }
 
 impl DetailsTable {
-    pub fn new(state: Entity<BrowserState>, open_row: OpenRow) -> Self {
-        Self { state, open_row }
+    pub fn new(state: Entity<BrowserState>, open_entry: OpenEntry) -> Self {
+        Self { state, open_entry }
     }
 }
 
@@ -98,16 +95,22 @@ impl TableDelegate for DetailsTable {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let state = self.state.read(cx);
-        let selected = state
+        let (selected, focused) = state
             .entries()
             .get(row_ix)
-            .is_some_and(|entry| state.selection().is_selected(&entry.path));
-        let focused = state.focus_index() == Some(row_ix);
+            .map(|entry| {
+                let selection = state.selection();
+                (
+                    selection.is_selected(&entry.path),
+                    selection.is_focused(&entry.path),
+                )
+            })
+            .unwrap_or_default();
         let theme = cx.theme();
         let (selected_color, focus_color) = (theme.table_active, theme.table_active_border);
 
         let browser_state = self.state.clone();
-        let open_row = self.open_row.clone();
+        let open_entry = self.open_entry.clone();
         // The selection is painted as overlays, under the cells but above the row background,
         // so the table's hover color can't hide it.
         div()
@@ -142,7 +145,7 @@ impl TableDelegate for DetailsTable {
                     cx.notify();
                 });
                 if click == Click::Only && event.click_count() == 2 {
-                    open_row(row_ix, window, cx);
+                    open_entry(row_ix, window, cx);
                 }
             })
     }

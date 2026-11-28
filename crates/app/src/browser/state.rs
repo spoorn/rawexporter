@@ -1,5 +1,5 @@
-//! The browser's model: the current folder, the history around it, its contents, their order and
-//! the selection.
+//! The browser's model: the current folder, the history around it, its contents, their order, how
+//! they're shown and the selection.
 //!
 //! It contains no UI code, so its behavior is tested directly. The `Browser` view asks it for a
 //! [`LoadRequest`] whenever the folder changes, lists that folder off the UI thread, and hands the
@@ -9,7 +9,15 @@ use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, Listing, SortOrder, sort_entries};
 
-use super::selection::{Click, Movement, Selection};
+use super::selection::{Click, Layout, Movement, Selection};
+
+/// How the content pane shows the folder. Both modes show the same entries and selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Thumbnails,
+    Details,
+}
 
 /// What the content pane shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +49,7 @@ pub struct BrowserState {
     forward: Vec<PathBuf>,
     contents: Contents,
     sort: SortOrder,
+    view: ViewMode,
     generation: u64,
     selection: Selection,
     /// The entry to select once the listing arrives: the folder the user just came from.
@@ -68,6 +77,15 @@ impl BrowserState {
 
     pub fn sort(&self) -> SortOrder {
         self.sort
+    }
+
+    pub fn view(&self) -> ViewMode {
+        self.view
+    }
+
+    /// Shows the folder in another mode. The entries, their order and the selection stay.
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
     }
 
     pub fn selection(&self) -> &Selection {
@@ -182,12 +200,19 @@ impl BrowserState {
     }
 
     /// Moves the focus with the keyboard, selecting what it lands on, or extending the selection
-    /// to it. Returns the new focused row.
-    pub fn move_focus(&mut self, movement: Movement, page: usize, extend: bool) -> Option<usize> {
+    /// to it. `layout` is how the view arranges the entries. Returns the new focused entry.
+    pub fn move_focus(
+        &mut self,
+        movement: Movement,
+        layout: Layout,
+        extend: bool,
+    ) -> Option<usize> {
         let Contents::Loaded { entries, .. } = &self.contents else {
             return None;
         };
-        let row = self.selection.move_focus(entries, movement, page, extend)?;
+        let row = self
+            .selection
+            .move_focus(entries, movement, layout, extend)?;
         self.reveal = Some(row);
         Some(row)
     }
@@ -464,12 +489,27 @@ mod tests {
     #[test]
     fn the_keyboard_moves_the_selection_and_asks_to_reveal_it() {
         let mut state = photos();
+        let list = Layout::list(10);
 
-        assert_eq!(state.move_focus(Movement::Next, 10, false), Some(0));
-        assert_eq!(state.move_focus(Movement::Next, 10, true), Some(1));
+        assert_eq!(state.move_focus(Movement::Down, list, false), Some(0));
+        assert_eq!(state.move_focus(Movement::Down, list, true), Some(1));
 
         assert_eq!(selected(&state), ["a.jpg", "b.jpg"]);
         assert_eq!(state.take_reveal(), Some(1));
+    }
+
+    #[test]
+    fn switching_modes_keeps_the_entries_and_the_selection() {
+        let mut state = photos();
+        assert_eq!(state.view(), ViewMode::Thumbnails);
+        state.click(1, Click::Only);
+
+        state.set_view(ViewMode::Details);
+
+        assert_eq!(state.view(), ViewMode::Details);
+        assert_eq!(names(&state), ["a.jpg", "b.jpg", "c.jpg"]);
+        assert_eq!(selected(&state), ["b.jpg"]);
+        assert_eq!(state.focus_index(), Some(1));
     }
 
     #[test]

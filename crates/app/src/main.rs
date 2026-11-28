@@ -4,10 +4,12 @@
 // logs and panics show up when the app is started from a terminal.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assets;
 mod browser;
 mod commands;
 mod dialogs;
 mod settings;
+mod thumbnails;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
@@ -23,7 +25,7 @@ const NO_FOCUS_ENV: &str = "IMANGOE_NO_FOCUS";
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::AppAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             AppSettings::init(settings::settings_file(), cx);
