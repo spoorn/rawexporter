@@ -5821,8 +5821,11 @@ dependencies = [
 name = "rawexporter"
 version = "0.1.0"
 dependencies = [
+ "dirs 6.0.0",
  "gpui-kit",
+ "jiff",
  "rawexporter-core",
+ "tempfile",
 ]
 
 [[package]]

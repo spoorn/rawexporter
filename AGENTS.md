@@ -19,9 +19,11 @@ Scope for now:
 
 ## Current state
 
-The app opens an empty window; the explorer is being built. The repo started
-as a command-line tool that extracted the embedded JPEG from ARW files. The
-tool has been removed, and its code is the start of `core`:
+The app is a browse-only explorer so far: a folder tree, a path bar, the open
+folder in a Details table, and a status bar. Selection, thumbnails and the
+viewer come next. The repo started as a command-line tool that extracted the
+embedded JPEG from ARW files. The tool has been removed, and its code is the
+start of `core`:
 
 - `crates/core/src/arw.rs` walks the ARW's TIFF IFD chain and picks the
   largest embedded JPEG. An a6700 ARW holds a small thumbnail, an HD preview
@@ -37,7 +39,15 @@ For the explorer, `core` also has:
 
 - `crates/core/src/format.rs`: the four formats, recognized by extension.
 - `crates/core/src/browse/`: the drive list, folder listings and sort orders.
-  The app doesn't use them yet.
+
+The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
+ties the parts together and lists folders off the UI thread, and its modules
+in `crates/app/src/browser/`:
+
+- `state.rs`: `BrowserState`, which holds the open folder, its history, its
+  contents and their sort order. It has no UI code and is unit-tested.
+- `folder_tree.rs`, `path_bar.rs`, `details_table.rs`, `toolbar.rs` and
+  `status_bar.rs`: the views. The tree's logic is the UI-free `TreeModel`.
 
 ## Layout
 
@@ -68,6 +78,14 @@ mean rewriting `crates/app`.
   writing your own.
 - Keep the UI thread free. Folder scans, decoding, thumbnails and file
   operations run in the background; the UI only receives results.
+- Icons: the app registers `gpui_kit::assets::Assets`, the default bundle of
+  about 100 Lucide icons listed in `default-icons.txt` of the pinned
+  `gpui-kit-assets`. An icon outside it needs `icon_assets!` plus an asset
+  source that combines both.
+- `DataTable`: keep `row_selectable` on while the table's own selection is in
+  use; with it off, the table ignores row clicks, double-clicks included.
+  Don't call `TableState::refresh` for new data, since it resets column
+  widths. Notify the table instead; it reads `rows_count` on every render.
 
 ## Browsing and viewing
 
@@ -218,6 +236,10 @@ that started them. Release builds have no console.
 - Unit tests sit next to the code and use synthetic bytes, like `fake_arw` and
   `fake_jpeg` in `arw.rs`, which other modules' tests reuse through
   `crate::arw::tests`. Tests that need files use `tempfile` temp folders.
+- UI tests use `#[gpui_kit::test]`: open the view with `gpui_kit::open_window`,
+  let background work finish with `cx.run_until_parked()`, and read what's
+  shown through elements marked `.test_support()` with an `aria_label`, as the
+  status bar does. The test in `browser.rs` is the example.
 - Never commit photos. Real samples go in the git-ignored `samples/` folder.
   Tests that read them are `#[ignore]` and run with `cargo test -- --ignored`.
   A missing sample fails the test with its file name; it never passes

@@ -7,8 +7,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+dirs.workspace = true
 gpui-kit.workspace = true
+jiff.workspace = true
 rawexporter-core.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
