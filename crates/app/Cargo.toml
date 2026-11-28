@@ -1,5 +1,5 @@
 [package]
-name = "rawexporter"
+name = "imangoe"
 description = "Desktop browser and viewer for Sony a6700 photos"
 version.workspace = true
 edition.workspace = true
@@ -7,10 +7,13 @@ license.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
 jiff.workspace = true
-rawexporter-core.workspace = true
+imangoe-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

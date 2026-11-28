@@ -6,6 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, ClickEvent, Context, Window, div};
 
 use super::Browser;
+use crate::commands;
 
 impl Browser {
     pub(super) fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -29,7 +30,7 @@ impl Browser {
             .child(nav_button(
                 "back",
                 IconName::ArrowLeft,
-                "Back (Alt+Left)",
+                commands::tooltip("Back"),
                 can_go_back,
                 cx.listener(|browser, _: &ClickEvent, window, cx| {
                     browser.go_back(cx);
@@ -39,7 +40,7 @@ impl Browser {
             .child(nav_button(
                 "forward",
                 IconName::ArrowRight,
-                "Forward (Alt+Right)",
+                commands::tooltip("Forward"),
                 can_go_forward,
                 cx.listener(|browser, _: &ClickEvent, window, cx| {
                     browser.go_forward(cx);
@@ -49,7 +50,7 @@ impl Browser {
             .child(nav_button(
                 "up",
                 IconName::ArrowUp,
-                "Up to the parent folder (Alt+Up)",
+                commands::tooltip("Up"),
                 can_go_up,
                 cx.listener(|browser, _: &ClickEvent, window, cx| {
                     browser.go_up(cx);
@@ -59,7 +60,7 @@ impl Browser {
             .child(nav_button(
                 "refresh",
                 IconName::RefreshCw,
-                "Refresh (F5)",
+                commands::tooltip("Refresh"),
                 has_folder,
                 cx.listener(|browser, _: &ClickEvent, window, cx| {
                     browser.refresh(cx);
@@ -73,7 +74,7 @@ impl Browser {
 fn nav_button(
     id: &'static str,
     icon: IconName,
-    tooltip: &'static str,
+    tooltip: String,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {

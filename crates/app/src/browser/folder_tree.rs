@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, ClickEvent, Context, EventEmitter, ScrollStrategy, UniformListScrollHandle, Window,
     div, px, uniform_list,
 };
-use rawexporter_core::browse::{self, Root, RootKind, compare_names};
+use imangoe_core::browse::{self, ListOptions, Root, RootKind, compare_names};
 
 pub type NodeId = usize;
 
@@ -240,8 +240,8 @@ fn path_key(path: &Path) -> Vec<String> {
 }
 
 /// The subfolders of `folder` as `(path, name)` pairs, or `None` if it can't be read.
-fn subfolders(folder: &Path) -> Option<Vec<(PathBuf, String)>> {
-    let listing = browse::list_folder(folder).ok()?;
+fn subfolders(folder: &Path, options: ListOptions) -> Option<Vec<(PathBuf, String)>> {
+    let listing = browse::list_folder(folder, options).ok()?;
     let folders = listing
         .entries
         .into_iter()
@@ -256,7 +256,11 @@ const INDENT: f32 = 14.;
 
 pub struct FolderTree {
     model: TreeModel,
-    roots_loaded: bool,
+    /// The drives, once listed; the tree starts over from them when the options change.
+    roots: Option<Vec<Root>>,
+    options: ListOptions,
+    /// Changes when the tree starts over, so loads begun before are ignored.
+    generation: u64,
     /// The folder to show once the loads it waits on finish.
     pending_reveal: Option<PathBuf>,
     scroll: UniformListScrollHandle,
@@ -265,23 +269,39 @@ pub struct FolderTree {
 impl EventEmitter<FolderTreeEvent> for FolderTree {}
 
 impl FolderTree {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(options: ListOptions, cx: &mut Context<Self>) -> Self {
         let roots = cx.background_spawn(async { browse::roots() });
         cx.spawn(async move |tree, cx| {
             let roots = roots.await;
             let _ = tree.update(cx, |tree, cx| {
-                tree.model.set_roots(roots);
-                tree.roots_loaded = true;
+                tree.model.set_roots(roots.clone());
+                tree.roots = Some(roots);
                 tree.continue_reveal(cx);
             });
         })
         .detach();
         Self {
             model: TreeModel::default(),
-            roots_loaded: false,
+            roots: None,
+            options,
+            generation: 0,
             pending_reveal: None,
             scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    /// Changes how folders are listed, such as whether hidden ones show. The tree starts over
+    /// from the drives; reveal the open folder again afterward.
+    pub fn set_options(&mut self, options: ListOptions, cx: &mut Context<Self>) {
+        if options == self.options {
+            return;
+        }
+        self.options = options;
+        self.generation += 1;
+        if let Some(roots) = self.roots.clone() {
+            self.model.set_roots(roots);
+        }
+        cx.notify();
     }
 
     /// Shows `folder` in the tree, expanding and loading the folders above it as needed.
@@ -296,7 +316,7 @@ impl FolderTree {
     }
 
     fn continue_reveal(&mut self, cx: &mut Context<Self>) {
-        if !self.roots_loaded {
+        if self.roots.is_none() {
             return;
         }
         let Some(target) = self.pending_reveal.clone() else {
@@ -333,10 +353,15 @@ impl FolderTree {
     /// Lists a node's subfolders off the UI thread. The node is already marked as loading.
     fn load(&mut self, id: NodeId, cx: &mut Context<Self>) {
         let path = self.model.node(id).path.clone();
-        let folders = cx.background_spawn(async move { subfolders(&path) });
+        let (options, generation) = (self.options, self.generation);
+        let folders = cx.background_spawn(async move { subfolders(&path, options) });
         cx.spawn(async move |tree, cx| {
             let folders = folders.await;
             let _ = tree.update(cx, |tree, cx| {
+                // The tree started over while this was loading; `id` is someone else now.
+                if tree.generation != generation {
+                    return;
+                }
                 tree.model.finish_loading(id, folders);
                 tree.continue_reveal(cx);
                 cx.notify();

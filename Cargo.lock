@@ -3664,6 +3664,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e54e57b4c48b40f7aec75635392b12b3421fa26fe8b4332e63138ed278459c"
 
 [[package]]
+name = "imangoe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs 6.0.0",
+ "gpui-kit",
+ "imangoe-core",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "imangoe-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kamadak-exif",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "imgref"
 version = "1.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5815,27 +5839,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
-]
-
-[[package]]
-name = "rawexporter"
-version = "0.1.0"
-dependencies = [
- "dirs 6.0.0",
- "gpui-kit",
- "jiff",
- "rawexporter-core",
- "tempfile",
-]
-
-[[package]]
-name = "rawexporter-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "kamadak-exif",
- "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

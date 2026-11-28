@@ -6,6 +6,6 @@ mod sort;
 #[cfg(windows)]
 mod windows;
 
-pub use listing::{Entry, EntryKind, Listing, list_folder};
+pub use listing::{Entry, EntryKind, ListOptions, Listing, list_folder};
 pub use roots::{Root, RootKind, roots};
 pub use sort::{SortDirection, SortKey, SortOrder, compare_names, sort_entries};

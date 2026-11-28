@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use rawexporter_core::browse::Entry;
+use imangoe_core::browse::Entry;
 
 /// How a click changes the selection, from the modifier keys held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,8 +213,8 @@ fn target_index(
 
 #[cfg(test)]
 mod tests {
-    use rawexporter_core::browse::EntryKind;
-    use rawexporter_core::format::ImageFormat;
+    use imangoe_core::browse::EntryKind;
+    use imangoe_core::format::ImageFormat;
 
     use super::*;
 

@@ -83,14 +83,14 @@ pub fn export_embedded_jpeg(
         .output
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or("rawexporter-output");
+        .unwrap_or("imangoe-output");
     let mut attempt = 0_u32;
     let (temporary_path, mut temporary) = loop {
         if attempt == 1000 {
             bail!("unable to allocate a temporary output name");
         }
         let path = parent.join(format!(
-            ".{name}.rawexporter-{}-{attempt}.tmp",
+            ".{name}.imangoe-{}-{attempt}.tmp",
             std::process::id()
         ));
         match OpenOptions::new().write(true).create_new(true).open(&path) {

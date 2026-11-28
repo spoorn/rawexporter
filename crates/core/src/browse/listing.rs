@@ -57,13 +57,32 @@ pub struct Listing {
     pub unreadable: usize,
 }
 
+/// How to list a folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListOptions {
+    /// Also list hidden entries: names starting with a dot, and on Windows anything with the
+    /// hidden attribute. Entries with the system attribute, which Windows protects, such as
+    /// `$RECYCLE.BIN`, stay out either way, as they do in Explorer.
+    pub show_hidden: bool,
+}
+
+/// Whether Windows hides an entry from users.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) enum Visibility {
+    Shown,
+    /// The hidden attribute: shown on request.
+    Hidden,
+    /// The system attribute: never shown.
+    System,
+}
+
 /// Lists the subfolders and supported images in `folder`.
 ///
-/// Hidden entries are left out: names starting with a dot everywhere, and on Windows anything
-/// with the hidden or system attribute, such as `$RECYCLE.BIN`. Links and junctions are listed as
-/// what they point to, and broken ones are left out. Fails only when `folder` itself can't be
-/// read; an entry that can't be read is counted in [`Listing::unreadable`].
-pub fn list_folder(folder: &Path) -> Result<Listing> {
+/// Hidden entries are left out unless `options` asks for them: see [`ListOptions`]. Links and
+/// junctions are listed as what they point to, and broken ones are left out. Fails only when
+/// `folder` itself can't be read; an entry that can't be read is counted in
+/// [`Listing::unreadable`].
+pub fn list_folder(folder: &Path, options: ListOptions) -> Result<Listing> {
     #[cfg(windows)]
     let _no_dialogs = super::windows::CriticalErrorDialogsOff::new();
 
@@ -71,7 +90,7 @@ pub fn list_folder(folder: &Path) -> Result<Listing> {
         fs::read_dir(folder).with_context(|| format!("unable to read {}", folder.display()))?;
     let mut listing = Listing::default();
     for entry in reader {
-        match entry.and_then(|entry| read_entry(&entry)) {
+        match entry.and_then(|entry| read_entry(&entry, options)) {
             Ok(Some(entry)) => listing.entries.push(entry),
             Ok(None) => {}
             Err(_) => listing.unreadable += 1,
@@ -81,9 +100,9 @@ pub fn list_folder(folder: &Path) -> Result<Listing> {
 }
 
 /// Reads one directory entry, or returns `None` for an entry the browser doesn't show.
-fn read_entry(entry: &DirEntry) -> io::Result<Option<Entry>> {
+fn read_entry(entry: &DirEntry, options: ListOptions) -> io::Result<Option<Entry>> {
     let file_name = entry.file_name();
-    if file_name.as_encoded_bytes().starts_with(b".") {
+    if !options.show_hidden && file_name.as_encoded_bytes().starts_with(b".") {
         return Ok(None);
     }
     let file_type = entry.file_type()?;
@@ -94,8 +113,10 @@ fn read_entry(entry: &DirEntry) -> io::Result<Option<Entry>> {
         return Ok(None);
     }
     let mut metadata = entry.metadata()?;
-    if is_hidden(&metadata) {
-        return Ok(None);
+    match visibility(&metadata) {
+        Visibility::System => return Ok(None),
+        Visibility::Hidden if !options.show_hidden => return Ok(None),
+        Visibility::Hidden | Visibility::Shown => {}
     }
     let path = entry.path();
     if file_type.is_symlink() {
@@ -127,18 +148,27 @@ fn read_entry(entry: &DirEntry) -> io::Result<Option<Entry>> {
 }
 
 #[cfg(windows)]
-fn is_hidden(metadata: &Metadata) -> bool {
-    super::windows::is_hidden_or_system(metadata)
+fn visibility(metadata: &Metadata) -> Visibility {
+    super::windows::visibility(metadata)
 }
 
 #[cfg(not(windows))]
-fn is_hidden(_: &Metadata) -> bool {
-    false
+fn visibility(_: &Metadata) -> Visibility {
+    Visibility::Shown
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lists a folder the way the browser does by default, without hidden entries.
+    fn list(folder: &Path) -> Result<Listing> {
+        list_folder(folder, ListOptions::default())
+    }
+
+    fn list_with_hidden(folder: &Path) -> Result<Listing> {
+        list_folder(folder, ListOptions { show_hidden: true })
+    }
 
     /// The names in a listing, in byte order.
     fn names(listing: &Listing) -> Vec<&str> {
@@ -179,7 +209,7 @@ mod tests {
         }
         fs::create_dir(dir.path().join("Selects")).unwrap();
 
-        let listing = list_folder(dir.path()).unwrap();
+        let listing = list(dir.path()).unwrap();
 
         assert_eq!(
             names(&listing),
@@ -228,7 +258,20 @@ mod tests {
         }
         fs::create_dir(dir.path().join(".thumbnails")).unwrap();
 
-        assert_eq!(names(&list_folder(dir.path()).unwrap()), ["shown.jpg"]);
+        assert_eq!(names(&list(dir.path()).unwrap()), ["shown.jpg"]);
+    }
+
+    #[test]
+    fn lists_names_starting_with_a_dot_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".hidden.jpg", "shown.jpg"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        fs::create_dir(dir.path().join(".thumbnails")).unwrap();
+
+        let listing = list_with_hidden(dir.path()).unwrap();
+
+        assert_eq!(names(&listing), [".hidden.jpg", ".thumbnails", "shown.jpg"]);
     }
 
     #[test]
@@ -236,7 +279,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
 
-        let error = list_folder(&missing).unwrap_err();
+        let error = list(&missing).unwrap_err();
 
         assert!(error.to_string().contains(&missing.display().to_string()));
     }
@@ -247,7 +290,7 @@ mod tests {
         let file = dir.path().join("photo.jpg");
         fs::write(&file, "x").unwrap();
 
-        assert!(list_folder(&file).is_err());
+        assert!(list(&file).is_err());
     }
 
     #[cfg(unix)]
@@ -260,7 +303,7 @@ mod tests {
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
-        let result = list_folder(&locked);
+        let result = list(&locked);
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(result.is_err());
@@ -279,7 +322,7 @@ mod tests {
         fs::write(folder.join("photo.jpg"), "x").unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let result = list_folder(&folder);
+        let result = list(&folder);
 
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         let listing = result.unwrap();
@@ -301,7 +344,7 @@ mod tests {
         symlink(dir.path().join("photo.jpg"), links.join("cover.jpg")).unwrap();
         symlink(dir.path().join("gone.jpg"), links.join("broken.jpg")).unwrap();
 
-        let listing = list_folder(&links).unwrap();
+        let listing = list(&links).unwrap();
 
         assert_eq!(names(&listing), ["Latest", "cover.jpg"]);
         assert_eq!(entry(&listing, "Latest").kind, EntryKind::Folder);
@@ -332,6 +375,11 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(names(&list_folder(dir.path()).unwrap()), ["shown.jpg"]);
+        assert_eq!(names(&list(dir.path()).unwrap()), ["shown.jpg"]);
+        // Asking for hidden entries shows the hidden file, but system files stay out.
+        assert_eq!(
+            names(&list_with_hidden(dir.path()).unwrap()),
+            ["hidden.jpg", "shown.jpg"]
+        );
     }
 }

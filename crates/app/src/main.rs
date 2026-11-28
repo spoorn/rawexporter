@@ -5,24 +5,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browser;
+mod commands;
+mod dialogs;
+mod settings;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 use browser::Browser;
+use settings::AppSettings;
 
-const APP_NAME: &str = "rawexporter";
+const APP_NAME: &str = "imangoe";
 
 /// Set to `1` to open the window without activating it, so it doesn't take keyboard focus from
 /// the app in front. Meant for automated visual checks.
-const NO_FOCUS_ENV: &str = "RAWEXPORTER_NO_FOCUS";
+const NO_FOCUS_ENV: &str = "IMANGOE_NO_FOCUS";
 
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            browser::init(cx);
+            AppSettings::init(settings::settings_file(), cx);
+            commands::init(cx);
             if let Err(error) = open_main_window(cx) {
                 eprintln!("error: unable to open the main window: {error:#}");
                 cx.quit();
@@ -42,7 +47,7 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
         window_min_size: Some(size(px(640.), px(400.))),
         ..Default::default()
     };
-    let start = browser::start_folder();
+    let start = AppSettings::get(cx).start_folder();
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Browser::new(start, window, cx))
     })?;

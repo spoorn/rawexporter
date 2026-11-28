@@ -1,6 +1,6 @@
 [package]
-name = "rawexporter-core"
-description = "Image formats, decoding, metadata and file operations for the rawexporter photo browser"
+name = "imangoe-core"
+description = "Image formats, decoding, metadata and file operations for the imangoe photo browser"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

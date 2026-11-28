@@ -12,9 +12,9 @@ use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClickEvent, Context, Div, Entity, SharedString, Stateful, Window, div, px};
+use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rawexporter_core::browse::{SortDirection, SortKey, SortOrder};
 
 use super::selection::Click;
 use super::state::BrowserState;

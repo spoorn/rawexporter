@@ -2,12 +2,12 @@
 
 ## Goal
 
-A desktop photo browser and viewer in Rust, built around a Sony a6700
-(ILCE-6700) workflow, targeting Windows. It works like FastStone Image Viewer
-or XnView MP: browse the filesystem like a file explorer, see ARW raws and HIF
-files next to JPEG and PNG in one place, double-click a photo to focus on it,
-and run actions on it. Actions are added over time, starting with move, copy
-and convert.
+imangoe is a desktop photo browser and viewer in Rust, built around a Sony
+a6700 (ILCE-6700) workflow, targeting Windows. It works like FastStone Image
+Viewer or XnView MP: browse the filesystem like a file explorer, see ARW raws
+and HIF files next to JPEG and PNG in one place, double-click a photo to focus
+on it, and run actions on it. Actions are added over time, starting with move,
+copy and convert.
 
 Scope for now:
 
@@ -19,12 +19,14 @@ Scope for now:
 
 ## Current state
 
-The app is a browse-only explorer so far: a folder tree, a path bar, the open
-folder in a Details table with multi-selection and keyboard navigation, and a
-status bar. Thumbnails and the viewer come next.
+The app is a browse-only explorer so far: a menu bar, a folder tree, a path
+bar, the open folder in a Details table with multi-selection and keyboard
+navigation, and a status bar, plus Settings and Keyboard Shortcuts dialogs.
+Thumbnails and the viewer come next.
 
-The repo started as a command-line tool that extracted the embedded JPEG from
-ARW files. The tool has been removed, and its code is the start of `core`:
+The repo started as `rawexporter`, a command-line tool that extracted the
+embedded JPEG from ARW files; the checkout folder still has that name. The
+tool has been removed, and its code is the start of `core`:
 
 - `crates/core/src/arw.rs` walks the ARW's TIFF IFD chain and picks the
   largest embedded JPEG. An a6700 ARW holds a small thumbnail, an HD preview
@@ -53,16 +55,30 @@ in `crates/app/src/browser/`:
 - `folder_tree.rs`, `path_bar.rs`, `details_table.rs`, `toolbar.rs` and
   `status_bar.rs`: the views. The tree's logic is the UI-free `TreeModel`.
 
+Around the explorer, in `crates/app/src/`:
+
+- `commands.rs`: every command, listed once with its label, keys, key
+  context, menu and when it's available. The key bindings, the menu bar, the
+  toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
+  Add new commands, such as file actions, there.
+- `settings.rs`: the settings (theme, hidden files, start folder, last
+  folder), kept in `%APPDATA%\imangoe\settings.json` and saved through a
+  temp file whenever they change. A missing or damaged file gives the
+  defaults; unknown fields are ignored. Tests pass no file, keeping the
+  settings in memory.
+- `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
+  components, and the Keyboard Shortcuts dialog.
+
 ## Layout
 
 A virtual Cargo workspace: the root `Cargo.toml` holds only the member list,
 shared dependency versions (`[workspace.dependencies]`) and build profiles.
 Update this section as code moves:
 
-- `crates/core` (package `rawexporter-core`): everything that isn't UI. Format
+- `crates/core` (package `imangoe-core`): everything that isn't UI. Format
   detection, decoding, embedded previews, metadata, thumbnail cache, file
   operations, conversions. No GUI dependencies, so it builds and tests in WSL.
-- `crates/app` (package `rawexporter`): the desktop app. Views, UI state,
+- `crates/app` (package `imangoe`): the desktop app. Views, UI state,
   actions and keybindings. All decoding and file I/O goes through `core`.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
@@ -96,6 +112,14 @@ mean rewriting `crates/app`.
   the keyboard focus, so it is always drawn, with notices on top of it.
 - Don't call `TableState::refresh` for new data, since it resets column
   widths. Notify the table instead; it reads `rows_count` on every render.
+- The menu bar is GPUI Kit's `AppMenuBar`, fed through
+  `GlobalState::set_app_menus` and drawn as a row under the Windows title
+  bar. It shows each item's key from the key bindings and dispatches the same
+  action the key does. Rebuilding it closes an open menu, so the browser
+  rebuilds it only when what's available changes. It can't be opened with
+  Alt.
+- Dialogs open with `window.open_dialog`. Their builder can run again, so
+  create any entities before opening.
 
 ## Browsing and viewing
 
@@ -114,7 +138,12 @@ mean rewriting `crates/app`.
   or back to a parent selects the folder the user came from.
 - Listings leave out names starting with a dot, which includes the `._` files
   macOS writes on camera cards, and on Windows anything with the hidden or
-  system attribute. Links and junctions show as what they point to.
+  system attribute. The "Show hidden files and folders" setting brings back
+  the dot names and hidden entries; system ones such as `$Recycle.Bin` stay
+  out, as in Explorer. Links and junctions show as what they point to.
+- The menus list every command with its key. The keys that move the
+  selection are only described there, in the Edit menu and the Keyboard
+  Shortcuts dialog, rather than listed one by one.
 - Double-click or Enter opens the viewer: fit and 100% zoom, wheel zoom, drag
   to pan, Left/Right for the previous/next image, Esc back to the grid with
   the selection kept.
@@ -191,10 +220,10 @@ The checkout is on the Windows drive (`C:\workspace\rawexporter`); from WSL
 out of the Windows `target/` and off the slow `/mnt/c` filesystem.
 
 ```bash
-export CARGO_TARGET_DIR=~/.cache/cargo-target/rawexporter
+export CARGO_TARGET_DIR=~/.cache/cargo-target/imangoe
 cargo fmt --all --check
-cargo clippy -p rawexporter-core --all-targets -- -D warnings
-cargo test -p rawexporter-core
+cargo clippy -p imangoe-core --all-targets -- -D warnings
+cargo test -p imangoe-core
 ```
 
 The app builds on Windows. From a Windows shell, run `cargo` directly. From
@@ -204,15 +233,15 @@ the repo root:
 ```bash
 /mnt/c/Windows/System32/cmd.exe /d /c "cargo clippy --workspace --all-targets -- -D warnings"
 /mnt/c/Windows/System32/cmd.exe /d /c "cargo test --workspace"
-/mnt/c/Windows/System32/cmd.exe /d /c "cargo build -p rawexporter --release"
+/mnt/c/Windows/System32/cmd.exe /d /c "cargo build -p imangoe --release"
 ```
 
 Plain `cargo build` or `cargo test` at the root builds every member, the app
 included, and the app is only built on Windows. In WSL, always pass
-`-p rawexporter-core`. Code in `core` behind `cfg(windows)`, such as the drive
+`-p imangoe-core`. Code in `core` behind `cfg(windows)`, such as the drive
 list, only compiles in the Windows commands; the WSL checks never see it, so
 run the Windows ones too when changing it. From a Windows terminal,
-`cargo run -p rawexporter` builds and opens the app.
+`cargo run -p imangoe` builds and opens the app.
 
 HEIF needs libheif with libde265, installed separately on each side:
 
@@ -233,16 +262,16 @@ record its setup here once it is.
 
 Running the app opens a window. Check UI behavior with GPUI Kit's headless
 test windows, and ask before launching the app for a visual check. For such a
-launch, set `RAWEXPORTER_NO_FOCUS=1`: the window then opens without taking
+launch, set `IMANGOE_NO_FOCUS=1`: the window then opens without taking
 keyboard focus, though it may still appear on top of other windows. From WSL,
 pass the variable through `WSLENV`. The launch command below runs the debug
-build, so build it first with `cargo build -p rawexporter`. It waits until the
+build, so build it first with `cargo build -p imangoe`. It waits until the
 app exits, so run it in the background. The app quits when its window closes, so
 close it from a script by sending the close request the close button sends:
 
 ```bash
-RAWEXPORTER_NO_FOCUS=1 WSLENV=RAWEXPORTER_NO_FOCUS /mnt/c/Windows/System32/cmd.exe /d /c "target\debug\rawexporter.exe"
-/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "(Get-Process rawexporter).CloseMainWindow()"
+IMANGOE_NO_FOCUS=1 WSLENV=IMANGOE_NO_FOCUS /mnt/c/Windows/System32/cmd.exe /d /c "target\debug\imangoe.exe"
+/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command "(Get-Process imangoe).CloseMainWindow()"
 ```
 
 Debug builds are console programs, so logs and panics print to the terminal

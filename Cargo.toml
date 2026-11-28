@@ -13,7 +13,9 @@ dirs = "6.0.0"
 exif = { package = "kamadak-exif", version = "0.6.1" }
 gpui-kit = "=0.11.0"
 jiff = "1.0.3"
-rawexporter-core = { path = "crates/core" }
+imangoe-core = { path = "crates/core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 tempfile = "3.27.0"
 windows-sys = "0.61.2"
 

@@ -97,8 +97,8 @@ fn count(number: usize, one: &str, many: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use rawexporter_core::browse::{Entry, EntryKind, Listing};
-    use rawexporter_core::format::ImageFormat;
+    use imangoe_core::browse::{Entry, EntryKind, Listing};
+    use imangoe_core::format::ImageFormat;
 
     use super::*;
     use crate::browser::selection::Click;

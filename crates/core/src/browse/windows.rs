@@ -18,11 +18,19 @@ use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 
+use super::listing::Visibility;
 use super::roots::{Root, RootKind};
 
-/// Whether Windows hides the entry from users: it has the hidden or the system attribute.
-pub(super) fn is_hidden_or_system(metadata: &Metadata) -> bool {
-    metadata.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+/// Whether Windows hides the entry from users, from its hidden and system attributes.
+pub(super) fn visibility(metadata: &Metadata) -> Visibility {
+    let attributes = metadata.file_attributes();
+    if attributes & FILE_ATTRIBUTE_SYSTEM != 0 {
+        Visibility::System
+    } else if attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
+        Visibility::Hidden
+    } else {
+        Visibility::Shown
+    }
 }
 
 /// While alive, keeps Windows from showing the "There is no disk in the drive" dialog on this

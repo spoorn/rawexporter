@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rawexporter_core::browse::{Entry, Listing, SortOrder, sort_entries};
+use imangoe_core::browse::{Entry, Listing, SortOrder, sort_entries};
 
 use super::selection::{Click, Movement, Selection};
 
@@ -228,8 +228,8 @@ impl BrowserState {
 
 #[cfg(test)]
 mod tests {
-    use rawexporter_core::browse::{EntryKind, SortDirection, SortKey};
-    use rawexporter_core::format::ImageFormat;
+    use imangoe_core::browse::{EntryKind, SortDirection, SortKey};
+    use imangoe_core::format::ImageFormat;
 
     use super::*;
 
