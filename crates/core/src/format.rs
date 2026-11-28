@@ -1,4 +1,5 @@
-//! The image formats the browser shows, recognized by file extension.
+//! The image formats the browser shows. The extension decides what the browser lists; the
+//! file's first bytes decide how it's decoded.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -25,7 +26,34 @@ const EXTENSIONS: [(&str, ImageFormat); 7] = [
     ("png", ImageFormat::Png),
 ];
 
+/// The `ftyp` brands that mark a HEIF image. The a6700 writes `heix` HIF files.
+const HEIF_BRANDS: [&[u8; 4]; 8] = [
+    b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1",
+];
+
 impl ImageFormat {
+    /// How many leading bytes [`ImageFormat::sniff`] needs.
+    pub const SNIFF_LEN: usize = 16;
+
+    /// The format a file's first bytes show, whatever its name says, or `None` for a file that
+    /// is none of the four. ARW is TIFF-based, so any TIFF counts as ARW.
+    pub fn sniff(header: &[u8]) -> Option<Self> {
+        if header.starts_with(&[0xff, 0xd8, 0xff]) {
+            return Some(Self::Jpeg);
+        }
+        if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(Self::Png);
+        }
+        if header.starts_with(b"II*\0") || header.starts_with(b"MM\0*") {
+            return Some(Self::Arw);
+        }
+        let is_heif = header.get(4..8) == Some(b"ftyp".as_slice())
+            && header
+                .get(8..12)
+                .is_some_and(|brand| HEIF_BRANDS.iter().any(|known| known.as_slice() == brand));
+        is_heif.then_some(Self::Heif)
+    }
+
     /// The format a file extension stands for, ignoring case, or `None` for a file the browser
     /// doesn't show.
     pub fn from_extension(extension: &OsStr) -> Option<Self> {
@@ -75,6 +103,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn recognizes_formats_by_their_first_bytes() {
+        let heif = b"\0\0\0\x18ftypheix\0\0\0\0";
+        let cases: [(&[u8], Option<ImageFormat>); 7] = [
+            (&[0xff, 0xd8, 0xff, 0xe1, 0, 0], Some(ImageFormat::Jpeg)),
+            (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", Some(ImageFormat::Png)),
+            (b"II*\0\x08\0\0\0", Some(ImageFormat::Arw)),
+            (b"MM\0*\0\0\0\x08", Some(ImageFormat::Arw)),
+            (heif, Some(ImageFormat::Heif)),
+            (b"\0\0\0\x18ftypavif\0\0\0\0", None),
+            (b"GIF89a", None),
+        ];
+        for (header, format) in cases {
+            assert_eq!(ImageFormat::sniff(header), format, "{header:?}");
+        }
+        assert_eq!(ImageFormat::sniff(&[]), None);
     }
 
     #[test]

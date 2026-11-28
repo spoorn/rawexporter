@@ -7,3 +7,4 @@ pub mod export;
 pub mod format;
 mod jpeg;
 mod metadata;
+pub mod thumbnail;

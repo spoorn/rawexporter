@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 exif.workspace = true
+image = { workspace = true, features = ["png"] }
+jpeg-decoder.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -18,4 +20,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# The JPEG encoder makes test photos.
+image = { workspace = true, features = ["jpeg", "png"] }
 tempfile.workspace = true

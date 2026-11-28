@@ -1,38 +1,49 @@
-use anyhow::{Result, bail};
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+
+use anyhow::{Result, anyhow, bail};
 
 const SOF_MARKERS: [u8; 13] = [
     0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
 ];
 
-pub fn dimensions(jpeg: &[u8]) -> Result<(u32, u32)> {
-    if !jpeg.starts_with(&[0xff, 0xd8]) {
+/// The width and height in the frame header of the JPEG at `range` in `reader`. Only the segment
+/// headers before the frame header are read; the segments themselves are skipped over, so wrap a
+/// file in a `BufReader`.
+pub fn dimensions_at<R: Read + Seek>(reader: &mut R, range: Range<u64>) -> Result<(u32, u32)> {
+    reader.seek(SeekFrom::Start(range.start))?;
+    let mut segments = Segments {
+        reader,
+        position: range.start,
+        end: range.end,
+    };
+    if segments.byte()? != 0xff || segments.byte()? != 0xd8 {
         bail!("invalid JPEG start marker");
     }
 
-    let mut position = 2;
-    while position < jpeg.len() {
-        while position < jpeg.len() && jpeg[position] != 0xff {
-            position += 1;
+    loop {
+        // A marker is 0xFF and a code, possibly after fill bytes.
+        let mut byte = segments.byte()?;
+        while byte != 0xff {
+            byte = segments.byte()?;
         }
-        while position < jpeg.len() && jpeg[position] == 0xff {
-            position += 1;
+        while byte == 0xff {
+            byte = segments.byte()?;
         }
-        let Some(&marker) = jpeg.get(position) else {
-            break;
-        };
-        position += 1;
+        let marker = byte;
 
-        if marker == 0x01 || marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) {
+        if marker == 0x01 || marker == 0xd8 || (0xd0..=0xd7).contains(&marker) {
             continue;
         }
-        let segment_length = usize::from(read_be_u16(jpeg, position)?);
+        if marker == 0xd9 || marker == 0xda {
+            bail!("JPEG dimensions not found");
+        }
+        let segment_length = u64::from(segments.u16()?);
         if segment_length < 2 {
             bail!("invalid JPEG segment length");
         }
-        let segment_end = position
-            .checked_add(segment_length)
-            .ok_or_else(|| anyhow::anyhow!("JPEG segment length overflow"))?;
-        if segment_end > jpeg.len() {
+        let body_length = segment_length - 2;
+        if segments.remaining() < body_length {
             bail!("truncated JPEG segment");
         }
 
@@ -40,20 +51,54 @@ pub fn dimensions(jpeg: &[u8]) -> Result<(u32, u32)> {
             if segment_length < 8 {
                 bail!("invalid JPEG frame header");
             }
-            let height = u32::from(read_be_u16(jpeg, position + 3)?);
-            let width = u32::from(read_be_u16(jpeg, position + 5)?);
+            let _precision = segments.byte()?;
+            let height = u32::from(segments.u16()?);
+            let width = u32::from(segments.u16()?);
             if width == 0 || height == 0 {
                 bail!("invalid zero-sized JPEG frame");
             }
             return Ok((width, height));
         }
-        if marker == 0xda {
-            break;
+        segments.skip(body_length)?;
+    }
+}
+
+/// Reads a JPEG's segment headers within its range of a file.
+struct Segments<'a, R> {
+    reader: &'a mut R,
+    position: u64,
+    end: u64,
+}
+
+impl<R: Read + Seek> Segments<'_, R> {
+    fn byte(&mut self) -> Result<u8> {
+        if self.position >= self.end {
+            bail!("truncated JPEG data");
         }
-        position = segment_end;
+        let mut byte = [0; 1];
+        self.reader.read_exact(&mut byte)?;
+        self.position += 1;
+        Ok(byte[0])
     }
 
-    bail!("JPEG dimensions not found")
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes([self.byte()?, self.byte()?]))
+    }
+
+    fn remaining(&self) -> u64 {
+        self.end.saturating_sub(self.position)
+    }
+
+    fn skip(&mut self, count: u64) -> Result<()> {
+        let target = self
+            .position
+            .checked_add(count)
+            .filter(|&target| target <= self.end)
+            .ok_or_else(|| anyhow!("truncated JPEG segment"))?;
+        self.reader.seek(SeekFrom::Start(target))?;
+        self.position = target;
+        Ok(())
+    }
 }
 
 pub fn inject_exif(jpeg: &[u8], tiff: &[u8]) -> Result<Vec<u8>> {
@@ -139,7 +184,14 @@ fn read_be_u16(data: &[u8], offset: usize) -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    /// The width and height in the frame header of a JPEG held in memory.
+    fn dimensions(jpeg: &[u8]) -> Result<(u32, u32)> {
+        dimensions_at(&mut Cursor::new(jpeg), 0..jpeg.len() as u64)
+    }
 
     #[test]
     fn reads_frame_dimensions() {

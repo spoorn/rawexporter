@@ -30,3 +30,6 @@ rustc-ice-*.txt
 
 # Local sample photos for tests (see AGENTS.md)
 /samples/
+
+# Test fixtures are cut-down camera files, small enough to commit (see the README there)
+!/crates/core/tests/fixtures/*.arw

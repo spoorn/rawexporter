@@ -58,7 +58,11 @@ pub fn export_embedded_jpeg(
     let raw = fs::read(&job.source)
         .with_context(|| format!("unable to read {}", job.source.display()))?;
     let candidate = arw::find_camera_jpeg(&raw)?;
-    let camera_jpeg = raw[candidate.range.clone()].to_vec();
+    let range = usize::try_from(candidate.range.start)?..usize::try_from(candidate.range.end)?;
+    let camera_jpeg = raw
+        .get(range)
+        .ok_or_else(|| anyhow::anyhow!("embedded JPEG outside the file"))?
+        .to_vec();
 
     let (output_bytes, warnings) = if preserve_metadata {
         let encoded = metadata::encode_standard_exif(raw, candidate.width, candidate.height)?;

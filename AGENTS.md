@@ -28,9 +28,9 @@ The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
 tool has been removed, and its code is the start of `core`:
 
-- `crates/core/src/arw.rs` walks the ARW's TIFF IFD chain and picks the
-  largest embedded JPEG. An a6700 ARW holds a small thumbnail, an HD preview
-  and a full-size 6192x4128 JPEG.
+- `crates/core/src/arw.rs` reads the ARW's TIFF IFD chain by seeking, and
+  lists every embedded JPEG with its size, plus the orientation. An a6700 ARW
+  holds a small thumbnail, an HD preview and a full-size 6192x4128 JPEG.
 - `crates/core/src/jpeg.rs` reads JPEG frame dimensions and inserts an EXIF
   segment, replacing any existing one, without touching the image data.
 - `crates/core/src/metadata.rs` copies the ARW's standard EXIF fields with
@@ -40,8 +40,11 @@ tool has been removed, and its code is the start of `core`:
 
 For the explorer, `core` also has:
 
-- `crates/core/src/format.rs`: the four formats, recognized by extension.
+- `crates/core/src/format.rs`: the four formats, recognized by extension and
+  by their first bytes.
 - `crates/core/src/browse/`: the drive list, folder listings and sort orders.
+- `crates/core/src/thumbnail/`: thumbnails of JPEG, PNG and ARW files, and
+  the queue that decides which to make next. The app doesn't use them yet.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, and its modules
@@ -158,15 +161,24 @@ mean rewriting `crates/app`.
 - Pick the decoder from the file's magic bytes; extensions only decide what
   the browser lists.
 - ARW: show the full-size embedded JPEG. Thumbnails use the smallest embedded
-  preview that covers the cell; extend `arw.rs` to list every candidate.
+  preview that covers the cell and has the full image's shape; Sony's 160x120
+  thumbnail is a letterboxed 4:3 and is skipped.
 - HEIF: libheif through `libheif-rs`, decoding HEVC with libde265. a6700 HIF
   is 10-bit HEVC in 4:2:0 or 4:2:2. With HLG Still Image on, it is BT.2020
   with an HLG curve and needs tone mapping. Test both chroma modes and an HLG
   file.
-- JPEG and PNG: the `image` crate.
+- Inside an a6700 HIF (read from a 4:2:2 sample's boxes): the 6192x4128 image
+  is a 2x2 grid of HEVC tiles, about 5 MB, next to a 1616x1080 HEVC preview
+  (160 KB), a 320x212 HEVC thumbnail (16 KB) and a 160x120 JPEG. Thumbnails
+  shouldn't need to decode the tiles. The file has an `irot` rotation
+  property, 0 on a landscape shot.
+- JPEG: `jpeg-decoder`, which can decode at 1/2, 1/4 or 1/8 size, so a
+  thumbnail of a 24 MP JPEG needs about 1 MB of pixels instead of 76 MB. Its
+  `rayon` feature is off, since thumbnails already run in parallel.
+- PNG, and resizing: the `image` crate.
 - Color: display as 8-bit sRGB, converting from the file's color information
   (ICC profile, HEIF color profile, EXIF color space). The a6700 can also
-  record Adobe RGB.
+  record Adobe RGB. Not done yet: thumbnails ignore color profiles.
 - Orientation: apply EXIF orientation to JPEG and ARW (the embedded JPEG is
   stored unrotated). libheif applies HEIF's `irot`/`imir` transforms itself;
   check how Sony HIFs store rotation before also applying EXIF orientation, or
@@ -174,7 +186,9 @@ mean rewriting `crates/app`.
 - Thumbnails: prefer embedded previews to full decodes. Cache them on disk in
   the OS cache directory, keyed by path, file size, modified time and
   thumbnail size. Load visible cells first and cancel work for cells that
-  scroll away.
+  scroll away. `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels,
+  the right way up, plus the full image's size; `ThumbnailQueue` orders the
+  work, without threads of its own.
 - Memory: a decoded 6192x4128 RGBA frame is about 100 MB. Keep only the
   current image and its prefetched neighbors, and make sure textures that
   leave the screen are freed (check how the pinned GPUI releases them).
@@ -205,7 +219,7 @@ These are original photos. Every action follows these rules:
 - Errors use `anyhow` with context that names the file. Outside tests, no
   `unwrap` or `expect` on data read from files.
 - Parsers never panic on malformed or truncated files. Bounds-check every
-  offset (see `checked_slice` in `arw.rs`) and return an error.
+  offset (see `Tiff::read_at` in `arw.rs`) and return an error.
 - `unsafe` is only for Win32 calls through `windows-sys`, kept in
   platform modules such as `core/src/browse/windows.rs`, each with a
   `// SAFETY:` comment.
@@ -282,16 +296,24 @@ that started them. Release builds have no console.
 - Unit tests sit next to the code and use synthetic bytes, like `fake_arw` and
   `fake_jpeg` in `arw.rs`, which other modules' tests reuse through
   `crate::arw::tests`. Tests that need files use `tempfile` temp folders.
+  The thumbnail tests encode their own small JPEG, PNG and ARW files.
 - UI tests use `#[gpui_kit::test]`: open the view with `gpui_kit::open_window`,
   let background work finish with `cx.run_until_parked()`, and read what's
   shown through elements marked `.test_support()` with an `aria_label`, as the
   status bar does. The test in `browser.rs` is the example.
-- Never commit photos. Real samples go in the git-ignored `samples/` folder.
-  Tests that read them are `#[ignore]` and run with `cargo test -- --ignored`.
-  A missing sample fails the test with its file name; it never passes
-  silently.
-- Samples should cover ARW, HIF 4:2:0 and 4:2:2, an HLG HIF, JPEG, PNG, and a
-  portrait (rotated) shot.
+- Tests against real camera files are in `crates/core/tests/real_photos.rs`.
+  Its fixtures, in `crates/core/tests/fixtures/`, are cut-down camera files
+  small enough to commit, so those tests run on every `cargo test`. The
+  README there says how each was made and what to remove before adding one:
+  GPS positions, names, serial numbers, and a Sony file's MakerNote.
+- Never commit full photos. They go in the git-ignored `samples/` folder at
+  the repo root, which only the `#[ignore]` test in `real_photos.rs` reads:
+  `cargo test -p imangoe-core -- --ignored`. It fails if the folder is missing
+  or has no ARW; it never passes silently. It thumbnails every JPEG, PNG and
+  ARW there, and each ARW's full-size JPEG, exported to a temp folder. A file
+  with "portrait" in its name has to come out taller than wide.
+- For HEIF support, `samples/` needs HIFs in 4:2:0 and 4:2:2, an HLG one and
+  a portrait shot.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders.
 
