@@ -595,4 +595,6 @@ entries stay until trimmed; say so, or clean up only what the check added.
 ## Docs
 
 Update this file when the layout, commands or conventions change, and
-`README.md` when user-facing behavior changes.
+`README.md` when user-facing behavior changes. `TODO.md` lists work that's
+planned but not in a milestone yet; add to it, and take an entry out once
+it's done.
