@@ -6,6 +6,7 @@ pub mod browse;
 pub mod export;
 pub mod format;
 mod heif;
+pub mod info;
 mod jpeg;
 mod metadata;
 pub mod thumbnail;

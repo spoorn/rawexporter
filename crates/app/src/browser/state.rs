@@ -8,11 +8,13 @@
 use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, Listing, SortOrder, sort_entries};
+use serde::{Deserialize, Serialize};
 
 use super::selection::{Click, Layout, Movement, Selection};
 
 /// How the content pane shows the folder. Both modes show the same entries and selection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ViewMode {
     #[default]
     Thumbnails,

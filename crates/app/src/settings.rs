@@ -1,5 +1,7 @@
-//! The user's settings: the theme, whether hidden files show, and the folder to start in. They
-//! live in `%APPDATA%\imangoe\settings.json` and are saved whenever they change.
+//! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
+//! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
+//! the folder tree's width. They live in `%APPDATA%\imangoe\settings.json` and are saved whenever
+//! they change.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -8,7 +10,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Window};
+use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use serde::{Deserialize, Serialize};
+
+use crate::browser::ViewMode;
+
+/// The thumbnail size the grid starts with, in logical pixels, and the range it may have.
+pub const DEFAULT_THUMBNAIL_SIZE: u32 = 160;
+pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<u32> = 96..=320;
+/// The folder tree's starting width, in logical pixels, and the range it may have.
+pub const DEFAULT_TREE_WIDTH: u32 = 260;
+pub const TREE_WIDTHS: std::ops::RangeInclusive<u32> = 160..=600;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,7 +81,56 @@ pub fn from_key<T: Copy>(options: &[(T, &'static str, &'static str)], key: &str)
         .map(|(value, _, _)| *value)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the folder is sorted by, as stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortBy {
+    #[default]
+    Name,
+    Type,
+    Size,
+    Modified,
+}
+
+/// The sort order, as stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSort {
+    pub by: SortBy,
+    pub descending: bool,
+}
+
+impl SavedSort {
+    pub fn order(self) -> SortOrder {
+        let key = match self.by {
+            SortBy::Name => SortKey::Name,
+            SortBy::Type => SortKey::Type,
+            SortBy::Size => SortKey::Size,
+            SortBy::Modified => SortKey::Modified,
+        };
+        let direction = if self.descending {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        };
+        SortOrder { key, direction }
+    }
+
+    pub fn of(order: SortOrder) -> Self {
+        let by = match order.key {
+            SortKey::Name => SortBy::Name,
+            SortKey::Type => SortBy::Type,
+            SortKey::Size => SortBy::Size,
+            SortKey::Modified => SortBy::Modified,
+        };
+        Self {
+            by,
+            descending: order.direction == SortDirection::Descending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
@@ -78,6 +139,29 @@ pub struct Settings {
     /// The folder open most recently, for [`StartFolder::LastFolder`]. Kept whatever the setting,
     /// so switching to it works right away.
     pub last_folder: Option<PathBuf>,
+    /// How the folder was shown last.
+    pub view: ViewMode,
+    pub sort: SavedSort,
+    /// The size of the thumbnails in the grid, in logical pixels. Kept to [`THUMBNAIL_SIZES`]
+    /// when read.
+    pub thumbnail_size: u32,
+    /// The width of the folder tree, in logical pixels. Kept to [`TREE_WIDTHS`] when read.
+    pub tree_width: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            show_hidden: false,
+            start_in: StartFolder::default(),
+            last_folder: None,
+            view: ViewMode::default(),
+            sort: SavedSort::default(),
+            thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
+            tree_width: DEFAULT_TREE_WIDTH,
+        }
+    }
 }
 
 impl Settings {
@@ -88,7 +172,14 @@ impl Settings {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        settings.thumbnail_size = settings
+            .thumbnail_size
+            .clamp(*THUMBNAIL_SIZES.start(), *THUMBNAIL_SIZES.end());
+        settings.tree_width = settings
+            .tree_width
+            .clamp(*TREE_WIDTHS.start(), *TREE_WIDTHS.end());
+        settings
     }
 
     /// Writes the settings to `path` through a temporary file renamed into place, so a failed
@@ -194,6 +285,13 @@ mod tests {
             show_hidden: true,
             start_in: StartFolder::LastFolder,
             last_folder: Some(PathBuf::from(r"D:\Photos\2026")),
+            view: ViewMode::Details,
+            sort: SavedSort {
+                by: SortBy::Modified,
+                descending: true,
+            },
+            thumbnail_size: 224,
+            tree_width: 320,
         }
     }
 
@@ -239,6 +337,42 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::Light);
         assert!(!settings.show_hidden);
         assert_eq!(settings.start_in, StartFolder::Pictures);
+        assert_eq!(settings.view, ViewMode::Thumbnails);
+        assert_eq!(settings.sort.order(), SortOrder::default());
+        assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
+        assert_eq!(settings.tree_width, DEFAULT_TREE_WIDTH);
+    }
+
+    #[test]
+    fn keeps_sizes_from_the_file_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{ "thumbnail_size": 4000, "tree_width": 0 }"#).unwrap();
+
+        let settings = Settings::load(&file);
+
+        assert_eq!(settings.thumbnail_size, 320);
+        assert_eq!(settings.tree_width, 160);
+    }
+
+    #[test]
+    fn stores_the_sort_order() {
+        for key in [
+            SortKey::Name,
+            SortKey::Type,
+            SortKey::Size,
+            SortKey::Modified,
+        ] {
+            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let order = SortOrder { key, direction };
+                assert_eq!(SavedSort::of(order).order(), order);
+            }
+        }
+        let text = serde_json::to_string(&customized()).unwrap();
+        assert!(
+            text.contains(r#""view":"details","sort":{"by":"modified","descending":true}"#),
+            "{text}"
+        );
     }
 
     #[test]

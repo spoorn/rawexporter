@@ -3,8 +3,7 @@
 //! the file that's big enough, and a JPEG is decoded at 1/2, 1/4 or 1/8 size before the final
 //! shrink.
 
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -14,7 +13,7 @@ use image::{DynamicImage, GrayImage, ImageDecoder as _, RgbImage, RgbaImage, ima
 use jpeg_decoder::PixelFormat;
 
 use crate::arw;
-use crate::format::ImageFormat;
+use crate::format::{ImageFormat, open_image};
 use crate::heif::{self, Picture};
 
 /// A thumbnail, and the size of the image it shows.
@@ -36,16 +35,7 @@ pub fn thumbnail(path: &Path, max_side: u32) -> Result<Thumbnail> {
 }
 
 fn make(path: &Path, max_side: u32) -> Result<Thumbnail> {
-    let mut file = File::open(path)?;
-    let mut header = Vec::with_capacity(ImageFormat::SNIFF_LEN);
-    (&mut file)
-        .take(ImageFormat::SNIFF_LEN as u64)
-        .read_to_end(&mut header)?;
-    file.seek(SeekFrom::Start(0))?;
-    let format =
-        ImageFormat::sniff(&header).ok_or_else(|| anyhow!("not a JPEG, PNG, HEIF or ARW image"))?;
-
-    let reader = BufReader::new(file);
+    let (format, reader) = open_image(path)?;
     match format {
         ImageFormat::Jpeg => jpeg_thumbnail(reader, None, max_side),
         ImageFormat::Png => png_thumbnail(reader, max_side),

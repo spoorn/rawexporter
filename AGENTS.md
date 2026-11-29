@@ -24,7 +24,9 @@ bar, the open folder as a grid of thumbnails or in a Details table, with
 multi-selection and keyboard navigation in both, and a status bar, plus
 Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
-viewer comes next.
+Details table also shows each image's dimensions and date taken, the tree
+follows cards put in and taken out, and the browser opens the way it was
+left. The viewer comes next.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -44,10 +46,13 @@ For the explorer, `core` also has:
 
 - `crates/core/src/format.rs`: the four formats, recognized by extension and
   by their first bytes.
-- `crates/core/src/browse/`: the drive list, folder listings and sort orders.
+- `crates/core/src/browse/`: the drive list and whether it has changed
+  (`drives_changed`), folder listings and sort orders.
 - `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
   pictures, their properties, thumbnails and grid tiles) and decodes a picture
   to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
+- `crates/core/src/info.rs`: `image_info`, an image's size the right way up
+  and its date taken, from headers and EXIF alone, for the Details table.
 - `crates/core/src/thumbnail/`: thumbnails of all four formats, the queue that
   decides which to make next, and `ThumbnailCache`, which keeps them on disk.
   A request names the file with its listed size and modified time, so a
@@ -66,9 +71,11 @@ in `crates/app/src/browser/`:
   the layout changes. Also UI-free.
 - `thumbnail_grid.rs`: Thumbnails mode, rows of tiles on `uniform_list`,
   which asks for the thumbnails of the rows in view and around them.
-- `folder_tree.rs`, `path_bar.rs`, `details_table.rs`, `toolbar.rs` and
-  `status_bar.rs`: the other views. The tree's logic is the UI-free
-  `TreeModel`.
+- `details_table.rs`: Details mode, a `DataTable` delegate. It reads the
+  dimensions and date taken of the rows it draws in the background.
+- `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
+  other views. The tree's logic is the UI-free `TreeModel`. The tree checks
+  the drives every 2 seconds.
 
 Around the explorer, in `crates/app/src/`:
 
@@ -83,11 +90,12 @@ Around the explorer, in `crates/app/src/`:
   context, menu and when it's available. The key bindings, the menu bar, the
   toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
   Add new commands, such as file actions, there.
-- `settings.rs`: the settings (theme, hidden files, start folder, last
-  folder), kept in `%APPDATA%\imangoe\settings.json` and saved through a
-  temp file whenever they change. A missing or damaged file gives the
-  defaults; unknown fields are ignored. Tests pass no file, keeping the
-  settings in memory.
+- `settings.rs`: the settings (theme, hidden files, start folder) and how
+  the browser was left (last folder, view, sort order, thumbnail size, tree
+  width), kept in `%APPDATA%\imangoe\settings.json` and saved through a temp
+  file whenever they change. A missing or damaged file gives the defaults;
+  unknown fields are ignored and sizes out of range are clamped. Tests pass
+  no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
   components, and the Keyboard Shortcuts dialog.
 
@@ -147,7 +155,9 @@ mean rewriting `crates/app`.
 - `DataTable`: its own row selection is off (`row_selectable(false)`), which
   also makes it ignore row clicks. `render_tr` paints the browser's selection
   as overlays, so the table's hover color can't hide it, and handles each
-  row's clicks, double-clicks included.
+  row's clicks, double-clicks included. Its default `render_empty` draws an
+  inbox icon, which showed under the browser's notices; the delegate draws
+  nothing there. A header sorts from a click on its arrow, not its label.
 - The table binds the arrow, Home, End and page keys in the `DataTable` key
   context. The browser binds its own in `Browser > DataTable`, after
   `gpui_kit::init`; at equal depth the later binding wins. The thumbnail
@@ -163,6 +173,16 @@ mean rewriting `crates/app`.
   Alt.
 - Dialogs open with `window.open_dialog`. Their builder can run again, so
   create any entities before opening.
+- Resizable panes: pass a `ResizableState` with `h_resizable(..)
+  .with_state(..)`. A panel's `.size()` is only its starting size. The state
+  emits `ResizablePanelEvent::Resized` when a drag ends; read the widths from
+  `sizes()`.
+- `cx.spawn` from a render runs after the frame is drawn. The Details table
+  uses this to read the details of every row a frame asked for in one
+  background batch.
+- Timers: `cx.background_executor().timer(duration)`. In tests a timer only
+  fires when the test advances the clock, so delayed notices and the drive
+  check stay idle there.
 
 ## Browsing and viewing
 
@@ -172,7 +192,19 @@ mean rewriting `crates/app`.
   thumbnail size. Both modes show the same entries and selection, and
   switching keeps the same ones in view. The tree's roots are the drives,
   including removable ones such as the camera's SD card. Sort by name, date,
-  size or type; multi-select with mouse and keyboard.
+  size or type; multi-select with mouse and keyboard. The browser opens with
+  the view, sort order, thumbnail size and tree width it was left with.
+- Drives are checked every 2 seconds, asking only the removable ones, so a
+  card put in or taken out shows up in the tree. When it's the open folder's
+  drive, the folder is listed again: a card taken out shows the error.
+- Details columns: Name, Type, Size and Date modified, which sort, then
+  Dimensions and Date taken, which are read from each image's header in the
+  background for the rows drawn. They fill in after the listing and don't
+  sort. The date taken is EXIF `DateTimeOriginal`, the camera's clock, shown
+  as written, with no time zone.
+- Notices: "Loading…" shows once a folder has taken 300 ms to list, so a
+  quick one doesn't flash it. A folder that can't be opened shows the reason
+  and a Try again button, which refreshes as F5 does.
 - Thumbnail tiles: a placeholder while loading, a broken-image icon with the
   reason in a tooltip for a file that can't be shown, and a folder icon for
   folders. The status bar counts the thumbnails left to make. F5 retries the

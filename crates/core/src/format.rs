@@ -2,7 +2,11 @@
 //! file's first bytes decide how it's decoded.
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+
+use anyhow::{Result, anyhow};
 
 /// An image format the browser shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +82,19 @@ impl ImageFormat {
             Self::Png => "PNG",
         }
     }
+}
+
+/// Opens the image at `path` for reading, with its format read from its first bytes.
+pub(crate) fn open_image(path: &Path) -> Result<(ImageFormat, BufReader<File>)> {
+    let mut file = File::open(path)?;
+    let mut header = Vec::with_capacity(ImageFormat::SNIFF_LEN);
+    (&mut file)
+        .take(ImageFormat::SNIFF_LEN as u64)
+        .read_to_end(&mut header)?;
+    file.seek(SeekFrom::Start(0))?;
+    let format =
+        ImageFormat::sniff(&header).ok_or_else(|| anyhow!("not a JPEG, PNG, HEIF or ARW image"))?;
+    Ok((format, BufReader::new(file)))
 }
 
 #[cfg(test)]

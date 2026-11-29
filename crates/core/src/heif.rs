@@ -21,6 +21,8 @@ use image::{RgbaImage, imageops};
 const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
 /// The largest item read. The tiles of an a6700's full-size picture are about 1.3 MB each.
 const MAX_ITEM_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest Exif item read. An a6700's is 40 KB.
+const MAX_EXIF_BYTES: u64 = 4 * 1024 * 1024;
 /// The most pixels a decoded picture may have, four times an a6700's.
 const MAX_PIXELS: u64 = 100_000_000;
 const MAX_GRID_TILES: usize = 1024;
@@ -160,6 +162,21 @@ impl HeifFile {
             .collect()
     }
 
+    /// The main picture's Exif metadata, as TIFF data, if it has any that can be read.
+    pub fn exif<R: Read + Seek>(&self, reader: &mut R) -> Option<Vec<u8>> {
+        let id = self
+            .references
+            .iter()
+            .filter(|reference| &reference.kind == b"cdsc" && reference.to.contains(&self.primary))
+            .map(|reference| reference.from)
+            .find(|id| self.items.get(id).is_some_and(|item| &item.kind == b"Exif"))?;
+        let data = self.read_item(reader, id, MAX_EXIF_BYTES).ok()?;
+        // The item starts with the distance from its next byte to the TIFF header.
+        let mut item = Bytes::new(&data);
+        let offset = usize::try_from(item.u32().ok()?).ok()?;
+        item.rest().get(offset..).map(<[u8]>::to_vec)
+    }
+
     /// Decodes a picture as RGBA, cropped to its declared size and the right way up.
     pub fn decode<R: Read + Seek>(&self, reader: &mut R, picture: &Picture) -> Result<RgbaImage> {
         ensure!(
@@ -239,7 +256,7 @@ impl HeifFile {
             Property::Colour(colour) => Some(*colour),
             _ => None,
         });
-        let stream = annex_b(config, &self.read_item(reader, id)?)
+        let stream = annex_b(config, &self.read_item(reader, id, MAX_ITEM_BYTES)?)
             .with_context(|| format!("item {id} has invalid HEVC data"))?;
         let (coded_width, coded_height, pixels) =
             decode_frame(&stream, colour).with_context(|| format!("unable to decode item {id}"))?;
@@ -258,7 +275,7 @@ impl HeifFile {
 
     /// Decodes a grid of HEVC tiles into one picture.
     fn decode_grid<R: Read + Seek>(&self, reader: &mut R, grid: &Picture) -> Result<RgbaImage> {
-        let data = self.read_item(reader, grid.id)?;
+        let data = self.read_item(reader, grid.id, MAX_ITEM_BYTES)?;
         let mut layout = Bytes::new(&data);
         layout.u8()?;
         let flags = layout.u8()?;
@@ -307,8 +324,8 @@ impl HeifFile {
         Ok(canvas)
     }
 
-    /// An item's bytes, from the file or from the `idat` box.
-    fn read_item<R: Read + Seek>(&self, reader: &mut R, id: u32) -> Result<Vec<u8>> {
+    /// An item's bytes, from the file or from the `idat` box, if there are at most `limit`.
+    fn read_item<R: Read + Seek>(&self, reader: &mut R, id: u32, limit: u64) -> Result<Vec<u8>> {
         let location = self
             .items
             .get(&id)
@@ -331,7 +348,7 @@ impl HeifFile {
                 .is_some_and(|end| end <= area_len);
             ensure!(in_area, "item {id} runs past the end of the file");
             ensure!(
-                data.len() as u64 + length <= MAX_ITEM_BYTES,
+                data.len() as u64 + length <= limit,
                 "item {id} is too large"
             );
             let bytes = read_at(

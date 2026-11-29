@@ -8,12 +8,16 @@ use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::info::DateTaken;
 use crate::jpeg;
 
 const MAX_IFD_COUNT: usize = 64;
 const TAG_ORIENTATION: u16 = 0x0112;
 const TAG_JPEG_OFFSET: u16 = 0x0201;
 const TAG_JPEG_LENGTH: u16 = 0x0202;
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
+const TAG_DATE_TIME_DIGITIZED: u16 = 0x9004;
 
 #[derive(Debug, Clone, Copy)]
 enum Endian {
@@ -44,6 +48,8 @@ pub struct ArwContents {
     pub jpegs: Vec<EmbeddedJpeg>,
     /// The EXIF orientation in the first directory; 1, upright, when it's missing.
     pub orientation: u16,
+    /// When the photo was taken, from the EXIF directory the first directory points at.
+    pub taken: Option<DateTaken>,
 }
 
 impl ArwContents {
@@ -77,7 +83,9 @@ pub fn read_arw<R: Read + Seek>(reader: &mut R) -> Result<ArwContents> {
     let mut contents = ArwContents {
         jpegs: Vec::new(),
         orientation: 1,
+        taken: None,
     };
+    let mut exif_directory = None;
     let mut visited = HashSet::new();
     let mut ifd_offset = u64::from(tiff.u32(&header[4..8]));
     for ifd_index in 0..MAX_IFD_COUNT {
@@ -105,6 +113,7 @@ pub fn read_arw<R: Read + Seek>(reader: &mut R) -> Result<ArwContents> {
                         contents.orientation = orientation;
                     }
                 }
+                TAG_EXIF_IFD if ifd_index == 0 => exif_directory = tiff.single_unsigned(entry),
                 _ => {}
             }
         }
@@ -124,6 +133,7 @@ pub fn read_arw<R: Read + Seek>(reader: &mut R) -> Result<ArwContents> {
         }
         ifd_offset = u64::from(tiff.u32(next));
     }
+    contents.taken = exif_directory.and_then(|offset| tiff.date_taken(u64::from(offset)));
     Ok(contents)
 }
 
@@ -181,9 +191,40 @@ impl<R: Read + Seek> Tiff<'_, R> {
         match self.u16(&entry[2..4]) {
             1 => Some(u32::from(entry[8])),
             3 => Some(u32::from(self.u16(&entry[8..10]))),
-            4 => Some(self.u32(&entry[8..12])),
+            // 13 is a directory's offset, as some files type the EXIF directory's pointer.
+            4 | 13 => Some(self.u32(&entry[8..12])),
             _ => None,
         }
+    }
+
+    /// When the photo was taken, from the EXIF directory at `offset`: `DateTimeOriginal`, or else
+    /// `DateTimeDigitized`. A missing or damaged directory gives `None`.
+    fn date_taken(&mut self, offset: u64) -> Option<DateTaken> {
+        let count = self.read_at(offset, 2).ok()?;
+        let count = usize::from(self.u16(&count));
+        let entries = self.read_at(offset + 2, count * 12).ok()?;
+        for tag in [TAG_DATE_TIME_ORIGINAL, TAG_DATE_TIME_DIGITIZED] {
+            let Some(entry) = entries
+                .chunks_exact(12)
+                .find(|entry| self.u16(&entry[0..2]) == tag)
+            else {
+                continue;
+            };
+            // ASCII, long enough for `YYYY:MM:DD HH:MM:SS`, so too long to sit in the entry.
+            let length = self.u32(&entry[4..8]);
+            if self.u16(&entry[2..4]) != 2 || !(19..=64).contains(&length) {
+                continue;
+            }
+            let at = u64::from(self.u32(&entry[8..12]));
+            if let Some(date) = self
+                .read_at(at, length as usize)
+                .ok()
+                .and_then(|text| DateTaken::from_exif(&text))
+            {
+                return Some(date);
+            }
+        }
+        None
     }
 }
 
@@ -279,6 +320,17 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(sizes, [(1616, 1080, 0), (160, 120, 1)]);
         assert_eq!(contents.orientation, 1);
+        assert_eq!(
+            contents.taken,
+            Some(DateTaken {
+                year: 2026,
+                month: 8,
+                day: 2,
+                hour: 16,
+                minute: 10,
+                second: 52,
+            })
+        );
     }
 
     /// Builds a TIFF-structured ARW with one directory per JPEG, in the given order.

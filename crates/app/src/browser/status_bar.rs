@@ -12,7 +12,13 @@ use super::state::{BrowserState, Contents, ViewMode};
 impl Browser {
     pub(super) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let summary = SharedString::from(summary(state.contents()));
+        // "Loading…" waits as long as the content pane's notice does.
+        let quick_load = matches!(state.contents(), Contents::Loading) && !self.show_loading;
+        let summary = SharedString::from(if quick_load {
+            String::new()
+        } else {
+            summary(state.contents())
+        });
         let progress = SharedString::from(match state.view() {
             ViewMode::Thumbnails => thumbnail_progress(self.grid.read(cx).pending()),
             ViewMode::Details => String::new(),

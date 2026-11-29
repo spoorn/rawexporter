@@ -30,13 +30,14 @@ use super::OpenEntry;
 use super::selection::{Click, InView, Layout};
 use super::state::BrowserState;
 use crate::commands::GRID_KEY_CONTEXT;
+use crate::settings::{DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_SIZES};
 use crate::thumbnails::{self, FileVersion, MEMORY_BUDGET, Made, ThumbnailStore};
 
 /// The side of the square each thumbnail is fitted into, in logical pixels: the size the grid
 /// starts with, and the size slider's range.
-pub const DEFAULT_TILE_SIZE: f32 = 160.;
-pub const MIN_TILE_SIZE: f32 = 96.;
-pub const MAX_TILE_SIZE: f32 = 320.;
+pub const DEFAULT_TILE_SIZE: f32 = DEFAULT_THUMBNAIL_SIZE as f32;
+pub const MIN_TILE_SIZE: f32 = *THUMBNAIL_SIZES.start() as f32;
+pub const MAX_TILE_SIZE: f32 = *THUMBNAIL_SIZES.end() as f32;
 
 /// Space at the grid's left and right.
 const GRID_PADDING: f32 = 8.;
@@ -448,6 +449,12 @@ impl ThumbnailGrid {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The tile size, for a test.
+    #[cfg(test)]
+    pub fn tile_size(&self) -> f32 {
+        self.tile_size
     }
 
     /// Lets a test give the store a smaller budget, before any thumbnails are made.

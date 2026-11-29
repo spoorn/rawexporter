@@ -6,8 +6,10 @@ PNG in one place, like FastStone Image Viewer or XnView MP.
 
 The app is in early development. It browses folders like a file explorer, with
 a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
-Thumbnails show for all four formats, HIF included; the viewer comes next.
-`AGENTS.md` describes the goal, the layout and the conventions.
+Thumbnails show for all four formats, HIF included, and the Details list shows
+each photo's dimensions and the date it was taken. A camera card shows up in
+the folder tree when it's put in. The viewer comes next. `AGENTS.md` describes
+the goal, the layout and the conventions.
 
 ## Build and run
 
@@ -21,7 +23,9 @@ cargo run -p imangoe
 For an optimized build, run `cargo build -p imangoe --release`. The
 executable is `target\release\imangoe.exe`.
 
-Settings are kept in `%APPDATA%\imangoe\settings.json`. Thumbnails are kept in
+Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
+browser was left: the view, the sort order, the thumbnail size and the folder
+tree's width, so it opens the same way next time. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys.

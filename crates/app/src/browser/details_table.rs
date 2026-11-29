@@ -1,10 +1,16 @@
-//! Details mode: the current folder as a table of Name, Type, Size and Date modified. Clicking a
-//! column header sorts by it.
+//! Details mode: the current folder as a table of Name, Type, Size, Date modified, Dimensions
+//! and Date taken. Clicking one of the first four headers sorts by it.
+//!
+//! Dimensions and Date taken come from the files' headers. They're read in the background for
+//! the rows drawn, so they fill in after the listing shows, and can't be sorted by.
 //!
 //! The table's own row selection is off. Rows are selected through the browser's
 //! [`Selection`](super::selection::Selection), which handles Ctrl and Shift clicks; each row
 //! paints whether it's selected and handles its own clicks.
 
+use std::collections::{HashMap, HashSet};
+use std::mem;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
@@ -12,30 +18,136 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClickEvent, Context, Div, Entity, SharedString, Stateful, Window, div, px};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
+use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::OpenEntry;
 use super::selection::Click;
 use super::state::BrowserState;
+use crate::settings::{AppSettings, SavedSort};
+use crate::thumbnails::FileVersion;
 
 /// The columns in order: key, header, what the header sorts by, and starting width.
-const COLUMNS: [(&str, &str, SortKey, f32); 4] = [
-    ("name", "Name", SortKey::Name, 360.),
-    ("type", "Type", SortKey::Type, 90.),
-    ("size", "Size", SortKey::Size, 100.),
-    ("modified", "Date modified", SortKey::Modified, 170.),
+const COLUMNS: [(&str, &str, Option<SortKey>, f32); 6] = [
+    ("name", "Name", Some(SortKey::Name), 320.),
+    ("type", "Type", Some(SortKey::Type), 70.),
+    ("size", "Size", Some(SortKey::Size), 90.),
+    ("modified", "Date modified", Some(SortKey::Modified), 140.),
+    ("dimensions", "Dimensions", None, 110.),
+    ("taken", "Date taken", None, 140.),
 ];
+const DIMENSIONS: usize = 4;
+const TAKEN: usize = 5;
 
 /// Shows the browser's entries; the rows are read from its state each time they're drawn.
 pub struct DetailsTable {
     state: Entity<BrowserState>,
     open_entry: OpenEntry,
+    /// The images' details read so far, as of the file's version then.
+    details: HashMap<PathBuf, Details>,
+    /// The images whose details are being read, or will be once the frame is drawn.
+    reading: HashSet<PathBuf>,
+    /// The images whose details the frame being drawn asked for.
+    to_read: Vec<(PathBuf, FileVersion)>,
+    /// Changes with the folder, so details read for the last one are dropped.
+    generation: u64,
+}
+
+struct Details {
+    version: FileVersion,
+    /// `None` when the file couldn't be read.
+    info: Option<ImageInfo>,
 }
 
 impl DetailsTable {
     pub fn new(state: Entity<BrowserState>, open_entry: OpenEntry) -> Self {
-        Self { state, open_entry }
+        Self {
+            state,
+            open_entry,
+            details: HashMap::new(),
+            reading: HashSet::new(),
+            to_read: Vec::new(),
+            generation: 0,
+        }
+    }
+
+    /// Starts over for another folder: the details read so far go, and those still being read
+    /// are dropped when they arrive.
+    pub fn folder_changed(&mut self) {
+        self.details.clear();
+        self.reading.clear();
+        self.to_read.clear();
+        self.generation += 1;
+    }
+
+    /// The details of the image in a row, if they've been read. Otherwise they're asked for,
+    /// once: all those the frame asks for are read together in the background when it's drawn.
+    fn details(&mut self, row_ix: usize, cx: &mut Context<TableState<Self>>) -> Option<ImageInfo> {
+        let entry = self.state.read(cx).entries().get(row_ix)?;
+        if entry.is_folder() {
+            return None;
+        }
+        let version = FileVersion {
+            size: entry.size,
+            modified: entry.modified,
+        };
+        if let Some(known) = self.details.get(&entry.path)
+            && known.version == version
+        {
+            return known.info;
+        }
+        let path = entry.path.clone();
+        if self.reading.insert(path.clone()) {
+            if self.to_read.is_empty() {
+                cx.spawn(async move |table, cx| {
+                    let _ = table.update(cx, |table, cx| table.delegate_mut().read_details(cx));
+                })
+                .detach();
+            }
+            self.to_read.push((path, version));
+        }
+        None
+    }
+
+    /// What has been read about the file at `path`: `None` until it's read, then the details,
+    /// or `None` inside when the file couldn't be read.
+    #[cfg(test)]
+    pub fn details_of(&self, path: &std::path::Path) -> Option<Option<ImageInfo>> {
+        self.details.get(path).map(|known| known.info)
+    }
+
+    /// Reads the details the last frame asked for, off the UI thread.
+    fn read_details(&mut self, cx: &mut Context<TableState<Self>>) {
+        let wanted = mem::take(&mut self.to_read);
+        if wanted.is_empty() {
+            return;
+        }
+        let generation = self.generation;
+        let read = cx.background_spawn(async move {
+            wanted
+                .into_iter()
+                .map(|(path, version)| {
+                    let info = image_info(&path).ok();
+                    (path, version, info)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |table, cx| {
+            let read = read.await;
+            let _ = table.update(cx, |table, cx| {
+                let this = table.delegate_mut();
+                if this.generation != generation {
+                    return;
+                }
+                for (path, version, info) in read {
+                    this.reading.remove(&path);
+                    this.details.insert(path, Details { version, info });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -48,12 +160,26 @@ impl TableDelegate for DetailsTable {
         self.state.read(cx).entries().len()
     }
 
+    /// Nothing, instead of the table's own empty icon: the browser draws its notice over the
+    /// table, saying why it's empty, or nothing while a quick folder lists.
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+    }
+
     fn column(&self, col_ix: usize, cx: &App) -> Column {
         let (key, name, sort_key, width) = COLUMNS[col_ix];
         let mut column = Column::new(key, name).width(px(width));
-        if sort_key == SortKey::Size {
+        if sort_key == Some(SortKey::Size) {
             column = column.text_right();
         }
+        // Columns filled in later aren't sortable.
+        let Some(sort_key) = sort_key else {
+            return column;
+        };
         let sort = self.state.read(cx).sort();
         match (sort.key == sort_key, sort.direction) {
             (true, SortDirection::Ascending) => column.ascending(),
@@ -69,7 +195,9 @@ impl TableDelegate for DetailsTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let key = COLUMNS[col_ix].2;
+        let Some(key) = COLUMNS[col_ix].2 else {
+            return;
+        };
         let order = match sort {
             ColumnSort::Ascending => SortOrder {
                 key,
@@ -86,6 +214,7 @@ impl TableDelegate for DetailsTable {
             state.set_sort(order);
             cx.notify();
         });
+        AppSettings::update(cx, |settings| settings.sort = SavedSort::of(order));
     }
 
     fn render_tr(
@@ -157,6 +286,14 @@ impl TableDelegate for DetailsTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if matches!(col_ix, DIMENSIONS | TAKEN) {
+            let info = self.details(row_ix, cx);
+            let text = match col_ix {
+                DIMENSIONS => info.map(|info| format!("{} × {}", info.width, info.height)),
+                _ => info.and_then(|info| info.taken).map(format_taken),
+            };
+            return SharedString::from(text.unwrap_or_default()).into_any_element();
+        }
         let Some(entry) = self.state.read(cx).entries().get(row_ix) else {
             return div().into_any_element();
         };
@@ -214,6 +351,14 @@ fn format_modified(time: SystemTime) -> String {
     format_time(time, TimeZone::system())
 }
 
+/// When a photo was taken, as the camera's clock said, such as `2026-08-02 16:10`.
+fn format_taken(taken: DateTaken) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        taken.year, taken.month, taken.day, taken.hour, taken.minute
+    )
+}
+
 fn format_time(time: SystemTime, zone: TimeZone) -> String {
     Timestamp::try_from(time)
         .map(|timestamp| {
@@ -246,5 +391,19 @@ mod tests {
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
         assert_eq!(format_time(time, TimeZone::UTC), "2023-11-14 22:13");
+    }
+
+    #[test]
+    fn formats_the_date_taken_as_the_camera_wrote_it() {
+        let taken = DateTaken {
+            year: 2026,
+            month: 8,
+            day: 2,
+            hour: 16,
+            minute: 10,
+            second: 52,
+        };
+
+        assert_eq!(format_taken(taken), "2026-08-02 16:10");
     }
 }

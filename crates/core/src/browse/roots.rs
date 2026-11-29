@@ -34,6 +34,20 @@ pub fn roots() -> Vec<Root> {
     super::windows::drives()
 }
 
+/// Whether the drives differ from `known`, as [`roots`] listed them: a drive letter came or went,
+/// or a removable drive got or lost its card, or got another one. Only removable drives are asked,
+/// so this is cheap enough to call every few seconds. A disc put into a CD drive isn't noticed.
+#[cfg(windows)]
+pub fn drives_changed(known: &[Root]) -> bool {
+    super::windows::drives_changed(known)
+}
+
+/// The file system root never changes.
+#[cfg(not(windows))]
+pub fn drives_changed(_known: &[Root]) -> bool {
+    false
+}
+
 /// The file system root. The app targets Windows; this exists so `core` builds and tests
 /// elsewhere.
 #[cfg(not(windows))]
@@ -69,6 +83,16 @@ mod tests {
             "{}",
             system.name
         );
+    }
+
+    #[test]
+    fn drives_just_listed_have_not_changed() {
+        let roots = roots();
+
+        assert!(!drives_changed(&roots));
+        // A drive the list doesn't know about yet: the list is out of date.
+        assert!(!roots.is_empty());
+        assert_eq!(cfg!(windows), drives_changed(&roots[1..]));
     }
 
     #[cfg(not(windows))]

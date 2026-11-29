@@ -1,22 +1,30 @@
 //! The folder tree on the left: the drives, and the folders under them, loaded as they're
-//! expanded. Clicking a folder opens it, and the tree follows the folder that's open.
+//! expanded. Clicking a folder opens it, and the tree follows the folder that's open. The drives
+//! are checked every few seconds, so a card put in or taken out shows up.
 
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, EventEmitter, ScrollStrategy, UniformListScrollHandle, Window,
-    div, px, uniform_list,
+    AnyElement, ClickEvent, Context, EventEmitter, ScrollStrategy, Task, UniformListScrollHandle,
+    Window, div, px, uniform_list,
 };
 use imangoe_core::browse::{self, ListOptions, Root, RootKind, compare_names};
 
 pub type NodeId = usize;
 
-/// Asks the browser to open a folder.
+/// How often the drives are checked for a card put in or taken out.
+const DRIVE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
 pub enum FolderTreeEvent {
+    /// Asks the browser to open a folder.
     Open(PathBuf),
+    /// Drives came or went, or got or lost their cards: the roots of those drives.
+    DrivesChanged(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +98,28 @@ impl TreeModel {
                 self.add_node(root.path, root.name, kind, 0, root.ready)
             })
             .collect();
+        self.rebuild_rows();
+    }
+
+    /// Changes the drives at the top. A drive still there unchanged keeps the folders opened
+    /// under it; one that came, or changed, such as a card reader that got a card, starts
+    /// collapsed. The nodes of drives that went stay unused, so loads under way stay valid.
+    pub fn update_roots(&mut self, roots: Vec<Root>) {
+        let mut kept = Vec::with_capacity(roots.len());
+        for root in roots {
+            let kind = NodeKind::Drive(root.kind);
+            let unchanged = self.roots.iter().copied().find(|&id| {
+                let node = &self.nodes[id];
+                (&node.path, &node.name, node.kind, node.ready)
+                    == (&root.path, &root.name, kind, root.ready)
+            });
+            let id = match unchanged {
+                Some(id) => id,
+                None => self.add_node(root.path, root.name, kind, 0, root.ready),
+            };
+            kept.push(id);
+        }
+        self.roots = kept;
         self.rebuild_rows();
     }
 
@@ -239,6 +269,21 @@ fn path_key(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Whether `path` is `folder` or inside it, ignoring case as Windows does.
+pub fn is_within(path: &Path, folder: &Path) -> bool {
+    path_key(path).starts_with(&path_key(folder))
+}
+
+/// The roots of the drives that came, went or changed from `before` to `after`.
+fn changed_drives(before: &[Root], after: &[Root]) -> Vec<PathBuf> {
+    let went = before.iter().filter(|root| !after.contains(root));
+    let came = after.iter().filter(|root| !before.contains(root));
+    let mut changed: Vec<PathBuf> = went.chain(came).map(|root| root.path.clone()).collect();
+    changed.sort();
+    changed.dedup();
+    changed
+}
+
 /// The subfolders of `folder` as `(path, name)` pairs, or `None` if it can't be read.
 fn subfolders(folder: &Path, options: ListOptions) -> Option<Vec<(PathBuf, String)>> {
     let listing = browse::list_folder(folder, options).ok()?;
@@ -264,6 +309,8 @@ pub struct FolderTree {
     /// The folder to show once the loads it waits on finish.
     pending_reveal: Option<PathBuf>,
     scroll: UniformListScrollHandle,
+    /// Checks the drives every few seconds, for as long as the tree is there.
+    _drive_check: Task<()>,
 }
 
 impl EventEmitter<FolderTreeEvent> for FolderTree {}
@@ -280,6 +327,28 @@ impl FolderTree {
             });
         })
         .detach();
+        let drive_check = cx.spawn(async move |tree, cx| {
+            loop {
+                cx.background_executor().timer(DRIVE_CHECK_INTERVAL).await;
+                let Ok(known) = tree.read_with(cx, |tree, _| tree.roots.clone()) else {
+                    break;
+                };
+                let Some(known) = known else {
+                    continue;
+                };
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move { browse::drives_changed(&known).then(browse::roots) })
+                    .await;
+                if let Some(roots) = changed
+                    && tree
+                        .update(cx, |tree, cx| tree.drives_changed(roots, cx))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             model: TreeModel::default(),
             roots: None,
@@ -287,7 +356,19 @@ impl FolderTree {
             generation: 0,
             pending_reveal: None,
             scroll: UniformListScrollHandle::new(),
+            _drive_check: drive_check,
         }
+    }
+
+    /// Shows the drives as they are now, and tells the browser which changed: its folder may be
+    /// on a card that was taken out.
+    fn drives_changed(&mut self, roots: Vec<Root>, cx: &mut Context<Self>) {
+        let changed = changed_drives(self.roots.as_deref().unwrap_or_default(), &roots);
+        self.model.update_roots(roots.clone());
+        self.roots = Some(roots);
+        self.continue_reveal(cx);
+        cx.emit(FolderTreeEvent::DrivesChanged(changed));
+        cx.notify();
     }
 
     /// Changes how folders are listed, such as whether hidden ones show. The tree starts over
@@ -448,13 +529,21 @@ impl Render for FolderTree {
             .bg(background)
             .text_color(foreground)
             .child(
-                uniform_list(
-                    "folder-tree-rows",
-                    rows,
-                    cx.processor(|tree, range: Range<usize>, _, cx| tree.render_rows(range, cx)),
-                )
-                .track_scroll(&self.scroll)
-                .size_full(),
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        uniform_list(
+                            "folder-tree-rows",
+                            rows,
+                            cx.processor(|tree, range: Range<usize>, _, cx| {
+                                tree.render_rows(range, cx)
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                    )
+                    .child(Scrollbar::vertical(&self.scroll)),
             )
     }
 }
@@ -577,6 +666,65 @@ mod tests {
                 "Local Disk (E:)",
             ]
         );
+    }
+
+    #[test]
+    fn a_change_of_drives_keeps_the_folders_open_under_the_others() {
+        let mut model = model();
+        let c = model.rows()[0];
+        model.toggle(c);
+        model.finish_loading(c, folders(r"C:\", &["Photos", "Users"]));
+        assert_eq!(
+            row_names(&model),
+            ["Local Disk (C:)", "Photos", "Users", "Local Disk (E:)"]
+        );
+
+        // E: gets a card, and F: comes.
+        model.update_roots(vec![drive('C', true), drive('E', true), drive('F', true)]);
+
+        assert_eq!(
+            row_names(&model),
+            [
+                "Local Disk (C:)",
+                "Photos",
+                "Users",
+                "Local Disk (E:)",
+                "Local Disk (F:)"
+            ]
+        );
+        let e = model.rows()[3];
+        assert!(model.node(e).ready);
+        assert!(!model.node(e).expanded);
+
+        // C: goes.
+        model.update_roots(vec![drive('E', true), drive('F', true)]);
+        assert_eq!(row_names(&model), ["Local Disk (E:)", "Local Disk (F:)"]);
+    }
+
+    #[test]
+    fn tells_which_drives_changed() {
+        let before = [drive('C', true), drive('E', false)];
+        let after = [drive('C', true), drive('E', true), drive('F', true)];
+        let roots = |letters: &[char]| -> Vec<PathBuf> {
+            letters
+                .iter()
+                .map(|letter| PathBuf::from(format!("{letter}:\\")))
+                .collect()
+        };
+
+        assert_eq!(changed_drives(&before, &after), roots(&['E', 'F']));
+        assert_eq!(changed_drives(&after, &before), roots(&['E', 'F']));
+        assert_eq!(changed_drives(&before, &before), roots(&[]));
+        assert_eq!(changed_drives(&[], &before), roots(&['C', 'E']));
+    }
+
+    #[test]
+    fn tells_whether_a_path_is_within_a_folder() {
+        assert!(is_within(Path::new(r"E:\DCIM\100MSDCF"), Path::new(r"E:\")));
+        assert!(is_within(Path::new(r"e:\dcim"), Path::new(r"E:\DCIM")));
+        assert!(is_within(Path::new(r"E:\"), Path::new(r"E:\")));
+        assert!(!is_within(Path::new(r"F:\DCIM"), Path::new(r"E:\")));
+        assert!(!is_within(Path::new(r"E:\DCIM2"), Path::new(r"E:\DCIM")));
     }
 
     #[test]

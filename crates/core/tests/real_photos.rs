@@ -14,6 +14,7 @@ use exif::{In, Reader, Tag};
 use image::imageops::{self, FilterType};
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
+use imangoe_core::info::image_info;
 use imangoe_core::thumbnail::{Thumbnail, ThumbnailCache, ThumbnailRequest, thumbnail};
 use tempfile::TempDir;
 
@@ -296,6 +297,11 @@ fn handles_the_sample_photos() {
             let db = psnr(&made, &from_arw);
             eprintln!("{}: {db:.1} dB from its ARW at 256 pixels", path.display());
             assert!(db > SAME_SHOT_PSNR, "{}: {db:.1} dB", path.display());
+
+            let hif_info = image_info(&path).unwrap();
+            eprintln!("{}: {hif_info:?}", path.display());
+            assert!(hif_info.taken.is_some(), "{} has no date", path.display());
+            assert_eq!(hif_info, image_info(&arw).unwrap(), "{}", path.display());
 
             let started = Instant::now();
             let full_hif = thumbnail(&path, 1920).unwrap_or_else(|error| panic!("{error:#}"));

@@ -66,6 +66,38 @@ pub(super) fn drives() -> Vec<Root> {
         .collect()
 }
 
+/// Whether the drives differ from `known`: another set of letters, or a removable drive whose
+/// card came, went or changed its label.
+pub(super) fn drives_changed(known: &[Root]) -> bool {
+    let _no_dialogs = CriticalErrorDialogsOff::new();
+    // SAFETY: takes no arguments and returns a bit mask of drive letters.
+    let mask = unsafe { GetLogicalDrives() };
+    let known_mask = known
+        .iter()
+        .filter_map(letter_of)
+        .fold(0_u32, |mask, letter| mask | 1 << (letter - b'A'));
+    if mask != known_mask {
+        return true;
+    }
+    known
+        .iter()
+        .filter(|root| root.kind == RootKind::Removable)
+        .filter_map(|root| letter_of(root).map(|letter| (root, char::from(letter))))
+        .any(|(root, letter)| {
+            let now = drive(letter);
+            (now.ready, &now.name) != (root.ready, &root.name)
+        })
+}
+
+/// The drive letter of a root such as `E:\`.
+fn letter_of(root: &Root) -> Option<u8> {
+    let path = root.path.to_str()?.as_bytes();
+    match path {
+        [letter @ b'A'..=b'Z', b':', b'\\'] => Some(*letter),
+        _ => None,
+    }
+}
+
 fn drive(letter: char) -> Root {
     let path = format!("{letter}:\\");
     let wide_path: Vec<u16> = path.encode_utf16().chain(iter::once(0)).collect();
