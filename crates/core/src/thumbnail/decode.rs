@@ -1,7 +1,5 @@
-//! Making a thumbnail of one image file. The format comes from the file's first bytes. ARW, HEIF
-//! and JPEG aren't fully decoded: ARW and HEIF thumbnails come from the smallest picture built into
-//! the file that's big enough, and a JPEG is decoded at 1/2, 1/4 or 1/8 size before the final
-//! shrink.
+//! Fitted pictures and quick previews. The format comes from the file's first bytes. A fitted
+//! picture can use the full image; a quick preview uses a smaller source or returns `None`.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -10,7 +8,7 @@ use anyhow::{Context as _, Result, anyhow};
 use image::codecs::png::PngDecoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder as _, RgbImage, RgbaImage, imageops};
-use jpeg_decoder::PixelFormat;
+use jpeg_decoder::{CodingProcess, Decoder, PixelFormat};
 
 use crate::arw;
 use crate::format::{ImageFormat, open_image};
@@ -30,49 +28,106 @@ pub struct Thumbnail {
 /// Makes a thumbnail of the image at `path`, at most `max_side` pixels on its longer side. A small
 /// image keeps its size. Damaged files give an error.
 pub fn thumbnail(path: &Path, max_side: u32) -> Result<Thumbnail> {
-    make(path, max_side.max(1))
+    thumbnail_with_tile_threads(path, max_side, heif::MAX_TILE_THREADS)
+}
+
+/// Like [`thumbnail`], with a limit on HEIF tile decoding for callers processing several photos
+/// at once. Use one to do all work on the calling thread. Other formats ignore the limit.
+pub fn thumbnail_with_tile_threads(
+    path: &Path,
+    max_side: u32,
+    max_tile_threads: usize,
+) -> Result<Thumbnail> {
+    make(path, Request::Fit(max_side.max(1)), max_tile_threads)
+        .and_then(|image| image.context("no picture to decode"))
         .with_context(|| format!("unable to make a thumbnail of {}", path.display()))
 }
 
-fn make(path: &Path, max_side: u32) -> Result<Thumbnail> {
-    let (format, reader) = open_image(path)?;
-    match format {
-        ImageFormat::Jpeg => jpeg_thumbnail(reader, None, max_side),
-        ImageFormat::Png => png_thumbnail(reader, max_side),
-        ImageFormat::Arw => arw_thumbnail(reader, max_side),
-        ImageFormat::Heif => heif_thumbnail(reader, max_side),
+/// Makes a quick first picture for the viewer, without decoding the full image. Uses the
+/// largest smaller embedded picture of the same shape in an ARW or HEIF, or a 1/8-scale JPEG
+/// decode. `max_side` caps the output; it never enlarges a preview. `Ok(None)` means there is
+/// no such picture (including PNG and lossless JPEG); the caller can request a fitted image.
+pub fn preview(path: &Path, max_side: u32) -> Result<Option<Thumbnail>> {
+    make(
+        path,
+        Request::Preview(max_side.max(1)),
+        heif::MAX_TILE_THREADS,
+    )
+    .with_context(|| format!("unable to read a preview of {}", path.display()))
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Fit(u32),
+    Preview(u32),
+}
+
+impl Request {
+    fn max_side(self) -> u32 {
+        match self {
+            Self::Fit(side) | Self::Preview(side) => side,
+        }
     }
 }
 
-/// Decodes a JPEG at the smallest scale that still covers `max_side`, turns it the right way up
-/// and shrinks it to fit. `orientation` overrides the JPEG's own EXIF orientation, for previews
-/// inside an ARW.
-fn jpeg_thumbnail<R: Read>(
-    reader: R,
-    orientation: Option<Orientation>,
-    max_side: u32,
-) -> Result<Thumbnail> {
-    let mut decoder = jpeg_decoder::Decoder::new(reader);
+fn make(path: &Path, request: Request, max_tile_threads: usize) -> Result<Option<Thumbnail>> {
+    let (format, reader) = open_image(path)?;
+    match format {
+        ImageFormat::Jpeg => jpeg_picture(reader, request),
+        ImageFormat::Png => match request {
+            Request::Preview(_) => Ok(None),
+            Request::Fit(side) => png_thumbnail(reader, side).map(Some),
+        },
+        ImageFormat::Arw => arw_picture(reader, request),
+        ImageFormat::Heif => heif_picture(reader, request, max_tile_threads),
+    }
+}
+
+fn jpeg_picture<R: Read>(reader: R, request: Request) -> Result<Option<Thumbnail>> {
+    let mut decoder = Decoder::new(reader);
     decoder.read_info()?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| anyhow!("missing JPEG frame header"))?;
+    let info = decoder.info().context("missing JPEG frame header")?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
 
-    let (target_width, target_height) = fit(width, height, max_side);
-    let (scaled_width, scaled_height) =
-        decoder.scale(clamp_to_u16(target_width), clamp_to_u16(target_height))?;
+    let decode_side = match request {
+        Request::Preview(_) if info.coding_process == CodingProcess::Lossless => return Ok(None),
+        // Asking for a single pixel selects the decoder's cheapest IDCT, one sample per block.
+        Request::Preview(_) => 1,
+        Request::Fit(side) => side,
+    };
+    let image = jpeg_pixels(&mut decoder, decode_side)?;
+    let orientation = decoder
+        .exif_data()
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms);
+    Ok(Some(finish(
+        image,
+        width,
+        height,
+        orientation,
+        request.max_side(),
+    )))
+}
+
+/// Decodes at the smallest supported scale covering `side`, before orientation or resizing.
+fn jpeg_pixels<R: Read>(decoder: &mut Decoder<R>, side: u32) -> Result<DynamicImage> {
+    decoder.read_info()?;
+    let info = decoder.info().context("missing JPEG frame header")?;
+    let (scaled_width, scaled_height) = if info.coding_process == CodingProcess::Lossless {
+        (info.width, info.height)
+    } else {
+        // The decoder stops when *either* axis covers its target. Asking for the long side in
+        // both axes prevents, for example, a 1-pixel-high panorama satisfying 100% at 1/8 size.
+        let side = clamp_to_u16(side);
+        decoder.scale(side, side)?
+    };
     let pixels = decoder.decode()?;
-    let image = to_image(
+    to_image(
         pixels,
         u32::from(scaled_width),
         u32::from(scaled_height),
         info.pixel_format,
-    )?;
-    let orientation = orientation
-        .or_else(|| decoder.exif_data().and_then(Orientation::from_exif_chunk))
-        .unwrap_or(Orientation::NoTransforms);
-    Ok(finish(image, width, height, orientation, max_side))
+    )
 }
 
 fn png_thumbnail<R: std::io::BufRead + Seek>(reader: R, max_side: u32) -> Result<Thumbnail> {
@@ -83,76 +138,94 @@ fn png_thumbnail<R: std::io::BufRead + Seek>(reader: R, max_side: u32) -> Result
     Ok(finish(image, width, height, orientation, max_side))
 }
 
-/// Makes the thumbnail from the smallest preview that covers `max_side`, turned by the ARW's
-/// orientation. The full size is the largest embedded JPEG's.
-fn arw_thumbnail<R: Read + Seek>(mut reader: R, max_side: u32) -> Result<Thumbnail> {
+/// An ARW's full size is the largest embedded JPEG's. The ARW supplies the orientation.
+fn arw_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Option<Thumbnail>> {
     let contents = arw::read_arw(&mut reader)?;
     let full = contents
         .largest()
         .ok_or_else(|| anyhow!("no embedded preview"))?;
-    let preview = choose_preview(&contents.jpegs, full, max_side, |jpeg| {
+    let Some(picture) = choose_picture(&contents.jpegs, full, request, |jpeg| {
         (jpeg.width, jpeg.height)
-    });
+    }) else {
+        return Ok(None);
+    };
+    reader.seek(SeekFrom::Start(picture.range.start))?;
+    let mut decoder = Decoder::new(reader.take(picture.range.end - picture.range.start));
+    let max_side = request.max_side();
+    let image = jpeg_pixels(&mut decoder, max_side)?;
     let orientation = u8::try_from(contents.orientation)
         .ok()
         .and_then(Orientation::from_exif)
         .unwrap_or(Orientation::NoTransforms);
-
-    reader.seek(SeekFrom::Start(preview.range.start))?;
-    let jpeg = (&mut reader).take(preview.range.end - preview.range.start);
-    let mut thumbnail = jpeg_thumbnail(jpeg, Some(orientation), max_side)?;
-    (thumbnail.full_width, thumbnail.full_height) = oriented(full.width, full.height, orientation);
-    Ok(thumbnail)
+    let shape = match request {
+        Request::Fit(_) => (picture.width, picture.height), // Keep existing thumbnail sizes.
+        Request::Preview(_) => (full.width, full.height),
+    };
+    let mut made = finish(image, shape.0, shape.1, orientation, max_side);
+    (made.full_width, made.full_height) = oriented(full.width, full.height, orientation);
+    Ok(Some(made))
 }
 
-/// Makes the thumbnail from the smallest picture in the HEIF file that covers `max_side`: one of
-/// its built-in thumbnails, or else the main picture. The picture comes the right way up by its
-/// own rotation and mirroring; EXIF orientation doesn't apply to HEIF.
-fn heif_thumbnail<R: Read + Seek>(mut reader: R, max_side: u32) -> Result<Thumbnail> {
+/// HEIF pictures come the right way up by their own rotation and mirroring, not EXIF.
+fn heif_picture<R: Read + Seek>(
+    mut reader: R,
+    request: Request,
+    max_tile_threads: usize,
+) -> Result<Option<Thumbnail>> {
     let file = heif::read_heif(&mut reader)?;
     let full = file.primary()?;
     let thumbnails = file.thumbnails();
-    let picture = choose_preview(&thumbnails, &full, max_side, |picture: &Picture| {
-        (picture.width, picture.height)
-    });
-    let image = file.decode(&mut reader, picture)?;
+    let size = |picture: &Picture| match request {
+        Request::Fit(_) => (picture.width, picture.height),
+        Request::Preview(_) => picture.shown_size(),
+    };
+    let Some(picture) = choose_picture(&thumbnails, &full, request, size) else {
+        return Ok(None);
+    };
+    let image = file.decode(&mut reader, picture, max_tile_threads)?;
     let (full_width, full_height) = full.shown_size();
-    Ok(finish(
+    Ok(Some(finish(
         DynamicImage::ImageRgba8(image),
         full_width,
         full_height,
         Orientation::NoTransforms,
-        max_side,
-    ))
+        request.max_side(),
+    )))
 }
 
-/// The smallest of `previews` with the full picture's shape that covers `max_side`, or the full
-/// one when none does. Other shapes are skipped, such as the 4:3 thumbnail Sony letterboxes a 3:2
-/// photo into. `size` gives a picture's width and height as stored.
-fn choose_preview<'a, T>(
+/// Fit uses the smallest source that covers the target, falling back to the full image. A quick
+/// preview uses the largest smaller source and never falls back. Both skip different shapes,
+/// such as the 4:3 thumbnail Sony letterboxes a 3:2 photo into.
+fn choose_picture<'a, T>(
     previews: &'a [T],
     full: &'a T,
-    max_side: u32,
+    request: Request,
     size: impl Fn(&T) -> (u32, u32),
-) -> &'a T {
+) -> Option<&'a T> {
     let (full_width, full_height) = size(full);
     let same_shape = |(width, height): (u32, u32)| {
         let a = u64::from(width) * u64::from(full_height);
         let b = u64::from(full_width) * u64::from(height);
         // Within 2%.
-        a.abs_diff(b) * 50 <= a.max(b)
+        a.abs_diff(b) <= a.max(b) / 50
     };
-    previews
-        .iter()
-        .filter(|preview| {
-            let (width, height) = size(preview);
-            same_shape((width, height)) && width.max(height) >= max_side
-        })
-        .min_by_key(|preview| {
-            let (width, height) = size(preview);
-            u64::from(width) * u64::from(height)
-        })
-        .unwrap_or(full)
+    let matching = previews.iter().filter(|picture| same_shape(size(picture)));
+    let area = |picture: &T| {
+        let (width, height) = size(picture);
+        u64::from(width) * u64::from(height)
+    };
+    match request {
+        Request::Fit(side) => matching
+            .filter(|picture| {
+                let (width, height) = size(picture);
+                width.max(height) >= side
+            })
+            .min_by_key(|picture| area(picture))
+            .or(Some(full)),
+        Request::Preview(_) => matching
+            .filter(|picture| area(picture) < u64::from(full_width) * u64::from(full_height))
+            .max_by_key(|picture| area(picture)),
+    }
 }
 
 /// Wraps decoded JPEG pixels as an image. CMYK, which the decoder has already un-inverted, is
@@ -349,6 +422,62 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_preview_is_an_eighth_size_decode_even_for_a_large_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rotated.png"); // Decode by content, not by extension.
+        fs::write(&path, with_orientation(&jpeg(800, 600, BLUE), 6)).unwrap();
+
+        let large = preview(&path, u32::MAX).unwrap().unwrap();
+        assert_eq!(size(&large), (75, 100));
+        assert_eq!(full_size(&large), (600, 800));
+        assert!(close_to(center(&large), BLUE));
+        assert_eq!(size(&preview(&path, 40).unwrap().unwrap()), (30, 40));
+    }
+
+    #[test]
+    fn a_thin_jpeg_uses_its_long_side_for_fit_and_full_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strip.jpg");
+        fs::write(&path, jpeg(800, 1, RED)).unwrap();
+
+        assert_eq!(size(&preview(&path, 800).unwrap().unwrap()), (100, 1));
+        assert_eq!(size(&thumbnail(&path, 200).unwrap()), (200, 1));
+        assert_eq!(size(&thumbnail(&path, u32::MAX).unwrap()), (800, 1));
+    }
+
+    #[test]
+    fn lossless_jpeg_has_no_reduced_decode_but_can_be_fitted() {
+        // A 16x8 grayscale lossless JPEG. Its single Huffman code (0) says a one-bit
+        // difference follows. Each pair of bits 01 adds one to the predicted pixel.
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xc4, 0, 20, 0, 1];
+        bytes.extend_from_slice(&[0; 15]);
+        bytes.push(1);
+        bytes.extend_from_slice(&[0xff, 0xc3, 0, 11, 8, 0, 8, 0, 16, 1, 1, 0x11, 0]);
+        bytes.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 1, 0, 0]);
+        bytes.extend_from_slice(&[0x55; 32]);
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lossless.jpg");
+        fs::write(&path, bytes).unwrap();
+
+        assert!(preview(&path, 256).unwrap().is_none());
+        let full = thumbnail(&path, u32::MAX).unwrap();
+        let fitted = thumbnail(&path, 4).unwrap();
+        assert_eq!(size(&full), (16, 8));
+        assert_eq!(fitted.image, imageops::thumbnail(&full.image, 4, 2));
+    }
+
+    #[test]
+    fn png_has_no_quick_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        fs::write(&path, png(30, 20)).unwrap();
+
+        assert!(preview(&path, 512).unwrap().is_none());
+        assert_eq!(size(&thumbnail(&path, 512).unwrap()), (30, 20));
+    }
+
+    #[test]
     fn keeps_a_small_image_at_its_size() {
         let thumbnail = thumbnail_of("icon.png", &png(100, 50), 256).unwrap();
 
@@ -381,6 +510,44 @@ mod tests {
 
         assert_eq!(size(&thumbnail), (171, 256));
         assert_eq!(full_size(&thumbnail), (640, 960));
+    }
+
+    #[test]
+    fn arw_preview_uses_the_largest_smaller_jpeg_and_the_raw_orientation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.arw");
+        fs::write(
+            &path,
+            fake_arw_with_orientation(
+                &[
+                    &jpeg(90, 60, RED),
+                    &jpeg(180, 120, GREEN),
+                    &jpeg(360, 240, BLUE),
+                ],
+                Some(6),
+            ),
+        )
+        .unwrap();
+
+        for (side, expected) in [(4000, (120, 180)), (60, (40, 60)), (0, (1, 1))] {
+            let made = preview(&path, side).unwrap().unwrap();
+            assert_eq!(size(&made), expected);
+            assert_eq!(full_size(&made), (240, 360));
+            assert!(close_to(center(&made), GREEN));
+        }
+    }
+
+    #[test]
+    fn arw_preview_skips_a_letterboxed_thumbnail_without_using_the_full_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.arw");
+        fs::write(
+            &path,
+            fake_arw_with_orientation(&[&jpeg(160, 120, RED), &jpeg(360, 240, BLUE)], None),
+        )
+        .unwrap();
+        assert!(preview(&path, 80).unwrap().is_none());
+        assert!(close_to(center(&thumbnail(&path, 80).unwrap()), BLUE));
     }
 
     #[test]
@@ -428,6 +595,33 @@ mod tests {
         // Past the preview, the main picture is needed, whose tiles the fixture leaves out.
         let error = thumbnail_of("DSC00001.HIF", &hif, 2000).unwrap_err();
         assert!(format!("{error:#}").contains("DSC00001.HIF"), "{error:#}");
+    }
+
+    #[test]
+    fn heif_preview_uses_the_hd_picture_without_reading_the_missing_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.hif");
+        fs::write(&path, crate::heif::tests::fixture()).unwrap();
+
+        let made = preview(&path, 6192).unwrap().unwrap();
+        assert_eq!(size(&made), (1616, 1077));
+        assert_eq!(full_size(&made), (6192, 4128));
+        assert!(made.image == thumbnail(&path, 1616).unwrap().image);
+        assert_eq!(size(&preview(&path, 512).unwrap().unwrap()), (512, 341));
+    }
+
+    #[test]
+    fn a_preview_read_error_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.hif");
+        fs::write(&path, b"\0\0\0\x10ftypheix\0\0\0\0").unwrap();
+
+        let error = preview(&path, 400).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("broken.hif") && message.contains("no meta box"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
-left. The viewer comes next.
+left. The viewer's image loading is in `core`; its window UI comes later.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -56,7 +56,8 @@ For the explorer, `core` also has:
 - `crates/core/src/thumbnail/`: thumbnails of all four formats, the queue that
   decides which to make next, and `ThumbnailCache`, which keeps them on disk.
   A request names the file with its listed size and modified time, so a
-  changed file is a new request.
+  changed file is a new request. `preview` reads a quick first picture for
+  the viewer without using this cache.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, and its modules
@@ -262,9 +263,15 @@ mean rewriting `crates/app`.
   and cropped to their declared size. Colour is in the container's `nclx`
   (BT.601 matrix, full range), which overrides the stream's own; without
   either, HEIF's default applies. Thumbnails use the smallest built-in
-  picture that covers them and take the main picture's exact shape.
+  picture that covers them and take the main picture's exact shape. For a
+  grid, one thread reads the compressed tiles and assembles the picture.
+  Decoding uses at most four threads including that one, within the CPU and
+  tile-pixel limits. The thumbnail grid uses one per file because it already
+  decodes multiple files at once.
 - JPEG: `jpeg-decoder`, which can decode at 1/2, 1/4 or 1/8 size, so a
   thumbnail of a 24 MP JPEG needs about 1 MB of pixels instead of 76 MB. Its
+  `scale` stops when either axis covers its target, so pass the desired long
+  side for both axes. Lossless JPEG has no scaled decode. The decoder's
   `rayon` feature is off, since thumbnails already run in parallel.
 - PNG, and resizing: the `image` crate.
 - Color: display as 8-bit sRGB, converting from the file's color information
@@ -280,6 +287,11 @@ mean rewriting `crates/app`.
   `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels, the right
   way up, plus the full image's size; `ThumbnailQueue` orders the work,
   without threads of its own.
+- Viewer: `core::thumbnail::preview(path, max_side)` returns the largest
+  smaller ARW or HEIF preview of the full picture's shape, or a JPEG at
+  1/8 scale, capped to `max_side`. PNG, lossless JPEG and files with no
+  suitable embedded preview give `Ok(None)`. For an exact fit or the full
+  picture, use `thumbnail`; `u32::MAX` requests full resolution.
 - The disk cache, `ThumbnailCache`, is in `%LOCALAPPDATA%\imangoe\thumbnails`
   and takes up to 1 GB. Each file and thumbnail size has one entry, a header
   and the thumbnail as a JPEG at quality 90 (a PNG if it has transparency):
@@ -426,6 +438,11 @@ entries stay until trimmed; say so, or clean up only what the check added.
   of the same name has to match it, in thumbnails and in the full-size
   picture decoded from its grid of tiles. A file with "portrait" in its name
   has to come out taller than wide.
+- To time viewer loading, run `cargo test -p imangoe-core --release --test
+  real_photos -- --ignored --nocapture`. It times the quick preview, fit at
+  1920x1080 and 2560x1440, and full resolution. It also compares serial and
+  parallel HEIF pixels exactly, and times the exported JPEG and a temporary
+  PNG made from it.
 - Still missing from `samples/` for HEIF: a 4:2:0 HIF (the 320x212 thumbnail
   covers 4:2:0 decoding, not a 4:2:0 file), an HLG one and a portrait shot.
 - Tests, scripts and manual checks only touch temp directories, never real

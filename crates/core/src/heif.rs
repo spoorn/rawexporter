@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::thread;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use hpvcd::{Cicp, MatrixCoefficients, Primaries, TransferFunction};
@@ -26,6 +27,8 @@ const MAX_EXIF_BYTES: u64 = 4 * 1024 * 1024;
 /// The most pixels a decoded picture may have, four times an a6700's.
 const MAX_PIXELS: u64 = 100_000_000;
 const MAX_GRID_TILES: usize = 1024;
+/// An a6700 grid has four tiles. Keep at most that many decoders in memory for any one grid.
+pub(crate) const MAX_TILE_THREADS: usize = 4;
 
 /// A picture in a HEIF file, as its properties describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,8 +180,14 @@ impl HeifFile {
         item.rest().get(offset..).map(<[u8]>::to_vec)
     }
 
-    /// Decodes a picture as RGBA, cropped to its declared size and the right way up.
-    pub fn decode<R: Read + Seek>(&self, reader: &mut R, picture: &Picture) -> Result<RgbaImage> {
+    /// Decodes a picture as RGBA, cropped to its declared size and the right way up. For a grid,
+    /// `max_tile_threads` includes the calling thread; one decodes all its tiles in sequence.
+    pub fn decode<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        picture: &Picture,
+        max_tile_threads: usize,
+    ) -> Result<RgbaImage> {
         ensure!(
             u64::from(picture.width) * u64::from(picture.height) <= MAX_PIXELS,
             "the {}x{} picture is too large",
@@ -186,9 +195,10 @@ impl HeifFile {
             picture.height
         );
         let image = if picture.is_grid {
-            self.decode_grid(reader, picture)?
+            self.decode_grid(reader, picture, max_tile_threads)?
         } else {
-            self.decode_hevc(reader, picture.id, picture.width, picture.height)?
+            let stream = self.hevc_stream(reader, picture.id)?;
+            self.decode_hevc(picture, &stream)?
         };
         Ok(apply_transforms(image, &picture.transforms))
     }
@@ -237,14 +247,8 @@ impl HeifFile {
             .filter_map(|&index| self.properties.get(index))
     }
 
-    /// Decodes an HEVC item, `width` by `height` once cropped, as stored.
-    fn decode_hevc<R: Read + Seek>(
-        &self,
-        reader: &mut R,
-        id: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<RgbaImage> {
+    /// Reads an item's compressed stream. Only this part needs the shared seekable reader.
+    fn hevc_stream<R: Read + Seek>(&self, reader: &mut R, id: u32) -> Result<Vec<u8>> {
         let config = self
             .properties_of(id)
             .find_map(|property| match property {
@@ -252,14 +256,19 @@ impl HeifFile {
                 _ => None,
             })
             .ok_or_else(|| anyhow!("item {id} has no HEVC configuration"))?;
+        annex_b(config, &self.read_item(reader, id, MAX_ITEM_BYTES)?)
+            .with_context(|| format!("item {id} has invalid HEVC data"))
+    }
+
+    /// Decodes a stream and crops its padding to the item's declared size, as stored.
+    fn decode_hevc(&self, picture: &Picture, stream: &[u8]) -> Result<RgbaImage> {
+        let (id, width, height) = (picture.id, picture.width, picture.height);
         let colour = self.properties_of(id).find_map(|property| match property {
             Property::Colour(colour) => Some(*colour),
             _ => None,
         });
-        let stream = annex_b(config, &self.read_item(reader, id, MAX_ITEM_BYTES)?)
-            .with_context(|| format!("item {id} has invalid HEVC data"))?;
         let (coded_width, coded_height, pixels) =
-            decode_frame(&stream, colour).with_context(|| format!("unable to decode item {id}"))?;
+            decode_frame(stream, colour).with_context(|| format!("unable to decode item {id}"))?;
         ensure!(
             coded_width >= width && coded_height >= height,
             "item {id} decodes to {coded_width}x{coded_height}, smaller than its {width}x{height}"
@@ -274,7 +283,12 @@ impl HeifFile {
     }
 
     /// Decodes a grid of HEVC tiles into one picture.
-    fn decode_grid<R: Read + Seek>(&self, reader: &mut R, grid: &Picture) -> Result<RgbaImage> {
+    fn decode_grid<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        grid: &Picture,
+        max_tile_threads: usize,
+    ) -> Result<RgbaImage> {
         let data = self.read_item(reader, grid.id, MAX_ITEM_BYTES)?;
         let mut layout = Bytes::new(&data);
         layout.u8()?;
@@ -304,22 +318,62 @@ impl HeifFile {
         );
         let first = self.picture(tiles[0])?;
         let (tile_width, tile_height) = (first.width, first.height);
+        let tile_pixels = u64::from(tile_width) * u64::from(tile_height);
+        ensure!(tile_pixels <= MAX_PIXELS, "the grid's tiles are too large");
         ensure!(
             u64::from(tile_width) * u64::from(columns) >= u64::from(width)
                 && u64::from(tile_height) * u64::from(rows) >= u64::from(height),
             "the grid's tiles don't cover it"
         );
         let mut canvas = RgbaImage::new(width, height);
-        for (index, &tile) in tiles.iter().enumerate() {
-            let picture = self.picture(tile)?;
-            ensure!(
-                !picture.is_grid && (picture.width, picture.height) == (tile_width, tile_height),
-                "the grid's tiles differ"
+        let mut place = |index: usize, image: &RgbaImage| {
+            let row = index as i64 / i64::from(columns);
+            let column = index as i64 % i64::from(columns);
+            imageops::replace(
+                &mut canvas,
+                image,
+                column * i64::from(tile_width),
+                row * i64::from(tile_height),
             );
-            let image = self.decode_hevc(reader, tile, tile_width, tile_height)?;
-            let (row, column) = (index as u32 / columns, index as u32 % columns);
-            let (x, y) = (column * tile_width, row * tile_height);
-            imageops::replace(&mut canvas, &image, i64::from(x), i64::from(y));
+        };
+        let threads = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(max_tile_threads.clamp(1, MAX_TILE_THREADS))
+            .min((MAX_PIXELS / tile_pixels) as usize);
+        // Read and place tiles on this thread. Each worker owns just one stream, and even a
+        // grid with hundreds of tiles only has one batch of decoded pixels waiting to be placed.
+        for (batch_index, batch) in tiles.chunks(threads).enumerate() {
+            thread::scope(|scope| -> Result<()> {
+                let mut workers = Vec::new();
+                for (offset, &id) in batch.iter().enumerate() {
+                    let picture = self.picture(id)?;
+                    ensure!(
+                        !picture.is_grid
+                            && (picture.width, picture.height) == (tile_width, tile_height),
+                        "the grid's tiles differ"
+                    );
+                    let stream = self.hevc_stream(reader, id)?;
+                    let decode = move || self.decode_hevc(&picture, &stream);
+                    let index = batch_index * threads + offset;
+                    if offset + 1 == batch.len() {
+                        // Decode the last tile here. A one-thread budget spawns no workers.
+                        place(index, &decode()?);
+                    } else {
+                        let worker = thread::Builder::new()
+                            .spawn_scoped(scope, decode)
+                            .context("unable to start a HEIF tile decoder")?;
+                        workers.push((index, worker));
+                    }
+                }
+                for (index, worker) in workers {
+                    let image = worker
+                        .join()
+                        .map_err(|_| anyhow!("a HEIF tile decoder panicked"))??;
+                    place(index, &image);
+                }
+                Ok(())
+            })?;
         }
         Ok(canvas)
     }
@@ -811,7 +865,9 @@ pub(crate) mod tests {
         let data = fixture();
         let file = read(&data).unwrap();
         for picture in file.thumbnails() {
-            let image = file.decode(&mut Cursor::new(&data), &picture).unwrap();
+            let image = file
+                .decode(&mut Cursor::new(&data), &picture, MAX_TILE_THREADS)
+                .unwrap();
 
             assert_eq!(image.dimensions(), (picture.width, picture.height));
             // Cropped to the photo: the coded picture's padding below it is black.
@@ -834,13 +890,67 @@ pub(crate) mod tests {
         let file = read(&data).unwrap();
 
         let error = file
-            .decode(&mut Cursor::new(&data), &file.primary().unwrap())
+            .decode(
+                &mut Cursor::new(&data),
+                &file.primary().unwrap(),
+                MAX_TILE_THREADS,
+            )
             .unwrap_err();
 
         assert!(
             format!("{error:#}").contains("item 1 runs past the end of the file"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn places_tiles_in_file_order_and_clips_the_last_row_and_column() {
+        // The fixture has no full-size tiles. Build a small grid from the two intact HEVC
+        // pictures, cropping the HD picture to the thumbnail's dimensions for a second tile.
+        let mut data = fixture();
+        let mut file = read(&data).unwrap();
+        let thumb = file.picture(7).unwrap();
+        let size_property = file.properties.len();
+        file.properties
+            .push(Property::Size(thumb.width, thumb.height));
+        file.items
+            .get_mut(&6)
+            .unwrap()
+            .properties
+            .push(size_property);
+        let ids = [7, 6, 7, 6, 7, 7];
+        let mut grid = file.primary().unwrap();
+        grid.width = 3 * thumb.width - 3;
+        grid.height = 2 * thumb.height - 5;
+        let layout = data.len() as u64;
+        data.extend_from_slice(&[0, 0, 1, 2]); // Two rows, three columns.
+        data.extend_from_slice(&(grid.width as u16).to_be_bytes());
+        data.extend_from_slice(&(grid.height as u16).to_be_bytes());
+        file.len = data.len() as u64;
+        file.items.get_mut(&grid.id).unwrap().location = Some(Location {
+            in_idat: false,
+            extents: vec![(layout, 8)],
+        });
+        file.references
+            .iter_mut()
+            .find(|r| &r.kind == b"dimg")
+            .unwrap()
+            .to = ids.to_vec();
+
+        let mut reader = Cursor::new(data);
+        let a = file.decode(&mut reader, &thumb, 1).unwrap();
+        let b = file
+            .decode(&mut reader, &file.picture(6).unwrap(), 1)
+            .unwrap();
+        assert!(a != b);
+        let expected = RgbaImage::from_fn(grid.width, grid.height, |x, y| {
+            let index = (y / thumb.height * 3 + x / thumb.width) as usize;
+            let source = if ids[index] == 7 { &a } else { &b };
+            *source.get_pixel(x % thumb.width, y % thumb.height)
+        });
+        for limit in [1, MAX_TILE_THREADS] {
+            assert!(file.decode(&mut reader, &grid, limit).unwrap() == expected);
+        }
     }
 
     #[test]
@@ -852,7 +962,7 @@ pub(crate) mod tests {
             let data = &data[..cut];
             if let Ok(file) = read(data) {
                 for picture in file.thumbnails().iter().chain(file.primary().ok().as_ref()) {
-                    let _ = file.decode(&mut Cursor::new(data), picture);
+                    let _ = file.decode(&mut Cursor::new(data), picture, MAX_TILE_THREADS);
                 }
             }
         }
@@ -867,7 +977,7 @@ pub(crate) mod tests {
                 if at % 16 == 0
                     && let Some(picture) = thumbnails.last()
                 {
-                    let _ = file.decode(&mut Cursor::new(&damaged), picture);
+                    let _ = file.decode(&mut Cursor::new(&damaged), picture, MAX_TILE_THREADS);
                 }
             }
         }

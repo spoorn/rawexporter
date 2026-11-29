@@ -15,7 +15,9 @@ use image::imageops::{self, FilterType};
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
 use imangoe_core::info::image_info;
-use imangoe_core::thumbnail::{Thumbnail, ThumbnailCache, ThumbnailRequest, thumbnail};
+use imangoe_core::thumbnail::{
+    Thumbnail, ThumbnailCache, ThumbnailRequest, preview, thumbnail, thumbnail_with_tile_threads,
+};
 use tempfile::TempDir;
 
 /// Where the fixture keeps the orientation of its first directory: 16 bits, little-endian.
@@ -238,13 +240,19 @@ fn makes_thumbnails_of_an_a6700_hif_that_match_its_arw() {
 fn turns_an_a6700_hif_the_right_way_up() {
     let dir = tempfile::tempdir().unwrap();
     // Three quarter turns anticlockwise, a quarter turn clockwise: as EXIF orientation 6.
-    let hif = thumbnail(&turned_hif(&dir, 3), 256).unwrap();
+    let path = turned_hif(&dir, 3);
+    let hif = thumbnail(&path, 256).unwrap();
     let arw = thumbnail(&turned_fixture(&dir, 6), 256).unwrap();
 
     assert_eq!(size(&hif), (171, 256));
     assert_eq!(full_size(&hif), (4128, 6192));
     let db = psnr(&hif, &arw);
     assert!(db > SAME_SHOT_PSNR, "turned the other way? {db:.1} dB");
+
+    let quick = preview(&path, 512).unwrap().unwrap();
+    assert_eq!(size(&quick), (341, 512));
+    assert_eq!(full_size(&quick), (4128, 6192));
+    assert!(quick.image == thumbnail(&path, 512).unwrap().image);
 }
 
 /// Makes a thumbnail of `path` and prints how long it took.
@@ -263,6 +271,58 @@ fn timed_thumbnail(path: &Path) -> Thumbnail {
     made
 }
 
+/// Times the read, decode, orientation and resize together, as seen by the caller.
+fn timed<T>(path: &Path, label: &str, read: impl FnOnce() -> anyhow::Result<T>) -> T {
+    let start = Instant::now();
+    let result = read().unwrap_or_else(|error| panic!("{error:#}"));
+    let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("{}: {label} in {milliseconds:.1} ms", path.display());
+    result
+}
+
+/// Times each viewer size independently. Fitted sizes are for the actual viewport and photo
+/// aspect ratio (a landscape 3:2 photo fits a 1920x1080 screen at 1620x1080).
+fn viewer_pictures(path: &Path, format: ImageFormat, dimensions: (u32, u32)) -> Thumbnail {
+    let (width, height) = dimensions;
+    let longest = width.max(height);
+    match timed(path, "quick preview", || preview(path, longest)) {
+        Some(quick) => {
+            assert_eq!(full_size(&quick), dimensions);
+            eprintln!(
+                "  preview pixels: {}x{}",
+                quick.image.width(),
+                quick.image.height()
+            );
+        }
+        None => eprintln!("  no separate preview"),
+    }
+
+    for (screen_width, screen_height) in [(1920, 1080), (2560, 1440)] {
+        let scale = (f64::from(screen_width) / f64::from(width))
+            .min(f64::from(screen_height) / f64::from(height))
+            .min(1.0);
+        let side = (f64::from(longest) * scale).round() as u32;
+        let label = format!("exact fit for {screen_width}x{screen_height} ({side} px)");
+        let fitted = timed(path, &label, || thumbnail(path, side));
+        assert_eq!(full_size(&fitted), dimensions);
+        assert!(fitted.image.width().max(fitted.image.height()) <= side);
+    }
+
+    let full = timed(path, "full size", || thumbnail(path, u32::MAX));
+    assert_eq!(size(&full), dimensions);
+    if format == ImageFormat::Heif {
+        let serial = timed(path, "full size, one tile at a time", || {
+            thumbnail_with_tile_threads(path, u32::MAX, 1)
+        });
+        assert!(
+            full.image == serial.image,
+            "{}: grid pixels differ",
+            path.display()
+        );
+    }
+    full
+}
+
 /// Goes through every photo in `samples/`, which needs at least one ARW:
 ///
 /// - Each photo gets a thumbnail. One with "portrait" in its name has to come out taller than
@@ -271,6 +331,9 @@ fn timed_thumbnail(path: &Path) -> Thumbnail {
 /// - Each HIF with an ARW of the same name, as the camera writes RAW+HEIF pairs, has to match
 ///   it: in thumbnails from their built-in pictures, and in their full-size pictures, which for
 ///   the HIF means decoding its grid of tiles.
+/// - Time the viewer's preview, 1080p fit, 1440p fit and full picture. Compare HEIF grid pixels
+///   with one and multiple tile threads. Include the exported JPEG and one PNG made in the temp
+///   folder from its pixels, so the same shot exercises all four formats.
 #[test]
 #[ignore = "needs full-size photos in samples/"]
 fn handles_the_sample_photos() {
@@ -287,6 +350,7 @@ fn handles_the_sample_photos() {
         };
 
         let made = timed_thumbnail(&path);
+        viewer_pictures(&path, format, full_size(&made));
         if format == ImageFormat::Heif
             && let Some(arw) = ["ARW", "arw"]
                 .map(|extension| path.with_extension(extension))
@@ -333,6 +397,13 @@ fn handles_the_sample_photos() {
             let from_jpeg = timed_thumbnail(&output);
             assert_eq!(size(&from_jpeg), size(&made));
             assert_eq!(full_size(&from_jpeg), full_size(&made));
+            let full = viewer_pictures(&output, ImageFormat::Jpeg, full_size(&from_jpeg));
+            if arws == 1 {
+                let png = dir.path().join("from-embedded-jpeg.png");
+                full.image.save(&png).unwrap();
+                drop(full);
+                viewer_pictures(&png, ImageFormat::Png, full_size(&from_jpeg));
+            }
         }
     }
     assert!(arws > 0, "{} has no ARW photo", folder.display());

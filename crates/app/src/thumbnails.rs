@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use gpui_kit::{RenderImage, SharedString};
 use image::Frame;
-use imangoe_core::thumbnail::{ThumbnailCache, ThumbnailRequest, thumbnail};
+use imangoe_core::thumbnail::{ThumbnailCache, ThumbnailRequest, thumbnail_with_tile_threads};
 
 /// How much memory the thumbnails may take: 256 MB of decoded pixels. The ones on screen also
 /// have a copy on the GPU, which goes when they leave the store.
@@ -237,7 +237,9 @@ pub fn make(request: &ThumbnailRequest, cache: Option<&ThumbnailCache>) -> Made 
     let made = match cache.and_then(|cache| cache.get(request)) {
         Some(kept) => kept,
         None => {
-            let made = thumbnail(&request.path, request.max_side)
+            // Grid workers already decode several files at once. A HEIF without an embedded
+            // thumbnail should use just its own worker, even if its main picture has many tiles.
+            let made = thumbnail_with_tile_threads(&request.path, request.max_side, 1)
                 .map_err(|error| error.root_cause().to_string())?;
             if let Some(cache) = cache
                 && let Err(error) = cache.put(request, &made)
