@@ -22,8 +22,9 @@ Scope for now:
 The app is a browse-only explorer so far: a menu bar, a folder tree, a path
 bar, the open folder as a grid of thumbnails or in a Details table, with
 multi-selection and keyboard navigation in both, and a status bar, plus
-Settings and Keyboard Shortcuts dialogs. HEIF thumbnails, a disk cache for
-thumbnails and the viewer come next.
+Settings and Keyboard Shortcuts dialogs. Thumbnails are kept on disk, so a
+folder shown before shows them at once. HEIF thumbnails and the viewer come
+next.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -44,9 +45,10 @@ For the explorer, `core` also has:
 - `crates/core/src/format.rs`: the four formats, recognized by extension and
   by their first bytes.
 - `crates/core/src/browse/`: the drive list, folder listings and sort orders.
-- `crates/core/src/thumbnail/`: thumbnails of JPEG, PNG and ARW files, and
-  the queue that decides which to make next. A request names the file with
-  its listed size and modified time, so a changed file is a new request.
+- `crates/core/src/thumbnail/`: thumbnails of JPEG, PNG and ARW files, the
+  queue that decides which to make next, and `ThumbnailCache`, which keeps
+  them on disk. A request names the file with its listed size and modified
+  time, so a changed file is a new request.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, and its modules
@@ -69,7 +71,9 @@ Around the explorer, in `crates/app/src/`:
 
 - `thumbnails.rs`: `ThumbnailStore`, the thumbnails in memory within a
   256 MB budget, dropping the least recently shown first, and `make`, which
-  turns a thumbnail into a picture GPUI can draw. The store is unit-tested.
+  takes a thumbnail from the disk cache or makes and keeps it there, and
+  turns it into a picture GPUI can draw. The store is unit-tested. Tests
+  pass no cache, or one in a temp folder.
 - `assets.rs`: the icons, GPUI Kit's default bundle plus the extra ones the
   app uses.
 - `commands.rs`: every command, listed once with its label, keys, key
@@ -226,12 +230,24 @@ mean rewriting `crates/app`.
   stored unrotated). libheif applies HEIF's `irot`/`imir` transforms itself;
   check how Sony HIFs store rotation before also applying EXIF orientation, or
   they get rotated twice.
-- Thumbnails: prefer embedded previews to full decodes. Cache them on disk in
-  the OS cache directory, keyed by path, file size, modified time and
-  thumbnail size. Load visible cells first and cancel work for cells that
-  scroll away. `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels,
-  the right way up, plus the full image's size; `ThumbnailQueue` orders the
-  work, without threads of its own.
+- Thumbnails: prefer embedded previews to full decodes. Load visible cells
+  first and cancel work for cells that scroll away.
+  `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels, the right
+  way up, plus the full image's size; `ThumbnailQueue` orders the work,
+  without threads of its own.
+- The disk cache, `ThumbnailCache`, is in `%LOCALAPPDATA%\imangoe\thumbnails`
+  and takes up to 1 GB. Each file and thumbnail size has one entry, a header
+  and the thumbnail as a JPEG at quality 90 (a PNG if it has transparency):
+  about 17 KB for an a6700 photo at 256 pixels. The entry is named after an
+  FNV-1a hash of the path and holds the full key (path, size, modified time,
+  thumbnail size), so a changed file misses and its new thumbnail replaces
+  the entry. Damaged entries are misses. Files without a known size or
+  modified time, and thumbnails that couldn't be made, aren't kept.
+- Past the limit, the cache deletes the entries used least recently, by
+  their modified time, down to 90%. Using an entry moves its modified time
+  forward, at most once a day. Bump `VERSION` in `thumbnail/cache.rs` when
+  the entries or the thumbnails change, such as with color management, so
+  old ones are made again.
 - The grid makes thumbnails at 256 pixels on the longer side, or 512 when the
   tile times the display scale is larger, with one job per core but one,
   from 2 to 8. It asks for the rows in view, then a screenful below and
@@ -338,6 +354,10 @@ IMANGOE_NO_FOCUS=1 WSLENV=IMANGOE_NO_FOCUS /mnt/c/Windows/System32/cmd.exe /d /c
 
 Debug builds are console programs, so logs and panics print to the terminal
 that started them. Release builds have no console.
+
+A launched app keeps the thumbnails it makes in the real cache,
+`%LOCALAPPDATA%\imangoe\thumbnails`. After a check on a temp folder, those
+entries stay until trimmed; say so, or clean up only what the check added.
 
 ## Tests
 

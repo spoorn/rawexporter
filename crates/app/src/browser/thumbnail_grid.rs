@@ -1,7 +1,8 @@
 //! Thumbnails mode: the open folder as a grid of thumbnails, folders first, in rows that fill the
 //! pane's width. Only the rows in view are drawn. Their thumbnails are made first, in the
 //! background, then those of the rows around them, and kept in a [`ThumbnailStore`] within its
-//! memory budget. Only the thumbnails in view have a copy on the GPU.
+//! memory budget. Only the thumbnails in view have a copy on the GPU. A [`ThumbnailCache`] keeps
+//! them on disk, for the next time.
 //!
 //! As in Details mode, the tiles paint the browser's
 //! [`Selection`](super::selection::Selection) and handle their own clicks, and the browser handles
@@ -23,7 +24,9 @@ use gpui_kit::{
     transparent_black, uniform_list,
 };
 use imangoe_core::browse::{Entry, EntryKind};
-use imangoe_core::thumbnail::{Job, ThumbnailQueue, ThumbnailRequest, can_thumbnail};
+use imangoe_core::thumbnail::{
+    Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest, can_thumbnail,
+};
 
 use super::OpenEntry;
 use super::selection::{Click, InView, Layout};
@@ -67,6 +70,8 @@ pub struct ThumbnailGrid {
     visible_entries: Range<usize>,
     store: ThumbnailStore,
     queue: ThumbnailQueue,
+    /// Thumbnails kept on disk; none in tests that don't ask for it.
+    cache: Option<Arc<ThumbnailCache>>,
     /// The pictures the frame being drawn shows so far.
     drawing: HashMap<ImageId, Weak<RenderImage>>,
     /// The pictures the last frame showed, which have a copy on the GPU. Those the store has let
@@ -75,7 +80,12 @@ pub struct ThumbnailGrid {
 }
 
 impl ThumbnailGrid {
-    pub fn new(state: Entity<BrowserState>, open_entry: OpenEntry, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        state: Entity<BrowserState>,
+        open_entry: OpenEntry,
+        cache: Option<Arc<ThumbnailCache>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             state,
             open_entry,
@@ -89,6 +99,7 @@ impl ThumbnailGrid {
             visible_entries: 0..0,
             store: ThumbnailStore::new(MEMORY_BUDGET),
             queue: ThumbnailQueue::new(workers()),
+            cache,
             drawing: HashMap::new(),
             on_gpu: HashMap::new(),
         }
@@ -259,7 +270,9 @@ impl ThumbnailGrid {
     fn start_jobs(&mut self, cx: &mut Context<Self>) {
         while let Some(job) = self.queue.next_job() {
             let request = job.request.clone();
-            let made = cx.background_spawn(async move { thumbnails::make(&request) });
+            let cache = self.cache.clone();
+            let made =
+                cx.background_spawn(async move { thumbnails::make(&request, cache.as_deref()) });
             cx.spawn(async move |grid, cx| {
                 let made = made.await;
                 let _ = grid.update(cx, |grid, cx| grid.finish(&job, made, cx));

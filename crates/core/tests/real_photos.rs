@@ -13,7 +13,9 @@ use std::time::Instant;
 use exif::{In, Reader, Tag};
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
-use imangoe_core::thumbnail::{Thumbnail, can_thumbnail, thumbnail};
+use imangoe_core::thumbnail::{
+    Thumbnail, ThumbnailCache, ThumbnailRequest, can_thumbnail, thumbnail,
+};
 use tempfile::TempDir;
 
 /// Where the fixture keeps the orientation of its first directory: 16 bits, little-endian.
@@ -130,6 +132,40 @@ fn an_exported_jpeg_keeps_the_orientation() {
     let made = thumbnail(&output, 256).unwrap();
     assert_eq!(size(&made), (171, 256));
     assert_eq!(full_size(&made), (1080, 1616));
+}
+
+#[test]
+fn keeps_an_a6700_thumbnail_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ThumbnailCache::new(dir.path().join("thumbnails"), 1 << 30);
+    let listed = fs::metadata(fixture()).unwrap();
+    let request = ThumbnailRequest {
+        path: fixture(),
+        size: Some(listed.len()),
+        modified: Some(listed.modified().unwrap()),
+        max_side: 256,
+    };
+    let made = thumbnail(&fixture(), 256).unwrap();
+
+    cache.put(&request, &made).unwrap();
+    let kept = cache.get(&request).unwrap();
+
+    assert_eq!(size(&kept), (256, 171));
+    assert_eq!(full_size(&kept), (1616, 1080));
+    // The JPEG it's kept as changes each color by about one step in 255, on average.
+    let total: u64 = made
+        .image
+        .as_raw()
+        .iter()
+        .zip(kept.image.as_raw())
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    let average = total as f64 / made.image.as_raw().len() as f64;
+    let entries: Vec<_> = fs::read_dir(cache.dir()).unwrap().collect();
+    let bytes = entries[0].as_ref().unwrap().metadata().unwrap().len();
+    eprintln!("kept in {bytes} bytes, {average:.2} steps from the thumbnail made");
+    assert_eq!(entries.len(), 1);
+    assert!(average < 2.5, "{average:.2} steps on average");
 }
 
 /// Makes a thumbnail of `path` and prints how long it took.

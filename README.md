@@ -21,8 +21,10 @@ cargo run -p imangoe
 For an optimized build, run `cargo build -p imangoe --release`. The
 executable is `target\release\imangoe.exe`.
 
-Settings are kept in `%APPDATA%\imangoe\settings.json`. Help > Keyboard
-Shortcuts lists the keys.
+Settings are kept in `%APPDATA%\imangoe\settings.json`. Thumbnails are kept in
+`%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
+theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
+the keys.
 
 ## Layout
 

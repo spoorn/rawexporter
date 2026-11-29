@@ -12,6 +12,7 @@ mod toolbar;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -26,6 +27,7 @@ use gpui_kit::{
     Task, Window, canvas, div, px,
 };
 use imangoe_core::browse::{ListOptions, list_folder};
+use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
     self, Availability, BROWSER_CONTEXT, Exit, ExtendDown, ExtendFirst, ExtendLast, ExtendNext,
@@ -69,9 +71,14 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// Opens the browser on `start`. The settings and key bindings have to be set up first:
-    /// [`AppSettings::init`] and [`commands::init`].
-    pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Opens the browser on `start`, keeping thumbnails on disk in `thumbnail_cache`. The settings
+    /// and key bindings have to be set up first: [`AppSettings::init`] and [`commands::init`].
+    pub fn new(
+        start: Option<PathBuf>,
+        thumbnail_cache: Option<Arc<ThumbnailCache>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         settings::apply_theme(Some(window), cx);
         let settings = AppSettings::get(cx).clone();
 
@@ -91,7 +98,7 @@ impl Browser {
             .row_selectable(false)
             .col_selectable(false)
         });
-        let grid = cx.new(|cx| ThumbnailGrid::new(state.clone(), open_entry, cx));
+        let grid = cx.new(|cx| ThumbnailGrid::new(state.clone(), open_entry, thumbnail_cache, cx));
         let size_slider = cx.new(|_| {
             SliderState::new()
                 .min(MIN_TILE_SIZE)
@@ -635,6 +642,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use gpui_kit::component::table::{ColumnSort, TableDelegate as _};
     use gpui_kit::component::{GlobalState, WindowExt as _};
@@ -646,21 +654,40 @@ mod tests {
     use image::{Rgba, RgbaImage};
     use tempfile::TempDir;
 
+    use imangoe_core::thumbnail::ThumbnailCache;
+
     use super::Browser;
     use super::state::ViewMode;
     use crate::commands::{self, OpenSettings, ShowDetails, ShowShortcuts};
     use crate::settings::AppSettings;
+    use crate::thumbnails::DISK_CACHE_LIMIT;
+    use crate::thumbnails::tests::damage;
 
-    /// Opens a browser in a test window on `start`, with the folder listed and the thumbnails in
-    /// view made. The settings are kept in memory, so the test never touches the real settings
-    /// file.
-    fn open(start: &Path, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Browser>) {
-        let start = start.to_path_buf();
+    /// Sets up what the app sets up before its window opens. The settings are kept in memory, so
+    /// the test never touches the real settings file.
+    fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             AppSettings::init(None, cx);
             commands::init(cx);
         });
+    }
+
+    /// Opens a browser in a test window on `start`, with the folder listed and the thumbnails in
+    /// view made. No thumbnails are kept on disk.
+    fn open(start: &Path, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Browser>) {
+        init(cx);
+        open_window(start, None, cx)
+    }
+
+    /// Opens another window, as [`open`] does, with thumbnails kept on disk in `cache`. Call
+    /// [`init`] before the first.
+    fn open_window(
+        start: &Path,
+        cache: Option<Arc<ThumbnailCache>>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
+        let start = start.to_path_buf();
         let (window, browser) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -670,7 +697,7 @@ mod tests {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Browser::new(Some(start), window, cx))
+                cx.new(|cx| Browser::new(Some(start), cache, window, cx))
             })
             .expect("open the browser in a test window")
         });
@@ -1122,5 +1149,48 @@ mod tests {
 
         act(window, cx, |window, cx| window.press("ctrl-1", cx));
         assert!(on_gpu(cx));
+    }
+
+    #[gpui_kit::test]
+    fn reopening_a_folder_shows_the_thumbnails_kept_on_disk(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Photos");
+        fs::create_dir(&folder).unwrap();
+        let (a, b) = (folder.join("a.png"), folder.join("b.png"));
+        png(&a, 30, 20);
+        png(&b, 20, 30);
+        let cache = Arc::new(ThumbnailCache::new(
+            dir.path().join("thumbnails"),
+            DISK_CACHE_LIMIT,
+        ));
+        init(cx);
+        let (first, _) = open_window(&folder, Some(cache.clone()), cx);
+        assert_eq!(tile(0, first, cx), "a.png: Thumbnail");
+        assert_eq!(fs::read_dir(cache.dir()).unwrap().count(), 2);
+        cx.update_window(first, |_, window, _| window.remove_window())
+            .expect("close the first window");
+
+        // a.png can't be read now, though it looks unchanged: only its thumbnail on disk can show
+        // it. A new window has none in memory, as after a restart.
+        damage(&a);
+        let (second, browser) = open_window(&folder, Some(cache), cx);
+
+        assert_eq!(tile(0, second, cx), "a.png: Thumbnail");
+        assert_eq!(tile(1, second, cx), "b.png: Thumbnail");
+
+        // b.png is replaced with a wider picture: it gets a new thumbnail, not the one kept.
+        let modified = fs::metadata(&b).unwrap().modified().unwrap();
+        png(&b, 40, 10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_modified(modified + Duration::from_secs(60))
+            .unwrap();
+        act(second, cx, |window, cx| window.press("f5", cx));
+
+        let thumbnail = cx.read(|cx| browser.read(cx).grid.read(cx).thumbnail_of(&b));
+        let size = thumbnail.expect("b.png's new thumbnail").size(0);
+        assert_eq!((size.width.0, size.height.0), (40, 10));
     }
 }

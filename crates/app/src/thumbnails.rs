@@ -1,19 +1,30 @@
 //! The thumbnails in memory: pictures ready to draw, one per file, within a memory budget. When
 //! the budget is exceeded, the least recently shown go first and the caller frees their copies on
-//! the GPU. Also how a thumbnail becomes such a picture, which runs in the background.
+//! the GPU. Also how a thumbnail becomes such a picture, which runs in the background, through the
+//! thumbnails kept on disk.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use gpui_kit::{RenderImage, SharedString};
 use image::Frame;
-use imangoe_core::thumbnail::{ThumbnailRequest, thumbnail};
+use imangoe_core::thumbnail::{ThumbnailCache, ThumbnailRequest, thumbnail};
 
 /// How much memory the thumbnails may take: 256 MB of decoded pixels. The ones on screen also
 /// have a copy on the GPU, which goes when they leave the store.
 pub const MEMORY_BUDGET: usize = 256 * 1024 * 1024;
+
+/// How much disk space the thumbnails kept on disk may take: 1 GB, about 60,000 of the usual
+/// 256-pixel thumbnails, which take about 17 KB each.
+pub const DISK_CACHE_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// Where thumbnails are kept on disk: `%LOCALAPPDATA%\imangoe\thumbnails`.
+pub fn cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("imangoe").join("thumbnails"))
+}
 
 /// What a failed thumbnail counts toward the budget besides its message, so a folder of files
 /// that can't be shown can't grow the store without bound.
@@ -219,11 +230,23 @@ fn picture_bytes(image: &RenderImage) -> usize {
     pixels * 4
 }
 
-/// Makes the thumbnail a request asks for, as a picture ready to draw. This reads and decodes
-/// the file, so it runs in the background. A failure says why, for the tile's tooltip.
-pub fn make(request: &ThumbnailRequest) -> Made {
-    let made = thumbnail(&request.path, request.max_side)
-        .map_err(|error| error.root_cause().to_string())?;
+/// Makes the thumbnail a request asks for, as a picture ready to draw: from `cache` when it has
+/// one of this version of the file at this size, or else from the file, keeping it in `cache`.
+/// This reads files, so it runs in the background. A failure says why, for the tile's tooltip.
+pub fn make(request: &ThumbnailRequest, cache: Option<&ThumbnailCache>) -> Made {
+    let made = match cache.and_then(|cache| cache.get(request)) {
+        Some(kept) => kept,
+        None => {
+            let made = thumbnail(&request.path, request.max_side)
+                .map_err(|error| error.root_cause().to_string())?;
+            if let Some(cache) = cache
+                && let Err(error) = cache.put(request, &made)
+            {
+                warn_unsaved(&error);
+            }
+            made
+        }
+    };
     let mut pixels = made.image;
     // GPUI draws BGRA pixels, with straight alpha as `image` decodes them.
     for pixel in pixels.chunks_exact_mut(4) {
@@ -232,13 +255,42 @@ pub fn make(request: &ThumbnailRequest) -> Made {
     Ok(Arc::new(RenderImage::new([Frame::new(pixels)])))
 }
 
+/// Says that thumbnails can't be kept on disk, such as when the disk is full: once, rather than
+/// for every thumbnail. They're still shown.
+fn warn_unsaved(error: &anyhow::Error) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("warning: unable to keep thumbnails on disk: {error:#}");
+    }
+}
+
 #[cfg(test)]
-mod tests {
-    use std::fs;
+pub(crate) mod tests {
+    use std::fs::{self, OpenOptions};
 
     use image::{Rgba, RgbaImage};
 
     use super::*;
+
+    /// Overwrites a file with as many zero bytes, then gives it back its modified time, so it
+    /// can't be read but looks unchanged in a listing.
+    pub(crate) fn damage(path: &Path) {
+        let metadata = fs::metadata(path).unwrap();
+        fs::write(path, vec![0; metadata.len() as usize]).unwrap();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(metadata.modified().unwrap()).unwrap();
+    }
+
+    /// A request for a 256-pixel thumbnail of the file at `path`, as listed now.
+    fn request_for(path: &Path) -> ThumbnailRequest {
+        let metadata = fs::metadata(path).unwrap();
+        ThumbnailRequest {
+            path: path.to_path_buf(),
+            size: Some(metadata.len()),
+            modified: Some(metadata.modified().unwrap()),
+            max_side: 256,
+        }
+    }
 
     fn picture(width: u32, height: u32) -> Arc<RenderImage> {
         Arc::new(RenderImage::new([Frame::new(RgbaImage::new(
@@ -368,11 +420,32 @@ mod tests {
             max_side: 256,
         };
 
-        let made = make(&request).unwrap();
+        let made = make(&request, None).unwrap();
 
         let size = made.size(0);
         assert_eq!((size.width.0, size.height.0), (4, 2));
         assert_eq!(made.as_bytes(0).unwrap()[..4], [10, 20, 220, 255]);
+    }
+
+    #[test]
+    fn keeps_thumbnails_on_disk_and_uses_them_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbnailCache::new(dir.path().join("thumbnails"), DISK_CACHE_LIMIT);
+        let path = dir.path().join("red.png");
+        RgbaImage::from_pixel(4, 2, Rgba([220, 20, 10, 255]))
+            .save(&path)
+            .unwrap();
+        let request = request_for(&path);
+        make(&request, Some(&cache)).unwrap();
+        assert_eq!(fs::read_dir(cache.dir()).unwrap().count(), 1);
+
+        // Only the thumbnail kept on disk can show the file now.
+        damage(&path);
+        assert!(make(&request, None).is_err());
+        let made = make(&request, Some(&cache)).unwrap();
+
+        let size = made.size(0);
+        assert_eq!((size.width.0, size.height.0), (4, 2));
     }
 
     #[test]
@@ -388,8 +461,23 @@ mod tests {
         };
 
         assert_eq!(
-            make(&request).unwrap_err(),
+            make(&request, None).unwrap_err(),
             "not a JPEG, PNG, HEIF or ARW image"
         );
+    }
+
+    #[test]
+    fn shows_thumbnails_that_cannot_be_kept_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file stands where the cache's folder should be, so nothing can be saved there.
+        let blocked = dir.path().join("thumbnails");
+        fs::write(&blocked, "in the way").unwrap();
+        let cache = ThumbnailCache::new(&blocked, DISK_CACHE_LIMIT);
+        let path = dir.path().join("red.png");
+        RgbaImage::from_pixel(4, 2, Rgba([220, 20, 10, 255]))
+            .save(&path)
+            .unwrap();
+
+        assert!(make(&request_for(&path), Some(&cache)).is_ok());
     }
 }

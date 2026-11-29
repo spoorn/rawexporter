@@ -11,8 +11,11 @@ mod dialogs;
 mod settings;
 mod thumbnails;
 
+use std::sync::Arc;
+
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use imangoe_core::thumbnail::ThumbnailCache;
 
 use browser::Browser;
 use settings::AppSettings;
@@ -50,8 +53,10 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
         ..Default::default()
     };
     let start = AppSettings::get(cx).start_folder();
+    let thumbnail_cache = thumbnails::cache_dir()
+        .map(|dir| Arc::new(ThumbnailCache::new(dir, thumbnails::DISK_CACHE_LIMIT)));
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Browser::new(start, window, cx))
+        cx.new(|cx| Browser::new(start, thumbnail_cache, window, cx))
     })?;
     Ok(())
 }
