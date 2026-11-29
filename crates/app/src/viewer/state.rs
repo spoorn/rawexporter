@@ -410,18 +410,14 @@ impl ViewerState {
         Some(long_side_at(self.dimensions?, self.scale()?).min(MAX_TEXTURE_SIDE))
     }
 
-    /// Texture size after zoom settles. Shrink on the CPU if drawing a source below half
-    /// size, or if it wouldn't fit in a texture. Magnifying never needs a larger texture.
-    pub fn texture_side(&self, source_side: u32) -> Option<u32> {
-        let target = self.drawn_side()?;
-        if source_side == 0 {
+    /// The screen pixels the longer side of another photo of `dimensions` would take at Fit in
+    /// this pane: what a picture of it made ahead of a step there needs.
+    pub fn fit_side(&self, dimensions: (u32, u32)) -> Option<u32> {
+        if dimensions.0 == 0 || dimensions.1 == 0 {
             return None;
         }
-        if source_side > MAX_TEXTURE_SIDE || target * 2 < source_side {
-            Some(target.min(source_side))
-        } else {
-            Some(source_side)
-        }
+        let fit = self.viewport?.fit(dimensions);
+        Some(long_side_at(dimensions, fit).min(MAX_TEXTURE_SIDE))
     }
 }
 
@@ -677,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_a_fit_or_full_detail_and_shrinks_a_texture_only_below_half() {
+    fn requests_a_fit_or_full_detail() {
         for dpi in [1.0, 1.5] {
             let mut state = viewing(6192, 4128, dpi);
             state.resize(1920.0 / dpi, 1080.0 / dpi, dpi);
@@ -685,8 +681,10 @@ mod tests {
             assert_eq!(fit, PictureSize::Fitted(1620));
             assert!(fit.covered_by(1616));
             assert!(!fit.covered_by(774));
-            assert_eq!(state.texture_side(1616), Some(1616));
-            assert_eq!(state.texture_side(6192), Some(1620));
+            assert_eq!(state.drawn_side(), Some(1620));
+            // Another photo would take as much at Fit, or less turned on its side.
+            assert_eq!(state.fit_side((6192, 4128)), Some(1620));
+            assert_eq!(state.fit_side((4128, 6192)), Some(1080));
 
             state.set_zoom(Zoom::Scale(0.125), None);
             assert_eq!(state.picture_size(), Some(PictureSize::Fitted(774)));
@@ -695,12 +693,13 @@ mod tests {
             assert_eq!(full, PictureSize::Full(6192));
             assert!(!full.covered_by(6191));
             assert!(full.covered_by(6192));
-            assert_eq!(state.texture_side(6192), Some(2477));
-            state.set_zoom(Zoom::Scale(0.5), None);
-            assert_eq!(state.texture_side(6192), Some(6192));
+            assert_eq!(state.drawn_side(), Some(2477));
             state.set_zoom(Zoom::Scale(4.0), None);
             assert_eq!(state.picture_size(), Some(full));
-            assert_eq!(state.texture_side(6192), Some(6192));
+            // Never more than the photo has.
+            assert_eq!(state.drawn_side(), Some(6192));
+            // Zoomed in or not, another photo is asked for as Fit would draw it.
+            assert_eq!(state.fit_side((6192, 4128)), Some(1620));
         }
         assert!(PictureSize::Fitted(1000).covered_by(980));
         assert!(!PictureSize::Fitted(1000).covered_by(979));
@@ -711,10 +710,11 @@ mod tests {
         let mut state = viewing(40_000, 20_000, 1.5);
         state.set_zoom(Zoom::Scale(1.0), None);
         assert_eq!(state.picture_size(), Some(PictureSize::Full(16_384)));
-        assert_eq!(state.texture_side(40_000), Some(16_384));
+        assert_eq!(state.drawn_side(), Some(16_384));
         close(state.bounds().unwrap().width * 1.5, 40_000.0);
         state.set_zoom(Zoom::Fit, None);
-        assert_eq!(state.texture_side(40_000), Some(1200));
+        assert_eq!(state.drawn_side(), Some(1200));
+        assert_eq!(state.fit_side((40_000, 20_000)), Some(1200));
     }
 
     #[test]
@@ -729,7 +729,7 @@ mod tests {
         state.set_zoom(Zoom::Scale(0.0), None);
         state.pan_by(f32::INFINITY, 10.0);
         assert_eq!(state.zoom(), Zoom::Fit);
-        assert_eq!(state.texture_side(0), None);
+        assert_eq!(state.fit_side((0, 300)), None);
         state.resize(800.0, 600.0, 0.0);
         assert!(state.bounds().is_none());
         state.resize(0.1, 0.1, 1.0);

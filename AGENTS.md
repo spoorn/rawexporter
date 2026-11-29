@@ -27,8 +27,8 @@ which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
 left. Double-click or Enter on a photo opens it in the viewer, fitted to the
-window, which zooms and pans and steps through the folder's photos; Esc goes
-back. Full screen and loading the neighbors ahead come next.
+window, which zooms and pans, steps through the folder's photos with the
+ones next to it made ahead, and shows a photo full screen; Esc goes back.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -92,16 +92,22 @@ in `crates/app/src/viewer/`:
   pixels so resizing or changing display scale keeps the same center. The
   ways the user zooms (`zoom_in`, `zoom_out`, `zoom_wheel`, `zoom_by`,
   `toggle_actual_size`) go through `zoom_to`, which keeps the zoom between
-  Fit and 1600%; `set_zoom` takes any zoom, for tests.
+  Fit and 1600%; `set_zoom` takes any zoom, for tests. `fit_side` gives what
+  Fit would draw of another photo in the same pane.
 - `pictures.rs`: making a photo's pictures in the background, `wanted`,
-  which decides what to make next, and `best`, which picks the one to draw.
-  The viewer keeps up to three: the fitted one (the quick picture, or one
-  decoded to fit), the full one once zoomed in past Fit, and below 50% a
-  copy of the full one shrunk to the zoom (`shrink`).
+  which decides what to make next, `wanted_ahead`, what to make ahead for
+  the photos next to it, and `best`, which picks the one to draw. The viewer
+  keeps up to three: the fitted one (the quick picture, or one decoded to
+  fit), the full one once zoomed in past Fit, and below 50% a copy of the
+  full one shrunk to the zoom (`shrink`).
 
-`Viewer` tells the browser through `ViewerEvent`: `Showing(path)` after each
-step, which the browser selects, and `Close`. The browser gives the viewer
-the folder's entries again whenever they change (`contents_version`).
+`Viewer` also keeps the previous and next photos' size and fitted picture
+(`Neighbor`), made ahead or kept from a step away, and tracks every load by
+the photo it's for (`Load`), so a result goes to the photo shown, to a
+neighbor, or nowhere. It tells the browser through `ViewerEvent`:
+`Showing(path)` after each step, which the browser selects, and `Close`. The
+browser gives the viewer the folder's entries again whenever they change
+(`contents_version`).
 
 Around the explorer and the viewer, in `crates/app/src/`:
 
@@ -179,6 +185,10 @@ mean rewriting `crates/app`.
 - Keys: GPUI on Windows turns Shift with a digit into the character it types,
   such as `@`, so a binding like `ctrl-shift-2` never fires. Pick keys
   without Shift and a digit.
+- A key bound to an action never reaches `on_key_down` listeners: GPUI runs
+  the bindings first, and the key listeners only for keys nothing handled. So
+  an action can't tell a held key's repeats (`KeyDownEvent::is_held`) from
+  presses; the viewer goes by the time between steps.
 - `DataTable`: its own row selection is off (`row_selectable(false)`), which
   also makes it ignore row clicks. `render_tr` paints the browser's selection
   as overlays, so the table's hover color can't hide it, and handles each
@@ -241,7 +251,12 @@ mean rewriting `crates/app`.
   `ScrollDelta::Pixels`, and a pinch as `PinchEvent` (`on_pinch`).
   `on_scroll_wheel` is the deprecated name of `on_scroll`. On Windows the
   `=`/`+` key reads as `=`, or `+` with Shift; the numeric keypad's as `+`
-  and `-`.
+  and `-`. The mouse's back and forward buttons arrive as
+  `MouseButton::Navigate(NavigationDirection::Back)` and `Forward`.
+- Full screen: `Window::toggle_fullscreen` and `is_fullscreen`. On Windows
+  the toggle happens a moment later, on the executor: the window is restyled
+  to cover its monitor, without being activated. So read `is_fullscreen` while
+  drawing. Test windows toggle at once.
 - A plain div is only found by the test helpers (`find`, `click`) once
   marked `.test_support()`; buttons are found by their ids.
 - Test windows have a display scale of 2.0, so a test's 1000x700 window is
@@ -294,14 +309,18 @@ mean rewriting `crates/app`.
   Shortcuts dialog, rather than listed one by one.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
   with a toolbar (Close, Previous, Next; Zoom Out, the zoom, Zoom In, Fit,
-  100%) and a status bar (name, dimensions, zoom, place such as `2 / 4`).
-  It's fitted to the pane, never enlarged past its own size. Left or Page Up
-  and Right or Page Down step through the folder's photos in the browser's
-  order, skipping folders, and Home and End go to the first and last;
-  stepping stops at the ends. Each step selects the photo in the browser, so
-  Esc goes back to the folder as it was, with the last photo seen selected
-  and in view. Opening and closing without a step keeps the selection as it
-  was.
+  100%, Full Screen) and a status bar (name, dimensions, zoom, place such as
+  `2 / 4`). It's fitted to the pane, never enlarged past its own size. Left
+  or Page Up and Right or Page Down, and the mouse's back and forward
+  buttons, step through the folder's photos in the browser's order,
+  skipping folders, and Home and End go to the first and last; stepping
+  stops at the ends. Each step selects the photo in the browser, so Esc goes
+  back to the folder as it was, with the last photo seen selected and in
+  view. Opening and closing without a step keeps the selection as it was.
+- Full screen: F11, the View menu or the toolbar shows the photo alone on
+  black, filling the screen, without the menu bar, toolbar and status bar;
+  the keys and the mouse work as before. F11 puts it back in the window, and
+  Esc closes the photo and leaves full screen with it.
 - Zoom: from Fit to 1600%. The mouse wheel zooms around the pointer, by a
   quarter a notch, coming to rest on 100% on the way; a touchpad's pinch
   zooms around the pointer too. A double-click switches between Fit and
@@ -326,10 +345,19 @@ mean rewriting `crates/app`.
   stepping goes on either way. After a resize, a new picture is made once
   the size has settled for 150 ms. Only the picture drawn last has a copy on
   the GPU, and it goes when the viewer closes.
-- Still to come: full screen with F11, loading the neighbors ahead, and
-  decoding only the photo stepping stops on. Today a held arrow key decodes
-  the quick picture of nearly every photo it passes: a decode that has
-  started runs to the end, though its result is dropped.
+- Stepping: while a photo shows, the photos before and after it get their
+  size and the picture Fit draws made ahead, the one in the direction of
+  travel first. They're made one at a time, only while nothing else is
+  being made, so a step usually shows the next photo at once. The photo
+  stepped away from is kept for a step back, and what's further away is let
+  go. A held arrow key passes photos by without decoding them: a step within
+  100 ms of the last starts nothing new, though a photo made ahead still
+  shows at once, and the photo stepping stops on is decoded once it has
+  stopped for 100 ms. Meanwhile the last photo shown stays on screen. Going
+  by whether the photo left had shown doesn't work: the previews decode in
+  25 to 55 ms, about as fast as a key repeats, so nearly every photo would
+  be decoded. A decode that has started runs to the end, its result
+  dropped, and holds back the pictures made ahead until it's done.
 - Actions apply to the selection in both views, from a context menu and a
   shortcut. Register each in one place (name, shortcut, formats, one or many
   files) so adding one is cheap.
@@ -391,12 +419,12 @@ mean rewriting `crates/app`.
   suitable embedded preview give `Ok(None)`. For an exact fit or the full
   picture, use `thumbnail`; `u32::MAX` requests full resolution.
 - `ViewerState::picture_size` gives the decoder's target long side. A preview
-  up to 2% short covers a fit. Zooming past fit requests full detail, capped
-  at the renderer's 16384-pixel texture limit. `texture_side` gives the size
-  to keep for drawing once the zoom settles: shrink a source on the CPU if
-  it would otherwise be drawn below half size. Copies below 50% are shrunk
-  from the full picture's BGRA pixels with `imageops::thumbnail`, not
-  decoded again.
+  up to 2% short covers a fit, unless it would be drawn at less than half
+  its size. Zooming past fit requests full detail, capped at the renderer's
+  16384-pixel texture limit. Copies below 50% are shrunk from the full
+  picture's BGRA pixels with `imageops::thumbnail`, not decoded again.
+  `fit_side` gives the long side another photo would take at Fit, for the
+  pictures made ahead, which follow the same rules.
 - The disk cache, `ThumbnailCache`, is in `%LOCALAPPDATA%\imangoe\thumbnails`
   and takes up to 1 GB. Each file and thumbnail size has one entry, a header
   and the thumbnail as a JPEG at quality 90 (a PNG if it has transparency):
@@ -415,14 +443,18 @@ mean rewriting `crates/app`.
   from 2 to 8. It asks for the rows in view, then a screenful below and
   above, as far as half the memory budget. In memory they take up to 256 MB
   of pixels; only those in view also have a GPU copy.
-- Memory: a decoded 6192x4128 RGBA frame is about 100 MB. Keep only the
-  current image and its prefetched neighbors, and make sure textures that
-  leave the screen are freed (check how the pinned GPUI releases them).
+- Memory: a decoded 6192x4128 RGBA frame is about 100 MB. The viewer keeps
+  the current photo's pictures, the full one only while zoomed in past Fit,
+  and the fitted pictures of the photos before and after it, a few MB each
+  at 1080p. Only the one drawn has a GPU copy.
   GPUI gives a picture over 1024 pixels a texture of its own, freed once
   the picture is dropped, but the D3D driver keeps the memory of a large
-  upload: once a full-size picture has been drawn, about 100 MB of GPU
-  memory and 200 MB of RAM stay with the process, even after the viewer
-  closes, and the next one reuses them.
+  upload while the viewer is open: once a full-size picture has been drawn,
+  about 100 MB of GPU memory and 200 MB of RAM stay with the process, back
+  at Fit or on the next photo, and the next full picture reuses them. When
+  the viewer closes they go, and the browser is back at its 32 MB of GPU
+  memory. Once, in step 4's check, they stayed after closing too; five
+  tries in step 5's didn't repeat that.
 
 ## File operations
 

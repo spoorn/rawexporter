@@ -51,6 +51,8 @@ gpui_kit::actions!(
         FitToWindow,
         /// Zooms to 100%: a photo pixel to a screen pixel.
         ActualSize,
+        /// Shows the photo alone on black, filling the screen, or back in the window.
+        ToggleFullScreen,
     ]
 );
 
@@ -291,6 +293,12 @@ pub fn commands() -> Vec<Command> {
             .menu(View, 2)
             .available_when(|available| available.viewing)
             .checked_when(|available| available.actual_size),
+        // The menu bar hides in full screen, so the item never needs a check mark.
+        Command::new::<ToggleFullScreen>("Full Screen")
+            .keys(&["f11"])
+            .in_viewer()
+            .menu(View, 3)
+            .available_when(|available| available.viewing),
         Command::new::<GoBack>("Back")
             .keys(&["alt-left"])
             .menu(Go, 0)
@@ -572,7 +580,9 @@ mod tests {
                 "(Zoom In)",
                 "(Zoom Out)",
                 "(Fit to Window)",
-                "(100%)"
+                "(100%)",
+                "---",
+                "(Full Screen)"
             ]
         );
         assert_eq!(
@@ -611,7 +621,9 @@ mod tests {
                 "Zoom In",
                 "(Zoom Out)",
                 "✓ Fit to Window",
-                "100%"
+                "100%",
+                "---",
+                "Full Screen"
             ]
         );
         // Zoomed in to 100%.
@@ -622,7 +634,7 @@ mod tests {
             ..viewing()
         };
         assert_eq!(
-            items(&super::menus(&actual_size), "View")[5..],
+            items(&super::menus(&actual_size), "View")[5..9],
             ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
         assert_eq!(

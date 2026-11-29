@@ -334,6 +334,10 @@ impl Browser {
         let Some(viewer) = self.viewer.take() else {
             return;
         };
+        // Full screen is for the photo: the folder goes back in the window.
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
         self.viewer_events.clear();
         viewer.update(cx, |viewer, _| viewer.release(window));
         if let Some(index) = self.state.read(cx).focus_index() {
@@ -645,6 +649,8 @@ impl Browser {
     fn render_menu_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
+            .id("menu-bar")
+            .test_support()
             .flex_none()
             .h(px(32.))
             .px_1()
@@ -843,9 +849,11 @@ impl Browser {
 }
 
 impl Render for Browser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (background, foreground) = (theme.background, theme.foreground);
+        // A photo in full screen is shown alone, without the menu bar.
+        let menu_bar = self.viewer.is_none() || !window.is_fullscreen();
         // The menu bar, then the folder or the photo open in its place. The commands here work
         // in either.
         v_flex()
@@ -861,7 +869,7 @@ impl Render for Browser {
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .child(self.render_menu_bar(cx))
+            .when(menu_bar, |root| root.child(self.render_menu_bar(cx)))
             .map(|root| match &self.viewer {
                 Some(viewer) => root.child(div().flex_1().min_h_0().child(viewer.clone())),
                 None => root.child(self.render_browsing(cx)),
@@ -882,9 +890,9 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, InputEvent as _, Modifiers,
-        MouseMoveEvent, OwnedMenuItem, PinchEvent, Pixels, Point, RenderImage, ScrollDelta,
-        ScrollEvent, Size, TestAppContext, TouchPhase, WindowBounds, WindowOptions, point, px,
-        size,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+        OwnedMenuItem, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Size,
+        TestAppContext, TouchPhase, WindowBounds, WindowOptions, point, px, size,
     };
     use image::{Rgba, RgbaImage};
     use tempfile::TempDir;
@@ -1002,6 +1010,45 @@ mod tests {
             let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
             viewer.read(cx).picture().expect("the photo's picture")
         })
+    }
+
+    /// The loads the viewer has started, such as `b.png First`.
+    fn loads(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<String> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).loads_started()
+        })
+    }
+
+    /// The photos next to the one open, the one stepping heads for first, with the pictures made
+    /// ahead of a step to them.
+    fn neighbors(
+        browser: &Entity<Browser>,
+        cx: &TestAppContext,
+    ) -> Vec<(String, Option<Arc<RenderImage>>)> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).neighbors()
+        })
+    }
+
+    fn neighbor_names(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<String> {
+        neighbors(browser, cx)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Presses a key without letting what it starts run, as when keys come faster than pictures
+    /// are made.
+    fn press_now(key: &str, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, cx| window.press(key, cx))
+            .expect("press a key");
+    }
+
+    fn full_screen(window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, _| window.is_fullscreen())
+            .expect("read the window")
     }
 
     /// Whether the window has a copy of `image` on the GPU.
@@ -1942,10 +1989,198 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn shows_the_next_photo_at_once_from_a_picture_made_ahead(cx: &mut TestAppContext) {
+        let dir = photos();
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+
+        // Once a.png shows, b.png's size and the picture Fit draws of it are made ahead. That
+        // picture has no copy on the GPU until it's drawn.
+        assert_eq!(
+            loads(&browser, cx),
+            [
+                "a.png First",
+                "a.png Fitted(30)",
+                "b.png First",
+                "b.png Fitted(30)"
+            ]
+        );
+        assert_eq!(neighbor_names(&browser, cx), ["b.png"]);
+        let b_png = neighbors(&browser, cx)[0]
+            .1
+            .clone()
+            .expect("b.png's picture");
+        assert!(!on_gpu(&b_png, window, cx));
+
+        // A step shows it at once, before anything else can be made. Nothing is made for it:
+        // the next photo is made ahead instead, and a.png is kept for a step back.
+        press_now("right", window, cx);
+        assert_eq!(viewer_picture(&browser, cx).id, b_png.id);
+        assert!(on_gpu(&b_png, window, cx));
+        settle(window, cx);
+        assert_eq!(loads(&browser, cx)[4..], ["broken.jpg First"]);
+        assert_eq!(neighbor_names(&browser, cx), ["broken.jpg", "a.png"]);
+
+        // A moment later, a step on shows at once why broken.jpg can't be shown.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        press_now("right", window, cx);
+        assert_eq!(
+            label("notice", window, cx),
+            "Can't show this photo: not a JPEG, PNG, HEIF or ARW image"
+        );
+
+        // Two steps on, a.png is let go, and c.hif is made ahead. A step back shows b.png at once.
+        settle(window, cx);
+        assert_eq!(neighbor_names(&browser, cx), ["c.hif", "b.png"]);
+        press_now("left", window, cx);
+        assert_eq!(viewer_picture(&browser, cx).id, b_png.id);
+    }
+
+    #[gpui_kit::test]
+    fn a_held_key_decodes_only_the_photo_it_stops_on(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for number in 0..8 {
+            png(&dir.path().join(format!("{number}.png")), 30, 20);
+        }
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        assert_eq!(neighbor_names(&browser, cx), ["1.png"]);
+
+        // A held key steps every 30 ms or so, about as fast as a preview decodes: here no time
+        // passes between the steps, and what each starts finishes before the next.
+        for _ in 0..5 {
+            press_now("right", window, cx);
+            cx.run_until_parked();
+        }
+
+        // 1.png showed at once, made ahead, and 2.png was made ahead while it showed. The steps
+        // after came too close together for anything more to be made.
+        assert_eq!(label("viewer-name", window, cx), "5.png");
+        assert_eq!(
+            loads(&browser, cx),
+            [
+                "0.png First",
+                "0.png Fitted(30)",
+                "1.png First",
+                "1.png Fitted(30)",
+                "2.png First",
+                "2.png Fitted(30)"
+            ]
+        );
+
+        // Once the stepping has stopped for 100 ms, the photo it stopped on is made, and then
+        // the ones next to it, the next first.
+        cx.executor().advance_clock(Duration::from_millis(100));
+        settle(window, cx);
+        assert_eq!(
+            loads(&browser, cx)[6..],
+            [
+                "5.png First",
+                "5.png Fitted(30)",
+                "6.png First",
+                "6.png Fitted(30)",
+                "4.png First",
+                "4.png Fitted(30)"
+            ]
+        );
+        assert_eq!(viewer_picture(&browser, cx).size(0).width.0, 30);
+    }
+
+    #[gpui_kit::test]
+    fn the_mouse_back_and_forward_buttons_step(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        let at = in_pane((40., 40.), window, cx);
+
+        let steps = [
+            (NavigationDirection::Forward, "b.png"),
+            (NavigationDirection::Forward, "broken.jpg"),
+            (NavigationDirection::Back, "b.png"),
+        ];
+        for (direction, name) in steps {
+            act(window, cx, |window, cx| {
+                let button = MouseButton::Navigate(direction);
+                let moved = MouseMoveEvent {
+                    position: at,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                };
+                window.dispatch_event(moved.to_platform_input(), cx);
+                window.render_frame(cx);
+                let pressed = MouseDownEvent {
+                    button,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(pressed.to_platform_input(), cx);
+                let released = MouseUpEvent {
+                    button,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                };
+                window.dispatch_event(released.to_platform_input(), cx);
+            });
+            assert_eq!(label("viewer-name", window, cx), name);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn f11_shows_the_photo_alone_and_esc_leaves_full_screen_with_it(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        assert!(shows("menu-bar", window, cx));
+
+        // The photo alone: no menu bar, toolbar or status bar.
+        act(window, cx, |window, cx| window.press("f11", cx));
+        assert!(full_screen(window, cx));
+        assert!(!shows("menu-bar", window, cx));
+        assert!(!shows("viewer-close", window, cx));
+        assert!(!shows("viewer-name", window, cx));
+        // The keys work as before.
+        act(window, cx, |window, cx| window.press("right", cx));
+        let photo = cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).state().path().to_path_buf()
+        });
+        assert_eq!(photo, dir.path().join("b.png"));
+
+        // F11 again puts it back in the window, and so does the toolbar's button.
+        act(window, cx, |window, cx| window.press("f11", cx));
+        assert!(!full_screen(window, cx));
+        assert!(shows("viewer-close", window, cx));
+        assert!(shows("menu-bar", window, cx));
+        act(window, cx, |window, cx| {
+            window.click("viewer-full-screen", cx)
+        });
+        assert!(full_screen(window, cx));
+
+        // Esc leaves full screen along with the photo.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!viewing(&browser, cx));
+        assert!(!full_screen(window, cx));
+        assert!(shows("menu-bar", window, cx));
+        assert_eq!(focus(&browser, cx), Some(2));
+    }
+
+    #[gpui_kit::test]
     fn zooms_with_the_keys_the_toolbar_and_the_menus(cx: &mut TestAppContext) {
         let (_dir, window, browser) = open_large_photo(cx);
         let fit = zoom(&browser, cx);
-        let zoom_items = |cx: &TestAppContext| menu("View", cx)[3..].to_vec();
+        let zoom_items = |cx: &TestAppContext| menu("View", cx)[3..7].to_vec();
         assert_eq!(
             zoom_items(cx),
             ["Zoom In", "(Zoom Out)", "✓ Fit to Window", "100%"]

@@ -13,11 +13,15 @@ the folder tree when it's put in.
 Double-click a photo, or press Enter, to open it in the viewer, fitted to the
 window. It shows the camera's built-in preview at once, then a sharper picture
 if the window needs one. Left and Right, or Page Up and Page Down, step through
-the folder's photos, Home and End go to the first and last, and Esc goes back
-to the folder with the last photo seen selected. The mouse wheel zooms around
-the pointer, a double-click switches between fitting the window and 100%, and
+the folder's photos, as do the mouse's back and forward buttons. Home and End
+go to the first and last, and Esc goes back to the folder with the last photo
+seen selected. The photos next to the one shown are prepared ahead, so a step
+shows the next one at once, and holding an arrow key runs through the folder
+without decoding the photos it passes. The mouse wheel zooms around the
+pointer, a double-click switches between fitting the window and 100%, and
 dragging moves a zoomed photo; Ctrl+0 fits, Ctrl+Alt+0 shows 100%, and + and -
-zoom in and out. A touchpad's pinch and two-finger scroll zoom and pan too.
+zoom in and out. A touchpad's pinch and two-finger scroll zoom and pan too. F11
+shows the photo alone on black, filling the screen, until F11 or Esc.
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run

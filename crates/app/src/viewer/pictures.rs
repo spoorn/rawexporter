@@ -2,7 +2,8 @@
 //! as the quick picture built into it, if it has one, then as one fitted to the pane. Zoomed in
 //! past Fit, it's decoded at its full size, and below 50% it's drawn from a copy of that shrunk
 //! to the zoom: GPUI draws without mipmaps, so a picture drawn at less than half its size would
-//! shimmer. [`wanted`] works out what's needed next, and [`best`] which picture to draw.
+//! shimmer. [`wanted`] works out what's needed next, [`wanted_ahead`] what to make ahead for the
+//! photos next to it, and [`best`] which picture to draw.
 
 use std::cmp::Reverse;
 use std::path::Path;
@@ -77,12 +78,7 @@ pub fn wanted(state: &ViewerState, has: Have) -> Option<Wanted> {
         return Some(Wanted::First);
     }
     match state.picture_size()? {
-        size @ PictureSize::Fitted(side) => {
-            let enough = has.fitted.is_some_and(|fitted| {
-                size.covered_by(fitted) && state.texture_side(fitted) == Some(fitted)
-            });
-            (!enough).then_some(Wanted::Fitted(side))
-        }
+        PictureSize::Fitted(side) => fitted_wanted(side, has.fitted),
         PictureSize::Full(side) => {
             // A photo no larger than the pane has its full picture fitted already.
             let Some(full) = has.full.or(has.fitted.filter(|&fitted| fitted >= side)) else {
@@ -98,6 +94,30 @@ pub fn wanted(state: &ViewerState, has: Have) -> Option<Wanted> {
             (!enough).then_some(Wanted::Scaled(drawn))
         }
     }
+}
+
+/// What to make next for a photo next to the one `state` shows, so that a step to it shows at
+/// once what Fit draws of it in the same pane: its size and quick picture, then, if that won't do,
+/// a picture fitted to the pane. It has `dimensions`, once read, and a fitted picture `fitted`
+/// pixels long.
+pub fn wanted_ahead(
+    state: &ViewerState,
+    dimensions: Option<(u32, u32)>,
+    fitted: Option<u32>,
+) -> Option<Wanted> {
+    let Some(dimensions) = dimensions else {
+        return Some(Wanted::First);
+    };
+    fitted_wanted(state.fit_side(dimensions)?, fitted)
+}
+
+/// What Fit needs to draw a photo `side` pixels long, with a picture `fitted` pixels long: nothing
+/// if that's at most 2% short and drawn at half its size or more, else a picture fitted to the
+/// pane.
+fn fitted_wanted(side: u32, fitted: Option<u32>) -> Option<Wanted> {
+    let size = PictureSize::Fitted(side);
+    let enough = fitted.is_some_and(|fitted| size.covered_by(fitted) && clean(fitted, side));
+    (!enough).then_some(Wanted::Fitted(side))
 }
 
 /// Which of the pictures with these longer sides to draw `drawn` pixels long: the sharpest of
@@ -319,6 +339,40 @@ mod tests {
         state.zoom_to(4.0, None);
 
         assert_eq!(wanted(&state, fitted(30)), None);
+    }
+
+    #[test]
+    fn asks_ahead_for_what_fit_would_draw_of_the_photos_next_to_it() {
+        // The pane is 1350 by 900 screen pixels.
+        let mut state = viewing(6192, 4128, 1.5);
+
+        // First the size and quick picture, as for the photo shown.
+        assert_eq!(wanted_ahead(&state, None, None), Some(Wanted::First));
+        // The camera's preview will do; an eighth of a JPEG won't.
+        assert_eq!(wanted_ahead(&state, Some((6192, 4128)), Some(1323)), None);
+        assert_eq!(
+            wanted_ahead(&state, Some((6192, 4128)), Some(774)),
+            Some(Wanted::Fitted(1350))
+        );
+        // A photo turned on its side fits by its height.
+        assert_eq!(
+            wanted_ahead(&state, Some((4128, 6192)), None),
+            Some(Wanted::Fitted(900))
+        );
+        // A small one shows at its own size.
+        assert_eq!(wanted_ahead(&state, Some((30, 20)), Some(30)), None);
+
+        // Zoomed in on the photo shown, the next is still asked for as Fit draws it.
+        state.zoom_to(1.0, None);
+        assert_eq!(wanted_ahead(&state, Some((6192, 4128)), Some(1323)), None);
+    }
+
+    #[test]
+    fn asks_ahead_for_nothing_sized_before_the_pane_is_measured() {
+        let (state, _) = opened();
+
+        assert_eq!(wanted_ahead(&state, None, None), Some(Wanted::First));
+        assert_eq!(wanted_ahead(&state, Some((6192, 4128)), None), None);
     }
 
     #[test]
