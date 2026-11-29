@@ -1,12 +1,15 @@
-//! The viewer's pictures of a photo and how they're loaded, in the background: first the photo's
-//! size and a quick picture, if it has one built in, then a picture the size the photo is drawn
-//! at. [`wanted`] works out which comes next.
+//! The viewer's pictures of a photo and how they're made, in the background. A photo shows first
+//! as the quick picture built into it, if it has one, then as one fitted to the pane. Zoomed in
+//! past Fit, it's decoded at its full size, and below 50% it's drawn from a copy of that shrunk
+//! to the zoom: GPUI draws without mipmaps, so a picture drawn at less than half its size would
+//! shimmer. [`wanted`] works out what's needed next, and [`best`] which picture to draw.
 
+use std::cmp::Reverse;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::{RenderImage, SharedString};
-use image::RgbaImage;
+use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
 use imangoe_core::info::image_info;
 use imangoe_core::thumbnail::{preview, thumbnail};
 
@@ -40,33 +43,87 @@ pub struct First {
     pub picture: Option<Picture>,
 }
 
-/// What to load for the photo shown.
+/// What to make for the photo shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wanted {
     /// Its size, and its quick picture.
     First,
-    /// A picture this many pixels on its longer side, or the photo's full size if that's smaller.
-    Side(u32),
+    /// A picture fitted to the pane, this many pixels on its longer side.
+    Fitted(u32),
+    /// The photo at its full size, or this many pixels on its longer side if that's smaller.
+    Full(u32),
+    /// The full picture shrunk to this many pixels on its longer side: the size it's drawn at.
+    Scaled(u32),
 }
 
-/// What to load next for the photo `state` shows, when the picture it has is `have` pixels on
-/// its longer side: nothing, until the photo is listed and the pane measured, or while the picture
-/// will do. A fitted picture will do when it's at most 2% short, and shrinks to no less than half
-/// its size, as GPUI draws without mipmaps and smaller would shimmer.
-pub fn wanted(state: &ViewerState, have: Option<u32>) -> Option<Wanted> {
+/// The longer sides of the pictures the viewer has of the photo shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Have {
+    pub fitted: Option<u32>,
+    pub full: Option<u32>,
+    pub scaled: Option<u32>,
+}
+
+/// What to make next for the photo `state` shows, when it `has` these pictures: nothing, until
+/// the photo is listed and the pane measured, or while what it has will do.
+///
+/// - At Fit, a picture fitted to the pane. One at most 2% short will do, and one at most twice
+///   the size, as the camera's 1616-pixel preview does on a 1080p screen.
+/// - Zoomed in past Fit, the full picture, which is drawn as it is from 50% up.
+/// - Below 50%, a copy of the full picture the size it's drawn at.
+pub fn wanted(state: &ViewerState, has: Have) -> Option<Wanted> {
     state.position()?;
     if state.dimensions().is_none() {
         return Some(Wanted::First);
     }
-    let size = state.picture_size()?;
-    let enough = have.is_some_and(|have| match size {
-        PictureSize::Fitted(_) => size.covered_by(have) && state.texture_side(have) == Some(have),
-        PictureSize::Full(_) => size.covered_by(have),
-    });
-    let side = match size {
-        PictureSize::Fitted(side) | PictureSize::Full(side) => side,
-    };
-    (!enough).then_some(Wanted::Side(side))
+    match state.picture_size()? {
+        size @ PictureSize::Fitted(side) => {
+            let enough = has.fitted.is_some_and(|fitted| {
+                size.covered_by(fitted) && state.texture_side(fitted) == Some(fitted)
+            });
+            (!enough).then_some(Wanted::Fitted(side))
+        }
+        PictureSize::Full(side) => {
+            // A photo no larger than the pane has its full picture fitted already.
+            let Some(full) = has.full.or(has.fitted.filter(|&fitted| fitted >= side)) else {
+                return Some(Wanted::Full(side));
+            };
+            let drawn = state.drawn_side()?;
+            if clean(full, drawn) {
+                return None;
+            }
+            let enough = has
+                .scaled
+                .is_some_and(|scaled| sharp(scaled, drawn) && clean(scaled, drawn));
+            (!enough).then_some(Wanted::Scaled(drawn))
+        }
+    }
+}
+
+/// Which of the pictures with these longer sides to draw `drawn` pixels long: the sharpest of
+/// those drawn at half their size or more, the smaller of two as sharp; if each would be drawn
+/// smaller than that, the smallest.
+pub fn best(drawn: u32, sides: &[Option<u32>]) -> Option<usize> {
+    let pictures = sides
+        .iter()
+        .enumerate()
+        .filter_map(|(index, side)| side.map(|side| (index, side)));
+    pictures
+        .clone()
+        .filter(|&(_, side)| clean(side, drawn))
+        .max_by_key(|&(_, side)| (side.min(drawn), Reverse(side)))
+        .or_else(|| pictures.min_by_key(|&(_, side)| side))
+        .map(|(index, _)| index)
+}
+
+/// Whether a picture `side` pixels long looks sharp drawn `drawn` long: at most 2% short.
+fn sharp(side: u32, drawn: u32) -> bool {
+    u64::from(side) * 100 >= u64::from(drawn) * 98
+}
+
+/// Whether a picture `side` pixels long is drawn at half its size or more, so it doesn't shimmer.
+fn clean(side: u32, drawn: u32) -> bool {
+    u64::from(side) <= u64::from(drawn) * 2
 }
 
 /// Reads the photo's size and its quick picture, at most `cap` pixels on its longer side. A photo
@@ -95,6 +152,33 @@ pub fn load_sized(path: &Path, side: u32) -> Result<Picture, SharedString> {
         .map_err(reason)
 }
 
+/// A copy of `source` `side` pixels on its longer side, never larger, made from the pixels it has
+/// rather than from the file. Its pixels are BGRA, which shrinking doesn't mind.
+pub fn shrink(source: &Picture, side: u32) -> Option<Picture> {
+    let size = source.image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let pixels =
+        ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, source.image.as_bytes(0)?)?;
+    let (target_width, target_height) = fit(width, height, side);
+    let shrunk = imageops::thumbnail(&pixels, target_width, target_height);
+    Some(Picture {
+        side: target_width.max(target_height),
+        image: Arc::new(RenderImage::new([Frame::new(shrunk)])),
+    })
+}
+
+/// The size with `width` by `height`'s shape whose longer side is `side`, or theirs if smaller.
+fn fit(width: u32, height: u32, side: u32) -> (u32, u32) {
+    let longer = width.max(height);
+    if longer <= side {
+        return (width.max(1), height.max(1));
+    }
+    let scale = f64::from(side) / f64::from(longer);
+    let length = |pixels: u32| ((f64::from(pixels) * scale).round() as u32).clamp(1, side);
+    (length(width), length(height))
+}
+
 /// Why a photo can't be shown, in the words its tile uses.
 fn reason(error: anyhow::Error) -> SharedString {
     error.root_cause().to_string().into()
@@ -105,7 +189,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use image::Rgba;
     use imangoe_core::browse::{Entry, EntryKind};
     use imangoe_core::format::ImageFormat;
 
@@ -132,17 +215,24 @@ mod tests {
         state
     }
 
+    fn fitted(side: u32) -> Have {
+        Have {
+            fitted: Some(side),
+            ..Have::default()
+        }
+    }
+
     #[test]
     fn asks_for_the_size_first_then_a_picture_the_size_the_photo_is_drawn_at() {
         let (mut state, path) = opened();
-        assert_eq!(wanted(&state, None), Some(Wanted::First));
+        assert_eq!(wanted(&state, Have::default()), Some(Wanted::First));
 
         // The size alone isn't enough: the pane has to be measured too.
         state.set_dimensions(&path, 6192, 4128);
-        assert_eq!(wanted(&state, None), None);
+        assert_eq!(wanted(&state, Have::default()), None);
 
         state.resize(900.0, 600.0, 1.0);
-        assert_eq!(wanted(&state, None), Some(Wanted::Side(900)));
+        assert_eq!(wanted(&state, Have::default()), Some(Wanted::Fitted(900)));
     }
 
     #[test]
@@ -150,26 +240,26 @@ mod tests {
         // At 1.5x the 900 by 600 pane is 1350 by 900 screen pixels.
         let state = viewing(6192, 4128, 1.5);
 
-        assert_eq!(wanted(&state, Some(1323)), None);
-        assert_eq!(wanted(&state, Some(1322)), Some(Wanted::Side(1350)));
+        assert_eq!(wanted(&state, fitted(1323)), None);
+        assert_eq!(wanted(&state, fitted(1322)), Some(Wanted::Fitted(1350)));
         // A JPEG's eighth-size picture is too small.
-        assert_eq!(wanted(&state, Some(774)), Some(Wanted::Side(1350)));
+        assert_eq!(wanted(&state, fitted(774)), Some(Wanted::Fitted(1350)));
     }
 
     #[test]
     fn a_picture_shrunk_past_half_its_size_is_made_again_smaller() {
         let state = viewing(6192, 4128, 1.0);
 
-        assert_eq!(wanted(&state, Some(1800)), None);
-        assert_eq!(wanted(&state, Some(1801)), Some(Wanted::Side(900)));
+        assert_eq!(wanted(&state, fitted(1800)), None);
+        assert_eq!(wanted(&state, fitted(1801)), Some(Wanted::Fitted(900)));
     }
 
     #[test]
     fn a_small_image_shows_at_its_own_size() {
         let state = viewing(30, 20, 1.0);
 
-        assert_eq!(wanted(&state, None), Some(Wanted::Side(30)));
-        assert_eq!(wanted(&state, Some(30)), None);
+        assert_eq!(wanted(&state, Have::default()), Some(Wanted::Fitted(30)));
+        assert_eq!(wanted(&state, fitted(30)), None);
     }
 
     #[test]
@@ -178,7 +268,102 @@ mod tests {
 
         state.update_entries(&[]);
 
-        assert_eq!(wanted(&state, None), None);
+        assert_eq!(wanted(&state, Have::default()), None);
+    }
+
+    #[test]
+    fn zoomed_in_it_wants_the_full_picture_and_below_half_a_copy_of_it() {
+        // Fit is 900 pixels long, 14.5%.
+        let mut state = viewing(6192, 4128, 1.0);
+        state.zoom_to(0.25, None);
+        let drawn = state.drawn_side().unwrap();
+        assert_eq!(drawn, 1548);
+
+        assert_eq!(wanted(&state, fitted(900)), Some(Wanted::Full(6192)));
+        let full = Have {
+            full: Some(6192),
+            ..fitted(900)
+        };
+        assert_eq!(wanted(&state, full), Some(Wanted::Scaled(1548)));
+        let scaled = Have {
+            scaled: Some(1548),
+            ..full
+        };
+        assert_eq!(wanted(&state, scaled), None);
+        // A copy made at a lower zoom is too soft now: another is made.
+        assert_eq!(
+            wanted(
+                &state,
+                Have {
+                    scaled: Some(1200),
+                    ..full
+                }
+            ),
+            Some(Wanted::Scaled(1548))
+        );
+
+        // From 50% up, the full picture is drawn as it is.
+        state.zoom_to(0.5, None);
+        assert_eq!(wanted(&state, full), None);
+        state.zoom_to(4.0, None);
+        assert_eq!(wanted(&state, full), None);
+        // Back at Fit, the fitted picture will do again.
+        state.zoom_to(0.1, None);
+        assert_eq!(wanted(&state, fitted(900)), None);
+    }
+
+    #[test]
+    fn a_small_photo_zoomed_in_needs_no_other_picture() {
+        let mut state = viewing(30, 20, 1.0);
+
+        state.zoom_to(4.0, None);
+
+        assert_eq!(wanted(&state, fitted(30)), None);
+    }
+
+    #[test]
+    fn draws_the_sharpest_picture_that_does_not_shimmer() {
+        // Scaled, full and fitted pictures, as the viewer passes them.
+        let fit_and_full = [None, Some(6192), Some(1280)];
+        // At Fit, the fitted one; the full one would shimmer.
+        assert_eq!(best(1054, &fit_and_full), Some(2));
+        // Zoomed in below 50%, still the fitted one, soft, until a copy is made...
+        assert_eq!(best(1858, &fit_and_full), Some(2));
+        // ...and then the copy.
+        assert_eq!(best(1858, &[Some(1858), Some(6192), Some(1280)]), Some(0));
+        // From 50%, the full one.
+        assert_eq!(best(3096, &[Some(1858), Some(6192), Some(1280)]), Some(1));
+        assert_eq!(best(6192, &fit_and_full), Some(1));
+        // Of two as sharp, the smaller.
+        assert_eq!(best(900, &[Some(1000), None, Some(1616)]), Some(0));
+        // When each would shimmer, the one that shimmers least.
+        assert_eq!(best(500, &[None, Some(6192), Some(1616)]), Some(2));
+        assert_eq!(best(500, &[None, None, None]), None);
+    }
+
+    #[test]
+    fn shrinks_a_picture_from_its_own_pixels() {
+        // Left half red, right half blue.
+        let pixels = RgbaImage::from_fn(40, 20, |x, _| {
+            if x < 20 {
+                Rgba([200, 60, 30, 255])
+            } else {
+                Rgba([30, 60, 200, 255])
+            }
+        });
+        let source = Picture::new(pixels);
+
+        let shrunk = shrink(&source, 10).unwrap();
+
+        assert_eq!(shrunk.side, 10);
+        let size = shrunk.image.size(0);
+        assert_eq!((size.width.0, size.height.0), (10, 5));
+        // Still BGRA, as GPUI draws it.
+        let bytes = shrunk.image.as_bytes(0).unwrap();
+        assert_eq!(bytes[..4], [30, 60, 200, 255]);
+        assert_eq!(bytes[36..40], [200, 60, 30, 255]);
+        // Never larger than it is.
+        assert_eq!(shrink(&source, 100).unwrap().side, 40);
     }
 
     #[test]

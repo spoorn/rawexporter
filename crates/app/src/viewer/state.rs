@@ -9,11 +9,37 @@ use imangoe_core::browse::Entry;
 /// Longest side the Windows renderer can upload in one texture.
 const MAX_TEXTURE_SIDE: u32 = 16_384;
 
+/// The closest the viewer zooms in: 1600%.
+const MAX_ZOOM: f64 = 16.0;
+/// The zoom levels Zoom In and Zoom Out step through, past Fit.
+const ZOOM_STEPS: [f64; 17] = [
+    1.0 / 16.0,
+    1.0 / 12.0,
+    1.0 / 8.0,
+    1.0 / 6.0,
+    1.0 / 4.0,
+    1.0 / 3.0,
+    1.0 / 2.0,
+    2.0 / 3.0,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    8.0,
+    12.0,
+    16.0,
+];
+/// How much a notch of the mouse wheel zooms.
+const WHEEL_NOTCH_ZOOM: f64 = 1.25;
+/// The lines Windows scrolls for a notch of the wheel, unless the user changed it.
+const LINES_PER_NOTCH: f64 = 3.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Zoom {
     Fit,
     /// An explicit magnification: 1.0 is 100%.
-    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
     Scale(f32),
 }
 
@@ -180,9 +206,30 @@ impl ViewerState {
         self.clamp_pan();
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
     pub fn zoom(&self) -> Zoom {
         self.zoom
+    }
+
+    /// Whether the photo is shown at 100%: one photo pixel to a screen pixel.
+    pub fn is_actual_size(&self) -> bool {
+        self.scale().is_some_and(|scale| (scale - 1.0).abs() < 1e-6)
+    }
+
+    pub fn can_zoom_in(&self) -> bool {
+        self.scale().is_some_and(|scale| scale < MAX_ZOOM / 1.001)
+    }
+
+    /// Whether the photo is zoomed in past Fit, the farthest the viewer zooms out.
+    pub fn can_zoom_out(&self) -> bool {
+        self.zoom != Zoom::Fit && self.scale().is_some()
+    }
+
+    /// Whether the photo is larger than the pane, so it can be dragged.
+    pub fn can_pan(&self) -> bool {
+        let (Some(bounds), Some(viewport)) = (self.bounds(), self.viewport) else {
+            return false;
+        };
+        bounds.width > viewport.width + 0.5 || bounds.height > viewport.height + 0.5
     }
 
     /// Physical pixels per photo pixel, including the magnification computed for Fit.
@@ -213,8 +260,8 @@ impl ViewerState {
     }
 
     /// Keep the photo pixel under `anchor` at the same logical point, as far as the edges
-    /// allow. A keyboard zoom has no anchor and keeps the pixel at the center.
-    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
+    /// allow. A keyboard zoom has no anchor and keeps the pixel at the center. Any scale is
+    /// taken; the ways the user zooms go through [`zoom_to`](Self::zoom_to).
     pub fn set_zoom(&mut self, zoom: Zoom, anchor: Option<(f32, f32)>) {
         if let Zoom::Scale(scale) = zoom
             && (!scale.is_finite() || scale <= 0.0)
@@ -235,17 +282,83 @@ impl ViewerState {
         self.clamp_pan();
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
+    /// Zooms to `scale`, from Fit to 1600%: a scale at or below Fit's is Fit, which then follows
+    /// the pane's size. The photo pixel under `anchor` stays put, as far as the edges allow.
+    pub fn zoom_to(&mut self, scale: f64, anchor: Option<(f32, f32)>) {
+        let (Some(viewport), Some(dimensions)) = (self.viewport, self.dimensions) else {
+            return;
+        };
+        if !scale.is_finite() {
+            return;
+        }
+        let zoom = if scale <= viewport.fit(dimensions) * (1.0 + 1e-6) {
+            Zoom::Fit
+        } else {
+            Zoom::Scale(scale.min(MAX_ZOOM) as f32)
+        };
+        self.set_zoom(zoom, anchor);
+    }
+
+    /// Zooms by `factor`, as a pinch does, within Fit and 1600%.
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
         if factor != 1.0
             && let Some(scale) = self.scale()
         {
-            self.set_zoom(Zoom::Scale((scale * f64::from(factor)) as f32), anchor);
+            self.zoom_to(scale * f64::from(factor), anchor);
+        }
+    }
+
+    /// Zooms in to the next of the zoom levels, as Zoom In does.
+    pub fn zoom_in(&mut self, anchor: Option<(f32, f32)>) {
+        if let Some(scale) = self.scale() {
+            let next = ZOOM_STEPS
+                .into_iter()
+                .find(|&step| step > scale * 1.001)
+                .unwrap_or(MAX_ZOOM);
+            self.zoom_to(next, anchor);
+        }
+    }
+
+    /// Zooms out to the zoom level before, or to Fit once that's as far, as Zoom Out does.
+    pub fn zoom_out(&mut self, anchor: Option<(f32, f32)>) {
+        if let Some(scale) = self.scale() {
+            let next = ZOOM_STEPS
+                .into_iter()
+                .rev()
+                .find(|&step| step < scale / 1.001)
+                .unwrap_or(0.0);
+            self.zoom_to(next, anchor);
+        }
+    }
+
+    /// Zooms for a turn of the mouse wheel: `lines` as Windows counts them, up for in. Each notch
+    /// zooms by a quarter, and a turn that would pass 100% stops there.
+    pub fn zoom_wheel(&mut self, lines: f32, anchor: Option<(f32, f32)>) {
+        let Some(scale) = self.scale() else {
+            return;
+        };
+        if !lines.is_finite() {
+            return;
+        }
+        let factor = WHEEL_NOTCH_ZOOM.powf(f64::from(lines) / LINES_PER_NOTCH);
+        let mut target = (scale * factor).min(MAX_ZOOM);
+        if (scale < 1.0 && target > 1.0) || (scale > 1.0 && target < 1.0) {
+            target = 1.0;
+        }
+        self.zoom_to(target, anchor);
+    }
+
+    /// Switches between Fit and 100%, as a double-click does, keeping the pixel under `anchor`
+    /// put. A photo no larger than the pane is at 100% when fitted, so nothing changes.
+    pub fn toggle_actual_size(&mut self, anchor: Option<(f32, f32)>) {
+        if self.zoom == Zoom::Fit {
+            self.zoom_to(1.0, anchor);
+        } else {
+            self.set_zoom(Zoom::Fit, anchor);
         }
     }
 
     /// A drag moves the picture in the direction the pointer moved.
-    #[cfg_attr(not(test), expect(dead_code, reason = "panning comes with step 4"))]
     pub fn pan_by(&mut self, dx: f32, dy: f32) {
         if let Some(scale) = self.logical_scale()
             && dx.is_finite()
@@ -291,10 +404,16 @@ impl ViewerState {
         Some(PictureSize::Fitted(drawn.min(MAX_TEXTURE_SIDE)))
     }
 
+    /// The screen pixels the photo's longer side takes as drawn, up to its own pixels: what a
+    /// picture of it needs to look sharp.
+    pub fn drawn_side(&self) -> Option<u32> {
+        Some(long_side_at(self.dimensions?, self.scale()?).min(MAX_TEXTURE_SIDE))
+    }
+
     /// Texture size after zoom settles. Shrink on the CPU if drawing a source below half
     /// size, or if it wouldn't fit in a texture. Magnifying never needs a larger texture.
     pub fn texture_side(&self, source_side: u32) -> Option<u32> {
-        let target = long_side_at(self.dimensions?, self.scale()?).min(MAX_TEXTURE_SIDE);
+        let target = self.drawn_side()?;
         if source_side == 0 {
             return None;
         }
@@ -615,5 +734,100 @@ mod tests {
         assert!(state.bounds().is_none());
         state.resize(0.1, 0.1, 1.0);
         assert_eq!(state.picture_size(), Some(PictureSize::Fitted(1)));
+    }
+
+    #[test]
+    fn steps_through_the_zoom_levels_between_fit_and_1600_percent() {
+        for dpi in [1.0, 1.5] {
+            // In the 800 by 600 pane, Fit is 13.3% at 1x and 20% at 1.5x.
+            let mut state = viewing(6000, 4000, dpi);
+            let fit = state.scale().unwrap();
+            assert!(state.can_zoom_in());
+            assert!(!state.can_zoom_out());
+
+            state.zoom_in(None);
+            let first = ZOOM_STEPS.into_iter().find(|&step| step > fit).unwrap();
+            close(state.scale().unwrap(), first);
+            assert!(state.can_zoom_out());
+            // The level below is smaller than Fit, so Zoom Out goes to Fit, and stops there.
+            state.zoom_out(None);
+            assert_eq!(state.zoom(), Zoom::Fit);
+            state.zoom_out(None);
+            assert_eq!(state.zoom(), Zoom::Fit);
+
+            for _ in 0..30 {
+                state.zoom_in(None);
+            }
+            close(state.scale().unwrap(), 16.0);
+            assert!(!state.can_zoom_in());
+            state.zoom_out(None);
+            close(state.scale().unwrap(), 12.0);
+        }
+    }
+
+    #[test]
+    fn the_wheel_zooms_by_a_quarter_a_notch_and_stops_at_100_percent() {
+        for dpi in [1.0, 1.5] {
+            let mut state = viewing(6000, 4000, dpi);
+            let fit = state.scale().unwrap();
+
+            state.zoom_wheel(3.0, None);
+            close(state.scale().unwrap(), fit * 1.25);
+            state.zoom_wheel(-3.0, None);
+            assert_eq!(state.zoom(), Zoom::Fit);
+
+            // Notch by notch, it comes to rest on 100% rather than passing it.
+            while state.scale().unwrap() < 1.0 {
+                state.zoom_wheel(3.0, None);
+            }
+            assert!(state.is_actual_size());
+            state.zoom_wheel(3.0, None);
+            close(state.scale().unwrap(), 1.25);
+            state.zoom_wheel(-6.0, None);
+            assert!(state.is_actual_size());
+
+            // However far it's turned, it stays within Fit and 1600%.
+            state.zoom_wheel(-300.0, None);
+            assert_eq!(state.zoom(), Zoom::Fit);
+            state.zoom_wheel(300.0, None);
+            assert!(state.is_actual_size());
+            state.zoom_wheel(3000.0, None);
+            close(state.scale().unwrap(), 16.0);
+            state.zoom_wheel(f32::NAN, None);
+            close(state.scale().unwrap(), 16.0);
+        }
+    }
+
+    #[test]
+    fn a_double_click_switches_between_fit_and_100_percent_at_its_point() {
+        for dpi in [1.0, 1.5] {
+            let mut state = viewing(6000, 4000, dpi);
+            let under = pixel_at(&state, 300.0, 200.0);
+
+            state.toggle_actual_size(Some((300.0, 200.0)));
+            assert!(state.is_actual_size());
+            let after = pixel_at(&state, 300.0, 200.0);
+            close(after.0, under.0);
+            close(after.1, under.1);
+
+            state.toggle_actual_size(Some((300.0, 200.0)));
+            assert_eq!(state.zoom(), Zoom::Fit);
+
+            // A photo no larger than the pane is at 100% when fitted already.
+            let mut small = viewing(300, 200, dpi);
+            small.toggle_actual_size(Some((10.0, 10.0)));
+            assert_eq!(small.zoom(), Zoom::Fit);
+            assert!(small.is_actual_size());
+        }
+    }
+
+    #[test]
+    fn only_a_photo_larger_than_the_pane_can_be_dragged() {
+        let mut state = viewing(6000, 4000, 1.0);
+        assert!(!state.can_pan());
+
+        state.zoom_in(None);
+        assert!(state.can_pan());
+        assert!(!viewing(300, 200, 1.0).can_pan());
     }
 }

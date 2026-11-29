@@ -84,8 +84,8 @@ pub struct Browser {
     shown_location: Option<PathBuf>,
     /// The photo open in place of the folder. The browser's views stay as they are behind it.
     viewer: Option<Entity<Viewer>>,
-    /// Hears the viewer step through the folder and close.
-    viewer_events: Option<Subscription>,
+    /// Hears the viewer step through the folder and close, and watches it zoom, for the menus.
+    viewer_events: Vec<Subscription>,
     /// The version of the contents the viewer last got.
     viewer_contents: u64,
     _subscriptions: Vec<Subscription>,
@@ -180,7 +180,7 @@ impl Browser {
             show_loading: false,
             shown_location: None,
             viewer: None,
-            viewer_events: None,
+            viewer_events: Vec::new(),
             viewer_contents: 0,
             _subscriptions: subscriptions,
         };
@@ -317,7 +317,11 @@ impl Browser {
             open.update(cx, |open, _| open.release(window));
         }
         let viewer = cx.new(|cx| Viewer::new(photo, preview_cap, cx));
-        self.viewer_events = Some(cx.subscribe_in(&viewer, window, Self::on_viewer_event));
+        self.viewer_events = vec![
+            cx.subscribe_in(&viewer, window, Self::on_viewer_event),
+            // The View menu checks Fit to Window or 100%, and greys out zooming past either end.
+            cx.observe(&viewer, |browser, _, cx| browser.update_menus(cx)),
+        ];
         window.focus(&viewer.read(cx).focus_handle(cx), cx);
         self.viewer = Some(viewer);
         self.update_menus(cx);
@@ -330,7 +334,7 @@ impl Browser {
         let Some(viewer) = self.viewer.take() else {
             return;
         };
-        self.viewer_events = None;
+        self.viewer_events.clear();
         viewer.update(cx, |viewer, _| viewer.release(window));
         if let Some(index) = self.state.read(cx).focus_index() {
             self.reveal(index, cx);
@@ -476,6 +480,10 @@ impl Browser {
                 next_photo: viewer.can_step(Step::Next),
                 first_photo: viewer.can_step(Step::First),
                 last_photo: viewer.can_step(Step::Last),
+                zoom_in: viewer.can_zoom_in(),
+                zoom_out: viewer.can_zoom_out(),
+                fitted: viewer.is_fitted(),
+                actual_size: viewer.is_actual_size(),
                 ..Availability::default()
             };
         }
@@ -870,10 +878,13 @@ mod tests {
 
     use gpui_kit::component::table::{ColumnSort, TableDelegate as _};
     use gpui_kit::component::{GlobalState, WindowExt as _};
+    use gpui_kit::test::ClickOptions;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Modifiers, OwnedMenuItem,
-        RenderImage, TestAppContext, WindowBounds, WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, InputEvent as _, Modifiers,
+        MouseMoveEvent, OwnedMenuItem, PinchEvent, Pixels, Point, RenderImage, ScrollDelta,
+        ScrollEvent, Size, TestAppContext, TouchPhase, WindowBounds, WindowOptions, point, px,
+        size,
     };
     use image::{Rgba, RgbaImage};
     use tempfile::TempDir;
@@ -914,12 +925,22 @@ mod tests {
         cache: Option<Arc<ThumbnailCache>>,
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<Browser>) {
+        open_window_sized(start, cache, size(px(1000.), px(700.)), cx)
+    }
+
+    /// Opens another window, as [`open_window`] does, `window_size` logical pixels in size.
+    fn open_window_sized(
+        start: &Path,
+        cache: Option<Arc<ThumbnailCache>>,
+        window_size: Size<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
         let start = start.to_path_buf();
         let (window, browser) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     point(px(0.), px(0.)),
-                    size(px(1000.), px(700.)),
+                    window_size,
                 ))),
                 ..Default::default()
             };
@@ -987,6 +1008,126 @@ mod tests {
     fn on_gpu(image: &RenderImage, window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
         cx.update_window(window, |_, window, _| window.has_image_atlas_entry(image))
             .expect("read the window's atlas")
+    }
+
+    /// The viewer's zoom: screen pixels per photo pixel.
+    fn zoom(browser: &Entity<Browser>, cx: &TestAppContext) -> f64 {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).state().scale().expect("a measured pane")
+        })
+    }
+
+    /// Where the photo is drawn in the viewer's pane: its left, top, width and height.
+    fn photo_bounds(browser: &Entity<Browser>, cx: &TestAppContext) -> (f64, f64, f64, f64) {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            let bounds = viewer.read(cx).state().bounds().expect("a measured pane");
+            (bounds.left, bounds.top, bounds.width, bounds.height)
+        })
+    }
+
+    /// The photo pixel drawn at a point in the viewer's pane.
+    fn pixel_under(
+        browser: &Entity<Browser>,
+        (x, y): (f32, f32),
+        cx: &TestAppContext,
+    ) -> (f64, f64) {
+        let (left, top, width, height) = photo_bounds(browser, cx);
+        let (photo_width, photo_height) = cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer
+                .read(cx)
+                .state()
+                .dimensions()
+                .expect("the photo's size")
+        });
+        (
+            (f64::from(x) - left) * f64::from(photo_width) / width,
+            (f64::from(y) - top) * f64::from(photo_height) / height,
+        )
+    }
+
+    fn close_to(actual: (f64, f64), expected: (f64, f64)) -> bool {
+        (actual.0 - expected.0).abs() < 1e-3 && (actual.1 - expected.1).abs() < 1e-3
+    }
+
+    /// A point in the viewer's pane, in the window.
+    fn in_pane(
+        (x, y): (f32, f32),
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("viewer-picture").bounds().origin + point(px(x), px(y))
+        })
+        .expect("find the viewer's pane")
+    }
+
+    /// Turns the mouse wheel, or scrolls with two fingers, at a point in the window.
+    fn scroll_at(
+        position: Point<Pixels>,
+        delta: ScrollDelta,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        act(window, cx, |window, cx| {
+            let moved = MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            window.render_frame(cx);
+            let scrolled = ScrollEvent {
+                position,
+                delta,
+                ..Default::default()
+            };
+            window.dispatch_event(scrolled.to_platform_input(), cx);
+        });
+    }
+
+    /// Pinches on a touchpad around a point in the window: 0.5 zooms in by half.
+    fn pinch_at(
+        position: Point<Pixels>,
+        delta: f32,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        act(window, cx, |window, cx| {
+            let moved = MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            window.render_frame(cx);
+            let pinched = PinchEvent {
+                position,
+                delta,
+                modifiers: Modifiers::default(),
+                phase: TouchPhase::Moved,
+            };
+            window.dispatch_event(pinched.to_platform_input(), cx);
+        });
+    }
+
+    /// Opens a 1800 by 1200 PNG in a 500 by 350 window, 1000 by 700 screen pixels, where Fit is
+    /// between 33% and 50%: zoomed in, it's drawn from its full picture at 50% and up, and below
+    /// that from a copy of it shrunk to the zoom.
+    fn open_large_photo(cx: &mut TestAppContext) -> (TempDir, AnyWindowHandle, Entity<Browser>) {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("large.png"), 1800, 1200);
+        init(cx);
+        let (window, browser) = open_window_sized(dir.path(), None, size(px(500.), px(350.)), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        let fit = zoom(&browser, cx);
+        assert!((1.0 / 3.0..0.5).contains(&fit), "Fit is {fit}");
+        (dir, window, browser)
     }
 
     /// Whether the window shows an element with `id`, after drawing a frame.
@@ -1700,7 +1841,10 @@ mod tests {
             menu("File", cx),
             ["(Open)", "Close Photo", "Settings…", "Exit"]
         );
-        assert_eq!(menu("View", cx), ["(Thumbnails)", "(Details)", "(Refresh)"]);
+        assert_eq!(
+            menu("View", cx)[..3],
+            ["(Thumbnails)", "(Details)", "(Refresh)"]
+        );
         assert_eq!(
             menu("Go", cx),
             [
@@ -1795,5 +1939,165 @@ mod tests {
         act(window, cx, |window, cx| window.press("right", cx));
         assert_eq!(label("viewer-name", window, cx), "broken.jpg");
         assert_eq!(label("viewer-place", window, cx), "2 / 3");
+    }
+
+    #[gpui_kit::test]
+    fn zooms_with_the_keys_the_toolbar_and_the_menus(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_large_photo(cx);
+        let fit = zoom(&browser, cx);
+        let zoom_items = |cx: &TestAppContext| menu("View", cx)[3..].to_vec();
+        assert_eq!(
+            zoom_items(cx),
+            ["Zoom In", "(Zoom Out)", "✓ Fit to Window", "100%"]
+        );
+
+        // Zoom In goes to the next level past Fit, and Zoom Out back to Fit.
+        act(window, cx, |window, cx| window.press("ctrl-=", cx));
+        assert_eq!(zoom(&browser, cx), 0.5);
+        assert_eq!(label("viewer-zoom", window, cx), "50%");
+        assert_eq!(
+            zoom_items(cx),
+            ["Zoom In", "Zoom Out", "Fit to Window", "100%"]
+        );
+        act(window, cx, |window, cx| window.press("-", cx));
+        assert_eq!(zoom(&browser, cx), fit);
+
+        act(window, cx, |window, cx| window.press("ctrl-alt-0", cx));
+        assert_eq!(zoom(&browser, cx), 1.0);
+        assert_eq!(
+            zoom_items(cx),
+            ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
+        );
+        act(window, cx, |window, cx| window.press("+", cx));
+        assert_eq!(zoom(&browser, cx), 1.5);
+        act(window, cx, |window, cx| window.press("ctrl-0", cx));
+        assert_eq!(zoom(&browser, cx), fit);
+
+        // The toolbar's buttons do the same, and leave the keyboard with the viewer.
+        act(window, cx, |window, cx| window.click("viewer-zoom-in", cx));
+        assert_eq!(zoom(&browser, cx), 0.5);
+        act(window, cx, |window, cx| {
+            window.click("viewer-actual-size", cx)
+        });
+        assert_eq!(zoom(&browser, cx), 1.0);
+        act(window, cx, |window, cx| window.click("viewer-fit", cx));
+        assert_eq!(zoom(&browser, cx), fit);
+        act(window, cx, |window, cx| window.press("ctrl-=", cx));
+        assert_eq!(zoom(&browser, cx), 0.5);
+    }
+
+    #[gpui_kit::test]
+    fn zooms_around_the_pointer_and_pans_within_the_photo(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_large_photo(cx);
+        let fit = zoom(&browser, cx);
+        let spot = (120., 90.);
+        let at = in_pane(spot, window, cx);
+
+        // A notch of the wheel zooms in by a quarter, the photo pixel under the pointer staying
+        // under it. Across, the photo is still narrower than the pane, so it stays in the middle.
+        let under = pixel_under(&browser, spot, cx);
+        scroll_at(at, ScrollDelta::Lines(point(0., 3.)), window, cx);
+        assert!((zoom(&browser, cx) - fit * 1.25).abs() < 1e-6);
+        let (left, _, width, _) = photo_bounds(&browser, cx);
+        assert!(width < 500.);
+        assert!((left * 2. + width - 500.).abs() < 1e-3);
+        assert!((pixel_under(&browser, spot, cx).1 - under.1).abs() < 1e-3);
+
+        // At 100%, the 1800 by 1200 photo is 900 by 600 logical pixels, and the pane 500 wide.
+        // Dragging moves it with the pointer...
+        act(window, cx, |window, cx| window.press("ctrl-0", cx));
+        act(window, cx, |window, cx| window.press("ctrl-alt-0", cx));
+        let (left, top, width, height) = photo_bounds(&browser, cx);
+        assert_eq!((width, height), (900., 600.));
+        act(window, cx, |window, cx| {
+            window.drag(at, at - point(px(40.), px(30.)), cx);
+        });
+        let moved = photo_bounds(&browser, cx);
+        assert!(close_to((moved.0, moved.1), (left - 40., top - 30.)));
+        // ...as far as its edges: its top left corner stops at the pane's.
+        act(window, cx, |window, cx| {
+            window.drag(at, at + point(px(2000.), px(2000.)), cx);
+        });
+        let stopped = photo_bounds(&browser, cx);
+        assert!(close_to((stopped.0, stopped.1), (0., 0.)));
+
+        // Two fingers on a touchpad pan too.
+        scroll_at(
+            at,
+            ScrollDelta::Pixels(point(px(-25.), px(-15.))),
+            window,
+            cx,
+        );
+        let panned = photo_bounds(&browser, cx);
+        assert!(close_to((panned.0, panned.1), (-25., -15.)));
+
+        // A pinch zooms around the pointer.
+        let under = pixel_under(&browser, spot, cx);
+        pinch_at(at, 0.5, window, cx);
+        assert!((zoom(&browser, cx) - 1.5).abs() < 1e-6);
+        assert!(close_to(pixel_under(&browser, spot, cx), under));
+
+        // A double-click switches to Fit, and another back to 100% at its point.
+        let double_click = ClickOptions::new()
+            .with_count(2)
+            .with_offset(point(px(spot.0), px(spot.1)));
+        act(window, cx, |window, cx| {
+            window.click_with_options("viewer-picture", double_click, cx);
+        });
+        assert_eq!(zoom(&browser, cx), fit);
+        let under = pixel_under(&browser, spot, cx);
+        act(window, cx, |window, cx| {
+            window.click_with_options("viewer-picture", double_click, cx);
+        });
+        assert_eq!(zoom(&browser, cx), 1.0);
+        assert!(close_to(pixel_under(&browser, spot, cx), under));
+    }
+
+    #[gpui_kit::test]
+    fn makes_the_full_picture_only_once_zoomed_in(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_large_photo(cx);
+        let pictures = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+                viewer.read(cx).pictures()
+            })
+        };
+        let drawn_side = |cx: &TestAppContext| {
+            let size = viewer_picture(&browser, cx).size(0);
+            size.width.0.max(size.height.0)
+        };
+        // Fitted, a PNG has only the picture made to fit.
+        let fitted = pictures(cx).fitted.expect("the fitted picture");
+        assert!(fitted < 900, "{fitted}");
+        assert_eq!(pictures(cx).full, None);
+
+        // At 50% the full picture is drawn as it is, and has a copy on the GPU.
+        act(window, cx, |window, cx| window.press("ctrl-=", cx));
+        assert_eq!(pictures(cx).full, Some(1800));
+        assert_eq!(drawn_side(cx), 1800);
+        let full = viewer_picture(&browser, cx);
+        assert!(on_gpu(&full, window, cx));
+
+        // Back at Fit, it goes.
+        act(window, cx, |window, cx| window.press("ctrl-0", cx));
+        assert_eq!(pictures(cx).full, None);
+        assert!(!on_gpu(&full, window, cx));
+
+        // Zoomed in less, the full picture is made, but would shimmer at that size: the fitted
+        // one stands in, soft...
+        let at = in_pane((100., 80.), window, cx);
+        scroll_at(at, ScrollDelta::Lines(point(0., 1.)), window, cx);
+        let zoomed = zoom(&browser, cx);
+        assert!(zoomed < 0.5, "{zoomed}");
+        assert_eq!(pictures(cx).full, Some(1800));
+        assert_eq!(pictures(cx).scaled, None);
+        assert_eq!(drawn_side(cx), i32::try_from(fitted).unwrap());
+
+        // ...until the zoom keeps still, and a copy of the full picture is made at its size.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        settle(window, cx);
+        let scaled = pictures(cx).scaled.expect("a copy at the zoom");
+        assert_eq!(f64::from(scaled), (1800. * zoomed).round());
+        assert_eq!(drawn_side(cx), i32::try_from(scaled).unwrap());
     }
 }

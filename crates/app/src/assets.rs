@@ -6,7 +6,10 @@ use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::{AssetSource, Result, SharedString};
 
 // Lucide icons outside GPUI Kit's default bundle. Add any other icon the app uses here.
-icon_assets!(ExtraIcons, [Image, ImageOff, LayoutGrid, List]);
+icon_assets!(
+    ExtraIcons,
+    [Image, ImageOff, LayoutGrid, List, ZoomIn, ZoomOut]
+);
 
 /// GPUI Kit's default icon bundle and the extra icons, as one asset source.
 pub struct AppAssets;
@@ -40,6 +43,8 @@ mod tests {
             IconName::ImageOff,
             IconName::LayoutGrid,
             IconName::List,
+            IconName::ZoomIn,
+            IconName::ZoomOut,
         ] {
             let path = icon.path();
             let svg = AppAssets.load(&path).unwrap();

@@ -14,7 +14,10 @@ Double-click a photo, or press Enter, to open it in the viewer, fitted to the
 window. It shows the camera's built-in preview at once, then a sharper picture
 if the window needs one. Left and Right, or Page Up and Page Down, step through
 the folder's photos, Home and End go to the first and last, and Esc goes back
-to the folder with the last photo seen selected. Zooming and panning come next.
+to the folder with the last photo seen selected. The mouse wheel zooms around
+the pointer, a double-click switches between fitting the window and 100%, and
+dragging moves a zoomed photo; Ctrl+0 fits, Ctrl+Alt+0 shows 100%, and + and -
+zoom in and out. A touchpad's pinch and two-finger scroll zoom and pan too.
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run

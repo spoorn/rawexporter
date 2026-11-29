@@ -46,6 +46,11 @@ gpui_kit::actions!(
         NextPhoto,
         FirstPhoto,
         LastPhoto,
+        ZoomIn,
+        ZoomOut,
+        FitToWindow,
+        /// Zooms to 100%: a photo pixel to a screen pixel.
+        ActualSize,
     ]
 );
 
@@ -125,6 +130,12 @@ pub struct Availability {
     pub next_photo: bool,
     pub first_photo: bool,
     pub last_photo: bool,
+    /// The viewer can zoom in further, or out towards Fit.
+    pub zoom_in: bool,
+    pub zoom_out: bool,
+    /// The photo is fitted to the window, or shown at 100%, for the View menu's check marks.
+    pub fitted: bool,
+    pub actual_size: bool,
 }
 
 pub struct Command {
@@ -255,6 +266,31 @@ pub fn commands() -> Vec<Command> {
             .keys(&["f5"])
             .menu(View, 1)
             .available_when(|available| available.folder),
+        // Zooming. Besides the keys Windows apps use, `+` and `-` alone, the numeric keypad's
+        // included, as photo viewers do; the viewer has no text to type into.
+        Command::new::<ZoomIn>("Zoom In")
+            .keys(&["ctrl-=", "ctrl-+", "=", "+"])
+            .in_viewer()
+            .menu(View, 2)
+            .available_when(|available| available.zoom_in),
+        Command::new::<ZoomOut>("Zoom Out")
+            .keys(&["ctrl--", "-"])
+            .in_viewer()
+            .menu(View, 2)
+            .available_when(|available| available.zoom_out),
+        Command::new::<FitToWindow>("Fit to Window")
+            .keys(&["ctrl-0"])
+            .in_viewer()
+            .menu(View, 2)
+            .available_when(|available| available.viewing)
+            .checked_when(|available| available.fitted),
+        // Not Ctrl+1, though the browser's Ctrl+1 can't reach the viewer: one key, one meaning.
+        Command::new::<ActualSize>("100%")
+            .keys(&["ctrl-alt-0"])
+            .in_viewer()
+            .menu(View, 2)
+            .available_when(|available| available.viewing)
+            .checked_when(|available| available.actual_size),
         Command::new::<GoBack>("Back")
             .keys(&["alt-left"])
             .menu(Go, 0)
@@ -482,7 +518,8 @@ mod tests {
         }
     }
 
-    /// Viewing a photo in the middle of the folder, as the browser describes it then.
+    /// Viewing a photo in the middle of the folder, fitted to the window, as the browser
+    /// describes it then.
     fn viewing() -> Availability {
         Availability {
             thumbnails: true,
@@ -491,6 +528,8 @@ mod tests {
             next_photo: true,
             first_photo: true,
             last_photo: true,
+            zoom_in: true,
+            fitted: true,
             ..Availability::default()
         }
     }
@@ -524,7 +563,17 @@ mod tests {
         );
         assert_eq!(
             items(&menus, "View"),
-            ["✓ Thumbnails", "Details", "---", "Refresh"]
+            [
+                "✓ Thumbnails",
+                "Details",
+                "---",
+                "Refresh",
+                "---",
+                "(Zoom In)",
+                "(Zoom Out)",
+                "(Fit to Window)",
+                "(100%)"
+            ]
         );
         assert_eq!(
             items(&menus, "Go"),
@@ -553,7 +602,28 @@ mod tests {
         assert_eq!(items(&menus, "Edit")[0], "(Select All)");
         assert_eq!(
             items(&menus, "View"),
-            ["(Thumbnails)", "(Details)", "---", "(Refresh)"]
+            [
+                "(Thumbnails)",
+                "(Details)",
+                "---",
+                "(Refresh)",
+                "---",
+                "Zoom In",
+                "(Zoom Out)",
+                "✓ Fit to Window",
+                "100%"
+            ]
+        );
+        // Zoomed in to 100%.
+        let actual_size = Availability {
+            zoom_out: true,
+            fitted: false,
+            actual_size: true,
+            ..viewing()
+        };
+        assert_eq!(
+            items(&super::menus(&actual_size), "View")[5..],
+            ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
         assert_eq!(
             items(&menus, "Go"),
@@ -619,6 +689,18 @@ mod tests {
         assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT]);
         assert_eq!(contexts_of("ctrl-,"), [APP_CONTEXT]);
         assert_eq!(contexts_of("alt-f4"), [APP_CONTEXT]);
+        // Zooming is the viewer's.
+        assert_eq!(contexts_of("ctrl-0"), [VIEWER_CONTEXT]);
+        assert_eq!(contexts_of("-"), [VIEWER_CONTEXT]);
+    }
+
+    #[test]
+    fn every_key_is_one_gpui_reads() {
+        for command in commands() {
+            for key in command.keys {
+                assert!(Keystroke::parse(key).is_ok(), "{}: {key}", command.label);
+            }
+        }
     }
 
     #[test]
