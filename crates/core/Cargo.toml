@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 exif.workspace = true
+hpvcd.workspace = true
 # The JPEG encoder compresses the thumbnails kept on disk. GPUI enables the same feature, so the
 # app builds it either way.
 image = { workspace = true, features = ["jpeg", "png"] }

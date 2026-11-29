@@ -12,6 +12,9 @@ anyhow = "1.0.100"
 dirs = "6.0.0"
 exif = { package = "kamadak-exif", version = "0.6.1" }
 gpui-kit = "=0.11.0"
+# Pure-Rust HEVC decoder for HEIF. Pinned: upgrade in a change of its own and rerun the real-photo
+# tests, which compare its output with the ARW of the same shot.
+hpvcd = "=0.3.6"
 image = { version = "0.25.10", default-features = false }
 jiff = "1.0.3"
 jpeg-decoder = { version = "0.3.2", default-features = false }
@@ -20,6 +23,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
 windows-sys = "0.61.2"
+
+# HEVC decoding unoptimized is too slow for thumbnails, so debug builds and tests optimize the
+# decoder alone.
+[profile.dev.package.hpvcd]
+opt-level = 3
 
 [profile.release]
 strip = true

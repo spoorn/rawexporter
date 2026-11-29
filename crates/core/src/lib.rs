@@ -5,6 +5,7 @@ mod arw;
 pub mod browse;
 pub mod export;
 pub mod format;
+mod heif;
 mod jpeg;
 mod metadata;
 pub mod thumbnail;

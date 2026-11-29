@@ -24,9 +24,7 @@ use gpui_kit::{
     transparent_black, uniform_list,
 };
 use imangoe_core::browse::{Entry, EntryKind};
-use imangoe_core::thumbnail::{
-    Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest, can_thumbnail,
-};
+use imangoe_core::thumbnail::{Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest};
 
 use super::OpenEntry;
 use super::selection::{Click, InView, Layout};
@@ -245,7 +243,7 @@ impl ThumbnailGrid {
             let start = (row * columns).min(entries.len());
             let end = (start + columns).min(entries.len());
             for entry in &entries[start..end] {
-                if !matches!(entry.kind, EntryKind::Image(format) if can_thumbnail(format)) {
+                if entry.is_folder() {
                     continue;
                 }
                 counted += 1;
@@ -354,17 +352,6 @@ impl ThumbnailGrid {
                     "Folder".into(),
                     None,
                 ),
-                EntryKind::Image(format) if !can_thumbnail(format) => {
-                    let message = SharedString::from(format!(
-                        "{} thumbnails aren't supported yet",
-                        format.label()
-                    ));
-                    (
-                        placeholder(Lucide::Image, Some(format.label()), tile, cx),
-                        message.clone(),
-                        Some(message),
-                    )
-                }
                 EntryKind::Image(_) => {
                     let found = self.store.lookup(&entry.path, version_of(entry));
                     match (found.picture, found.failure) {
@@ -376,13 +363,13 @@ impl ThumbnailGrid {
                             let message =
                                 SharedString::from(format!("Can't show this image: {failure}"));
                             (
-                                placeholder(Lucide::ImageOff, None, tile, cx),
+                                placeholder(Lucide::ImageOff, tile, cx),
                                 message.clone(),
                                 Some(message),
                             )
                         }
                         (None, None) => (
-                            placeholder(Lucide::Image, None, tile, cx),
+                            placeholder(Lucide::Image, tile, cx),
                             "Loading thumbnail".into(),
                             None,
                         ),
@@ -569,21 +556,18 @@ fn picture(image: Arc<RenderImage>, tile: f32, scale: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// A stand-in for a thumbnail: an icon in a muted box shaped like a 3:2 photo, with an optional
-/// label such as the format.
-fn placeholder(icon: Lucide, label: Option<&'static str>, tile: f32, cx: &App) -> AnyElement {
+/// A stand-in for a thumbnail: an icon in a muted box shaped like a 3:2 photo.
+fn placeholder(icon: Lucide, tile: f32, cx: &App) -> AnyElement {
     let theme = cx.theme();
     v_flex()
         .w(px(tile * 0.9))
         .h(px(tile * 0.6))
         .items_center()
         .justify_center()
-        .gap_1()
         .rounded(theme.radius)
         .bg(theme.muted)
         .text_color(theme.muted_foreground)
         .child(Icon::new(icon).size(px((tile * 0.2).clamp(16., 40.))))
-        .children(label.map(|label| div().text_xs().child(label)))
         .into_any_element()
 }
 

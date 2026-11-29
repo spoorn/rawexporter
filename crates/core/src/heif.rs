@@ -1,0 +1,950 @@
+//! HEIF images (`.HIF`, `.HEIC`). A HEIF file is a tree of ISO base media boxes. Its `meta` box
+//! lists the items in the file, pictures and metadata such as Exif. For each item it says where
+//! its bytes are (`iloc`), which properties it has (`iprp`: its size, rotation and colour, and the
+//! configuration its HEVC decoder needs), and how items refer to each other (`iref`: the
+//! thumbnails of a picture, the tiles of a grid).
+//!
+//! An a6700 HIF holds the full-size 6192x4128 picture as a 2x2 grid of HEVC tiles, a 1616x1080
+//! HEVC preview, a 320x212 HEVC thumbnail and a 160x120 JPEG thumbnail. Each HEVC picture is coded
+//! at a size padded to whole coding blocks, 320x256 for the thumbnail, and cropped to the size its
+//! properties declare. HEVC is decoded by `hpvcd`, which is pure Rust.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use hpvcd::{Cicp, MatrixCoefficients, Primaries, TransferFunction};
+use image::{RgbaImage, imageops};
+
+/// The largest `meta` box read. An a6700's is under 2 KB.
+const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest item read. The tiles of an a6700's full-size picture are about 1.3 MB each.
+const MAX_ITEM_BYTES: u64 = 256 * 1024 * 1024;
+/// The most pixels a decoded picture may have, four times an a6700's.
+const MAX_PIXELS: u64 = 100_000_000;
+const MAX_GRID_TILES: usize = 1024;
+
+/// A picture in a HEIF file, as its properties describe it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub id: u32,
+    /// The width as stored, before the transforms.
+    pub width: u32,
+    /// The height as stored, before the transforms.
+    pub height: u32,
+    /// The rotation and mirroring that turn the stored picture the right way up, in order.
+    pub transforms: Vec<Transform>,
+    is_grid: bool,
+}
+
+impl Picture {
+    /// The size shown: the stored size, turned by the transforms.
+    pub fn shown_size(&self) -> (u32, u32) {
+        let quarter_turns: u32 = self
+            .transforms
+            .iter()
+            .map(|transform| match transform {
+                Transform::Rotate(turns) => u32::from(*turns),
+                _ => 0,
+            })
+            .sum();
+        if quarter_turns % 2 == 1 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+/// A transform of a HEIF picture, from its `irot` and `imir` properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transform {
+    /// Quarter turns anticlockwise, from 1 to 3.
+    Rotate(u8),
+    /// Top and bottom swap: mirroring with axis 0, as libheif reads it.
+    FlipTopBottom,
+    /// Left and right swap: mirroring with axis 1.
+    FlipLeftRight,
+}
+
+/// What a HEIF file's `meta` box says about the items in it.
+#[derive(Debug)]
+pub struct HeifFile {
+    len: u64,
+    primary: u32,
+    items: HashMap<u32, Item>,
+    properties: Vec<Property>,
+    references: Vec<Reference>,
+    /// Where the `idat` box's data is in the file, as offset and length, for items stored there.
+    idat: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Default)]
+struct Item {
+    kind: [u8; 4],
+    location: Option<Location>,
+    /// Indexes into the file's properties, in the order the item lists them.
+    properties: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct Location {
+    in_idat: bool,
+    /// The offset and length of each extent. A length of 0 runs to the end.
+    extents: Vec<(u64, u64)>,
+}
+
+#[derive(Debug)]
+enum Property {
+    Size(u32, u32),
+    HevcConfig(Vec<u8>),
+    Rotation(u8),
+    Mirror(u8),
+    Colour(Cicp),
+    Other,
+}
+
+#[derive(Debug)]
+struct Reference {
+    kind: [u8; 4],
+    from: u32,
+    to: Vec<u32>,
+}
+
+/// Reads a HEIF file's `meta` box. Only the top-level box headers and that box are read, by
+/// seeking to them, so wrap a file in a `BufReader`.
+pub fn read_heif<R: Read + Seek>(reader: &mut R) -> Result<HeifFile> {
+    let len = reader.seek(SeekFrom::End(0))?;
+    let mut position = 0;
+    loop {
+        ensure!(len.saturating_sub(position) >= 8, "no meta box");
+        let header = read_at(reader, len, position, 8)?;
+        let mut header = Bytes::new(&header);
+        let size = header.u32()?;
+        let kind = header.fourcc()?;
+        let (size, header_len) = match size {
+            0 => (len - position, 8),
+            1 => (
+                Bytes::new(&read_at(reader, len, position + 8, 8)?).u64()?,
+                16,
+            ),
+            size => (u64::from(size), 8),
+        };
+        ensure!(size >= header_len, "invalid box size at offset {position}");
+        if &kind == b"meta" {
+            ensure!(size <= MAX_META_BYTES, "the meta box is too large");
+            let body_len = usize::try_from(size - header_len)?;
+            let body = read_at(reader, len, position + header_len, body_len)?;
+            return parse_meta(&body, position + header_len, len);
+        }
+        position = position
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("invalid box size at offset {position}"))?;
+    }
+}
+
+impl HeifFile {
+    /// The main picture.
+    pub fn primary(&self) -> Result<Picture> {
+        self.picture(self.primary)
+            .context("unable to read the main picture")
+    }
+
+    /// The main picture's built-in thumbnails that can be decoded. A JPEG one is left out.
+    pub fn thumbnails(&self) -> Vec<Picture> {
+        self.references
+            .iter()
+            .filter(|reference| &reference.kind == b"thmb" && reference.to.contains(&self.primary))
+            .filter_map(|reference| self.picture(reference.from).ok())
+            .collect()
+    }
+
+    /// Decodes a picture as RGBA, cropped to its declared size and the right way up.
+    pub fn decode<R: Read + Seek>(&self, reader: &mut R, picture: &Picture) -> Result<RgbaImage> {
+        ensure!(
+            u64::from(picture.width) * u64::from(picture.height) <= MAX_PIXELS,
+            "the {}x{} picture is too large",
+            picture.width,
+            picture.height
+        );
+        let image = if picture.is_grid {
+            self.decode_grid(reader, picture)?
+        } else {
+            self.decode_hevc(reader, picture.id, picture.width, picture.height)?
+        };
+        Ok(apply_transforms(image, &picture.transforms))
+    }
+
+    fn picture(&self, id: u32) -> Result<Picture> {
+        let item = self
+            .items
+            .get(&id)
+            .ok_or_else(|| anyhow!("item {id} isn't listed"))?;
+        let is_grid = match &item.kind {
+            b"hvc1" => false,
+            b"grid" => true,
+            kind => bail!(
+                "item {id} is a {} picture, which isn't supported",
+                String::from_utf8_lossy(kind)
+            ),
+        };
+        let mut size = None;
+        let mut transforms = Vec::new();
+        for property in self.properties_of(id) {
+            match *property {
+                Property::Size(width, height) => size = Some((width, height)),
+                Property::Rotation(0) => {}
+                Property::Rotation(turns) => transforms.push(Transform::Rotate(turns)),
+                Property::Mirror(0) => transforms.push(Transform::FlipTopBottom),
+                Property::Mirror(_) => transforms.push(Transform::FlipLeftRight),
+                _ => {}
+            }
+        }
+        let (width, height) = size.ok_or_else(|| anyhow!("item {id} has no size"))?;
+        ensure!(width > 0 && height > 0, "item {id} is empty");
+        Ok(Picture {
+            id,
+            width,
+            height,
+            transforms,
+            is_grid,
+        })
+    }
+
+    fn properties_of(&self, id: u32) -> impl Iterator<Item = &Property> {
+        self.items
+            .get(&id)
+            .into_iter()
+            .flat_map(|item| item.properties.iter())
+            .filter_map(|&index| self.properties.get(index))
+    }
+
+    /// Decodes an HEVC item, `width` by `height` once cropped, as stored.
+    fn decode_hevc<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<RgbaImage> {
+        let config = self
+            .properties_of(id)
+            .find_map(|property| match property {
+                Property::HevcConfig(config) => Some(config.as_slice()),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow!("item {id} has no HEVC configuration"))?;
+        let colour = self.properties_of(id).find_map(|property| match property {
+            Property::Colour(colour) => Some(*colour),
+            _ => None,
+        });
+        let stream = annex_b(config, &self.read_item(reader, id)?)
+            .with_context(|| format!("item {id} has invalid HEVC data"))?;
+        let (coded_width, coded_height, pixels) =
+            decode_frame(&stream, colour).with_context(|| format!("unable to decode item {id}"))?;
+        ensure!(
+            coded_width >= width && coded_height >= height,
+            "item {id} decodes to {coded_width}x{coded_height}, smaller than its {width}x{height}"
+        );
+        let image = RgbaImage::from_raw(coded_width, coded_height, pixels)
+            .ok_or_else(|| anyhow!("item {id} decoded to the wrong number of pixels"))?;
+        if (coded_width, coded_height) == (width, height) {
+            Ok(image)
+        } else {
+            Ok(imageops::crop_imm(&image, 0, 0, width, height).to_image())
+        }
+    }
+
+    /// Decodes a grid of HEVC tiles into one picture.
+    fn decode_grid<R: Read + Seek>(&self, reader: &mut R, grid: &Picture) -> Result<RgbaImage> {
+        let data = self.read_item(reader, grid.id)?;
+        let mut layout = Bytes::new(&data);
+        layout.u8()?;
+        let flags = layout.u8()?;
+        let rows = u32::from(layout.u8()?) + 1;
+        let columns = u32::from(layout.u8()?) + 1;
+        let (width, height) = if flags & 1 == 0 {
+            (u32::from(layout.u16()?), u32::from(layout.u16()?))
+        } else {
+            (layout.u32()?, layout.u32()?)
+        };
+        ensure!(
+            (width, height) == (grid.width, grid.height),
+            "the grid's {width}x{height} layout doesn't match its {}x{} size",
+            grid.width,
+            grid.height
+        );
+        let tiles = self
+            .references
+            .iter()
+            .find(|reference| &reference.kind == b"dimg" && reference.from == grid.id)
+            .map_or(&[][..], |reference| reference.to.as_slice());
+        ensure!(
+            tiles.len() <= MAX_GRID_TILES && tiles.len() as u64 == u64::from(rows * columns),
+            "the grid has {} tiles for {columns}x{rows}",
+            tiles.len()
+        );
+        let first = self.picture(tiles[0])?;
+        let (tile_width, tile_height) = (first.width, first.height);
+        ensure!(
+            u64::from(tile_width) * u64::from(columns) >= u64::from(width)
+                && u64::from(tile_height) * u64::from(rows) >= u64::from(height),
+            "the grid's tiles don't cover it"
+        );
+        let mut canvas = RgbaImage::new(width, height);
+        for (index, &tile) in tiles.iter().enumerate() {
+            let picture = self.picture(tile)?;
+            ensure!(
+                !picture.is_grid && (picture.width, picture.height) == (tile_width, tile_height),
+                "the grid's tiles differ"
+            );
+            let image = self.decode_hevc(reader, tile, tile_width, tile_height)?;
+            let (row, column) = (index as u32 / columns, index as u32 % columns);
+            let (x, y) = (column * tile_width, row * tile_height);
+            imageops::replace(&mut canvas, &image, i64::from(x), i64::from(y));
+        }
+        Ok(canvas)
+    }
+
+    /// An item's bytes, from the file or from the `idat` box.
+    fn read_item<R: Read + Seek>(&self, reader: &mut R, id: u32) -> Result<Vec<u8>> {
+        let location = self
+            .items
+            .get(&id)
+            .and_then(|item| item.location.as_ref())
+            .ok_or_else(|| anyhow!("item {id} has no data"))?;
+        let (area_start, area_len) = if location.in_idat {
+            self.idat
+                .ok_or_else(|| anyhow!("item {id} is in a missing idat box"))?
+        } else {
+            (0, self.len)
+        };
+        let mut data = Vec::new();
+        for &(offset, length) in &location.extents {
+            let length = match length {
+                0 => area_len.saturating_sub(offset),
+                length => length,
+            };
+            let in_area = offset
+                .checked_add(length)
+                .is_some_and(|end| end <= area_len);
+            ensure!(in_area, "item {id} runs past the end of the file");
+            ensure!(
+                data.len() as u64 + length <= MAX_ITEM_BYTES,
+                "item {id} is too large"
+            );
+            let bytes = read_at(
+                reader,
+                self.len,
+                area_start + offset,
+                usize::try_from(length)?,
+            )?;
+            data.extend_from_slice(&bytes);
+        }
+        Ok(data)
+    }
+}
+
+fn parse_meta(meta: &[u8], meta_offset: u64, len: u64) -> Result<HeifFile> {
+    let mut file = HeifFile {
+        len,
+        primary: 0,
+        items: HashMap::new(),
+        properties: Vec::new(),
+        references: Vec::new(),
+        idat: None,
+    };
+    let mut body = Bytes::new(meta);
+    body.full_box()?;
+    let children_offset = meta_offset + 4;
+    let mut has_primary = false;
+    for child in boxes(body.rest())? {
+        let mut body = Bytes::new(child.body);
+        match &child.kind {
+            b"hdlr" => {
+                body.full_box()?;
+                body.u32()?;
+                ensure!(&body.fourcc()? == b"pict", "the file holds no pictures");
+            }
+            b"pitm" => {
+                let (version, _) = body.full_box()?;
+                file.primary = if version == 0 {
+                    u32::from(body.u16()?)
+                } else {
+                    body.u32()?
+                };
+                has_primary = true;
+            }
+            b"iinf" => parse_iinf(&mut file, body)?,
+            b"iloc" => parse_iloc(&mut file, body)?,
+            b"iref" => parse_iref(&mut file, body)?,
+            b"iprp" => parse_iprp(&mut file, child.body)?,
+            b"idat" => {
+                let start = children_offset + child.offset as u64;
+                file.idat = Some((start, child.body.len() as u64));
+            }
+            _ => {}
+        }
+    }
+    ensure!(has_primary, "no main picture is named");
+    Ok(file)
+}
+
+fn parse_iinf(file: &mut HeifFile, mut body: Bytes) -> Result<()> {
+    let (version, _) = body.full_box()?;
+    if version == 0 {
+        body.u16()?;
+    } else {
+        body.u32()?;
+    }
+    for entry in boxes(body.rest())? {
+        if &entry.kind != b"infe" {
+            continue;
+        }
+        let mut entry = Bytes::new(entry.body);
+        let (version, _) = entry.full_box()?;
+        // Versions before 2 name no item type.
+        if version < 2 {
+            continue;
+        }
+        let id = if version == 2 {
+            u32::from(entry.u16()?)
+        } else {
+            entry.u32()?
+        };
+        entry.u16()?;
+        file.items.entry(id).or_default().kind = entry.fourcc()?;
+    }
+    Ok(())
+}
+
+fn parse_iloc(file: &mut HeifFile, mut body: Bytes) -> Result<()> {
+    let (version, _) = body.full_box()?;
+    ensure!(version <= 2, "unsupported iloc version {version}");
+    let sizes = body.u8()?;
+    let more_sizes = body.u8()?;
+    let (offset_size, length_size, base_size) = (sizes >> 4, sizes & 15, more_sizes >> 4);
+    let index_size = if version >= 1 { more_sizes & 15 } else { 0 };
+    let count = if version < 2 {
+        u32::from(body.u16()?)
+    } else {
+        body.u32()?
+    };
+    for _ in 0..count {
+        let id = if version < 2 {
+            u32::from(body.u16()?)
+        } else {
+            body.u32()?
+        };
+        let method = if version >= 1 { body.u16()? & 15 } else { 0 };
+        body.u16()?;
+        let base = body.sized(base_size)?;
+        let extent_count = body.u16()?;
+        let mut extents = Vec::new();
+        for _ in 0..extent_count {
+            body.sized(index_size)?;
+            let offset = base
+                .checked_add(body.sized(offset_size)?)
+                .ok_or_else(|| anyhow!("item {id} has an invalid offset"))?;
+            extents.push((offset, body.sized(length_size)?));
+        }
+        // Method 2 points into other items, which no camera does; such items can't be read.
+        let location = match method {
+            0 | 1 => Some(Location {
+                in_idat: method == 1,
+                extents,
+            }),
+            _ => None,
+        };
+        file.items.entry(id).or_default().location = location;
+    }
+    Ok(())
+}
+
+fn parse_iref(file: &mut HeifFile, mut body: Bytes) -> Result<()> {
+    let (version, _) = body.full_box()?;
+    let wide = version != 0;
+    let id = |bytes: &mut Bytes| -> Result<u32> {
+        if wide {
+            bytes.u32()
+        } else {
+            bytes.u16().map(u32::from)
+        }
+    };
+    for reference in boxes(body.rest())? {
+        let mut bytes = Bytes::new(reference.body);
+        let from = id(&mut bytes)?;
+        let count = bytes.u16()?;
+        let to = (0..count).map(|_| id(&mut bytes)).collect::<Result<_>>()?;
+        file.references.push(Reference {
+            kind: reference.kind,
+            from,
+            to,
+        });
+    }
+    Ok(())
+}
+
+fn parse_iprp(file: &mut HeifFile, iprp: &[u8]) -> Result<()> {
+    for child in boxes(iprp)? {
+        match &child.kind {
+            b"ipco" => {
+                for property in boxes(child.body)? {
+                    // A property that can't be read only matters to an item that needs it.
+                    let parsed = parse_property(&property.kind, Bytes::new(property.body));
+                    file.properties.push(parsed.unwrap_or(Property::Other));
+                }
+            }
+            b"ipma" => {
+                let mut body = Bytes::new(child.body);
+                let (version, flags) = body.full_box()?;
+                for _ in 0..body.u32()? {
+                    let id = if version < 1 {
+                        u32::from(body.u16()?)
+                    } else {
+                        body.u32()?
+                    };
+                    let count = body.u8()?;
+                    let item = file.items.entry(id).or_default();
+                    for _ in 0..count {
+                        let index = if flags & 1 == 0 {
+                            usize::from(body.u8()? & 0x7F)
+                        } else {
+                            usize::from(body.u16()? & 0x7FFF)
+                        };
+                        // Index 0 means no property; the rest count from 1.
+                        if let Some(index) = index.checked_sub(1) {
+                            item.properties.push(index);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_property(kind: &[u8; 4], mut body: Bytes) -> Result<Property> {
+    Ok(match kind {
+        b"ispe" => {
+            body.full_box()?;
+            Property::Size(body.u32()?, body.u32()?)
+        }
+        b"hvcC" => Property::HevcConfig(body.rest().to_vec()),
+        b"irot" => Property::Rotation(body.u8()? & 3),
+        b"imir" => Property::Mirror(body.u8()? & 1),
+        b"colr" if &body.fourcc()? == b"nclx" => {
+            // The code points are 16-bit; anything past 255 is unknown, read as unspecified.
+            let mut code = || body.u16().map(|value| u8::try_from(value).unwrap_or(2));
+            let primaries = Primaries::from_u8(code()?);
+            let transfer = TransferFunction::from_u8(code()?);
+            let matrix = MatrixCoefficients::from_u8(code()?);
+            let full_range = body.u8()? >> 7 == 1;
+            Property::Colour(Cicp {
+                primaries,
+                transfer,
+                matrix,
+                full_range,
+            })
+        }
+        _ => Property::Other,
+    })
+}
+
+/// The HEVC stream of a picture item: the parameter sets from its decoder configuration, then its
+/// NAL units, each behind an Annex B start code.
+fn annex_b(config: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    const START_CODE: [u8; 4] = [0, 0, 0, 1];
+    let mut config = Bytes::new(config);
+    config.take(21)?;
+    let length_size = usize::from(config.u8()? & 3) + 1;
+    let mut stream = Vec::with_capacity(data.len() + 1024);
+    for _ in 0..config.u8()? {
+        config.u8()?;
+        for _ in 0..config.u16()? {
+            let length = usize::from(config.u16()?);
+            stream.extend_from_slice(&START_CODE);
+            stream.extend_from_slice(config.take(length)?);
+        }
+    }
+    let mut data = Bytes::new(data);
+    while data.rest().len() >= length_size {
+        let length = usize::try_from(data.number(length_size)?)?;
+        // Zeros past the last NAL unit are padding.
+        if length == 0 {
+            break;
+        }
+        stream.extend_from_slice(&START_CODE);
+        stream.extend_from_slice(data.take(length)?);
+    }
+    Ok(stream)
+}
+
+/// Decodes the first picture of an HEVC stream as RGBA at its coded size, converting its colours
+/// as `colour` says, or else as the stream says, or else as HEIF's default. The decoder is
+/// a dependency: should it panic on a damaged file, that becomes an error, not a crash.
+fn decode_frame(stream: &[u8], colour: Option<Cicp>) -> Result<(u32, u32, Vec<u8>)> {
+    let decoded = catch_unwind(AssertUnwindSafe(|| -> Result<(u32, u32, Vec<u8>)> {
+        let frames = hpvcd::decode_hevc(stream)?;
+        let frame = frames
+            .first()
+            .ok_or_else(|| anyhow!("the HEVC data holds no picture"))?;
+        let colour = colour
+            .or_else(|| frame.signaled_color())
+            .unwrap_or_else(Cicp::heif_default);
+        let width = u32::try_from(frame.width())?;
+        let height = u32::try_from(frame.height())?;
+        Ok((width, height, frame.to_rgba8_with_color(colour)))
+    }));
+    decoded.unwrap_or_else(|_| bail!("the HEVC decoder failed"))
+}
+
+fn apply_transforms(image: RgbaImage, transforms: &[Transform]) -> RgbaImage {
+    transforms
+        .iter()
+        .fold(image, |image, transform| match transform {
+            // `image` turns clockwise.
+            Transform::Rotate(1) => imageops::rotate270(&image),
+            Transform::Rotate(2) => imageops::rotate180(&image),
+            Transform::Rotate(3) => imageops::rotate90(&image),
+            Transform::Rotate(_) => image,
+            Transform::FlipTopBottom => imageops::flip_vertical(&image),
+            Transform::FlipLeftRight => imageops::flip_horizontal(&image),
+        })
+}
+
+/// Reads `count` bytes at `offset`, failing unless they're all in the file.
+fn read_at<R: Read + Seek>(reader: &mut R, len: u64, offset: u64, count: usize) -> Result<Vec<u8>> {
+    let in_file = offset
+        .checked_add(count as u64)
+        .is_some_and(|end| end <= len);
+    ensure!(
+        in_file,
+        "truncated file: {count} bytes at offset {offset} are missing"
+    );
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; count];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A box inside another: its type, where its body starts in the parent's body, and the body.
+struct RawBox<'a> {
+    kind: [u8; 4],
+    offset: usize,
+    body: &'a [u8],
+}
+
+/// The boxes that make up `data`. Fewer than 8 bytes at the end are padding.
+fn boxes(data: &[u8]) -> Result<Vec<RawBox<'_>>> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    while data.len() - start >= 8 {
+        let mut header = Bytes::new(&data[start..]);
+        let size = header.u32()?;
+        let kind = header.fourcc()?;
+        let (size, header_len) = match size {
+            0 => ((data.len() - start) as u64, 8),
+            1 => (header.u64()?, 16),
+            size => (u64::from(size), 8),
+        };
+        let end = usize::try_from(size)
+            .ok()
+            .filter(|&size| size >= header_len)
+            .and_then(|size| start.checked_add(size))
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| {
+                anyhow!(
+                    "the {} box at {start} runs past the box holding it",
+                    String::from_utf8_lossy(&kind)
+                )
+            })?;
+        found.push(RawBox {
+            kind,
+            offset: start + header_len,
+            body: &data[start + header_len..end],
+        });
+        start = end;
+    }
+    Ok(found)
+}
+
+/// Reads big-endian numbers from a box, failing at its end.
+struct Bytes<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Bytes<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        self.data
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8]> {
+        let (taken, rest) = self
+            .data
+            .split_at_checked(count)
+            .ok_or_else(|| anyhow!("truncated HEIF box"))?;
+        self.data = rest;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (taken, rest) = self
+            .data
+            .split_first_chunk::<N>()
+            .ok_or_else(|| anyhow!("truncated HEIF box"))?;
+        self.data = rest;
+        Ok(*taken)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        self.array().map(|[byte]: [u8; 1]| byte)
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        self.array().map(u32::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+
+    fn fourcc(&mut self) -> Result<[u8; 4]> {
+        self.array()
+    }
+
+    /// A full box's version and flags.
+    fn full_box(&mut self) -> Result<(u8, u32)> {
+        let [version, flags @ ..] = self.array::<4>()?;
+        let [a, b, c] = flags;
+        Ok((version, u32::from_be_bytes([0, a, b, c])))
+    }
+
+    /// A number `size` bytes long, as `iloc` codes them: 0, 4 or 8 bytes.
+    fn sized(&mut self, size: u8) -> Result<u64> {
+        match size {
+            0 => Ok(0),
+            4 => self.u32().map(u64::from),
+            8 => self.u64(),
+            _ => bail!("invalid iloc field size {size}"),
+        }
+    }
+
+    /// A number of 1 to 8 bytes.
+    fn number(&mut self, count: usize) -> Result<u64> {
+        ensure!(count <= 8, "a {count}-byte number is too long");
+        Ok(self
+            .take(count)?
+            .iter()
+            .fold(0, |value, &byte| (value << 8) | u64::from(byte)))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::fs;
+    use std::io::Cursor;
+
+    use image::Rgba;
+
+    use super::*;
+
+    /// The committed a6700 HIF, cut down: see its README.
+    pub(crate) fn fixture() -> Vec<u8> {
+        fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/a6700.hif"
+        ))
+        .unwrap()
+    }
+
+    fn read(data: &[u8]) -> Result<HeifFile> {
+        read_heif(&mut Cursor::new(data))
+    }
+
+    #[test]
+    fn lists_the_pictures_in_an_a6700_file() {
+        let file = read(&fixture()).unwrap();
+
+        let primary = file.primary().unwrap();
+        assert_eq!((primary.id, primary.width, primary.height), (5, 6192, 4128));
+        assert!(primary.is_grid);
+        assert!(primary.transforms.is_empty());
+        // The 160x120 JPEG thumbnail, item 8, isn't one that can be decoded.
+        let thumbnails: Vec<(u32, u32, u32)> = file
+            .thumbnails()
+            .iter()
+            .map(|picture| (picture.id, picture.width, picture.height))
+            .collect();
+        assert_eq!(thumbnails, [(6, 1616, 1080), (7, 320, 212)]);
+    }
+
+    #[test]
+    fn decodes_the_built_in_thumbnail_and_preview() {
+        let data = fixture();
+        let file = read(&data).unwrap();
+        for picture in file.thumbnails() {
+            let image = file.decode(&mut Cursor::new(&data), &picture).unwrap();
+
+            assert_eq!(image.dimensions(), (picture.width, picture.height));
+            // Cropped to the photo: the coded picture's padding below it is black.
+            let bottom = image.height() - 1;
+            let row: Vec<_> = (0..image.width())
+                .map(|x| image.get_pixel(x, bottom).0)
+                .collect();
+            assert!(
+                row.iter().any(|pixel| pixel[..3] != [0, 0, 0]),
+                "{}",
+                picture.id
+            );
+            assert!(row.iter().all(|pixel| pixel[3] == u8::MAX));
+        }
+    }
+
+    #[test]
+    fn says_when_the_main_picture_is_missing_its_tiles() {
+        let data = fixture();
+        let file = read(&data).unwrap();
+
+        let error = file
+            .decode(&mut Cursor::new(&data), &file.primary().unwrap())
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("item 1 runs past the end of the file"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn returns_errors_for_files_cut_short_or_damaged() {
+        let data = fixture();
+        // Every cut through the boxes at the start, then a few through the pictures.
+        let cuts = (0..4200).chain((4200..data.len()).step_by(4093));
+        for cut in cuts {
+            let data = &data[..cut];
+            if let Ok(file) = read(data) {
+                for picture in file.thumbnails().iter().chain(file.primary().ok().as_ref()) {
+                    let _ = file.decode(&mut Cursor::new(data), picture);
+                }
+            }
+        }
+        // Each byte of the boxes at the start set to 0xFF in turn. Decoding takes a few
+        // milliseconds, so only every 16th damaged file goes that far.
+        for at in 0..1900 {
+            let mut damaged = data.clone();
+            damaged[at] = 0xFF;
+            if let Ok(file) = read(&damaged) {
+                let thumbnails = file.thumbnails();
+                let _ = file.primary();
+                if at % 16 == 0
+                    && let Some(picture) = thumbnails.last()
+                {
+                    let _ = file.decode(&mut Cursor::new(&damaged), picture);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_files_without_pictures() {
+        for data in [&b""[..], b"\0\0\0\x10ftypheix\0\0\0\0", b"\0\0\0\x08meta"] {
+            assert!(read(data).is_err());
+        }
+    }
+
+    #[test]
+    fn reads_box_sizes_safely() {
+        // A box claiming more than it has, one with a 64-bit size, and one running to the end.
+        assert!(boxes(b"\0\0\0\x20free\0\0\0\0").is_err());
+        let long = b"\0\0\0\x01free\0\0\0\0\0\0\0\x14abcd";
+        assert_eq!(boxes(long).unwrap()[0].body, b"abcd");
+        let to_end = b"\0\0\0\0mdatxyz";
+        assert_eq!(boxes(to_end).unwrap()[0].body, b"xyz");
+        // A size smaller than the header.
+        assert!(boxes(b"\0\0\0\x04free").is_err());
+    }
+
+    /// A 3x2 picture whose every pixel differs, for following where pixels go.
+    fn numbered() -> RgbaImage {
+        RgbaImage::from_fn(3, 2, |x, y| Rgba([(y * 3 + x) as u8, 0, 0, 255]))
+    }
+
+    fn values(image: &RgbaImage) -> Vec<Vec<u8>> {
+        (0..image.height())
+            .map(|y| {
+                (0..image.width())
+                    .map(|x| image.get_pixel(x, y)[0])
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn turns_anticlockwise_and_mirrors() {
+        // 0 1 2
+        // 3 4 5
+        let turned = apply_transforms(numbered(), &[Transform::Rotate(1)]);
+        assert_eq!(values(&turned), [[2, 5], [1, 4], [0, 3]]);
+        let flipped = apply_transforms(numbered(), &[Transform::FlipTopBottom]);
+        assert_eq!(values(&flipped), [[3, 4, 5], [0, 1, 2]]);
+        let mirrored = apply_transforms(numbered(), &[Transform::FlipLeftRight]);
+        assert_eq!(values(&mirrored), [[2, 1, 0], [5, 4, 3]]);
+        // In order: a quarter turn anticlockwise, then left and right swap.
+        let both = apply_transforms(
+            numbered(),
+            &[Transform::Rotate(1), Transform::FlipLeftRight],
+        );
+        assert_eq!(values(&both), [[5, 2], [4, 1], [3, 0]]);
+    }
+
+    #[test]
+    fn the_shown_size_follows_the_turns() {
+        let picture = |transforms| Picture {
+            id: 1,
+            width: 6192,
+            height: 4128,
+            transforms,
+            is_grid: false,
+        };
+
+        assert_eq!(picture(vec![]).shown_size(), (6192, 4128));
+        assert_eq!(
+            picture(vec![Transform::Rotate(1)]).shown_size(),
+            (4128, 6192)
+        );
+        assert_eq!(
+            picture(vec![Transform::Rotate(2)]).shown_size(),
+            (6192, 4128)
+        );
+        let mirrored = vec![Transform::Rotate(3), Transform::FlipTopBottom];
+        assert_eq!(picture(mirrored).shown_size(), (4128, 6192));
+    }
+
+    #[test]
+    fn builds_the_hevc_stream_from_its_configuration_and_data() {
+        // A configuration with 4-byte lengths and one array holding one 3-byte NAL unit.
+        let mut config = vec![0; 21];
+        config.extend_from_slice(&[0xF3, 1, 0x20, 0, 1, 0, 3, 0x40, 0x01, 0x0C]);
+        let data = [0, 0, 0, 2, 0x26, 0x01, 0, 0, 0, 0, 0, 0];
+
+        let stream = annex_b(&config, &data).unwrap();
+
+        assert_eq!(
+            stream,
+            [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x26, 0x01]
+        );
+        // A length running past the data.
+        assert!(annex_b(&config, &[0, 0, 0, 9, 1]).is_err());
+    }
+}

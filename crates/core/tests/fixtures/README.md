@@ -34,11 +34,50 @@ head -c 479411 DSC00273.ARW > a6700.arw
 dd if=/dev/zero of=a6700.arw bs=1 seek=5222 count=38224 conv=notrunc
 ```
 
+## a6700.hif
+
+The HIF the camera wrote with that ARW (RAW+HEIF), 290,816 bytes: its first
+126,976 bytes, which end right after the 320x212 thumbnail, then the 1616x1080
+preview, which was the last 163,840 bytes of the file:
+
+| Bytes | Contents |
+| --- | --- |
+| 0 to 4,095 | `ftyp`, `meta` (the item list), `free`, the `mdat` header |
+| 4,096 to 102,399 | The XMP and Exif items, zeroed |
+| 102,400 to 110,591 | The 160x120 thumbnail JPEG |
+| 110,592 to 126,975 | The 320x212 thumbnail: 10-bit HEVC, 4:2:0 |
+| 126,976 to 290,815 | The 1616x1080 preview: 10-bit HEVC, 4:2:2 |
+
+The four 3136x2112 tiles of the full-size 6192x4128 picture, about 5.1 MB, are
+gone. The item list still points at them, past the end of the file, so the
+main picture can't be decoded.
+
+Two fields were changed to match: the preview's offset in the `iloc` box, the
+32-bit big-endian value at byte 1,888, became 126,976, and the `mdat` box's
+size at byte 4,088 became 286,728, so the box ends with the file. The XMP and
+Exif items are zeroed, which removes the Sony MakerNote and anything else
+personal; nothing in the app reads them, and the HEVC data holds no metadata.
+Every other byte is what the camera wrote.
+
+All three pictures share one rotation property, `irot`, which is 0. Tests set
+it in a temp copy to get a rotated file.
+
+It was made from the original with:
+
+```bash
+head -c 126976 DSC00273.HIF > a6700.hif
+dd if=/dev/zero of=a6700.hif bs=1 seek=4096 count=98304 conv=notrunc
+tail -c 163840 DSC00273.HIF >> a6700.hif
+printf '\x00\x01\xf0\x00' | dd of=a6700.hif bs=1 seek=1888 conv=notrunc
+printf '\x00\x04\x60\x08' | dd of=a6700.hif bs=1 seek=4088 conv=notrunc
+```
+
 ## Adding a fixture
 
 - Keep it small: cut the file after the last part the tests read.
 - Check its metadata first. Leave out GPS positions, owner and copyright
-  names and serial numbers, and blank the MakerNote of a Sony file.
+  names and serial numbers, and blank the MakerNote of a Sony file, or a
+  HEIF file's Exif item.
 - Say here how it was made and what was removed.
 - `*.arw` and `*.hif` are git-ignored everywhere else; the root `.gitignore`
-  lets `*.arw` through for this folder.
+  lets them through for this folder.

@@ -33,3 +33,4 @@ rustc-ice-*.txt
 
 # Test fixtures are cut-down camera files, small enough to commit (see the README there)
 !/crates/core/tests/fixtures/*.arw
+!/crates/core/tests/fixtures/*.hif

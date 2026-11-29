@@ -6,5 +6,5 @@ mod decode;
 mod queue;
 
 pub use cache::{ThumbnailCache, Trimmed};
-pub use decode::{Thumbnail, can_thumbnail, thumbnail};
+pub use decode::{Thumbnail, thumbnail};
 pub use queue::{Job, ThumbnailQueue, ThumbnailRequest};

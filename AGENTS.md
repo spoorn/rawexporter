@@ -22,9 +22,9 @@ Scope for now:
 The app is a browse-only explorer so far: a menu bar, a folder tree, a path
 bar, the open folder as a grid of thumbnails or in a Details table, with
 multi-selection and keyboard navigation in both, and a status bar, plus
-Settings and Keyboard Shortcuts dialogs. Thumbnails are kept on disk, so a
-folder shown before shows them at once. HEIF thumbnails and the viewer come
-next.
+Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
+which are kept on disk, so a folder shown before shows them at once. The
+viewer comes next.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -45,10 +45,13 @@ For the explorer, `core` also has:
 - `crates/core/src/format.rs`: the four formats, recognized by extension and
   by their first bytes.
 - `crates/core/src/browse/`: the drive list, folder listings and sort orders.
-- `crates/core/src/thumbnail/`: thumbnails of JPEG, PNG and ARW files, the
-  queue that decides which to make next, and `ThumbnailCache`, which keeps
-  them on disk. A request names the file with its listed size and modified
-  time, so a changed file is a new request.
+- `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
+  pictures, their properties, thumbnails and grid tiles) and decodes a picture
+  to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
+- `crates/core/src/thumbnail/`: thumbnails of all four formats, the queue that
+  decides which to make next, and `ThumbnailCache`, which keeps them on disk.
+  A request names the file with its listed size and modified time, so a
+  changed file is a new request.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, and its modules
@@ -171,8 +174,7 @@ mean rewriting `crates/app`.
   including removable ones such as the camera's SD card. Sort by name, date,
   size or type; multi-select with mouse and keyboard.
 - Thumbnail tiles: a placeholder while loading, a broken-image icon with the
-  reason in a tooltip for a file that can't be shown, a "not supported yet"
-  tile for HEIF until its thumbnails are done, and a folder icon for
+  reason in a tooltip for a file that can't be shown, and a folder icon for
   folders. The status bar counts the thumbnails left to make. F5 retries the
   files that failed.
 - Sorting keeps folders first in either direction. Names compare naturally
@@ -210,15 +212,25 @@ mean rewriting `crates/app`.
 - ARW: show the full-size embedded JPEG. Thumbnails use the smallest embedded
   preview that covers the cell and has the full image's shape; Sony's 160x120
   thumbnail is a letterboxed 4:3 and is skipped.
-- HEIF: libheif through `libheif-rs`, decoding HEVC with libde265. a6700 HIF
-  is 10-bit HEVC in 4:2:0 or 4:2:2. With HLG Still Image on, it is BT.2020
-  with an HLG curve and needs tone mapping. Test both chroma modes and an HLG
-  file.
+- HEIF: pure Rust, so the app stays one `.exe` without C libraries. Our own
+  container reader (`heif.rs`) finds the pictures; `hpvcd` decodes the HEVC.
+  It's pinned exactly (`=0.3.6`); upgrade it in a change of its own and rerun
+  the real-photo tests, including the ignored one. Before choosing it, its
+  output was compared with `oxideav-h265`, another pure-Rust decoder, on a
+  4:2:2 sample: identical sample for sample on every picture, with `hpvcd`
+  three times faster. `rust_h265` and `rusty_h265` refuse 4:2:2, and the
+  `heic` crate is AGPL.
+- a6700 HIF is 10-bit HEVC in 4:2:0 or 4:2:2. With HLG Still Image on, it is
+  BT.2020 with an HLG curve and needs tone mapping. Not done yet: no HLG
+  sample exists, so HLG files are converted as if they were SDR.
 - Inside an a6700 HIF (read from a 4:2:2 sample's boxes): the 6192x4128 image
-  is a 2x2 grid of HEVC tiles, about 5 MB, next to a 1616x1080 HEVC preview
-  (160 KB), a 320x212 HEVC thumbnail (16 KB) and a 160x120 JPEG. Thumbnails
-  shouldn't need to decode the tiles. The file has an `irot` rotation
-  property, 0 on a landscape shot.
+  is a 2x2 grid of 4:2:2 HEVC tiles, about 5 MB, next to a 1616x1080 4:2:2
+  preview (160 KB), a 320x212 4:2:0 thumbnail (16 KB) and a 160x120 JPEG.
+  The previews are coded padded to whole coding blocks (320x256, 1664x1088)
+  and cropped to their declared size. Colour is in the container's `nclx`
+  (BT.601 matrix, full range), which overrides the stream's own; without
+  either, HEIF's default applies. Thumbnails use the smallest built-in
+  picture that covers them and take the main picture's exact shape.
 - JPEG: `jpeg-decoder`, which can decode at 1/2, 1/4 or 1/8 size, so a
   thumbnail of a 24 MP JPEG needs about 1 MB of pixels instead of 76 MB. Its
   `rayon` feature is off, since thumbnails already run in parallel.
@@ -227,9 +239,10 @@ mean rewriting `crates/app`.
   (ICC profile, HEIF color profile, EXIF color space). The a6700 can also
   record Adobe RGB. Not done yet: thumbnails ignore color profiles.
 - Orientation: apply EXIF orientation to JPEG and ARW (the embedded JPEG is
-  stored unrotated). libheif applies HEIF's `irot`/`imir` transforms itself;
-  check how Sony HIFs store rotation before also applying EXIF orientation, or
-  they get rotated twice.
+  stored unrotated). HEIF applies its own `irot` (quarter turns anticlockwise)
+  and `imir` (axis 0 swaps top and bottom, as libheif reads it) and ignores
+  EXIF orientation, as the format says, so nothing turns twice. Whether the
+  a6700 sets `irot` on a portrait shot still needs a portrait sample.
 - Thumbnails: prefer embedded previews to full decodes. Load visible cells
   first and cancel work for cells that scroll away.
   `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels, the right
@@ -321,22 +334,16 @@ list, only compiles in the Windows commands; the WSL checks never see it, so
 run the Windows ones too when changing it. From a Windows terminal,
 `cargo run -p imangoe` builds and opens the app.
 
-HEIF needs libheif with libde265, installed separately on each side:
-
-- WSL: `sudo apt install libheif-dev libheif-plugin-libde265`. Ubuntu 24.04
-  ships libheif 1.17.6, so enable `libheif-rs`'s `v1_17` feature.
-- Windows: vcpkg, either `cargo vcpkg build` or a vcpkg install that
-  `VCPKG_ROOT` points to. The `vcpkg` crate looks for the
-  `x64-windows-static-md` triplet by default. Decoding needs only libde265;
-  the port's default features also build the x265 encoder (GPL):
-  `vcpkg install "libheif[core,libde265]:x64-windows-static-md"`.
+Every dependency is Rust, HEIF included, so nothing needs installing besides
+the toolchains. Debug builds optimize `hpvcd` alone (`[profile.dev.package]`
+in the root `Cargo.toml`): unoptimized, HEVC decoding is too slow for tests and
+thumbnails.
 
 GPUI needed no extra setup on this machine: the MSVC toolchain and the Windows
 SDK (10.0.22621) were enough. Release builds compile GPUI's shaders with the
 SDK's `fxc.exe`, which is found automatically (`GPUI_FXC_PATH` overrides it).
 From clean, the app's debug build takes about 2 minutes and its release build
-about 6 (the release profile uses full LTO). libheif hasn't been built yet;
-record its setup here once it is.
+about 6 (the release profile uses full LTO).
 
 Running the app opens a window. Check UI behavior with GPUI Kit's headless
 test windows, and ask before launching the app for a visual check. For such a
@@ -373,15 +380,22 @@ entries stay until trimmed; say so, or clean up only what the check added.
   Its fixtures, in `crates/core/tests/fixtures/`, are cut-down camera files
   small enough to commit, so those tests run on every `cargo test`. The
   README there says how each was made and what to remove before adding one:
-  GPS positions, names, serial numbers, and a Sony file's MakerNote.
+  GPS positions, names, serial numbers, and a Sony file's MakerNote or a
+  HEIF file's Exif item.
+- The ARW and HIF fixtures are one RAW+HEIF pair, so their thumbnails have to
+  match: compared as PSNR, about 32 dB at 256 pixels, while a misread picture
+  comes out far below the 28 dB the tests ask for. Rotation is checked the
+  same way, a HIF turned by `irot` against the ARW turned by EXIF orientation.
 - Never commit full photos. They go in the git-ignored `samples/` folder at
   the repo root, which only the `#[ignore]` test in `real_photos.rs` reads:
   `cargo test -p imangoe-core -- --ignored`. It fails if the folder is missing
-  or has no ARW; it never passes silently. It thumbnails every JPEG, PNG and
-  ARW there, and each ARW's full-size JPEG, exported to a temp folder. A file
-  with "portrait" in its name has to come out taller than wide.
-- For HEIF support, `samples/` needs HIFs in 4:2:0 and 4:2:2, an HLG one and
-  a portrait shot.
+  or has no ARW; it never passes silently. It thumbnails every photo there,
+  and each ARW's full-size JPEG, exported to a temp folder. A HIF with an ARW
+  of the same name has to match it, in thumbnails and in the full-size
+  picture decoded from its grid of tiles. A file with "portrait" in its name
+  has to come out taller than wide.
+- Still missing from `samples/` for HEIF: a 4:2:0 HIF (the 320x212 thumbnail
+  covers 4:2:0 decoding, not a 4:2:0 file), an HLG one and a portrait shot.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders.
 

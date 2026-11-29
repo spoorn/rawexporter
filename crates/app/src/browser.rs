@@ -820,15 +820,19 @@ mod tests {
             .unwrap();
     }
 
-    /// A folder with a subfolder, two small PNGs, a file that only claims to be a JPEG, and a
-    /// HEIF file.
+    /// A folder with a subfolder, two small PNGs, a file that only claims to be a JPEG, and the
+    /// cut-down a6700 HIF from core's test fixtures.
     fn photos() -> TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("Selects")).unwrap();
         png(&dir.path().join("a.png"), 30, 20);
         png(&dir.path().join("b.png"), 20, 30);
         fs::write(dir.path().join("broken.jpg"), "not a photo").unwrap();
-        fs::write(dir.path().join("c.hif"), "not read yet").unwrap();
+        let hif = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/a6700.hif"
+        );
+        fs::copy(hif, dir.path().join("c.hif")).unwrap();
         dir
     }
 
@@ -1006,10 +1010,7 @@ mod tests {
             tile(3, window, cx),
             "broken.jpg: Can't show this image: not a JPEG, PNG, HEIF or ARW image"
         );
-        assert_eq!(
-            tile(4, window, cx),
-            "c.hif: HEIF thumbnails aren't supported yet"
-        );
+        assert_eq!(tile(4, window, cx), "c.hif: Thumbnail");
         // All made, so nothing is left to report.
         assert_eq!(label("status-thumbnails", window, cx), "");
     }

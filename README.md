@@ -6,13 +6,13 @@ PNG in one place, like FastStone Image Viewer or XnView MP.
 
 The app is in early development. It browses folders like a file explorer, with
 a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
-Thumbnails show for JPEG, PNG and ARW files so far; HEIF thumbnails and the
-viewer come next. `AGENTS.md` describes the goal, the layout and the
-conventions.
+Thumbnails show for all four formats, HIF included; the viewer comes next.
+`AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run
 
-On Windows, with the Rust MSVC toolchain and the Windows SDK installed:
+On Windows, with the Rust MSVC toolchain and the Windows SDK installed. Every
+dependency is Rust, so there are no C libraries to install:
 
 ```powershell
 cargo run -p imangoe

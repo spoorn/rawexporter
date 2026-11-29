@@ -3308,6 +3308,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpvcd"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "114aae319482fea7c02a8ee44cf99e34d8ab87216c4e0aae3be25864fe84fe56"
+
+[[package]]
 name = "html5ever"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3683,6 +3689,7 @@ name = "imangoe-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hpvcd",
  "image",
  "jpeg-decoder",
  "kamadak-exif",

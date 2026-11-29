@@ -11,19 +11,69 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use exif::{In, Reader, Tag};
+use image::imageops::{self, FilterType};
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
-use imangoe_core::thumbnail::{
-    Thumbnail, ThumbnailCache, ThumbnailRequest, can_thumbnail, thumbnail,
-};
+use imangoe_core::thumbnail::{Thumbnail, ThumbnailCache, ThumbnailRequest, thumbnail};
 use tempfile::TempDir;
 
 /// Where the fixture keeps the orientation of its first directory: 16 bits, little-endian.
 const FIXTURE_ORIENTATION_AT: usize = 78;
 
+/// How closely two thumbnails of the same shot have to match, in dB: one from the ARW's JPEG
+/// preview and one from the HIF's HEVC pictures. They're separate encodings of the camera's
+/// rendering, shrunk along different paths: about 32 dB at 256 pixels. A misread picture, with
+/// wrong colours or turned the wrong way, comes out far below.
+const SAME_SHOT_PSNR: f64 = 28.0;
+
 /// The start of an a6700 ARW, up to the end of its 1616x1080 preview.
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a6700.arw")
+}
+
+/// The HIF the camera wrote with that ARW, cut down to its built-in thumbnail and preview.
+fn hif_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a6700.hif")
+}
+
+/// A copy of the HIF fixture in `dir` turned by its rotation property, which all its pictures
+/// share: quarter turns anticlockwise.
+fn turned_hif(dir: &TempDir, quarter_turns: u8) -> PathBuf {
+    let mut bytes = fs::read(hif_fixture()).unwrap();
+    let boxes = &bytes[..4096];
+    let at: Vec<usize> = (0..boxes.len() - 4)
+        .filter(|&i| &boxes[i..i + 4] == b"irot")
+        .collect();
+    assert_eq!(at.len(), 1, "one rotation property");
+    let value = at[0] + 4;
+    assert_eq!(bytes[value], 0, "the fixture is upright");
+    bytes[value] = quarter_turns;
+    let path = dir.path().join("turned.hif");
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// How closely two thumbnails match: the PSNR of their colours, in dB.
+fn psnr(a: &Thumbnail, b: &Thumbnail) -> f64 {
+    assert_eq!(size(a), size(b));
+    let squared: f64 = a
+        .image
+        .pixels()
+        .zip(b.image.pixels())
+        .flat_map(|(a, b)| (0..3).map(move |c| (f64::from(a[c]) - f64::from(b[c])).powi(2)))
+        .sum();
+    let mean = squared / (a.image.len() / 4 * 3) as f64;
+    10.0 * (255.0 * 255.0 / mean).log10()
+}
+
+/// `thumbnail` at the size of `like`. The ARW fixture has no full-size JPEG, so its full size is
+/// its 1616x1080 preview's, and its thumbnails can come out a row off from the HIF's.
+fn sized_like(mut thumbnail: Thumbnail, like: &Thumbnail) -> Thumbnail {
+    let (width, height) = size(like);
+    if size(&thumbnail) != (width, height) {
+        thumbnail.image = imageops::resize(&thumbnail.image, width, height, FilterType::Triangle);
+    }
+    thumbnail
 }
 
 /// A copy of the fixture in `dir` whose orientation says the camera was turned.
@@ -168,6 +218,34 @@ fn keeps_an_a6700_thumbnail_on_disk() {
     assert!(average < 2.5, "{average:.2} steps on average");
 }
 
+#[test]
+fn makes_thumbnails_of_an_a6700_hif_that_match_its_arw() {
+    // 256 pixels come from the 4:2:0 320x212 thumbnail, 512 from the 4:2:2 1616x1080 preview.
+    for (side, expected) in [(256, (256, 171)), (512, (512, 341))] {
+        let from_hif = thumbnail(&hif_fixture(), side).unwrap();
+        let from_arw = sized_like(thumbnail(&fixture(), side).unwrap(), &from_hif);
+
+        assert_eq!(size(&from_hif), expected);
+        assert_eq!(full_size(&from_hif), (6192, 4128));
+        let db = psnr(&from_hif, &from_arw);
+        eprintln!("{side} pixels: the HIF's thumbnail is {db:.1} dB from the ARW's");
+        assert!(db > SAME_SHOT_PSNR, "{side} pixels: {db:.1} dB");
+    }
+}
+
+#[test]
+fn turns_an_a6700_hif_the_right_way_up() {
+    let dir = tempfile::tempdir().unwrap();
+    // Three quarter turns anticlockwise, a quarter turn clockwise: as EXIF orientation 6.
+    let hif = thumbnail(&turned_hif(&dir, 3), 256).unwrap();
+    let arw = thumbnail(&turned_fixture(&dir, 6), 256).unwrap();
+
+    assert_eq!(size(&hif), (171, 256));
+    assert_eq!(full_size(&hif), (4128, 6192));
+    let db = psnr(&hif, &arw);
+    assert!(db > SAME_SHOT_PSNR, "turned the other way? {db:.1} dB");
+}
+
 /// Makes a thumbnail of `path` and prints how long it took.
 fn timed_thumbnail(path: &Path) -> Thumbnail {
     let started = Instant::now();
@@ -186,10 +264,12 @@ fn timed_thumbnail(path: &Path) -> Thumbnail {
 
 /// Goes through every photo in `samples/`, which needs at least one ARW:
 ///
-/// - Each JPEG, PNG and ARW gets a thumbnail. One with "portrait" in its name has to come out
-///   taller than wide.
+/// - Each photo gets a thumbnail. One with "portrait" in its name has to come out taller than
+///   wide.
 /// - Each ARW's full-size JPEG is exported and gets a thumbnail too, as a real camera JPEG.
-/// - HEIF files only have to be refused with a clear error, until they're supported.
+/// - Each HIF with an ARW of the same name, as the camera writes RAW+HEIF pairs, has to match
+///   it: in thumbnails from their built-in pictures, and in their full-size pictures, which for
+///   the HIF means decoding its grid of tiles.
 #[test]
 #[ignore = "needs full-size photos in samples/"]
 fn handles_the_sample_photos() {
@@ -204,14 +284,30 @@ fn handles_the_sample_photos() {
         let Some(format) = ImageFormat::from_path(&path) else {
             continue;
         };
-        if !can_thumbnail(format) {
-            let error = thumbnail(&path, 256).unwrap_err();
-            assert!(format!("{error:#}").contains("HEIF"), "{error:#}");
-            eprintln!("{}: {}, not supported yet", path.display(), format.label());
-            continue;
-        }
 
         let made = timed_thumbnail(&path);
+        if format == ImageFormat::Heif
+            && let Some(arw) = ["ARW", "arw"]
+                .map(|extension| path.with_extension(extension))
+                .into_iter()
+                .find(|arw| arw.exists())
+        {
+            let from_arw = thumbnail(&arw, 256).unwrap();
+            let db = psnr(&made, &from_arw);
+            eprintln!("{}: {db:.1} dB from its ARW at 256 pixels", path.display());
+            assert!(db > SAME_SHOT_PSNR, "{}: {db:.1} dB", path.display());
+
+            let started = Instant::now();
+            let full_hif = thumbnail(&path, 1920).unwrap_or_else(|error| panic!("{error:#}"));
+            let elapsed = started.elapsed();
+            let full_arw = thumbnail(&arw, 1920).unwrap();
+            let db = psnr(&full_hif, &full_arw);
+            eprintln!(
+                "{}: full-size picture decoded in {elapsed:?}, {db:.1} dB from its ARW",
+                path.display()
+            );
+            assert!(db > SAME_SHOT_PSNR, "{}: {db:.1} dB", path.display());
+        }
         let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
         if name.contains("portrait") {
             let (width, height) = size(&made);

@@ -1,19 +1,21 @@
-//! Making a thumbnail of one image file. The format comes from the file's first bytes. Neither ARW
-//! nor JPEG is fully decoded: an ARW thumbnail comes from the smallest embedded preview that's big
-//! enough, and a JPEG is decoded at 1/2, 1/4 or 1/8 size before the final shrink.
+//! Making a thumbnail of one image file. The format comes from the file's first bytes. ARW, HEIF
+//! and JPEG aren't fully decoded: ARW and HEIF thumbnails come from the smallest picture built into
+//! the file that's big enough, and a JPEG is decoded at 1/2, 1/4 or 1/8 size before the final
+//! shrink.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use image::codecs::png::PngDecoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder as _, RgbImage, RgbaImage, imageops};
 use jpeg_decoder::PixelFormat;
 
-use crate::arw::{self, EmbeddedJpeg};
+use crate::arw;
 use crate::format::ImageFormat;
+use crate::heif::{self, Picture};
 
 /// A thumbnail, and the size of the image it shows.
 #[derive(Debug, Clone)]
@@ -24,11 +26,6 @@ pub struct Thumbnail {
     pub full_width: u32,
     /// The full image's height, the right way up.
     pub full_height: u32,
-}
-
-/// Whether thumbnails of this format can be made yet. HEIF comes later.
-pub fn can_thumbnail(format: ImageFormat) -> bool {
-    format != ImageFormat::Heif
 }
 
 /// Makes a thumbnail of the image at `path`, at most `max_side` pixels on its longer side. A small
@@ -53,7 +50,7 @@ fn make(path: &Path, max_side: u32) -> Result<Thumbnail> {
         ImageFormat::Jpeg => jpeg_thumbnail(reader, None, max_side),
         ImageFormat::Png => png_thumbnail(reader, max_side),
         ImageFormat::Arw => arw_thumbnail(reader, max_side),
-        ImageFormat::Heif => bail!("HEIF thumbnails aren't supported yet"),
+        ImageFormat::Heif => heif_thumbnail(reader, max_side),
     }
 }
 
@@ -103,7 +100,9 @@ fn arw_thumbnail<R: Read + Seek>(mut reader: R, max_side: u32) -> Result<Thumbna
     let full = contents
         .largest()
         .ok_or_else(|| anyhow!("no embedded preview"))?;
-    let preview = choose_preview(&contents.jpegs, full, max_side);
+    let preview = choose_preview(&contents.jpegs, full, max_side, |jpeg| {
+        (jpeg.width, jpeg.height)
+    });
     let orientation = u8::try_from(contents.orientation)
         .ok()
         .and_then(Orientation::from_exif)
@@ -116,24 +115,53 @@ fn arw_thumbnail<R: Read + Seek>(mut reader: R, max_side: u32) -> Result<Thumbna
     Ok(thumbnail)
 }
 
-/// The smallest embedded JPEG with the full image's shape that covers `max_side`, or the full one
-/// when none does. Other shapes are skipped, such as the 4:3 thumbnail Sony letterboxes a 3:2
-/// photo into.
-fn choose_preview<'a>(
-    jpegs: &'a [EmbeddedJpeg],
-    full: &'a EmbeddedJpeg,
+/// Makes the thumbnail from the smallest picture in the HEIF file that covers `max_side`: one of
+/// its built-in thumbnails, or else the main picture. The picture comes the right way up by its
+/// own rotation and mirroring; EXIF orientation doesn't apply to HEIF.
+fn heif_thumbnail<R: Read + Seek>(mut reader: R, max_side: u32) -> Result<Thumbnail> {
+    let file = heif::read_heif(&mut reader)?;
+    let full = file.primary()?;
+    let thumbnails = file.thumbnails();
+    let picture = choose_preview(&thumbnails, &full, max_side, |picture: &Picture| {
+        (picture.width, picture.height)
+    });
+    let image = file.decode(&mut reader, picture)?;
+    let (full_width, full_height) = full.shown_size();
+    Ok(finish(
+        DynamicImage::ImageRgba8(image),
+        full_width,
+        full_height,
+        Orientation::NoTransforms,
+        max_side,
+    ))
+}
+
+/// The smallest of `previews` with the full picture's shape that covers `max_side`, or the full
+/// one when none does. Other shapes are skipped, such as the 4:3 thumbnail Sony letterboxes a 3:2
+/// photo into. `size` gives a picture's width and height as stored.
+fn choose_preview<'a, T>(
+    previews: &'a [T],
+    full: &'a T,
     max_side: u32,
-) -> &'a EmbeddedJpeg {
-    let same_shape = |jpeg: &EmbeddedJpeg| {
-        let a = u64::from(jpeg.width) * u64::from(full.height);
-        let b = u64::from(full.width) * u64::from(jpeg.height);
+    size: impl Fn(&T) -> (u32, u32),
+) -> &'a T {
+    let (full_width, full_height) = size(full);
+    let same_shape = |(width, height): (u32, u32)| {
+        let a = u64::from(width) * u64::from(full_height);
+        let b = u64::from(full_width) * u64::from(height);
         // Within 2%.
         a.abs_diff(b) * 50 <= a.max(b)
     };
-    jpegs
+    previews
         .iter()
-        .filter(|jpeg| same_shape(jpeg) && jpeg.width.max(jpeg.height) >= max_side)
-        .min_by_key(|jpeg| jpeg.area())
+        .filter(|preview| {
+            let (width, height) = size(preview);
+            same_shape((width, height)) && width.max(height) >= max_side
+        })
+        .min_by_key(|preview| {
+            let (width, height) = size(preview);
+            u64::from(width) * u64::from(height)
+        })
         .unwrap_or(full)
 }
 
@@ -174,7 +202,10 @@ fn finish(
 ) -> Thumbnail {
     image.apply_orientation(orientation);
     let (full_width, full_height) = oriented(width, height, orientation);
-    let (target_width, target_height) = fit(image.width(), image.height(), max_side);
+    // The full image's shape, which a camera's preview can be a row off from, so a RAW and its
+    // HEIF get the same size. Never larger than the picture it's made from.
+    let longest = image.width().max(image.height());
+    let (target_width, target_height) = fit(full_width, full_height, max_side.min(longest));
     let image = image.into_rgba8();
     let image = if (target_width, target_height) == image.dimensions() {
         image
@@ -394,11 +425,26 @@ mod tests {
     }
 
     #[test]
-    fn does_not_make_heif_thumbnails_yet() {
-        let error = thumbnail_of("DSC00001.HIF", b"\0\0\0\x18ftypheix\0\0\0\0", 256).unwrap_err();
+    fn makes_heif_thumbnails_from_the_smallest_picture_that_covers_them() {
+        let hif = crate::heif::tests::fixture();
 
-        assert!(format!("{error:#}").contains("HEIF"));
-        assert!(!can_thumbnail(ImageFormat::Heif));
+        // The 320x212 thumbnail covers 256 pixels; 512 needs the 1616x1080 preview. Thumbnails
+        // take the main picture's 3:2 shape, which the previews are a row or so off from.
+        for (side, expected) in [(256, (256, 171)), (512, (512, 341)), (1616, (1616, 1077))] {
+            let made = thumbnail_of("DSC00001.HIF", &hif, side).unwrap();
+            assert_eq!(made.image.dimensions(), expected, "{side}");
+            assert_eq!((made.full_width, made.full_height), (6192, 4128));
+        }
+        // Past the preview, the main picture is needed, whose tiles the fixture leaves out.
+        let error = thumbnail_of("DSC00001.HIF", &hif, 2000).unwrap_err();
+        assert!(format!("{error:#}").contains("DSC00001.HIF"), "{error:#}");
+    }
+
+    #[test]
+    fn a_heif_file_without_pictures_gives_an_error() {
+        let error = thumbnail_of("empty.hif", b"\0\0\0\x10ftypheix\0\0\0\0", 256).unwrap_err();
+
+        assert!(format!("{error:#}").contains("no meta box"), "{error:#}");
     }
 
     #[test]
