@@ -26,20 +26,21 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, ScrollStrategy, SharedString,
-    Subscription, Task, Window, canvas, div, px,
+    Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
 use imangoe_core::browse::{ListOptions, list_folder};
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
-    self, Availability, BROWSER_CONTEXT, Exit, ExtendDown, ExtendFirst, ExtendLast, ExtendNext,
-    ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, GoBack, GoForward, GoUp, OpenSelected,
-    OpenSettings, Refresh, SelectAll, SelectDown, SelectFirst, SelectLast, SelectNext,
-    SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowShortcuts,
+    self, APP_CONTEXT, Availability, BROWSER_CONTEXT, Exit, ExtendDown, ExtendFirst, ExtendLast,
+    ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, GoBack, GoForward, GoUp,
+    OpenSelected, OpenSettings, Refresh, SelectAll, SelectDown, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowShortcuts,
     ShowThumbnails,
 };
 use crate::dialogs;
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
+use crate::viewer::{Step, Viewer, ViewerEvent, ViewerState};
 use details_table::DetailsTable;
 use folder_tree::{FolderTree, FolderTreeEvent};
 use path_bar::{PathBar, PathBarEvent};
@@ -81,6 +82,12 @@ pub struct Browser {
     show_loading: bool,
     /// The folder the path bar and tree were last pointed at.
     shown_location: Option<PathBuf>,
+    /// The photo open in place of the folder. The browser's views stay as they are behind it.
+    viewer: Option<Entity<Viewer>>,
+    /// Hears the viewer step through the folder and close.
+    viewer_events: Option<Subscription>,
+    /// The version of the contents the viewer last got.
+    viewer_contents: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -106,8 +113,8 @@ impl Browser {
         let tree = cx.new(|cx| FolderTree::new(list_options(&settings), cx));
         let path_bar = cx.new(|cx| PathBar::new(window, cx));
         let browser = cx.weak_entity();
-        let open_entry: OpenEntry = Rc::new(move |index, _, cx| {
-            let _ = browser.update(cx, |browser, cx| browser.open_entry(index, cx));
+        let open_entry: OpenEntry = Rc::new(move |index, window, cx| {
+            let _ = browser.update(cx, |browser, cx| browser.open_entry(index, window, cx));
         });
         let table = cx.new(|cx| {
             TableState::new(
@@ -172,6 +179,9 @@ impl Browser {
             loading_notice: None,
             show_loading: false,
             shown_location: None,
+            viewer: None,
+            viewer_events: None,
+            viewer_contents: 0,
             _subscriptions: subscriptions,
         };
         browser.update_menus(cx);
@@ -268,23 +278,86 @@ impl Browser {
         }));
     }
 
-    /// Opens the entry at `index` if it's a folder. Opening images comes with the viewer.
-    fn open_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        let folder = self
+    /// Opens the entry at `index`: a folder in the browser, a photo in the viewer.
+    fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, is_folder)) = self
             .state
             .read(cx)
             .entries()
             .get(index)
-            .filter(|entry| entry.is_folder())
-            .map(|entry| entry.path.clone());
-        if let Some(folder) = folder {
-            self.navigate(folder, cx);
+            .map(|entry| (entry.path.clone(), entry.is_folder()))
+        else {
+            return;
+        };
+        if is_folder {
+            self.navigate(path, cx);
+        } else {
+            self.open_photo(&path, window, cx);
         }
     }
 
-    fn open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.state.read(cx).focus_index() {
-            self.open_entry(index, cx);
+            self.open_entry(index, window, cx);
+        }
+    }
+
+    /// Opens the photo at `path` in the viewer, in place of the folder, with the keyboard.
+    fn open_photo(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let Some(photo) = ViewerState::open(state.entries(), path) else {
+            return;
+        };
+        self.viewer_contents = state.contents_version();
+        // Quick pictures larger than the window aren't worth having.
+        let window_size = window.viewport_size();
+        let longer = window_size.width.as_f32().max(window_size.height.as_f32());
+        let preview_cap = (longer * window.scale_factor()).ceil() as u32;
+        if let Some(open) = self.viewer.take() {
+            open.update(cx, |open, _| open.release(window));
+        }
+        let viewer = cx.new(|cx| Viewer::new(photo, preview_cap, cx));
+        self.viewer_events = Some(cx.subscribe_in(&viewer, window, Self::on_viewer_event));
+        window.focus(&viewer.read(cx).focus_handle(cx), cx);
+        self.viewer = Some(viewer);
+        self.update_menus(cx);
+        cx.notify();
+    }
+
+    /// Closes the photo and shows the folder again, as it was, with the last photo seen selected
+    /// and in view.
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.take() else {
+            return;
+        };
+        self.viewer_events = None;
+        viewer.update(cx, |viewer, _| viewer.release(window));
+        if let Some(index) = self.state.read(cx).focus_index() {
+            self.reveal(index, cx);
+        }
+        self.focus_contents(window, cx);
+        self.update_menus(cx);
+        cx.notify();
+    }
+
+    fn on_viewer_event(
+        &mut self,
+        _: &Entity<Viewer>,
+        event: &ViewerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // The selection follows, so Esc comes back to the last photo seen.
+            ViewerEvent::Showing(path) => {
+                self.state.update(cx, |state, cx| {
+                    if state.select_path(path) {
+                        cx.notify();
+                    }
+                });
+                self.update_menus(cx);
+            }
+            ViewerEvent::Close => self.close_viewer(window, cx),
         }
     }
 
@@ -389,21 +462,32 @@ impl Browser {
         });
     }
 
-    /// What the menus offer right now.
+    /// What the menus offer right now. While a photo is open, that's only where the viewer can
+    /// step to: the browser's commands wait until it closes.
     fn availability(&self, cx: &App) -> Availability {
         let state = self.state.read(cx);
-        let focused_folder = state
-            .focus_index()
-            .and_then(|row| state.entries().get(row))
-            .is_some_and(|entry| entry.is_folder());
+        let thumbnails = state.view() == ViewMode::Thumbnails;
+        if let Some(viewer) = &self.viewer {
+            let viewer = viewer.read(cx);
+            return Availability {
+                thumbnails,
+                viewing: true,
+                previous_photo: viewer.can_step(Step::Previous),
+                next_photo: viewer.can_step(Step::Next),
+                first_photo: viewer.can_step(Step::First),
+                last_photo: viewer.can_step(Step::Last),
+                ..Availability::default()
+            };
+        }
         Availability {
-            open: focused_folder,
+            open: state.focus_index().is_some(),
             back: state.can_go_back(),
             forward: state.can_go_forward(),
             up: state.can_go_up(),
             folder: state.location().is_some(),
             entries: !state.entries().is_empty(),
-            thumbnails: state.view() == ViewMode::Thumbnails,
+            thumbnails,
+            ..Availability::default()
         }
     }
 
@@ -439,10 +523,32 @@ impl Browser {
         if let Some(index) = state.update(cx, |state, _| state.take_reveal()) {
             self.reveal(index, cx);
         }
+        self.update_viewer_entries(cx);
         self.update_menus(cx);
         self.table.update(cx, |_, cx| cx.notify());
         self.grid.update(cx, |_, cx| cx.notify());
         cx.notify();
+    }
+
+    /// Gives the viewer the folder's entries when they've changed, as after a card was taken out
+    /// or the folder was sorted. It steps through them in their order.
+    fn update_viewer_entries(&mut self, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.clone() else {
+            return;
+        };
+        let state = self.state.read(cx);
+        let version = state.contents_version();
+        // While a folder lists, it has no entries yet; the viewer waits for them.
+        let listed = matches!(
+            state.contents(),
+            Contents::Loaded { .. } | Contents::Failed(_)
+        );
+        if version == self.viewer_contents || !listed {
+            return;
+        }
+        self.viewer_contents = version;
+        let entries = state.entries().to_vec();
+        viewer.update(cx, |viewer, cx| viewer.update_entries(&entries, cx));
     }
 
     fn on_size_slider_event(
@@ -608,8 +714,9 @@ fn list_options(settings: &Settings) -> ListOptions {
     }
 }
 
-/// A message centered in the content pane, with an optional icon and detail line.
-fn notice(
+/// A message centered in the content pane, or in the viewer's, with an optional icon and detail
+/// line. A test reads it as the title and the detail.
+pub(crate) fn notice(
     icon: Option<IconName>,
     title: &'static str,
     detail: Option<String>,
@@ -617,7 +724,14 @@ fn notice(
     cx: &App,
 ) -> AnyElement {
     let muted = cx.theme().muted_foreground;
+    let label = match &detail {
+        Some(detail) => SharedString::from(format!("{title}: {detail}")),
+        None => SharedString::from(title),
+    };
     v_flex()
+        .id("notice")
+        .test_support()
+        .aria_label(label)
         .size_full()
         .items_center()
         .justify_center()
@@ -631,12 +745,12 @@ fn notice(
         .into_any_element()
 }
 
-impl Render for Browser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (background, foreground) = (theme.background, theme.foreground);
+impl Browser {
+    /// The folder: the toolbar, the tree and the contents, and the status bar, where the
+    /// browser's keys work. The viewer takes their place while a photo is open.
+    fn render_browsing(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
-            .id("browser")
+            .id("browsing")
             .key_context(BROWSER_CONTEXT)
             .on_action(cx.listener(Self::open_selected))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
@@ -698,17 +812,8 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ShowDetails, window, cx| {
                 this.show_view(ViewMode::Details, window, cx);
             }))
-            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
-                dialogs::open_settings(window, cx);
-            }))
-            .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| {
-                dialogs::open_shortcuts(window, cx);
-            }))
-            .on_action(cx.listener(|_, _: &Exit, window, _| window.remove_window()))
-            .size_full()
-            .bg(background)
-            .text_color(foreground)
-            .child(self.render_menu_bar(cx))
+            .flex_1()
+            .min_h_0()
             .child(self.render_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -729,6 +834,33 @@ impl Render for Browser {
     }
 }
 
+impl Render for Browser {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (background, foreground) = (theme.background, theme.foreground);
+        // The menu bar, then the folder or the photo open in its place. The commands here work
+        // in either.
+        v_flex()
+            .id("browser")
+            .key_context(APP_CONTEXT)
+            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| {
+                dialogs::open_settings(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| {
+                dialogs::open_shortcuts(window, cx);
+            }))
+            .on_action(cx.listener(|_, _: &Exit, window, _| window.remove_window()))
+            .size_full()
+            .bg(background)
+            .text_color(foreground)
+            .child(self.render_menu_bar(cx))
+            .map(|root| match &self.viewer {
+                Some(viewer) => root.child(div().flex_1().min_h_0().child(viewer.clone())),
+                None => root.child(self.render_browsing(cx)),
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -740,8 +872,8 @@ mod tests {
     use gpui_kit::component::{GlobalState, WindowExt as _};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, OwnedMenuItem, RenderImage,
-        TestAppContext, WindowBounds, WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, Modifiers, OwnedMenuItem,
+        RenderImage, TestAppContext, WindowBounds, WindowOptions, point, px, size,
     };
     use image::{Rgba, RgbaImage};
     use tempfile::TempDir;
@@ -836,6 +968,35 @@ mod tests {
 
     fn focus(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<usize> {
         cx.read(|cx| browser.read(cx).state.read(cx).focus_index())
+    }
+
+    /// Whether a photo is open in the viewer.
+    fn viewing(browser: &Entity<Browser>, cx: &TestAppContext) -> bool {
+        cx.read(|cx| browser.read(cx).viewer.is_some())
+    }
+
+    /// The picture the viewer shows of the photo it has open.
+    fn viewer_picture(browser: &Entity<Browser>, cx: &TestAppContext) -> Arc<RenderImage> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).picture().expect("the photo's picture")
+        })
+    }
+
+    /// Whether the window has a copy of `image` on the GPU.
+    fn on_gpu(image: &RenderImage, window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, _| window.has_image_atlas_entry(image))
+            .expect("read the window's atlas")
+    }
+
+    /// Whether the window shows an element with `id`, after drawing a frame.
+    fn shows(id: impl Into<ElementId>, window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        let id = id.into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some_and(|element| element.visible())
+        })
+        .expect("look for an element")
     }
 
     /// The text of a status bar element, read the way assistive technology reads it.
@@ -1034,15 +1195,25 @@ mod tests {
         let (window, _) = open(dir.path(), cx);
 
         // Just opened: nowhere to go back or forward to yet.
-        assert_eq!(menu("Go", cx), ["(Back)", "(Forward)", "Up"]);
+        assert_eq!(menu("Go", cx)[..3], ["(Back)", "(Forward)", "Up"]);
 
         act(window, cx, |window, cx| {
             window.double_click(("tile", 0_usize), cx)
         });
-        assert_eq!(menu("Go", cx), ["Back", "(Forward)", "Up"]);
+        assert_eq!(menu("Go", cx)[..3], ["Back", "(Forward)", "Up"]);
 
         act(window, cx, |window, cx| window.press("alt-left", cx));
-        assert_eq!(menu("Go", cx), ["(Back)", "Forward", "Up"]);
+        assert_eq!(menu("Go", cx)[..3], ["(Back)", "Forward", "Up"]);
+        // No photo is open to step through.
+        assert_eq!(
+            menu("Go", cx)[3..],
+            [
+                "(Previous Photo)",
+                "(Next Photo)",
+                "(First Photo)",
+                "(Last Photo)"
+            ]
+        );
     }
 
     #[gpui_kit::test]
@@ -1423,5 +1594,206 @@ mod tests {
         act(window, cx, |window, cx| window.click("retry", cx));
 
         assert_eq!(label("status-summary", window, cx), "0 folders, 1 image");
+    }
+
+    #[gpui_kit::test]
+    fn steps_through_the_photos_of_the_folder(cx: &mut TestAppContext) {
+        let dir = photos();
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        let (window, browser) = open(dir.path(), cx);
+
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 2_usize), cx)
+        });
+        assert!(viewing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+        assert_eq!(label("viewer-place", window, cx), "2 / 4");
+        assert_eq!(label("viewer-dimensions", window, cx), "20 × 30");
+        // Fitting never enlarges a photo past its own size.
+        assert_eq!(label("viewer-zoom", window, cx), "100%");
+
+        // A file that can't be shown says why, and stepping goes on past it.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-place", window, cx), "3 / 4");
+        assert_eq!(
+            label("notice", window, cx),
+            "Can't show this photo: not a JPEG, PNG, HEIF or ARW image"
+        );
+        act(window, cx, |window, cx| window.press("pagedown", cx));
+        assert_eq!(label("viewer-name", window, cx), "c.hif");
+        assert_eq!(label("viewer-dimensions", window, cx), "6192 × 4128");
+        assert!(!shows("notice", window, cx));
+
+        // It stops at either end.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-place", window, cx), "4 / 4");
+        act(window, cx, |window, cx| window.press("home", cx));
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        act(window, cx, |window, cx| window.press("left", cx));
+        assert_eq!(label("viewer-place", window, cx), "1 / 4");
+        act(window, cx, |window, cx| window.press("end", cx));
+        assert_eq!(label("viewer-place", window, cx), "4 / 4");
+        act(window, cx, |window, cx| window.press("pageup", cx));
+        assert_eq!(label("viewer-name", window, cx), "broken.jpg");
+
+        // Esc goes back to the folder, with the last photo seen selected.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!viewing(&browser, cx));
+        assert_eq!(focus(&browser, cx), Some(3));
+        assert_eq!(
+            label("status-selection", window, cx),
+            "1 selected (11 bytes)"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_opens_the_focused_photo_and_esc_goes_back_to_details(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open_in_details(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("row", 1_usize), cx));
+
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        act(window, cx, |window, cx| window.press("right", cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+
+        let view = cx.read(|cx| browser.read(cx).state.read(cx).view());
+        assert_eq!(view, ViewMode::Details);
+        assert_eq!(focus(&browser, cx), Some(2));
+        // The table has the keyboard back: Down goes on from b.png.
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(focus(&browser, cx), Some(3));
+    }
+
+    #[gpui_kit::test]
+    fn the_browsers_keys_do_nothing_while_a_photo_is_open(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+
+        for key in ["backspace", "alt-left", "ctrl-2", "ctrl-a", "enter", "f5"] {
+            act(window, cx, |window, cx| window.press(key, cx));
+        }
+
+        assert!(viewing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        let (location, view) = cx.read(|cx| {
+            let state = browser.read(cx).state.read(cx);
+            (state.location().map(Path::to_path_buf), state.view())
+        });
+        assert_eq!(location.as_deref(), Some(dir.path()));
+        assert_eq!(view, ViewMode::Thumbnails);
+    }
+
+    #[gpui_kit::test]
+    fn the_menus_offer_the_viewers_commands_while_a_photo_is_open(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+
+        // On the first photo.
+        assert_eq!(
+            menu("File", cx),
+            ["(Open)", "Close Photo", "Settings…", "Exit"]
+        );
+        assert_eq!(menu("View", cx), ["(Thumbnails)", "(Details)", "(Refresh)"]);
+        assert_eq!(
+            menu("Go", cx),
+            [
+                "(Back)",
+                "(Forward)",
+                "(Up)",
+                "(Previous Photo)",
+                "Next Photo",
+                "(First Photo)",
+                "Last Photo"
+            ]
+        );
+
+        act(window, cx, |window, cx| window.press("end", cx));
+        assert_eq!(
+            menu("Go", cx)[3..],
+            [
+                "Previous Photo",
+                "(Next Photo)",
+                "First Photo",
+                "(Last Photo)"
+            ]
+        );
+
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(menu("File", cx)[..2], ["Open", "(Close Photo)"]);
+    }
+
+    #[gpui_kit::test]
+    fn frees_the_viewers_pictures_on_the_gpu(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        let a_png = viewer_picture(&browser, cx);
+        assert_eq!(a_png.size(0).width.0, 30);
+        assert!(on_gpu(&a_png, window, cx));
+
+        // The next photo's picture takes its place.
+        act(window, cx, |window, cx| window.press("right", cx));
+        let b_png = viewer_picture(&browser, cx);
+        assert!(on_gpu(&b_png, window, cx));
+        assert!(!on_gpu(&a_png, window, cx));
+
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!on_gpu(&b_png, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_last_photo_seen_is_in_view_after_esc(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for number in 0..40 {
+            png(&dir.path().join(format!("{number:02}.png")), 8, 8);
+        }
+        let (window, browser) = open(dir.path(), cx);
+        assert!(!shows(("tile", 39_usize), window, cx));
+
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("end", cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+
+        assert_eq!(focus(&browser, cx), Some(39));
+        assert!(shows(("tile", 39_usize), window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn says_when_the_photo_open_is_no_longer_in_the_folder(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 2_usize), cx)
+        });
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+
+        // The folder is listed again without it, as when its card comes back without it.
+        fs::remove_file(dir.path().join("b.png")).unwrap();
+        act(window, cx, |_, cx| {
+            let tree = browser.read(cx).tree.clone();
+            let drive = vec![dir.path().to_path_buf()];
+            tree.update(cx, |_, cx| cx.emit(FolderTreeEvent::DrivesChanged(drive)));
+        });
+
+        assert_eq!(
+            label("notice", window, cx),
+            "This photo is no longer in the folder."
+        );
+        assert_eq!(label("viewer-place", window, cx), "");
+        // Stepping goes on from its place.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "broken.jpg");
+        assert_eq!(label("viewer-place", window, cx), "2 / 3");
     }
 }

@@ -8,10 +8,13 @@ The app is in early development. It browses folders like a file explorer, with
 a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
 Thumbnails show for all four formats, HIF included, and the Details list shows
 each photo's dimensions and the date it was taken. A camera card shows up in
-the folder tree when it's put in. The single-photo viewer is in development:
-its image loader can read a quick camera preview or decode a full-size HIF's
-tiles in parallel, and its zoom, pan and photo navigation are tested at 100%
-and 150% display scaling. Double-click and Enter still open folders only.
+the folder tree when it's put in.
+
+Double-click a photo, or press Enter, to open it in the viewer, fitted to the
+window. It shows the camera's built-in preview at once, then a sharper picture
+if the window needs one. Left and Right, or Page Up and Page Down, step through
+the folder's photos, Home and End go to the first and last, and Esc goes back
+to the folder with the last photo seen selected. Zooming and panning come next.
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run

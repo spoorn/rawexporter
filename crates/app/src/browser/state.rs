@@ -58,6 +58,8 @@ pub struct BrowserState {
     select_on_load: Option<PathBuf>,
     /// A row the view should scroll into view.
     reveal: Option<usize>,
+    /// Counts the changes to the contents.
+    contents_version: u64,
 }
 
 impl BrowserState {
@@ -67,6 +69,12 @@ impl BrowserState {
 
     pub fn contents(&self) -> &Contents {
         &self.contents
+    }
+
+    /// Changes whenever the contents or their order do, so the viewer, which steps through its
+    /// own list of the photos, can tell when to take a new one.
+    pub fn contents_version(&self) -> u64 {
+        self.contents_version
     }
 
     /// The current folder's entries in display order; empty until they have loaded.
@@ -162,6 +170,7 @@ impl BrowserState {
         if generation != self.generation {
             return false;
         }
+        self.contents_version += 1;
         let select = self.select_on_load.take();
         self.contents = match result {
             Ok(listing) => {
@@ -190,6 +199,7 @@ impl BrowserState {
         self.sort = sort;
         if let Contents::Loaded { entries, .. } = &mut self.contents {
             sort_entries(entries, sort);
+            self.contents_version += 1;
         }
         self.reveal = self.focus_index();
     }
@@ -199,6 +209,21 @@ impl BrowserState {
         if let Contents::Loaded { entries, .. } = &self.contents {
             self.selection.click(entries, index, click);
         }
+    }
+
+    /// Selects only the entry at `path`, as a click on it does, and asks the view to scroll it
+    /// into view: the photo the viewer shows, so Esc comes back to it. Returns false, changing
+    /// nothing, when the folder doesn't list it.
+    pub fn select_path(&mut self, path: &Path) -> bool {
+        let Contents::Loaded { entries, .. } = &self.contents else {
+            return false;
+        };
+        let Some(index) = entries.iter().position(|entry| entry.path == path) else {
+            return false;
+        };
+        self.selection.click(entries, index, Click::Only);
+        self.reveal = Some(index);
+        true
     }
 
     /// Moves the focus with the keyboard, selecting what it lands on, or extending the selection
@@ -238,6 +263,7 @@ impl BrowserState {
     /// holds the one the user came from, that gets selected once listed.
     fn open(&mut self, path: PathBuf, came_from: Option<PathBuf>) -> LoadRequest {
         self.contents = Contents::Loading;
+        self.contents_version += 1;
         self.selection.clear();
         self.select_on_load = came_from;
         self.reveal = None;
@@ -567,5 +593,45 @@ mod tests {
         assert_eq!(selected(&state), ["2026"]);
         assert_eq!(state.focus_index(), Some(1));
         assert_eq!(state.take_reveal(), Some(1));
+    }
+
+    #[test]
+    fn selects_an_entry_by_path_and_asks_to_reveal_it() {
+        let mut state = photos();
+        state.select_all();
+
+        assert!(state.select_path(Path::new(r"C:\Photos\c.jpg")));
+
+        assert_eq!(selected(&state), ["c.jpg"]);
+        assert_eq!(state.focus_index(), Some(2));
+        assert_eq!(state.take_reveal(), Some(2));
+        // One the folder doesn't list changes nothing.
+        assert!(!state.select_path(Path::new(r"C:\Photos\gone.jpg")));
+        assert_eq!(selected(&state), ["c.jpg"]);
+        assert_eq!(state.take_reveal(), None);
+    }
+
+    #[test]
+    fn counts_the_changes_to_the_contents() {
+        let mut state = photos();
+        let listed = state.contents_version();
+
+        // The selection and the view aren't the contents.
+        state.click(0, Click::Only);
+        state.set_view(ViewMode::Details);
+        assert_eq!(state.contents_version(), listed);
+
+        state.set_sort(SortOrder {
+            key: SortKey::Size,
+            direction: SortDirection::Descending,
+        });
+        let sorted = state.contents_version();
+        assert_ne!(sorted, listed);
+
+        // A refresh changes them once its listing arrives.
+        let request = state.refresh().unwrap();
+        assert_eq!(state.contents_version(), sorted);
+        state.finish_load(request.generation, listing(vec![image("a.jpg", 1)]));
+        assert_ne!(state.contents_version(), sorted);
     }
 }

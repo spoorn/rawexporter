@@ -19,15 +19,16 @@ Scope for now:
 
 ## Current state
 
-The app is a browse-only explorer so far: a menu bar, a folder tree, a path
+The app is an explorer with a first viewer: a menu bar, a folder tree, a path
 bar, the open folder as a grid of thumbnails or in a Details table, with
 multi-selection and keyboard navigation in both, and a status bar, plus
 Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
-left. The viewer's image loading is in `core`, and its zoom, pan and photo
-navigation are in an app model. Opening a photo in the window comes next.
+left. Double-click or Enter on a photo opens it in the viewer, fitted to the
+window, which steps through the folder's photos; Esc goes back. Zooming and
+panning come next.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -79,14 +80,26 @@ in `crates/app/src/browser/`:
   other views. The tree's logic is the UI-free `TreeModel`. The tree checks
   the drives every 2 seconds.
 
-Around the explorer, in `crates/app/src/`:
+The viewer is `crates/app/src/viewer.rs`, the `Viewer` view, which the
+browser draws in place of the folder while a photo is open, and its modules
+in `crates/app/src/viewer/`:
 
-- `viewer/state.rs`: `ViewerState` holds the current photo by path and its
+- `state.rs`: `ViewerState` holds the current photo by path and its
   position among the folder's photos in browser order. Stepping stops at the
   ends; each new photo starts centered in Fit. The model does no I/O and has
   no GPUI code. Its input and drawing rectangle use logical pane pixels,
   zoom uses screen pixels per source pixel, and pan is stored in source
   pixels so resizing or changing display scale keeps the same center.
+- `pictures.rs`: loading a photo's pictures in the background, and
+  `wanted`, which decides what to load next: the size and quick picture
+  first, then a picture the size the photo is drawn at.
+
+`Viewer` tells the browser through `ViewerEvent`: `Showing(path)` after each
+step, which the browser selects, and `Close`. The browser gives the viewer
+the folder's entries again whenever they change (`contents_version`).
+
+Around the explorer and the viewer, in `crates/app/src/`:
+
 - `thumbnails.rs`: `ThumbnailStore`, the thumbnails in memory within a
   256 MB budget, dropping the least recently shown first, and `make`, which
   takes a thumbnail from the disk cache or makes and keeps it there, and
@@ -97,7 +110,8 @@ Around the explorer, in `crates/app/src/`:
 - `commands.rs`: every command, listed once with its label, keys, key
   context, menu and when it's available. The key bindings, the menu bar, the
   toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
-  Add new commands, such as file actions, there.
+  Add new commands, such as file actions, there. Commands bind in `Browser`
+  by default; `in_viewer` and `in_app` put them in the viewer or everywhere.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size, tree
   width), kept in `%APPDATA%\imangoe\settings.json` and saved through a temp
@@ -179,6 +193,13 @@ mean rewriting `crates/app`.
   action the key does. Rebuilding it closes an open menu, so the browser
   rebuilds it only when what's available changes. It can't be opened with
   Alt.
+- Key contexts: the window's root is `Imangoe`, with Settings, Keyboard
+  Shortcuts and Exit. Inside it, side by side and never one inside the
+  other, are `Browser` and `Viewer`, each with its own keys and action
+  handlers, so Backspace goes up a folder in the browser and does nothing in
+  the viewer. The menu bar dispatches an item's action from the focus it
+  interrupted, and shows the keys bound for that focus: while browsing, the
+  greyed-out photo commands show no key, and the other way round.
 - Dialogs open with `window.open_dialog`. Their builder can run again, so
   create any entities before opening.
 - Resizable panes: pass a `ResizableState` with `h_resizable(..)
@@ -191,6 +212,13 @@ mean rewriting `crates/app`.
 - Timers: `cx.background_executor().timer(duration)`. In tests a timer only
   fires when the test advances the clock, so delayed notices and the drive
   check stay idle there.
+- The viewer draws its picture with `Window::paint_image(bounds,
+  image_bounds, ..)` from a `canvas`: the whole picture placed at
+  `image_bounds`, only the part inside the pane drawn. The canvas measures
+  the pane in the same frame, so the picture follows a resize at once. The
+  first frame that draws a picture copies it to the GPU on the UI thread.
+- Test windows have a display scale of 2.0, so a test's 1000x700 window is
+  2000x1400 screen pixels.
 
 ## Browsing and viewing
 
@@ -225,9 +253,10 @@ mean rewriting `crates/app`.
   the grid, Left and Right go to the entry before and after, and Up and Down
   stay in the column; Down onto a shorter last row goes to its last entry. It
   is kept by path, so it survives re-sorting and refreshing.
-- Enter or a double-click opens the focused folder. Backspace or Alt+Up goes
-  up, Alt+Left and Alt+Right go back and forward, and F5 refreshes. Going up
-  or back to a parent selects the folder the user came from.
+- Enter or a double-click opens the focused folder, or photo. Backspace or
+  Alt+Up goes up, Alt+Left and Alt+Right go back and forward, and F5
+  refreshes. Going up or back to a parent selects the folder the user came
+  from.
 - Listings leave out names starting with a dot, which includes the `._` files
   macOS writes on camera cards, and on Windows anything with the hidden or
   system attribute. The "Show hidden files and folders" setting brings back
@@ -236,9 +265,28 @@ mean rewriting `crates/app`.
 - The menus list every command with its key. The keys that move the
   selection are only described there, in the Edit menu and the Keyboard
   Shortcuts dialog, rather than listed one by one.
-- Double-click or Enter opens the viewer: fit and 100% zoom, wheel zoom, drag
-  to pan, Left/Right for the previous/next image, Esc back to the grid with
-  the selection kept.
+- Viewer: a photo opens in place of the browser, under the same menu bar,
+  with a toolbar (Close, Previous, Next) and a status bar (name, dimensions,
+  zoom, place such as `2 / 4`). It's fitted to the pane, never enlarged past
+  its own size. Left or Page Up and Right or Page Down step through the
+  folder's photos in the browser's order, skipping folders, and Home and End
+  go to the first and last; stepping stops at the ends. Each step selects
+  the photo in the browser, so Esc goes back to the folder as it was, with
+  the last photo seen selected and in view. Opening and closing without a
+  step keeps the selection as it was.
+- Viewer pictures: a photo shows first as its quick picture, then as one the
+  size it's drawn at, if the quick one is more than 2% short or would be
+  drawn at less than half its size. The last photo stays on screen until the
+  next has a picture, or until "Loading…" shows after 300 ms. A file that
+  can't be shown says why, and a photo that goes from the folder while open,
+  as when its card is taken out, says so; stepping goes on either way. After
+  a resize, a new picture is made once the size has settled for 150 ms.
+  Pictures leave the GPU as they're replaced and when the viewer closes.
+- Still to come: zoom (Fit, 100%, wheel, keys) and pan, full screen with
+  F11, loading the neighbors ahead, and decoding only the photo stepping
+  stops on. Today a held arrow key decodes the quick picture of nearly every
+  photo it passes: a decode that has started runs to the end, though its
+  result is dropped.
 - Actions apply to the selection in both views, from a context menu and a
   shortcut. Register each in one place (name, shortcut, formats, one or many
   files) so adding one is cheap.
@@ -431,7 +479,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
 - UI tests use `#[gpui_kit::test]`: open the view with `gpui_kit::open_window`,
   let background work finish with `cx.run_until_parked()`, and read what's
   shown through elements marked `.test_support()` with an `aria_label`, as the
-  status bar does. The test in `browser.rs` is the example.
+  status bars and notices do. The tests in `browser.rs` are the examples,
+  the viewer's included. `.test_support()` wraps an element in `Observed<_>`,
+  so a helper returning one returns `impl IntoElement + Styled`.
 - Tests against real camera files are in `crates/core/tests/real_photos.rs`.
   Its fixtures, in `crates/core/tests/fixtures/`, are cut-down camera files
   small enough to commit, so those tests run on every `cargo test`. The

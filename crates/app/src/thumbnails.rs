@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use gpui_kit::{RenderImage, SharedString};
-use image::Frame;
+use image::{Frame, RgbaImage};
 use imangoe_core::thumbnail::{ThumbnailCache, ThumbnailRequest, thumbnail_with_tile_threads};
 
 /// How much memory the thumbnails may take: 256 MB of decoded pixels. The ones on screen also
@@ -249,12 +249,17 @@ pub fn make(request: &ThumbnailRequest, cache: Option<&ThumbnailCache>) -> Made 
             made
         }
     };
-    let mut pixels = made.image;
-    // GPUI draws BGRA pixels, with straight alpha as `image` decodes them.
+    Ok(render_image(made.image))
+}
+
+/// Pixels as `image` decodes them, as a picture GPUI can draw. GPUI draws BGRA pixels, with
+/// straight alpha as `image` has them. A full-size photo has millions of pixels, so this runs in
+/// the background too.
+pub fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new([Frame::new(pixels)])))
+    Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 
 /// Says that thumbnails can't be kept on disk, such as when the disk is full: once, rather than

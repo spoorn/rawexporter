@@ -13,6 +13,7 @@ const MAX_TEXTURE_SIDE: u32 = 16_384;
 pub enum Zoom {
     Fit,
     /// An explicit magnification: 1.0 is 100%.
+    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
     Scale(f32),
 }
 
@@ -179,6 +180,7 @@ impl ViewerState {
         self.clamp_pan();
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
     pub fn zoom(&self) -> Zoom {
         self.zoom
     }
@@ -212,6 +214,7 @@ impl ViewerState {
 
     /// Keep the photo pixel under `anchor` at the same logical point, as far as the edges
     /// allow. A keyboard zoom has no anchor and keeps the pixel at the center.
+    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
     pub fn set_zoom(&mut self, zoom: Zoom, anchor: Option<(f32, f32)>) {
         if let Zoom::Scale(scale) = zoom
             && (!scale.is_finite() || scale <= 0.0)
@@ -232,6 +235,7 @@ impl ViewerState {
         self.clamp_pan();
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "zooming comes with step 4"))]
     pub fn zoom_by(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
         if factor != 1.0
             && let Some(scale) = self.scale()
@@ -241,6 +245,7 @@ impl ViewerState {
     }
 
     /// A drag moves the picture in the direction the pointer moved.
+    #[cfg_attr(not(test), expect(dead_code, reason = "panning comes with step 4"))]
     pub fn pan_by(&mut self, dx: f32, dy: f32) {
         if let Some(scale) = self.logical_scale()
             && dx.is_finite()

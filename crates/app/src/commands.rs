@@ -38,6 +38,18 @@ gpui_kit::actions!(
 );
 
 gpui_kit::actions!(
+    viewer,
+    [
+        /// Back from the photo to the folder.
+        ClosePhoto,
+        PreviousPhoto,
+        NextPhoto,
+        FirstPhoto,
+        LastPhoto,
+    ]
+);
+
+gpui_kit::actions!(
     app,
     [
         OpenSettings,
@@ -49,8 +61,14 @@ gpui_kit::actions!(
     ]
 );
 
+/// The window's key context, where the commands that work everywhere are bound. The browser and
+/// the viewer sit inside it side by side, never one inside the other, so neither gets the other's
+/// keys: Backspace goes up a folder in the browser and does nothing in the viewer.
+pub const APP_CONTEXT: &str = "Imangoe";
 /// The browser's key context.
 pub const BROWSER_CONTEXT: &str = "Browser";
+/// The viewer's key context.
+pub const VIEWER_CONTEXT: &str = "Viewer";
 /// The key context of the table inside the browser. The table binds the arrow, Home, End and
 /// page keys to its own selection, which is off; bindings here are added after it, so they win.
 pub const TABLE_CONTEXT: &str = "Browser > DataTable";
@@ -86,10 +104,10 @@ impl MenuName {
 }
 
 /// What can run right now, to grey out the menu items that can't, and which view is on, for the
-/// View menu's check mark.
+/// View menu's check mark. While a photo is open, the browser's commands wait for it to close.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Availability {
-    /// The focused entry is a folder.
+    /// There's a focused entry, a folder or a photo, to open.
     pub open: bool,
     pub back: bool,
     pub forward: bool,
@@ -100,6 +118,13 @@ pub struct Availability {
     pub entries: bool,
     /// The folder shows as thumbnails rather than details.
     pub thumbnails: bool,
+    /// A photo is open in the viewer.
+    pub viewing: bool,
+    /// The photos the viewer can step to.
+    pub previous_photo: bool,
+    pub next_photo: bool,
+    pub first_photo: bool,
+    pub last_photo: bool,
 }
 
 pub struct Command {
@@ -147,6 +172,18 @@ impl Command {
         self
     }
 
+    /// The keys work while a photo is open.
+    fn in_viewer(mut self) -> Self {
+        self.contexts = &[VIEWER_CONTEXT];
+        self
+    }
+
+    /// The keys work everywhere in the window.
+    fn in_app(mut self) -> Self {
+        self.contexts = &[APP_CONTEXT];
+        self
+    }
+
     fn menu(mut self, menu: MenuName, group: u8) -> Self {
         self.menu = Some((menu, group));
         self
@@ -184,10 +221,19 @@ pub fn commands() -> Vec<Command> {
             .keys(&["enter"])
             .menu(File, 0)
             .available_when(|available| available.open),
+        Command::new::<ClosePhoto>("Close Photo")
+            .keys(&["escape"])
+            .in_viewer()
+            .menu(File, 0)
+            .available_when(|available| available.viewing),
         Command::new::<OpenSettings>("Settings…")
             .keys(&["ctrl-,"])
+            .in_app()
             .menu(File, 1),
-        Command::new::<Exit>("Exit").keys(&["alt-f4"]).menu(File, 2),
+        Command::new::<Exit>("Exit")
+            .keys(&["alt-f4"])
+            .in_app()
+            .menu(File, 2),
         Command::new::<SelectAll>("Select All")
             .keys(&["ctrl-a"])
             .in_contents()
@@ -198,10 +244,12 @@ pub fn commands() -> Vec<Command> {
         Command::new::<ShowThumbnails>("Thumbnails")
             .keys(&["ctrl-1"])
             .menu(View, 0)
+            .available_when(|available| !available.viewing)
             .checked_when(|available| available.thumbnails),
         Command::new::<ShowDetails>("Details")
             .keys(&["ctrl-2"])
             .menu(View, 0)
+            .available_when(|available| !available.viewing)
             .checked_when(|available| !available.thumbnails),
         Command::new::<Refresh>("Refresh")
             .keys(&["f5"])
@@ -219,7 +267,31 @@ pub fn commands() -> Vec<Command> {
             .keys(&["alt-up", "backspace"])
             .menu(Go, 0)
             .available_when(|available| available.up),
-        Command::new::<ShowShortcuts>("Keyboard Shortcuts").menu(Help, 0),
+        // Stepping through the folder's photos, in the browser's order. The keys are the ones that
+        // move the selection in the browser, so Left and Right go through the photos either way.
+        Command::new::<PreviousPhoto>("Previous Photo")
+            .keys(&["left", "pageup"])
+            .in_viewer()
+            .menu(Go, 1)
+            .available_when(|available| available.previous_photo),
+        Command::new::<NextPhoto>("Next Photo")
+            .keys(&["right", "pagedown"])
+            .in_viewer()
+            .menu(Go, 1)
+            .available_when(|available| available.next_photo),
+        Command::new::<FirstPhoto>("First Photo")
+            .keys(&["home"])
+            .in_viewer()
+            .menu(Go, 1)
+            .available_when(|available| available.first_photo),
+        Command::new::<LastPhoto>("Last Photo")
+            .keys(&["end"])
+            .in_viewer()
+            .menu(Go, 1)
+            .available_when(|available| available.last_photo),
+        Command::new::<ShowShortcuts>("Keyboard Shortcuts")
+            .in_app()
+            .menu(Help, 0),
         // Moving the selection has keys but no menu items; the Edit menu mentions them. Left and
         // Right only move it in Thumbnails mode, where entries sit side by side.
         Command::new::<SelectPrevious>("Select previous")
@@ -285,7 +357,7 @@ pub const SELECTION_HINTS: [(&str, &str); 4] = [
         "Shift with those keys, or Shift+click",
     ),
     ("Add or remove an item", "Ctrl+click"),
-    ("Open a folder", "Double-click"),
+    ("Open a folder or photo", "Double-click"),
 ];
 
 /// Binds every command's keys. Call once at start-up, after `gpui_kit::init`, so that these
@@ -396,6 +468,7 @@ mod tests {
             .collect()
     }
 
+    /// Browsing a folder where everything the browser does can run.
     fn everything_available() -> Availability {
         Availability {
             open: true,
@@ -405,6 +478,20 @@ mod tests {
             folder: true,
             entries: true,
             thumbnails: true,
+            ..Availability::default()
+        }
+    }
+
+    /// Viewing a photo in the middle of the folder, as the browser describes it then.
+    fn viewing() -> Availability {
+        Availability {
+            thumbnails: true,
+            viewing: true,
+            previous_photo: true,
+            next_photo: true,
+            first_photo: true,
+            last_photo: true,
+            ..Availability::default()
         }
     }
 
@@ -433,13 +520,54 @@ mod tests {
         assert_eq!(names, ["File", "Edit", "View", "Go", "Help"]);
         assert_eq!(
             items(&menus, "File"),
-            ["Open", "---", "Settings…", "---", "Exit"]
+            ["Open", "(Close Photo)", "---", "Settings…", "---", "Exit"]
         );
         assert_eq!(
             items(&menus, "View"),
             ["✓ Thumbnails", "Details", "---", "Refresh"]
         );
-        assert_eq!(items(&menus, "Go"), ["Back", "Forward", "Up"]);
+        assert_eq!(
+            items(&menus, "Go"),
+            [
+                "Back",
+                "Forward",
+                "Up",
+                "---",
+                "(Previous Photo)",
+                "(Next Photo)",
+                "(First Photo)",
+                "(Last Photo)"
+            ]
+        );
+        assert_eq!(items(&menus, "Help"), ["Keyboard Shortcuts"]);
+    }
+
+    #[test]
+    fn while_a_photo_is_open_only_the_viewer_and_the_app_commands_run() {
+        let menus = menus(&viewing());
+
+        assert_eq!(
+            items(&menus, "File"),
+            ["(Open)", "Close Photo", "---", "Settings…", "---", "Exit"]
+        );
+        assert_eq!(items(&menus, "Edit")[0], "(Select All)");
+        assert_eq!(
+            items(&menus, "View"),
+            ["(Thumbnails)", "(Details)", "---", "(Refresh)"]
+        );
+        assert_eq!(
+            items(&menus, "Go"),
+            [
+                "(Back)",
+                "(Forward)",
+                "(Up)",
+                "---",
+                "Previous Photo",
+                "Next Photo",
+                "First Photo",
+                "Last Photo"
+            ]
+        );
         assert_eq!(items(&menus, "Help"), ["Keyboard Shortcuts"]);
     }
 
@@ -456,20 +584,41 @@ mod tests {
         );
     }
 
+    /// The key contexts where `key` runs a command, in alphabetical order.
+    fn contexts_of(key: &str) -> Vec<&'static str> {
+        let mut contexts: Vec<&str> = commands()
+            .into_iter()
+            .filter(|command| command.keys.contains(&key))
+            .flat_map(|command| command.contexts.iter().copied())
+            .collect();
+        contexts.sort_unstable();
+        contexts
+    }
+
     #[test]
     fn the_selection_keys_work_in_both_views_and_left_and_right_in_the_grid() {
-        let contexts_of = |key: &str| -> Vec<&str> {
-            commands()
-                .into_iter()
-                .filter(|command| command.keys.contains(&key))
-                .flat_map(|command| command.contexts.iter().copied())
-                .collect()
-        };
-
         assert_eq!(contexts_of("down"), [TABLE_CONTEXT, GRID_CONTEXT]);
         assert_eq!(contexts_of("ctrl-a"), [TABLE_CONTEXT, GRID_CONTEXT]);
-        assert_eq!(contexts_of("right"), [GRID_CONTEXT]);
+        assert_eq!(contexts_of("right"), [GRID_CONTEXT, VIEWER_CONTEXT]);
         assert_eq!(contexts_of("shift-left"), [GRID_CONTEXT]);
+        assert_eq!(
+            contexts_of("home"),
+            [TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT]
+        );
+    }
+
+    #[test]
+    fn the_viewer_gets_its_own_keys_and_the_app_wide_ones_only() {
+        assert_eq!(contexts_of("escape"), [VIEWER_CONTEXT]);
+        assert_eq!(
+            contexts_of("pagedown"),
+            [TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT]
+        );
+        // Up a folder, and opening, are the browser's alone.
+        assert_eq!(contexts_of("backspace"), [BROWSER_CONTEXT]);
+        assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT]);
+        assert_eq!(contexts_of("ctrl-,"), [APP_CONTEXT]);
+        assert_eq!(contexts_of("alt-f4"), [APP_CONTEXT]);
     }
 
     #[test]
@@ -492,11 +641,27 @@ mod tests {
             ..Availability::default()
         };
 
-        let menus = menus(&availability);
+        let shown = menus(&availability);
 
-        assert_eq!(items(&menus, "Go"), ["Back", "(Forward)", "(Up)"]);
-        assert_eq!(items(&menus, "View")[3], "Refresh");
-        assert_eq!(items(&menus, "File")[0], "(Open)");
-        assert_eq!(items(&menus, "Edit")[0], "(Select All)");
+        assert_eq!(items(&shown, "Go")[..3], ["Back", "(Forward)", "(Up)"]);
+        assert_eq!(items(&shown, "View")[3], "Refresh");
+        assert_eq!(items(&shown, "File")[0], "(Open)");
+        assert_eq!(items(&shown, "Edit")[0], "(Select All)");
+
+        // Viewing the first photo: nothing comes before it.
+        let first = Availability {
+            previous_photo: false,
+            first_photo: false,
+            ..viewing()
+        };
+        assert_eq!(
+            items(&menus(&first), "Go")[4..],
+            [
+                "(Previous Photo)",
+                "Next Photo",
+                "(First Photo)",
+                "Last Photo"
+            ]
+        );
     }
 }
