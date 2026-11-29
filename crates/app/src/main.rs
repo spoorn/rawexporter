@@ -10,6 +10,7 @@ mod commands;
 mod dialogs;
 mod settings;
 mod thumbnails;
+mod viewer;
 
 use std::sync::Arc;
 

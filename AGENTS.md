@@ -26,7 +26,8 @@ Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
-left. The viewer's image loading is in `core`; its window UI comes later.
+left. The viewer's image loading is in `core`, and its zoom, pan and photo
+navigation are in an app model. Opening a photo in the window comes next.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -80,6 +81,12 @@ in `crates/app/src/browser/`:
 
 Around the explorer, in `crates/app/src/`:
 
+- `viewer/state.rs`: `ViewerState` holds the current photo by path and its
+  position among the folder's photos in browser order. Stepping stops at the
+  ends; each new photo starts centered in Fit. The model does no I/O and has
+  no GPUI code. Its input and drawing rectangle use logical pane pixels,
+  zoom uses screen pixels per source pixel, and pan is stored in source
+  pixels so resizing or changing display scale keeps the same center.
 - `thumbnails.rs`: `ThumbnailStore`, the thumbnails in memory within a
   256 MB budget, dropping the least recently shown first, and `make`, which
   takes a thumbnail from the disk cache or makes and keeps it there, and
@@ -292,6 +299,11 @@ mean rewriting `crates/app`.
   1/8 scale, capped to `max_side`. PNG, lossless JPEG and files with no
   suitable embedded preview give `Ok(None)`. For an exact fit or the full
   picture, use `thumbnail`; `u32::MAX` requests full resolution.
+- `ViewerState::picture_size` gives the decoder's target long side. A preview
+  up to 2% short covers a fit. Zooming past fit requests full detail, capped
+  at the renderer's 16384-pixel texture limit. `texture_side` gives the size
+  to keep for drawing once the zoom settles: shrink a source on the CPU if
+  it would otherwise be drawn below half size.
 - The disk cache, `ThumbnailCache`, is in `%LOCALAPPDATA%\imangoe\thumbnails`
   and takes up to 1 GB. Each file and thumbnail size has one entry, a header
   and the thumbnail as a JPEG at quality 90 (a PNG if it has transparency):

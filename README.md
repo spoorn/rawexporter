@@ -10,8 +10,9 @@ Thumbnails show for all four formats, HIF included, and the Details list shows
 each photo's dimensions and the date it was taken. A camera card shows up in
 the folder tree when it's put in. The single-photo viewer is in development:
 its image loader can read a quick camera preview or decode a full-size HIF's
-tiles in parallel. Double-click and Enter still open folders only. `AGENTS.md`
-describes the goal, the layout and the conventions.
+tiles in parallel, and its zoom, pan and photo navigation are tested at 100%
+and 150% display scaling. Double-click and Enter still open folders only.
+`AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run
 
