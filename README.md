@@ -109,11 +109,13 @@ View > Sort by sorts by name, date modified, size or type, either way, in
 either view. Thumbnails sit in tiles of the camera's 3:2 shape, which its
 landscapes fill; View > Square Thumbnails makes the tiles square, as in
 Explorer, so portraits show as large as landscapes, and View > 3:2 Thumbnails
-goes back. In the viewer, right-click a photo for the same file commands,
-which then act on the photo under the pointer, side by side too, along with
-Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo; Cut
-and Paste are the folder's. Ctrl+C there copies the photo shown, with its
-picture.
+goes back. The slider on the toolbar makes the thumbnails larger or smaller,
+and so does the mouse wheel over them with Ctrl held, as in Explorer, or two
+fingers on a touchpad. In the viewer, right-click a photo for the same file
+commands, which then act on the photo under the pointer, side by side too,
+along with Fit to Window, 100%, Formats Side by Side, Full Screen and Close
+Photo; Cut and Paste are the folder's. Ctrl+C there copies the photo shown,
+with its picture.
 
 `AGENTS.md` describes the goal, the layout and the conventions.
 

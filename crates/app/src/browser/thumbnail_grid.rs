@@ -5,7 +5,9 @@
 //! them on disk, for the next time.
 //!
 //! Each tile fits its thumbnail into a space as wide as the tile size, 3:2 by default, the
-//! camera's shape, or square: see [`ThumbnailShape`].
+//! camera's shape, or square: see [`ThumbnailShape`]. With Ctrl held, the mouse wheel makes the
+//! tiles larger or smaller instead of scrolling, and the grid tells the browser the size it came
+//! to ([`ThumbnailGridEvent`]), for the slider and the settings.
 //!
 //! As in Details mode, the tiles paint the browser's
 //! [`Selection`](super::selection::Selection) and handle their own clicks, and the browser handles
@@ -26,10 +28,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ImageId,
-    MouseButton, MouseDownEvent, Pixels, Point, RenderImage, ScrollStrategy, SharedString, Size,
-    TestSupportExt as _, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
-    img, px, size, transparent_black, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Entity, EventEmitter, FocusHandle,
+    Focusable, HitboxBehavior, ImageId, MouseButton, MouseDownEvent, Pixels, Point, RenderImage,
+    ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Size, TestSupportExt as _,
+    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, canvas, div, img, px, size,
+    transparent_black, uniform_list,
 };
 use imangoe_core::browse::{Entry, EntryKind};
 use imangoe_core::thumbnail::{Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest};
@@ -41,12 +44,19 @@ use super::{BuildMenu, OpenEntry};
 use crate::commands::{ContextMenu, GRID_KEY_CONTEXT};
 use crate::settings::{DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_SIZES};
 use crate::thumbnails::{self, FileVersion, MEMORY_BUDGET, Made, ThumbnailStore};
+use crate::viewer::LINES_PER_NOTCH;
 
 /// The width of the space each thumbnail is fitted into, in logical pixels: the size the grid
 /// starts with, and the size slider's range. How high it is depends on the [`ThumbnailShape`].
 pub const DEFAULT_TILE_SIZE: f32 = DEFAULT_THUMBNAIL_SIZE as f32;
 pub const MIN_TILE_SIZE: f32 = *THUMBNAIL_SIZES.start() as f32;
 pub const MAX_TILE_SIZE: f32 = *THUMBNAIL_SIZES.end() as f32;
+/// How far each step of the thumbnail size slider goes, in logical pixels. The sizes the wheel
+/// comes to are on the same steps.
+pub const TILE_SIZE_STEP: f32 = 8.;
+/// How far a notch of the mouse wheel with Ctrl held changes the tile size: two steps of the
+/// slider, so 14 notches go from the smallest tiles to the largest.
+const WHEEL_NOTCH_SIZE: f32 = 2. * TILE_SIZE_STEP;
 
 /// Space at the grid's left and right.
 const GRID_PADDING: f32 = 8.;
@@ -86,6 +96,13 @@ impl ThumbnailShape {
     }
 }
 
+/// What the grid tells the browser.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThumbnailGridEvent {
+    /// The mouse wheel, turned with Ctrl held, changed the tile size to this.
+    TileSizeChanged(f32),
+}
+
 pub struct ThumbnailGrid {
     state: Entity<BrowserState>,
     open_entry: OpenEntry,
@@ -97,6 +114,8 @@ pub struct ThumbnailGrid {
     scroll: UniformListScrollHandle,
     tile_size: f32,
     shape: ThumbnailShape,
+    /// What the wheel has turned with Ctrl held towards its next notch.
+    wheel: WheelTurns,
     /// The content pane's size, which the browser measures on every frame, in either mode.
     pane: Size<Pixels>,
     /// Entries per row, as the grid was last drawn.
@@ -134,6 +153,7 @@ impl ThumbnailGrid {
             scroll: UniformListScrollHandle::new(),
             tile_size: DEFAULT_TILE_SIZE,
             shape: ThumbnailShape::default(),
+            wheel: WheelTurns::default(),
             pane: Size::default(),
             drawn_columns: 1,
             side: thumbnail_side(DEFAULT_TILE_SIZE, 1.),
@@ -220,6 +240,27 @@ impl ThumbnailGrid {
         self.tile_size = size;
         self.show(in_view);
         cx.notify();
+    }
+
+    /// The tile size, which the wheel may have changed since the slider last did.
+    pub fn tile_size(&self) -> f32 {
+        self.tile_size
+    }
+
+    /// Takes a turn of the wheel with Ctrl held, `lines` as Windows counts them, up for larger.
+    /// Each notch makes the tiles larger or smaller by two steps of the slider, keeping the same
+    /// entries in view, and tells the browser the size they came to. Turns too small for a notch,
+    /// as a touchpad's are, add up.
+    fn turn_wheel(&mut self, lines: f32, cx: &mut Context<Self>) {
+        let notches = self.wheel.notches(lines);
+        if notches == 0 {
+            return;
+        }
+        let size = wheel_size(self.tile_size, notches);
+        if size != self.tile_size {
+            self.set_tile_size(size, cx);
+            cx.emit(ThumbnailGridEvent::TileSizeChanged(size));
+        }
     }
 
     /// Changes the shape of the tiles, keeping the same entries in view.
@@ -529,10 +570,10 @@ impl ThumbnailGrid {
             .into_any_element()
     }
 
-    /// The tile size, for a test.
+    /// How far down the grid is scrolled, for a test.
     #[cfg(test)]
-    pub fn tile_size(&self) -> f32 {
-        self.tile_size
+    pub fn scrolled(&self) -> Pixels {
+        -self.scroll.0.borrow().base_handle.offset().y
     }
 
     /// Lets a test give the store a smaller budget, before any thumbnails are made.
@@ -565,6 +606,8 @@ impl Focusable for ThumbnailGrid {
     }
 }
 
+impl EventEmitter<ThumbnailGridEvent> for ThumbnailGrid {}
+
 impl Render for ThumbnailGrid {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.side = thumbnail_side(self.tile_size, window.scale_factor());
@@ -589,6 +632,7 @@ impl Render for ThumbnailGrid {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            .child(ctrl_wheel(cx.weak_entity()))
             // Before the tiles see it: the folder's menu, unless the press is on a tile. The
             // grid takes the keyboard, which it gets back once the menu closes.
             .capture_any_mouse_down(move |event: &MouseDownEvent, window, cx| {
@@ -652,6 +696,80 @@ impl UniformListDecoration for WatchRows {
             .update(cx, |grid, cx| grid.rows_drawn(visible_range, window, cx));
         div().into_any_element()
     }
+}
+
+/// Covers the grid to take the wheel turned over it with Ctrl held, before the list scrolls. The
+/// list scrolls as the event bubbles up from it, and no listener of the grid's own would hear it
+/// before then, so this one listens as the event goes down to the list, and stops it there.
+fn ctrl_wheel(grid: WeakEntity<ThumbnailGrid>) -> impl IntoElement {
+    canvas(
+        // The pointer is over the grid while this is under it, unless something in front, such
+        // as a dialog, keeps the mouse to itself.
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            // The lines a touchpad scrolls are counted as the list would count them.
+            let line_height = window.line_height();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                // Not `is_hovered`, which is false after a key press until the mouse moves.
+                if phase == DispatchPhase::Capture
+                    && event.modifiers.secondary(cx)
+                    && hitbox.should_handle_scroll(window)
+                {
+                    cx.stop_propagation();
+                    let lines = lines_of(event.delta, line_height);
+                    let _ = grid.update(cx, |grid, cx| grid.turn_wheel(lines, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// How far a scroll goes in lines, up for positive, as Windows counts a wheel's: a touchpad's
+/// pixels in lines `line_height` high.
+fn lines_of(delta: ScrollDelta, line_height: Pixels) -> f32 {
+    match delta {
+        ScrollDelta::Lines(lines) => lines.y,
+        ScrollDelta::Pixels(pixels) => pixels.y.as_f32() / line_height.as_f32().max(1.),
+    }
+}
+
+/// The turns of the wheel with Ctrl held, counted in notches. Windows may report a notch in
+/// parts, as a touchpad does, or a wheel set to scroll a line at a time.
+#[derive(Debug, Default)]
+struct WheelTurns {
+    /// The lines turned since the last whole notch, up for positive.
+    lines: f32,
+}
+
+impl WheelTurns {
+    /// Adds a turn of `lines`, up for positive, and takes the whole notches turned so far.
+    /// Turning back drops what was turned the other way.
+    fn notches(&mut self, lines: f32) -> i32 {
+        if !lines.is_finite() {
+            return 0;
+        }
+        if self.lines * lines < 0. {
+            self.lines = 0.;
+        }
+        self.lines += lines;
+        let notches = (self.lines / LINES_PER_NOTCH as f32).trunc();
+        self.lines %= LINES_PER_NOTCH as f32;
+        // A wheel set to scroll a screen at a time turns billions of lines a notch. The cast
+        // saturates, and the size stops at the end of its range either way.
+        notches as i32
+    }
+}
+
+/// The tile size `notches` of the wheel come to from `size`, up for larger: two steps of the
+/// slider a notch, on the slider's steps and within its range.
+fn wheel_size(size: f32, notches: i32) -> f32 {
+    let size = size + notches as f32 * WHEEL_NOTCH_SIZE;
+    let steps = ((size - MIN_TILE_SIZE) / TILE_SIZE_STEP).round();
+    (MIN_TILE_SIZE + steps * TILE_SIZE_STEP).clamp(MIN_TILE_SIZE, MAX_TILE_SIZE)
 }
 
 /// A file's size and modified time as listed.
@@ -733,6 +851,8 @@ fn workers() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::point;
+
     use super::*;
 
     #[test]
@@ -784,5 +904,62 @@ mod tests {
         assert_eq!(thumbnail_side(160., 1.5), 256);
         assert_eq!(thumbnail_side(160., 2.), 512);
         assert_eq!(thumbnail_side(320., 1.), 512);
+    }
+
+    /// The tile size the wheel comes to from `size`, turned with Ctrl held by each of `turns`, in
+    /// lines.
+    fn turned(size: f32, turns: &[f32]) -> f32 {
+        let mut wheel = WheelTurns::default();
+        turns
+            .iter()
+            .fold(size, |size, &lines| match wheel.notches(lines) {
+                0 => size,
+                notches => wheel_size(size, notches),
+            })
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_two_steps_of_the_slider() {
+        // Windows turns three lines a notch, up for larger.
+        assert_eq!(turned(160., &[3.]), 176.);
+        assert_eq!(turned(160., &[-3.]), 144.);
+        assert_eq!(turned(160., &[6.]), 192.);
+        // A notch in parts, from a touchpad or a wheel set to scroll a line at a time.
+        assert_eq!(turned(160., &[1., 1.]), 160.);
+        assert_eq!(turned(160., &[1., 1., 1.]), 176.);
+        assert_eq!(turned(160., &[0.5; 12]), 192.);
+        // Turning back drops what was turned the other way.
+        assert_eq!(turned(160., &[2., -1., -2.]), 144.);
+        assert_eq!(turned(160., &[2., -1., 2.]), 160.);
+    }
+
+    #[test]
+    fn the_wheel_keeps_the_size_on_the_sliders_steps_and_within_its_range() {
+        // A size from elsewhere, as from a settings file written by hand, comes back to them.
+        assert_eq!(turned(165., &[3.]), 184.);
+        assert_eq!(turned(165., &[-3.]), 152.);
+        // From the smallest tiles to the largest in 14 notches, and no further.
+        assert_eq!(turned(96., &[3.; 13]), 304.);
+        assert_eq!(turned(96., &[3.; 14]), 320.);
+        assert_eq!(turned(320., &[3.]), 320.);
+        assert_eq!(turned(104., &[-3.]), 96.);
+        assert_eq!(turned(160., &[-300.]), 96.);
+        // A wheel set to scroll a screen at a time goes to either end.
+        assert_eq!(turned(160., &[u32::MAX as f32]), 320.);
+        assert_eq!(turned(160., &[-(u32::MAX as f32)]), 96.);
+        // What isn't a number turns nothing.
+        assert_eq!(turned(160., &[f32::NAN, f32::INFINITY, 3.]), 176.);
+    }
+
+    #[test]
+    fn counts_a_touchpads_scroll_in_lines() {
+        let line = px(20.);
+        assert_eq!(lines_of(ScrollDelta::Lines(point(0., 3.)), line), 3.);
+        assert_eq!(
+            lines_of(ScrollDelta::Pixels(point(px(0.), px(-60.))), line),
+            -3.
+        );
+        // Only up and down count.
+        assert_eq!(lines_of(ScrollDelta::Lines(point(3., 0.)), line), 0.);
     }
 }

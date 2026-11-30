@@ -41,8 +41,9 @@ const ZOOM_STEPS: [f64; 17] = [
 ];
 /// How much a notch of the mouse wheel zooms.
 const WHEEL_NOTCH_ZOOM: f64 = 1.25;
-/// The lines Windows scrolls for a notch of the wheel, unless the user changed it.
-const LINES_PER_NOTCH: f64 = 3.0;
+/// The lines Windows scrolls for a notch of the wheel, unless the user changed it. The thumbnail
+/// grid counts notches with it too.
+pub(crate) const LINES_PER_NOTCH: f64 = 3.0;
 /// The space between the cells of a shot's photos, in logical pixels.
 const CELL_GAP: f64 = 2.0;
 

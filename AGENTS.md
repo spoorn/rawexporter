@@ -157,7 +157,13 @@ in `crates/app/src/browser/`:
   which asks for the thumbnails of the rows in view and around them. A tile
   fits its thumbnail into a space as wide as the thumbnail size, 3:2 or
   square (`ThumbnailShape`), and its row is as high as that space with the
-  tile's margin, border, padding and name (`row_height`).
+  tile's margin, border, padding and name (`row_height`). The wheel turned
+  over it with Ctrl held changes the size (`turn_wheel`, from `ctrl_wheel`'s
+  listener), counted in notches (`WheelTurns`, `wheel_size`), and the grid
+  tells the browser the size it came to (`ThumbnailGridEvent`). The browser
+  moves the slider and keeps the size once the wheel has stopped for 500 ms
+  (`TILE_SIZE_SAVE_DELAY`), or as the window closes, so a turn of several
+  notches writes the settings once.
 - `details_table.rs`: Details mode, a `DataTable` delegate. It reads the
   dimensions and date taken of the rows it draws in the background.
 - `file_commands.rs`: the file commands, run on the selection or on the
@@ -478,11 +484,27 @@ mean rewriting `crates/app`.
   the grid asked to be drawn.
 - Input events: the mouse wheel arrives as `ScrollEvent` with
   `ScrollDelta::Lines`, a precision touchpad's two-finger scroll with
-  `ScrollDelta::Pixels`, and a pinch as `PinchEvent` (`on_pinch`).
-  `on_scroll_wheel` is the deprecated name of `on_scroll`. On Windows the
-  `=`/`+` key reads as `=`, or `+` with Shift; the numeric keypad's as `+`
-  and `-`. The mouse's back and forward buttons arrive as
-  `MouseButton::Navigate(NavigationDirection::Back)` and `Forward`.
+  `ScrollDelta::Pixels`, and a pinch as `PinchEvent` (`on_pinch`). A notch
+  is as many lines as Windows' wheel setting says, three by default
+  (`LINES_PER_NOTCH`); set to scroll a screen at a time, it's billions. With
+  Ctrl or Shift held the wheel comes the same way, its `modifiers` set; with
+  Shift, its lines are in `x`. `on_scroll_wheel` is the deprecated name of
+  `on_scroll`. On Windows the `=`/`+` key reads as `=`, or `+` with Shift;
+  the numeric keypad's as `+` and `-`. The mouse's back and forward buttons
+  arrive as `MouseButton::Navigate(NavigationDirection::Back)` and
+  `Forward`.
+- Taking the wheel from a list, as the thumbnail grid does with Ctrl held:
+  `on_scroll` listeners run as the event bubbles up, the innermost first, so
+  the list has scrolled by the time a listener around it hears the event,
+  and no scroll listener stops it. Listen from a `canvas` the size of the
+  list instead, through `Window::on_mouse_event` in its paint closure, in
+  `DispatchPhase::Capture`, which runs before any bubbling, and call
+  `cx.stop_propagation()`. The canvas inserts a hitbox of its own in its
+  prepaint closure (`Window::insert_hitbox`, `HitboxBehavior::Normal`),
+  which counts even drawn behind the list, as the grid draws it: the
+  pointer is over the list while `should_handle_scroll` says so, which an
+  open dialog's layer, in front with `occlude`, turns off. Not
+  `is_hovered`, which is false after a key press until the mouse moves.
 - Full screen: `Window::toggle_fullscreen` and `is_fullscreen`. On Windows
   the toggle happens a moment later, on the executor: the window is restyled
   to cover its monitor, without being activated. So read `is_fullscreen` while
@@ -499,14 +521,15 @@ mean rewriting `crates/app`.
 - Browser: folder tree, path bar, and the folder as a virtualized thumbnail
   grid or a Details table, switched with Ctrl+1 and Ctrl+2, the View menu or
   the toolbar. Thumbnails mode is the default; a toolbar slider sets the
-  thumbnail size, and the View menu the tiles' shape. Both modes show the
-  same entries and selection, and switching keeps the same ones in view. The
-  tree's roots are the drives, including removable ones such as the camera's
-  SD card. A click on a folder in the tree opens and expands it, and leaves
-  an expanded one expanded, so a double-click doesn't collapse it; its arrow
-  expands or collapses it without opening it. Sort by name, date, size or
-  type; multi-select with mouse and keyboard. The browser opens with the
-  view, sort order, thumbnail size and shape and tree width it was left with.
+  thumbnail size, as Ctrl and the wheel do, and the View menu the tiles'
+  shape. Both modes show the same entries and selection, and switching keeps
+  the same ones in view. The tree's roots are the drives, including
+  removable ones such as the camera's SD card. A click on a folder in the
+  tree opens and expands it, and leaves an expanded one expanded, so a
+  double-click doesn't collapse it; its arrow expands or collapses it
+  without opening it. Sort by name, date, size or type; multi-select with
+  mouse and keyboard. The browser opens with the view, sort order, thumbnail
+  size and shape and tree width it was left with.
 - Drives are checked every 2 seconds, asking only the removable ones, so a
   card put in or taken out shows up in the tree. When it's the open folder's
   drive, the folder is listed again: a card taken out shows the error.
@@ -530,6 +553,15 @@ mean rewriting `crates/app`.
   pixel. View > Square Thumbnails makes it square, as in Explorer: a
   portrait is as large as a landscape, which has room above it. Switching
   keeps the same entries in view; Details greys both items out.
+- Tile size: the toolbar's slider sets it, from 96 to 320 pixels in steps
+  of 8. Over the grid, the mouse wheel turned with Ctrl held makes the tiles
+  larger a notch up and smaller a notch down, by two steps of the slider, so
+  14 notches go from one end to the other; the slider follows. While Ctrl is
+  held the grid never scrolls, at either end too. A touchpad's two-finger
+  scroll with Ctrl does the same, the three lines it would have scrolled
+  making a notch. The same entries stay in view. The size is kept once the
+  wheel has stopped for 500 ms, or as the window closes. In Details, and in
+  the viewer, which zooms with the wheel, Ctrl changes nothing.
 - Sorting keeps folders first in either direction. Names compare naturally
   (`DSC2` before `DSC10`) and ignore case. View > Sort by sorts by the same
   four, either way, as a click on a header's arrow does, in either mode.
@@ -1053,6 +1085,14 @@ entries stay until trimmed; say so, or clean up only what the check added.
   puts files on `TestClipboard` as Explorer would
   (`put_from_elsewhere`) for Paste, then has the browser look again
   (`clipboard_may_have_changed`) as when its window gets the keyboard back.
+- The wheel: `scroll_at` turns it, or scrolls with two fingers, at a point,
+  and `scroll_holding` with keys held, such as Ctrl
+  (`Modifiers::secondary_key`). Both move the pointer there first, which
+  counts as using the mouse; to turn the wheel right after a key, dispatch
+  the `ScrollEvent` alone. A grid at its top doesn't move for a turn up, and
+  scrolls back to the entries in view as its tile size changes, so a test
+  that checks Ctrl kept it from scrolling turns down at the smallest size,
+  as `ctrl_and_the_wheel_make_the_thumbnails_larger_or_smaller` does.
 - The clipboard and Explorer: `#[ignore]` tests in
   `core/src/clipboard/windows.rs` and `core/src/shell/windows.rs` try the
   real ones on Windows. The first replace what's on the clipboard, files

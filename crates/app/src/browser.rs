@@ -70,7 +70,9 @@ pub use state::ViewMode;
 use state::{BrowserState, Contents, LoadRequest};
 pub(crate) use status_bar::job_status;
 pub use thumbnail_grid::ThumbnailShape;
-use thumbnail_grid::{MAX_TILE_SIZE, MIN_TILE_SIZE, ThumbnailGrid};
+use thumbnail_grid::{
+    MAX_TILE_SIZE, MIN_TILE_SIZE, TILE_SIZE_STEP, ThumbnailGrid, ThumbnailGridEvent,
+};
 
 /// Opens the entry at an index in the open folder, for a double-click in either view.
 type OpenEntry = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -79,8 +81,9 @@ type OpenEntry = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// folder itself.
 type BuildMenu = Rc<dyn Fn(ContextMenu, PopupMenu, &mut Window, &mut App) -> PopupMenu>;
 
-/// How far each step of the thumbnail size slider goes, in logical pixels.
-const TILE_SIZE_STEP: f32 = 8.;
+/// How long after the wheel last changed the thumbnail size it's kept, so a turn of several
+/// notches writes the settings once, as a drag of the slider does.
+const TILE_SIZE_SAVE_DELAY: Duration = Duration::from_millis(500);
 
 /// How long a folder may take to list before "Loading…" shows, so a quick one doesn't flash it.
 const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(300);
@@ -125,6 +128,8 @@ pub struct Browser {
     table: Entity<TableState<DetailsTable>>,
     grid: Entity<ThumbnailGrid>,
     size_slider: Entity<SliderState>,
+    /// Waits to keep the thumbnail size the wheel came to; replacing it starts the wait over.
+    saving_tile_size: Option<Task<()>>,
     /// The folder tree and the contents side by side, and where the line between them is.
     panes: Entity<ResizableState>,
     /// The folder tree's width when the window opened.
@@ -252,9 +257,12 @@ impl Browser {
             cx.observe(&state, Self::on_state_changed),
             // The status bar shows how many thumbnails are left to make.
             cx.observe(&grid, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&grid, window, Self::on_grid_event),
             cx.subscribe_in(&tree, window, Self::on_tree_event),
             cx.subscribe_in(&path_bar, window, Self::on_path_bar_event),
             cx.subscribe_in(&size_slider, window, Self::on_size_slider_event),
+            // The window closes: a size the wheel came to is kept without waiting.
+            cx.on_release(|browser, cx| browser.save_tile_size(cx)),
             // A drag of the line between the panes ends: keep the tree's width.
             cx.subscribe(&panes, |_, panes, _: &ResizablePanelEvent, cx| {
                 if let Some(width) = panes.read(cx).sizes().first() {
@@ -272,6 +280,7 @@ impl Browser {
             table,
             grid,
             size_slider,
+            saving_tile_size: None,
             panes,
             tree_width,
             menu_bar,
@@ -1075,6 +1084,34 @@ impl Browser {
         }
     }
 
+    /// The wheel, turned with Ctrl held, changed the thumbnail size: the slider follows, and the
+    /// size is kept once the wheel has stopped for a moment.
+    fn on_grid_event(
+        &mut self,
+        _: &Entity<ThumbnailGrid>,
+        event: &ThumbnailGridEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ThumbnailGridEvent::TileSizeChanged(size) = *event;
+        self.size_slider
+            .update(cx, |slider, cx| slider.set_value(size, window, cx));
+        // Each write of the settings waits for the disk, on the UI thread.
+        self.saving_tile_size = Some(cx.spawn(async move |browser, cx| {
+            cx.background_executor().timer(TILE_SIZE_SAVE_DELAY).await;
+            let _ = browser.update(cx, |browser, cx| browser.save_tile_size(cx));
+        }));
+    }
+
+    /// Keeps the thumbnail size the wheel came to, if it's still waiting to be kept. Kept from
+    /// the grid, so a size the slider has kept since stays.
+    fn save_tile_size(&mut self, cx: &mut App) {
+        if self.saving_tile_size.take().is_some() {
+            let size = self.grid.read(cx).tile_size().round() as u32;
+            AppSettings::update(cx, |settings| settings.thumbnail_size = size);
+        }
+    }
+
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = AppSettings::get(cx).clone();
         if settings.theme != self.settings.theme {
@@ -1725,21 +1762,42 @@ mod tests {
         window: AnyWindowHandle,
         cx: &mut TestAppContext,
     ) {
+        scroll_holding(Modifiers::default(), position, delta, window, cx);
+    }
+
+    /// Scrolls as [`scroll_at`] does, holding `modifiers` down, such as Ctrl.
+    fn scroll_holding(
+        modifiers: Modifiers,
+        position: Point<Pixels>,
+        delta: ScrollDelta,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
         act(window, cx, |window, cx| {
             let moved = MouseMoveEvent {
                 position,
                 pressed_button: None,
-                modifiers: Modifiers::default(),
+                modifiers,
             };
             window.dispatch_event(moved.to_platform_input(), cx);
             window.render_frame(cx);
             let scrolled = ScrollEvent {
                 position,
                 delta,
+                modifiers,
                 ..Default::default()
             };
             window.dispatch_event(scrolled.to_platform_input(), cx);
         });
+    }
+
+    /// The middle of a thumbnail tile, in the window.
+    fn over_tile(index: usize, window: AnyWindowHandle, cx: &mut TestAppContext) -> Point<Pixels> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(("tile", index)).bounds().center()
+        })
+        .expect("find a tile")
     }
 
     /// Pinches on a touchpad around a point in the window: 0.5 zooms in by half.
@@ -1883,6 +1941,16 @@ mod tests {
             "/../core/tests/fixtures/a6700.hif"
         );
         fs::copy(hif, dir.path().join("c.hif")).unwrap();
+        dir
+    }
+
+    /// A folder of 60 small PNGs, `01.png` to `60.png`: more rows than a window shows, whatever
+    /// the thumbnail size.
+    fn many_photos() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for number in 1..=60 {
+            png(&dir.path().join(format!("{number:02}.png")), 8, 8);
+        }
         dir
     }
 
@@ -2415,6 +2483,105 @@ mod tests {
         );
         assert_eq!(settings.thumbnail_size, 232);
         assert_eq!(settings.tree_width, 300);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_and_the_wheel_make_the_thumbnails_larger_or_smaller(cx: &mut TestAppContext) {
+        let dir = many_photos();
+        let (window, browser) = open(dir.path(), cx);
+        let over_the_grid = over_tile(0, window, cx);
+        let control = cx.update(|cx| Modifiers::secondary_key(cx));
+        // The tile size, the slider's, and how far down the grid is scrolled.
+        let shown = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                let browser = browser.read(cx);
+                let grid = browser.grid.read(cx);
+                let slider = browser.size_slider.read(cx).value().end();
+                (grid.tile_size(), slider, grid.scrolled())
+            })
+        };
+        let saved = |cx: &TestAppContext| cx.read(|cx| AppSettings::get(cx).thumbnail_size);
+        let notches = |notches: f32| ScrollDelta::Lines(point(0., 3. * notches));
+
+        // A notch up makes the tiles two steps of the slider larger, and the slider follows. The
+        // grid doesn't scroll.
+        scroll_holding(control, over_the_grid, notches(1.), window, cx);
+        assert_eq!(shown(cx), (176., 176., px(0.)));
+        // The size is kept once the wheel has stopped for a moment.
+        assert_eq!(saved(cx), 160);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(saved(cx), 176);
+
+        scroll_holding(control, over_the_grid, notches(-2.), window, cx);
+        assert_eq!(shown(cx), (144., 144., px(0.)));
+
+        // Turned past either end, the size stops there.
+        scroll_holding(control, over_the_grid, notches(20.), window, cx);
+        assert_eq!(shown(cx), (320., 320., px(0.)));
+        scroll_holding(control, over_the_grid, notches(-20.), window, cx);
+        assert_eq!(shown(cx), (96., 96., px(0.)));
+        // Down at the smallest size, nothing changes, and the grid still doesn't scroll. (While
+        // the size changes, the grid scrolls back to the entries in view anyway.)
+        scroll_holding(control, over_the_grid, notches(-1.), window, cx);
+        assert_eq!(shown(cx), (96., 96., px(0.)));
+
+        // Two fingers on a touchpad: a little isn't a notch yet, and a long way goes to the end.
+        let fingers = |y: f32| ScrollDelta::Pixels(point(px(0.), px(y)));
+        scroll_holding(control, over_the_grid, fingers(-1.), window, cx);
+        assert_eq!(shown(cx), (96., 96., px(0.)));
+        scroll_holding(control, over_the_grid, fingers(2000.), window, cx);
+        assert_eq!(shown(cx), (320., 320., px(0.)));
+
+        // Right after a key, the pointer, which hasn't moved, still turns the size: the tiles
+        // under it don't count as hovered until it moves, but the grid takes the wheel anyway.
+        act(window, cx, |window, cx| window.press("right", cx));
+        act(window, cx, |window, cx| {
+            let turned = ScrollEvent {
+                position: over_the_grid,
+                delta: notches(-1.),
+                modifiers: control,
+                ..Default::default()
+            };
+            window.dispatch_event(turned.to_platform_input(), cx);
+        });
+        assert_eq!(shown(cx), (304., 304., px(0.)));
+
+        // Without Ctrl, the wheel scrolls.
+        scroll_at(over_the_grid, notches(-1.), window, cx);
+        let (size, _, scrolled) = shown(cx);
+        assert_eq!(size, 304.);
+        assert!(scrolled > px(0.), "scrolled {scrolled:?}");
+
+        // Details has no tiles to size.
+        act(window, cx, |window, cx| window.press("ctrl-2", cx));
+        scroll_holding(control, over_the_grid, notches(-1.), window, cx);
+        assert_eq!(shown(cx).0, 304.);
+    }
+
+    #[gpui_kit::test]
+    fn keeps_the_size_the_wheel_came_to_as_the_window_closes(cx: &mut TestAppContext) {
+        let dir = many_photos();
+        let (window, browser) = open(dir.path(), cx);
+        let over_the_grid = over_tile(0, window, cx);
+        let control = cx.update(|cx| Modifiers::secondary_key(cx));
+        let saved = |cx: &TestAppContext| cx.read(|cx| AppSettings::get(cx).thumbnail_size);
+        scroll_holding(
+            control,
+            over_the_grid,
+            ScrollDelta::Lines(point(0., 3.)),
+            window,
+            cx,
+        );
+        assert_eq!(saved(cx), 160);
+
+        // Before the wheel's moment is over.
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("close the window");
+        drop(browser);
+        cx.update(|_| {});
+
+        assert_eq!(saved(cx), 176);
     }
 
     #[gpui_kit::test]

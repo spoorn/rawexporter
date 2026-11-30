@@ -61,6 +61,7 @@ use crate::commands::{
 };
 use crate::settings::AppSettings;
 use pictures::{First, Have, Picture, Wanted};
+pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
 
