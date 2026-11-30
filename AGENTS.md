@@ -36,7 +36,11 @@ Recycle Bin after asking, or on a drive without one, such as the camera's
 card, deletes them for good once the dialog has said so. Move by Format moves
 the folder's photos, or those selected, into a folder for each format, such
 as the ARWs to one and the HIFs to another, making the folders, and says
-how it went.
+how it went. Right-click menus, in both views and the viewer, and the File
+and Edit menus have the file commands for the selection or the photo shown:
+Copy Image, Copy Path, Rename… (with the other formats of a shot), Move to…,
+Copy to…, Delete…, Show in Explorer, Windows' Properties and Photo Details…,
+and for the folder New Folder… and Delete All Photos…. The View menu sorts.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -75,7 +79,27 @@ For the explorer, `core` also has:
   name is skipped, kept beside it with a number, or replaced (`OnConflict`),
   sent to the Recycle Bin through the recycle step it's given, which in the
   app is `delete::recycle`. `make_folder` makes a destination, and
-  `what_is_at` says what's at one, for the dialog's hints.
+  `what_is_at` says what's at one, for the dialog's hints. `copy_file`
+  copies the same way on any drive, keeping the original. `rename` and
+  `rename_all` (a shot's formats, all or none, undone if one fails) and
+  `new_folder` never replace anything, and `name_problem` says why Windows
+  wouldn't take a name.
+- `crates/core/src/clipboard.rs`: Copy Image. `picture` decodes a photo at
+  full size, the right way up, into a `CF_DIB` (24-bit, bottom-up rows, over
+  white where it's transparent), plus a PNG only when it has transparency;
+  `put` writes them in `clipboard/windows.rs`. GPUI's own clipboard writes
+  only the registered "PNG" format, which many programs don't paste.
+- `crates/core/src/shell.rs`: Show in Explorer (`SHOpenFolderAndSelectItems`,
+  or the "explore" verb for a folder alone) and Windows' Properties window
+  (the "properties" verb, `SHMultiFileProperties` for several). In
+  `shell/windows.rs`, every call runs on one thread kept for the app's life,
+  COM as an STA, pumping messages between calls: the Properties window runs
+  on a shell thread and may call back into the one that opened it.
+- `crates/core/src/details.rs`: `photo_details`, for Photo Details…: the
+  file's size, times and read-only attribute, `image_info`, and labelled EXIF
+  lines (camera, lens, exposure, flash, time zone, GPS). An ARW's EXIF is
+  read from its first IFD and the EXIF and GPS IFDs alone, never the
+  pictures.
 - `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
   pictures, their properties, thumbnails and grid tiles) and decodes a picture
   to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
@@ -93,16 +117,23 @@ in `crates/app/src/browser/`:
 
 - `state.rs`: `BrowserState`, which holds the open folder, its history, its
   contents, their sort order, the view mode and the selection, and takes
-  deleted photos out without listing the folder again (`remove_entries`). It
-  has no UI code and is unit-tested.
+  deleted photos out without listing the folder again (`remove_entries`,
+  which selects the entry that takes the place of the one focused), or gives
+  renamed ones their new names (`rename_entries`). It has no UI code and is
+  unit-tested.
 - `selection.rs`: `Selection`, the selected entries by path, with the rules
-  for clicks, Ctrl and Shift clicks and keyboard moves through a list or a
-  grid (`Layout`), and `InView`, which keeps the same entries in view when
-  the layout changes. Also UI-free.
+  for clicks, right-clicks, Ctrl and Shift clicks and keyboard moves through
+  a list or a grid (`Layout`), and `InView`, which keeps the same entries in
+  view when the layout changes. Also UI-free.
 - `thumbnail_grid.rs`: Thumbnails mode, rows of tiles on `uniform_list`,
   which asks for the thumbnails of the rows in view and around them.
 - `details_table.rs`: Details mode, a `DataTable` delegate. It reads the
   dimensions and date taken of the rows it draws in the background.
+- `file_commands.rs`: the file commands, run on the selection or on the
+  photos the viewer names (`file_command`, `viewer_command`), and the
+  right-click menus of the folder (`context_menu`), which both views build
+  through the browser's `BuildMenu`. What became of a command shows in a
+  notification (`tell`).
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
   other views. The tree's logic is the UI-free `TreeModel`. The tree checks
   the drives every 2 seconds. It lists a folder's subfolders once, and again
@@ -145,9 +176,13 @@ and fitted picture, made ahead or kept from a step away. It tracks every load
 by the photo it's for (`Load`), so a result goes to a photo shown, to a
 neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 `Showing(path)` after each step, which the browser selects, `Delete(paths)`
-for the photos the user asked to delete, and `Close`. The browser gives the
-viewer the folder's entries again whenever they change (`contents_version`),
-and after a delete through `deleted`, which steps on from the photos gone.
+for the photos the user asked to delete, `Act(FileAction, paths)` for the
+other file commands, and `Close`. Its keys name the photo open or the photos
+shown; its right-click menu, the photo under the pointer (`photo_at`). The
+browser gives the viewer the folder's entries again whenever they change
+(`contents_version`), after a delete or a move through `deleted`, which
+steps on from the photos gone, and after a rename through `renamed`, which
+keeps the photo on screen under its new name.
 
 Around the explorer and the viewer, in `crates/app/src/`:
 
@@ -159,10 +194,23 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `assets.rs`: the icons, GPUI Kit's default bundle plus the extra ones the
   app uses.
 - `commands.rs`: every command, listed once with its label, keys, key
-  context, menu and when it's available. The key bindings, the menu bar, the
+  context, menu (and submenu, as Sort by), right-click menus and when it's
+  available. The key bindings, the menu bar, the right-click menus
+  (`context_menu`, for `ContextMenu::Selection`, `Folder` or `Viewer`), the
   toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
   Add new commands, such as file actions, there. Commands bind in `Browser`
-  by default; `in_viewer` and `in_app` put them in the viewer or everywhere.
+  by default; `in_viewer` and `in_app` put them in the viewer or everywhere,
+  and `on_files` in either view of the folder and the viewer, but not the
+  tree or the path bar. `FileAction` names the file commands, for the
+  viewer's menu, which runs them on a photo of its choosing.
+- `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
+  `Clipboard` for pictures and a `Shell` for Explorer's windows. The app's
+  call core; tests have `TestClipboard` and `TestShell`, which remember what
+  they were asked and touch nothing.
+- `name_dialog.rs`: the dialog that asks for a name, for Rename… and New
+  Folder…: it keeps a file's extension, offers the shot's other formats, and
+  says as the name is typed why it can't be used.
+- `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size, tree
   width, whether the viewer showed formats side by side, and where Move by
@@ -176,16 +224,19 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `delete.rs`: `Bin`, where deleted photos go: `SystemBin`, core's, in the
   app, and in tests `TestBin`, a temp folder, so no test touches the real
   Recycle Bin. Also the Delete dialog (`open_dialog`), which says where the
-  photos would go and, offered more than one, lists them with a tick each,
-  and the notification of those that couldn't be deleted
-  (`report_failures`). The browser asks the bin, opens the dialog and
-  deletes in the background, one delete at a time.
+  photos would go and, offered a few, lists them with a tick each, or many,
+  says how many and their size, and the notification of those that couldn't
+  be deleted (`report_failures`). The browser asks the bin, opens the dialog
+  and deletes in the background, one delete at a time.
 - `move_by_format.rs`: the Move by Format dialog (`open_dialog`), and the
   move itself, which makes each format's folder, then moves its photos one at
   a time in the background through `core::fileops`, files replaced going to
-  the browser's `Bin`. It tells the browser through `MoveEvent`:
-  `Finished(folders)`, so the folder is listed again and the tree shows the
-  folders made, and `Open(folder)` from the report. Its model is
+  the browser's `Bin`. Move to… and Copy to… are the same dialog with one row
+  for all the photos (`open_dialog_to`, `Kind::MoveTo` and `Kind::CopyTo`),
+  remembering their folders under keys of their own. It tells the browser
+  through `MoveEvent`: `Finished { folders, gone }`, so the folder is listed
+  again, the tree shows the folders made and the viewer steps on from the
+  photos moved away, and `Open(folder)` from the report. Its model is
   `move_by_format/state.rs`, UI-free and unit-tested: the rows, one per
   format, where each goes (`resolve`, which checks the text typed), the hint
   under each row, and the run, then the report.
@@ -278,8 +329,9 @@ mean rewriting `crates/app`.
   and Esc to Cancel; a checkbox in it toggles on Space, and Enter still runs
   OK. An OK handler that returns true closes the dialog deferred, and the
   keyboard only goes back to what had it 250 ms later, after the exit
-  animation, so keys pressed in between are lost. The Delete dialog closes
-  itself with `window.close_dialog` in its handler and returns false. A
+  animation, so keys pressed in between are lost. The Delete, name and Photo
+  Details dialogs close themselves with `window.close_dialog` in their
+  handlers and return false. A
   dialog with an exit animation keeps drawing its content until the
   animation ends, which in a test needs the clock advanced, so a second
   dialog would put each id in the window twice. The Delete dialog has
@@ -303,7 +355,35 @@ mean rewriting `crates/app`.
 - `window.push_notification` shows a notification over everything, full
   screen too. Its title and message have no ids for the test helpers, so the
   delete failure's text goes in `.content(..)`, in a `.test_support()`
-  element.
+  element, as the file commands' does (`file-notice`).
+- Right-click menus: `.context_menu(builder)` (`ContextMenuExt`) opens a
+  `PopupMenu` on a right press in the element, built in a deferred callback,
+  so the press's own handlers, on the entries under it, have run by then:
+  they apply the right-click rule first. An item with an action dispatches
+  it from the menu, which is drawn inside the element, so the views'
+  `on_action` handlers get it; an item with an `on_click` runs that instead,
+  keeping the action only to show its key, as the viewer's do. The keys
+  shown resolve from where the menu's element is, outside the key context of
+  the element it wraps: the grid's menu wraps a child of the grid's div, so
+  the keys bound in `Browser > ThumbnailGrid` show.
+- A menu's builder runs inside an update of the menu, the table's inside one
+  of its `TableState` too, and reading an entity being updated panics: the
+  viewer reads the browser's availability, which reads the viewer, before it
+  updates the viewer to build its menu.
+- `DataTable` opens a menu of its own over its rows and stops the press, so a
+  menu around the table never opens. It asks its delegate's `context_menu`
+  for items only once a press on a row has set `right_clicked_row`, and marks
+  that row until a press outside the table. So the browser's wrapper sets it
+  to `NO_ROW` in the capture phase, before the rows see the press, and a
+  press below them opens the folder's menu; the delegate clears it again
+  (`defer_in`), the selection showing which row the menu is for.
+- A click listener that calls `cx.stop_propagation()` keeps the click from
+  the elements around it: a tile's does, so the grid's own, between the
+  tiles, selects nothing. The table's header doesn't, so Details has no such
+  click; a right-click below its rows clears the selection.
+- Text goes on the clipboard with `cx.write_to_clipboard`, and a test reads
+  it back with `cx.read_from_clipboard`. Pictures don't: see
+  `core::clipboard`.
 - Resizable panes: pass a `ResizableState` with `h_resizable(..)
   .with_state(..)`. A panel's `.size()` is only its starting size. The state
   emits `ResizablePanelEvent::Resized` when a drag ends; read the widths from
@@ -389,13 +469,42 @@ mean rewriting `crates/app`.
   folders. The status bar counts the thumbnails left to make. F5 retries the
   files that failed.
 - Sorting keeps folders first in either direction. Names compare naturally
-  (`DSC2` before `DSC10`) and ignore case.
+  (`DSC2` before `DSC10`) and ignore case. View > Sort by sorts by the same
+  four, either way, as a click on a header's arrow does, in either mode.
 - Selection works as in Explorer. Ctrl+click toggles an entry and
   Shift+click selects a range from the anchor. The arrows, Page Up and Down,
   Home and End move it, extending it with Shift, and Ctrl+A selects all. In
   the grid, Left and Right go to the entry before and after, and Up and Down
   stay in the column; Down onto a shorter last row goes to its last entry. It
-  is kept by path, so it survives re-sorting and refreshing.
+  is kept by path, so it survives re-sorting and refreshing. A click between
+  the tiles selects nothing.
+- Right-click menus: on an entry, it's selected alone unless it's selected
+  already, and the menu is for the selection: Open, Copy Image, Copy Path,
+  Rename…, Move to…, Copy to…, Move by Format…, Delete…, Show in Explorer,
+  Properties, Photo Details…. Between the tiles or below the rows, nothing
+  is selected, and the menu is for the folder: Thumbnails, Details, Select
+  All, Refresh, New Folder…, Move All Photos by Format…, Delete All
+  Photos…, Show in Explorer, Properties, Copy Path. Commands that can't run
+  are greyed out, with the key each has. The menu can't be opened from the
+  keyboard yet (`TODO.md`).
+- File commands, in the File and Edit menus too: Copy Image (Ctrl+C) puts the
+  one photo selected on the clipboard as a picture, at full size. Copy Path
+  (Ctrl+Shift+C) puts each path selected in quotes on a line, or the
+  folder's. Rename… (F2) asks for a name, keeping the extension, and renames
+  the other formats of the shot with it unless they're unticked; a name the
+  folder shows already, or one Windows doesn't take, is refused before
+  anything is renamed. Move to… and Copy to… open the Move by Format dialog
+  with one row for all the photos selected, and the folder they last went
+  to. Delete… (Del) asks before deleting the photos selected; many are
+  summed up, and the folders selected stay. After a delete the entry that
+  took the place of the one focused is selected, so Del, Enter, Del culls.
+  Show in Explorer opens Explorer with the selection selected, or on the
+  folder; Properties (Alt+Enter) opens Windows' own; Photo Details… (Ctrl+I)
+  shows the photo's file, picture and camera details. New Folder…
+  (Ctrl+Shift+N) asks for a name and selects the folder made. Delete All
+  Photos… asks before deleting every photo the folder lists. The keys work
+  in either view of the folder and in the viewer, not in the folder tree or
+  the path bar. What became of a command shows in a notification.
 - Enter or a double-click opens the focused folder, or photo. Backspace or
   Alt+Up goes up, Alt+Left and Alt+Right go back and forward, and F5
   refreshes. Going up or back to a parent selects the folder the user came
@@ -526,11 +635,17 @@ mean rewriting `crates/app`.
   side, every photo of the names before and after is made ahead, fitted to a
   cell of the pane split for its name.
 - Actions apply to the selection in both views, from a context menu and a
-  shortcut. Register each in one place (name, shortcut, formats, one or many
-  files) so adding one is cheap.
+  shortcut. Register each in one place, `commands.rs` (label, keys, menus,
+  right-click menus, when it can run), so adding one is cheap.
+- In the viewer, the file commands' keys act on the photo open (Copy Image,
+  Rename…, Properties, Photo Details…) or on the photos shown (the others),
+  and its right-click menu, on the photo under the pointer, has them with
+  Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo. A
+  photo renamed stays on screen under its new name; one moved away goes, as
+  a deleted one does.
 - The camera writes RAW+HEIF pairs with the same base name (`DSC01234.ARW`,
   `DSC01234.HIF`). Keep it possible to treat a pair as one item later, by
-  `shot_key` in `core`, as the viewer's Formats Side by Side does.
+  `shot_key` in `core`, as the viewer's Formats Side by Side and Rename… do.
 
 ## Image pipeline
 
@@ -657,12 +772,21 @@ These are original photos. Every action follows these rules:
   nothing is replaced. Across volumes, the file being replaced goes only once
   the copy is in its folder, ready to take the name; on one volume, just
   before the rename. A folder of the same name is never replaced.
+- Copy to… copies as a move to another drive does, checked against its
+  CRC-32 before it takes its name, on any drive; a read-only original makes a
+  read-only copy.
+- A rename never replaces anything either, through the same rename. A shot's
+  formats are renamed all or none: every new name is looked at first, and if
+  a rename fails even so, those done get their old names back. New Folder
+  makes the folder with `create_dir`, which fails on a name that's taken.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. The viewer's Delete has no
   progress or cancel: a shot's few files take well under a second. Deleting
-  the browser's selection will need them (`TODO.md`). Move by Format has
-  both, in its dialog.
+  the browser's selection, or all its photos, has none yet either: they go to
+  the Recycle Bin in one batch in the background, the commands that change
+  files greyed out until it's done (`TODO.md`). Move by Format, Move to… and
+  Copy to… have both, in their dialog.
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
@@ -675,9 +799,10 @@ These are original photos. Every action follows these rules:
 - Parsers never panic on malformed or truncated files. Bounds-check every
   offset (see `Tiff::read_at` in `arw.rs`) and return an error.
 - `unsafe` is only for Win32 calls, through `windows-sys`, and COM, through
-  `windows` for the shell's file operations, kept in platform modules such
-  as `core/src/browse/windows.rs`, `core/src/delete/windows.rs` and
-  `core/src/fileops/windows.rs`, each with a `// SAFETY:` comment.
+  `windows` for the shell's file operations and windows, kept in platform
+  modules such as `core/src/browse/windows.rs`, `core/src/delete/windows.rs`,
+  `core/src/fileops/windows.rs`, `core/src/clipboard/windows.rs` and
+  `core/src/shell/windows.rs`, each with a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -810,6 +935,20 @@ entries stay until trimmed; say so, or clean up only what the check added.
   and replace into `TestBin`. A tempfile folder is named with a dot and lies
   in `AppData`, which Windows hides, so the folder tree only shows it with
   hidden files on, as `the_folder_tree_shows_the_folders_made` sets.
+- Right-click menus: a test right-clicks an element with `window.right_click`,
+  or a spot no id names, between the tiles or below the rows, with
+  `right_click_at`, which sends the mouse events itself. The menu's items
+  have their place in it as ids and their labels for assistive technology,
+  in `popup-menu`: `popup` reads them, `---` for a line, and `choose` clicks
+  one. Copy Image puts photos on `TestClipboard` and Explorer's windows open
+  in `TestShell` (`crate::system::tests`), through `open_doubled`; copied
+  text is read back from the test clipboard.
+- The clipboard and Explorer: `#[ignore]` tests in `core/src/clipboard.rs`
+  and `core/src/shell/windows.rs` try the real ones on Windows. The first
+  replaces what's on the clipboard; the others open windows on the desktop,
+  which take the focus. Run them only when the user agrees:
+  `cargo test -p imangoe-core --lib clipboard -- --ignored` and
+  `cargo test -p imangoe-core --lib shell:: -- --ignored`.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders. The card test's folder is the one exception, and it has to
   be empty.

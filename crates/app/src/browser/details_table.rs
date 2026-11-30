@@ -7,26 +7,41 @@
 //! The table's own row selection is off. Rows are selected through the browser's
 //! [`Selection`](super::selection::Selection), which handles Ctrl and Shift clicks; each row
 //! paints whether it's selected and handles its own clicks.
+//!
+//! The table opens its right-click menu itself, and asks for its items only after a press on a
+//! row. The browser marks every right press as one on a row past the last before the rows see
+//! it, so a press below them opens the folder's menu; one on a row selects it, unless it's
+//! selected already, and opens the menu for the selection.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::SystemTime;
 
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClickEvent, Context, Div, Entity, SharedString, Stateful, Window, div, px};
+use gpui_kit::{
+    App, ClickEvent, Context, Div, Entity, MouseButton, SharedString, Stateful, Window, div, px,
+};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use super::OpenEntry;
 use super::selection::Click;
 use super::state::BrowserState;
+use super::{BuildMenu, OpenEntry};
+use crate::commands::ContextMenu;
 use crate::settings::{AppSettings, SavedSort};
 use crate::thumbnails::FileVersion;
+
+/// The row a right press marks before the rows see it: past the last, so the table asks for a
+/// menu wherever the press is, and draws its own mark on no row.
+pub const NO_ROW: usize = usize::MAX;
 
 /// The columns in order: key, header, what the header sorts by, and starting width.
 const COLUMNS: [(&str, &str, Option<SortKey>, f32); 6] = [
@@ -44,6 +59,10 @@ const TAKEN: usize = 5;
 pub struct DetailsTable {
     state: Entity<BrowserState>,
     open_entry: OpenEntry,
+    /// Builds the right-click menu.
+    build_menu: BuildMenu,
+    /// Which menu the last right press opens: the folder's, unless it was on a row.
+    menu: Rc<Cell<ContextMenu>>,
     /// The images' details read so far, as of the file's version then.
     details: HashMap<PathBuf, Details>,
     /// The images whose details are being read, or will be once the frame is drawn.
@@ -61,10 +80,17 @@ struct Details {
 }
 
 impl DetailsTable {
-    pub fn new(state: Entity<BrowserState>, open_entry: OpenEntry) -> Self {
+    pub fn new(
+        state: Entity<BrowserState>,
+        open_entry: OpenEntry,
+        build_menu: BuildMenu,
+        menu: Rc<Cell<ContextMenu>>,
+    ) -> Self {
         Self {
             state,
             open_entry,
+            build_menu,
+            menu,
             details: HashMap::new(),
             reading: HashSet::new(),
             to_read: Vec::new(),
@@ -239,7 +265,9 @@ impl TableDelegate for DetailsTable {
         let (selected_color, focus_color) = (theme.table_active, theme.table_active_border);
 
         let browser_state = self.state.clone();
+        let right_clicked = self.state.clone();
         let open_entry = self.open_entry.clone();
+        let menu = self.menu.clone();
         // The selection is painted as overlays, under the cells but above the row background,
         // so the table's hover color can't hide it.
         div()
@@ -277,6 +305,27 @@ impl TableDelegate for DetailsTable {
                     open_entry(row_ix, window, cx);
                 }
             })
+            // Before the table opens its menu, which it does as the press goes on.
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                menu.set(ContextMenu::Selection);
+                right_clicked.update(cx, |state, cx| {
+                    state.right_click(row_ix);
+                    cx.notify();
+                });
+            })
+    }
+
+    fn context_menu(
+        &mut self,
+        _: usize,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        // The selection shows which row the menu is for; the table's own mark on it would stay
+        // after the menu closes.
+        cx.defer_in(window, |table, _, cx| table.set_right_clicked_row(None, cx));
+        (self.build_menu)(self.menu.get(), menu, window, cx)
     }
 
     fn render_td(
@@ -347,12 +396,12 @@ pub(crate) fn format_size(bytes: u64) -> String {
 }
 
 /// A modification time in the computer's time zone, such as `2026-11-21 16:42`.
-fn format_modified(time: SystemTime) -> String {
+pub(crate) fn format_modified(time: SystemTime) -> String {
     format_time(time, TimeZone::system())
 }
 
 /// When a photo was taken, as the camera's clock said, such as `2026-08-02 16:10`.
-fn format_taken(taken: DateTaken) -> String {
+pub(crate) fn format_taken(taken: DateTaken) -> String {
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         taken.year, taken.month, taken.day, taken.hour, taken.minute

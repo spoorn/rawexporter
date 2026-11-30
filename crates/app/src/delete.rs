@@ -2,9 +2,9 @@
 //! which couldn't be deleted.
 //!
 //! The browser asks a [`Bin`] whether the folder's drive has a Recycle Bin, then opens the dialog,
-//! which says where the photos would go: to the Recycle Bin, or for good. Offered more than one,
-//! as the photos of a name side by side, it lists them with a tick each, all ticked, so some can
-//! be kept.
+//! which says where the photos would go: to the Recycle Bin, or for good. Offered a few, as the
+//! photos of a name side by side, it lists them with a tick each, all ticked, so some can be
+//! kept. Offered many, as a folder's selection, it says how many and their size instead.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,6 +17,8 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClickEvent, Context, SharedString, TestSupportExt as _, Window, div};
 use imangoe_core::delete::{self, Outcome};
+
+use crate::browser::format_size;
 
 /// Where deleted photos go. The app's is the system's; tests have one that never touches the real
 /// Recycle Bin.
@@ -69,7 +71,12 @@ pub struct Offered {
     pub name: String,
     /// Its size, such as `24.1 MB`, if known.
     pub size: Option<String>,
+    /// Its size in bytes, if known, for the size of many.
+    pub bytes: Option<u64>,
 }
+
+/// More photos than this are summed up rather than listed with a tick each.
+const LISTED: usize = 8;
 
 /// Deletes the photos ticked, the way the dialog said.
 type OnConfirm = Rc<dyn Fn(Vec<PathBuf>, Way, &mut Window, &mut App)>;
@@ -78,6 +85,8 @@ type OnConfirm = Rc<dyn Fn(Vec<PathBuf>, Way, &mut Window, &mut App)>;
 struct DeleteDialog {
     photos: Vec<(Offered, bool)>,
     way: Way,
+    /// How many folders were selected with the photos; they stay.
+    folders: usize,
     on_confirm: OnConfirm,
     /// The photos ticked were handed over, by Enter or the button; the dialog is closing.
     confirmed: bool,
@@ -87,12 +96,34 @@ impl DeleteDialog {
     fn question(&self) -> String {
         let what = match self.photos.as_slice() {
             [(photo, _)] => photo.name.clone(),
+            photos if photos.len() > LISTED => format!("these {} photos", photos.len()),
             _ => "these photos".to_owned(),
         };
         if self.way.is_permanent() {
             format!("Delete {what} permanently?")
         } else {
             format!("Move {what} to the Recycle Bin?")
+        }
+    }
+
+    /// How many photos there are and their size, as `312 photos, 7.9 GB`, for many.
+    fn amount(&self) -> String {
+        let bytes: u64 = self
+            .photos
+            .iter()
+            .filter_map(|(photo, _)| photo.bytes)
+            .sum();
+        format!("{} photos, {}", self.photos.len(), format_size(bytes))
+    }
+
+    /// What it says of the folders selected with the photos.
+    fn folders_note(&self) -> Option<String> {
+        match self.folders {
+            0 => None,
+            1 => Some("The folder selected stays where it is.".to_owned()),
+            folders => Some(format!(
+                "The {folders} folders selected stay where they are."
+            )),
         }
     }
 
@@ -139,9 +170,21 @@ impl DeleteDialog {
 impl Render for DeleteDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let note = self.note();
-        // One photo is named in the question; more are listed, to untick those to keep.
-        let list = (self.photos.len() > 1).then(|| {
+        let note = match self.folders_note() {
+            Some(folders) => SharedString::from(format!("{folders} {}", self.note())),
+            None => SharedString::from(self.note()),
+        };
+        // Many are summed up: a list of hundreds of ticks would help no one keep a few.
+        let amount = (self.photos.len() > LISTED).then(|| {
+            let amount = SharedString::from(self.amount());
+            div()
+                .id("delete-amount")
+                .test_support()
+                .aria_label(amount.clone())
+                .child(amount)
+        });
+        // One photo is named in the question; a few are listed, to untick those to keep.
+        let list = (self.photos.len() > 1 && self.photos.len() <= LISTED).then(|| {
             v_flex()
                 .gap_2()
                 .children(self.photos.iter().enumerate().map(|(at, (photo, ticked))| {
@@ -179,12 +222,13 @@ impl Render for DeleteDialog {
         };
         v_flex()
             .gap_4()
+            .children(amount)
             .children(list)
             .child(
                 div()
                     .id("delete-note")
                     .test_support()
-                    .aria_label(note)
+                    .aria_label(note.clone())
                     .text_sm()
                     .text_color(muted)
                     .child(note),
@@ -203,11 +247,13 @@ impl Render for DeleteDialog {
     }
 }
 
-/// Opens the dialog that asks before deleting `photos`, which go the `way` it says. Enter or its
-/// button hands the photos ticked to `on_confirm`; Esc or Cancel closes it.
+/// Opens the dialog that asks before deleting `photos`, which go the `way` it says, and says the
+/// `folders` selected with them stay. Enter or its button hands the photos ticked to
+/// `on_confirm`; Esc or Cancel closes it.
 pub fn open_dialog(
     photos: Vec<Offered>,
     way: Way,
+    folders: usize,
     on_confirm: impl Fn(Vec<PathBuf>, Way, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -216,6 +262,7 @@ pub fn open_dialog(
     let dialog = cx.new(|_| DeleteDialog {
         photos: photos.into_iter().map(|photo| (photo, true)).collect(),
         way,
+        folders,
         on_confirm: Rc::new(on_confirm),
         confirmed: false,
     });

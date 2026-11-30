@@ -371,6 +371,30 @@ impl ViewerState {
         }
     }
 
+    /// The photo shown in the cell a point of the pane is in, or in the nearest cell; `None` until
+    /// the pane is measured.
+    pub fn photo_at(&self, x: f32, y: f32) -> Option<&Path> {
+        let (x, y) = (f64::from(x), f64::from(y));
+        let cells = self.cells();
+        let nearest = (0..cells.len())
+            .min_by(|&a, &b| cells[a].distance(x, y).total_cmp(&cells[b].distance(x, y)))?;
+        self.shot().get(nearest).copied()
+    }
+
+    /// Follows photos renamed, given as their old paths with their new ones: the photo open stays
+    /// open under its new name, with the size read for it. Their new names come with the
+    /// entries, given to [`ViewerState::update_entries`] after.
+    pub fn rename(&mut self, renamed: &[(PathBuf, PathBuf)]) {
+        for (old, new) in renamed {
+            if self.path == *old {
+                self.path.clone_from(new);
+            }
+            if let Some(size) = self.sizes.remove(old) {
+                self.sizes.insert(new.clone(), size);
+            }
+        }
+    }
+
     /// Where a point in the pane is in the cell it's in, or the nearest cell: the photos zoom
     /// around the same point of each.
     pub fn in_cell(&self, x: f32, y: f32) -> (f32, f32) {

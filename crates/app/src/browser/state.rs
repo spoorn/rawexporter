@@ -7,7 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use imangoe_core::browse::{Entry, Listing, SortOrder, sort_entries};
+use imangoe_core::browse::{Entry, EntryKind, Listing, SortOrder, sort_entries};
+use imangoe_core::format::ImageFormat;
 use serde::{Deserialize, Serialize};
 
 use super::selection::{Click, Layout, Movement, Selection};
@@ -164,6 +165,14 @@ impl BrowserState {
         Some(self.reload(path))
     }
 
+    /// Lists the current folder again, as [`BrowserState::refresh`] does, and selects the entry
+    /// at `path` once it's listed: a folder just made in it.
+    pub fn refresh_selecting(&mut self, path: PathBuf) -> Option<LoadRequest> {
+        let request = self.refresh()?;
+        self.select_on_load = Some(path);
+        Some(request)
+    }
+
     /// Shows a finished listing. Returns false, changing nothing, when the request is out of
     /// date because the user has moved on since.
     pub fn finish_load(&mut self, generation: u64, result: Result<Listing, String>) -> bool {
@@ -195,20 +204,92 @@ impl BrowserState {
     }
 
     /// Takes the entries at `paths` out of what's shown, as once they're deleted, without listing
-    /// the folder again. The others keep their order and their selection. Returns false, changing
-    /// nothing, when none of them is shown.
+    /// the folder again. The others keep their order and their selection. When nothing else stays
+    /// selected and the focus went with them, the entry that takes the focused one's place is
+    /// selected, or the last one past the end, so the next can be deleted at once. Returns false,
+    /// changing nothing, when none of them is shown.
     pub fn remove_entries(&mut self, paths: &[PathBuf]) -> bool {
         let Contents::Loaded { entries, .. } = &mut self.contents else {
             return false;
         };
         let before = entries.len();
+        let focus = self.selection.focus_index(entries);
+        // Where the focus lands: the first entry after the focused one that stays.
+        let next = focus.map(|focus| {
+            entries[..focus]
+                .iter()
+                .filter(|entry| !paths.contains(&entry.path))
+                .count()
+        });
         entries.retain(|entry| !paths.contains(&entry.path));
         if entries.len() == before {
             return false;
         }
         self.selection.retain(entries);
+        if self.selection.is_empty()
+            && let Some(next) = next
+            && !entries.is_empty()
+        {
+            let index = next.min(entries.len() - 1);
+            self.selection.click(entries, index, Click::Only);
+            self.reveal = Some(index);
+        }
         self.contents_version += 1;
         true
+    }
+
+    /// Gives entries the new paths they've been renamed to, given with their old ones, without
+    /// listing the folder again, and sorts them again. They stay selected if they were. A file
+    /// renamed to a name the browser doesn't list, as one without a photo's extension, leaves.
+    /// Returns false, changing nothing, when none of them is shown.
+    pub fn rename_entries(&mut self, renamed: &[(PathBuf, PathBuf)]) -> bool {
+        let Contents::Loaded { entries, .. } = &mut self.contents else {
+            return false;
+        };
+        let mut changed = false;
+        entries.retain_mut(|entry| {
+            let Some((_, new)) = renamed.iter().find(|(old, _)| *old == entry.path) else {
+                return true;
+            };
+            changed = true;
+            entry.path = new.clone();
+            entry.name = new
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match entry.kind {
+                EntryKind::Folder => true,
+                EntryKind::Image(_) => match ImageFormat::from_path(new) {
+                    Some(format) => {
+                        entry.kind = EntryKind::Image(format);
+                        true
+                    }
+                    None => false,
+                },
+            }
+        });
+        if !changed {
+            return false;
+        }
+        sort_entries(entries, self.sort);
+        self.selection.rename(renamed);
+        self.selection.retain(entries);
+        self.reveal = self.selection.focus_index(entries);
+        self.contents_version += 1;
+        true
+    }
+
+    /// Changes the selection the way a right-click on the entry at `index` does: it selects the
+    /// entry alone unless it's selected already.
+    pub fn right_click(&mut self, index: usize) {
+        if let Contents::Loaded { entries, .. } = &self.contents {
+            self.selection.right_click(entries, index);
+        }
+    }
+
+    /// Selects nothing, as a click on the space between the entries does.
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
     }
 
     /// Changes the sort order, re-sorting what's shown. The selection stays with its entries.
@@ -645,6 +726,67 @@ mod tests {
         let removed = state.contents_version();
         assert!(!state.remove_entries(&[path(r"C:\Photos\a.jpg")]));
         assert_eq!(state.contents_version(), removed);
+    }
+
+    #[test]
+    fn deleting_the_selection_selects_the_entry_that_takes_its_place() {
+        let mut state = photos();
+        state.click(1, Click::Only);
+
+        assert!(state.remove_entries(&[path(r"C:\Photos\b.jpg")]));
+
+        assert_eq!(names(&state), ["a.jpg", "c.jpg"]);
+        assert_eq!(selected(&state), ["c.jpg"]);
+        assert_eq!(state.take_reveal(), Some(1));
+        // The last one gone: the one before it.
+        state.remove_entries(&[path(r"C:\Photos\c.jpg")]);
+        assert_eq!(selected(&state), ["a.jpg"]);
+        // Nothing left to select.
+        state.remove_entries(&[path(r"C:\Photos\a.jpg")]);
+        assert!(state.selection().is_empty());
+    }
+
+    #[test]
+    fn a_right_click_selects_what_it_is_on_unless_that_is_selected() {
+        let mut state = photos();
+        state.click(0, Click::Only);
+        state.click(1, Click::Toggle);
+
+        // On a selected entry: the selection stays, with the focus there.
+        state.right_click(0);
+        assert_eq!(selected(&state), ["a.jpg", "b.jpg"]);
+        assert_eq!(state.focus_index(), Some(0));
+
+        // On another: that alone.
+        state.right_click(2);
+        assert_eq!(selected(&state), ["c.jpg"]);
+        assert_eq!(state.focus_index(), Some(2));
+
+        state.clear_selection();
+        assert!(state.selection().is_empty());
+        assert_eq!(state.focus_index(), None);
+    }
+
+    #[test]
+    fn renamed_entries_keep_their_selection_and_take_their_place_in_the_order() {
+        let mut state = photos();
+        state.click(0, Click::Only);
+        let listed = state.contents_version();
+
+        assert!(state.rename_entries(&[(path(r"C:\Photos\a.jpg"), path(r"C:\Photos\z.jpg"))]));
+
+        assert_eq!(names(&state), ["b.jpg", "c.jpg", "z.jpg"]);
+        assert_eq!(selected(&state), ["z.jpg"]);
+        assert_eq!(state.focus_index(), Some(2));
+        assert_eq!(state.take_reveal(), Some(2));
+        assert_ne!(state.contents_version(), listed);
+        // Renamed to a name the browser doesn't list: it leaves.
+        state.rename_entries(&[(path(r"C:\Photos\b.jpg"), path(r"C:\Photos\b.txt"))]);
+        assert_eq!(names(&state), ["c.jpg", "z.jpg"]);
+        // Not shown: nothing changes.
+        let renamed = state.contents_version();
+        assert!(!state.rename_entries(&[(path(r"C:\Photos\x.jpg"), path(r"C:\Photos\y.jpg"))]));
+        assert_eq!(state.contents_version(), renamed);
     }
 
     #[test]

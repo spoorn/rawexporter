@@ -1,5 +1,6 @@
 //! What Move by Format holds: the photos to move, a row for each of their formats with the folder
-//! that format's photos go to, how the move is going, and then how it went.
+//! that format's photos go to, how the move is going, and then how it went. Move to… and Copy
+//! to… use it too, with one row for all the photos.
 //!
 //! It has no UI code and calls no file system: the dialog looks at the folders in the background
 //! and hands in what it found, and hands in what became of each photo as it's moved.
@@ -38,6 +39,37 @@ pub fn format_key(format: ImageFormat) -> &'static str {
         ImageFormat::Heif => "heif",
         ImageFormat::Jpeg => "jpeg",
         ImageFormat::Png => "png",
+    }
+}
+
+/// The keys the destinations of Move to… and Copy to… are kept under, beside the formats'.
+pub const MOVE_TO_KEY: &str = "move-to";
+pub const COPY_TO_KEY: &str = "copy-to";
+
+/// What the dialog does with the photos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Moves them into a folder for each format.
+    ByFormat,
+    /// Moves them all into one folder.
+    MoveTo,
+    /// Copies them all into one folder, leaving them where they are too.
+    CopyTo,
+}
+
+impl Kind {
+    /// Whether the photos stay where they are, copied.
+    pub fn copies(self) -> bool {
+        self == Self::CopyTo
+    }
+
+    /// The verb for what's done, as `Move`, `Moving` and `moved`.
+    fn words(self) -> (&'static str, &'static str, &'static str) {
+        if self.copies() {
+            ("Copy", "Copying", "copied")
+        } else {
+            ("Move", "Moving", "moved")
+        }
     }
 }
 
@@ -284,6 +316,7 @@ pub struct MoveState {
     /// The folder the photos are in.
     folder: PathBuf,
     scope: Scope,
+    kind: Kind,
     rows: Vec<Row>,
     on_conflict: OnConflict,
     stage: Stage,
@@ -334,6 +367,55 @@ impl MoveState {
         Self {
             folder,
             scope,
+            kind: Kind::ByFormat,
+            rows,
+            on_conflict,
+            stage: Stage::Setup,
+        }
+    }
+
+    /// The dialog that moves the photos among `entries`, or copies them as `kind` says, into one
+    /// folder, `destination` as typed. They're in `folder`, chosen as `scope` says.
+    pub fn to_one_folder(
+        folder: PathBuf,
+        entries: &[Entry],
+        scope: Scope,
+        kind: Kind,
+        destination: String,
+        on_conflict: OnConflict,
+    ) -> Self {
+        let photos: Vec<(ImageFormat, Photo)> = entries
+            .iter()
+            .filter_map(|entry| match entry.kind {
+                EntryKind::Image(format) => Some((
+                    format,
+                    Photo {
+                        path: entry.path.clone(),
+                        name: entry.name.clone(),
+                        size: entry.size.unwrap_or(0),
+                    },
+                )),
+                EntryKind::Folder => None,
+            })
+            .collect();
+        let rows = match photos.first() {
+            Some(&(format, _)) => {
+                let photos: Vec<Photo> = photos.into_iter().map(|(_, photo)| photo).collect();
+                vec![Row {
+                    format,
+                    extensions: extensions(&photos),
+                    photos,
+                    included: true,
+                    destination,
+                    check: None,
+                }]
+            }
+            None => Vec::new(),
+        };
+        Self {
+            folder,
+            scope,
+            kind,
             rows,
             on_conflict,
             stage: Stage::Setup,
@@ -342,6 +424,10 @@ impl MoveState {
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -452,23 +538,30 @@ impl MoveState {
             && (0..self.rows.len()).all(|at| !self.rows[at].included || !self.hint(at).warning)
     }
 
-    /// The label of the button that starts the move, as `Move 624 photos`.
+    /// The label of the button that starts the move, as `Move 624 photos`, or for a copy, `Copy`.
     pub fn start_label(&self) -> String {
+        let (verb, _, _) = self.kind.words();
         match self.photo_count() {
-            0 => "Move".to_owned(),
-            1 => "Move 1 photo".to_owned(),
-            count => format!("Move {count} photos"),
+            0 => verb.to_owned(),
+            1 => format!("{verb} 1 photo"),
+            count => format!("{verb} {count} photos"),
         }
     }
 
     /// Where each format included went, as typed, by [`format_key`], to be kept for next time.
+    /// Move to… and Copy to… keep their one folder under keys of their own.
     pub fn destinations_to_keep(&self) -> Vec<(String, String)> {
         self.rows
             .iter()
             .filter(|row| row.included)
             .map(|row| {
                 let text = row.destination.trim().to_owned();
-                (format_key(row.format).to_owned(), text)
+                let key = match self.kind {
+                    Kind::ByFormat => format_key(row.format),
+                    Kind::MoveTo => MOVE_TO_KEY,
+                    Kind::CopyTo => COPY_TO_KEY,
+                };
+                (key.to_owned(), text)
             })
             .collect()
     }
@@ -525,7 +618,7 @@ impl MoveState {
         run.current = None;
         let name = photo.name.clone();
         match result {
-            Ok(Outcome::Moved { to, replaced, .. }) => {
+            Ok(Outcome::Moved { to, replaced, .. } | Outcome::Copied { to, replaced }) => {
                 let result = &mut run.results[row];
                 result.moved += 1;
                 if to.file_name() != photo.path.file_name() {
@@ -577,14 +670,26 @@ impl MoveState {
     /// What the dialog says the move does, before it starts.
     pub fn description(&self) -> String {
         let folder = self.folder.display();
-        let mut text = match self.scope {
-            Scope::Folder => format!("Moves the photos in {folder} into a folder for each format."),
-            Scope::Selection { .. } => match self.rows.iter().map(|row| row.photos.len()).sum() {
+        let count: usize = self.rows.iter().map(|row| row.photos.len()).sum();
+        let mut text = match (self.kind, self.scope) {
+            (Kind::ByFormat, Scope::Folder) => {
+                format!("Moves the photos in {folder} into a folder for each format.")
+            }
+            (Kind::ByFormat, Scope::Selection { .. }) => match count {
                 1 => format!("Moves the photo selected in {folder} into a folder for its format."),
                 count => format!(
                     "Moves the {count} photos selected in {folder} into a folder for each format."
                 ),
             },
+            (kind, scope) => {
+                let verb = if kind.copies() { "Copies" } else { "Moves" };
+                let which = match (scope, count) {
+                    (Scope::Folder, _) => "the photos".to_owned(),
+                    (Scope::Selection { .. }, 1) => "the photo selected".to_owned(),
+                    (Scope::Selection { .. }, count) => format!("the {count} photos selected"),
+                };
+                format!("{verb} {which} in {folder} into the folder below.")
+            }
         };
         match self.scope {
             Scope::Selection { folders: 1 } => {
@@ -597,7 +702,14 @@ impl MoveState {
             }
             _ => {}
         }
-        text.push_str(" A name alone is a folder in this one. Folders that aren't there are made.");
+        text.push_str(match self.kind {
+            Kind::ByFormat => {
+                " A name alone is a folder in this one. Folders that aren't there are made."
+            }
+            Kind::MoveTo | Kind::CopyTo => {
+                " A name alone is a folder in this one. A folder that isn't there is made."
+            }
+        });
         text
     }
 
@@ -608,10 +720,11 @@ impl MoveState {
             return None;
         };
         let at = (run.done + 1).min(run.total);
+        let (_, doing, _) = self.kind.words();
         let line = match (&run.current, run.cancelling) {
             (_, true) => "Cancelling…".to_owned(),
-            (Some(name), false) => format!("Moving {at} of {}: {name}", run.total),
-            (None, false) => format!("Moving {at} of {}", run.total),
+            (Some(name), false) => format!("{doing} {at} of {}: {name}", run.total),
+            (None, false) => format!("{doing} {at} of {}", run.total),
         };
         let bytes = format!(
             "{} of {}",
@@ -633,21 +746,27 @@ impl MoveState {
         };
         let moved: usize = run.results.iter().map(|result| result.moved).sum();
         let total = run.total;
+        let (_, _, done) = self.kind.words();
+        let mut done_title = done.to_owned();
+        done_title[..1].make_ascii_uppercase();
         let summary = if run.cancelled {
             format!(
-                "Cancelled: {moved} of {} moved.",
+                "Cancelled: {moved} of {} {done}.",
                 count(total, "photo", "photos")
             )
         } else if moved == total {
             match total {
-                1 => "Moved the photo.".to_owned(),
-                2 => "Moved both photos.".to_owned(),
-                _ => format!("Moved all {total} photos."),
+                1 => format!("{done_title} the photo."),
+                2 => format!("{done_title} both photos."),
+                _ => format!("{done_title} all {total} photos."),
             }
         } else if moved == 0 {
-            "No photos were moved.".to_owned()
+            format!("No photos were {done}.")
         } else {
-            format!("Moved {moved} of {}.", count(total, "photo", "photos"))
+            format!(
+                "{done_title} {moved} of {}.",
+                count(total, "photo", "photos")
+            )
         };
         Some(summary)
     }
@@ -665,7 +784,8 @@ impl MoveState {
                 let (text, opens) = match &result.failed {
                     Some(reason) => (format!("Couldn't make the folder: {reason}"), false),
                     None => {
-                        let mut text = format!("{} moved", result.moved);
+                        let (_, _, done) = self.kind.words();
+                        let mut text = format!("{} {done}", result.moved);
                         if result.renamed > 0 {
                             text += &format!(", {} with a number added", result.renamed);
                         }
@@ -701,10 +821,11 @@ impl MoveState {
                 lines: vec![names(&run.skipped)],
             });
         }
+        let (_, _, done) = self.kind.words();
         if !run.not_replaced.is_empty() {
             troubles.push(Trouble {
                 title: format!(
-                    "{} not moved, as the file of the same name there can't go to a Recycle Bin",
+                    "{} not {done}, as the file of the same name there can't go to a Recycle Bin",
                     run.not_replaced.len()
                 ),
                 lines: vec![names(&run.not_replaced)],
@@ -727,7 +848,7 @@ impl MoveState {
         }
         if !run.failed.is_empty() {
             troubles.push(Trouble {
-                title: format!("{} couldn't be moved", run.failed.len()),
+                title: format!("{} couldn't be {done}", run.failed.len()),
                 lines: reasons(&run.failed),
             });
         }
@@ -1189,5 +1310,89 @@ mod tests {
             "{}",
             selection.description()
         );
+    }
+
+    fn to_one_folder(kind: Kind, destination: &str) -> MoveState {
+        MoveState::to_one_folder(
+            PathBuf::from(r"C:\Photos"),
+            &card(),
+            Scope::Selection { folders: 1 },
+            kind,
+            destination.to_owned(),
+            OnConflict::Skip,
+        )
+    }
+
+    #[test]
+    fn moves_or_copies_every_format_into_one_folder() {
+        let state = to_one_folder(Kind::CopyTo, r"D:\Backup");
+
+        assert_eq!(state.rows().len(), 1);
+        let row = &state.rows()[0];
+        assert_eq!(row.label(), ".ARW, .HIF, .JPG, .JPEG");
+        assert_eq!(row.amount(), "7 photos, 95 bytes");
+        assert_eq!(state.destination(0), Ok(PathBuf::from(r"D:\Backup")));
+        assert_eq!(state.start_label(), "Copy 7 photos");
+        assert_eq!(
+            state.description(),
+            r"Copies the 7 photos selected in C:\Photos into the folder below. The folder selected stays where it is. A name alone is a folder in this one. A folder that isn't there is made."
+        );
+        assert_eq!(
+            state.destinations_to_keep(),
+            [(COPY_TO_KEY.to_owned(), r"D:\Backup".to_owned())]
+        );
+        assert_eq!(
+            to_one_folder(Kind::MoveTo, "Keepers").start_label(),
+            "Move 7 photos"
+        );
+    }
+
+    #[test]
+    fn says_how_a_copy_went_in_its_own_words() {
+        let mut state = to_one_folder(Kind::CopyTo, r"D:\Backup");
+        let batches = state.start().unwrap();
+        state.folder_made(0);
+        assert_eq!(state.progress().unwrap().0, "Copying 1 of 7");
+
+        for (at, photo) in batches[0].photos.iter().enumerate() {
+            let result = match at {
+                0 => Ok(Outcome::Skipped {
+                    existing: PathBuf::from(r"D:\Backup\DSC00001.ARW"),
+                }),
+                1 => Err("the card was taken out".to_owned()),
+                _ => Ok(Outcome::Copied {
+                    to: Path::new(r"D:\Backup").join(&photo.name),
+                    replaced: false,
+                }),
+            };
+            state.record(0, photo, result);
+        }
+        state.finish();
+
+        assert_eq!(state.summary().unwrap(), "Copied 5 of 7 photos.");
+        assert_eq!(state.reports()[0].text, "5 copied");
+        let titles: Vec<String> = state.troubles().into_iter().map(|t| t.title).collect();
+        assert_eq!(
+            titles,
+            [
+                "1 skipped, as a file of the same name is there",
+                "1 couldn't be copied"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_selection_of_folders_alone_has_nothing_to_move() {
+        let state = MoveState::to_one_folder(
+            PathBuf::from(r"C:\Photos"),
+            &card()[..1],
+            Scope::Selection { folders: 1 },
+            Kind::MoveTo,
+            String::new(),
+            OnConflict::Skip,
+        );
+
+        assert!(state.rows().is_empty());
+        assert!(!state.can_start());
     }
 }

@@ -60,6 +60,36 @@ camera is copied but left in place. The move runs with a progress bar and a
 Cancel button, then says what moved where, with a button to open each folder,
 and lists any photo that didn't move, and why.
 
+Right-click a photo or folder for what can be done with it; it's selected
+first, unless it's part of the selection already, and then the menu is for
+everything selected. Right-click the space around them for the folder itself.
+The same commands are in the File and Edit menus, with these keys, which work
+on the selection in the folder and on the photo shown in the viewer:
+
+- Copy Image (Ctrl+C) puts the photo on the clipboard as a picture, at full
+  size, to paste into Paint, a browser or a chat. Copy Path (Ctrl+Shift+C)
+  copies the paths of what's selected, each in quotes, or the folder's.
+- Rename… (F2) keeps the extension, and renames the photo's other formats,
+  such as the HIF of an ARW, along with it, unless you untick them. A name
+  the folder already has, or one Windows doesn't take, says so and renames
+  nothing.
+- Move to… and Copy to… take the photos selected to one folder: type it, or
+  click Browse…, and next time it's there already. They work as Move by
+  Format does, with the same choice for a name that's taken.
+- Delete… (Del) asks before deleting the photos selected; folders selected
+  stay. Afterwards the next photo is selected, so you can go Del, Enter, Del.
+  Delete All Photos…, from the folder's menu, takes every photo in it.
+- Show in Explorer opens Explorer with the selection selected, or on the
+  folder. Properties (Alt+Enter) opens Windows' own Properties window, and
+  Photo Details… (Ctrl+I) the camera, lens and exposure settings, with the
+  file's size and dates.
+- New Folder… (Ctrl+Shift+N) makes a folder in the one shown.
+
+View > Sort by sorts by name, date modified, size or type, either way, in
+either view. In the viewer, right-click a photo for the same file commands,
+which then act on the photo under the pointer, side by side too, along with
+Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo.
+
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run
@@ -83,7 +113,8 @@ build artifacts, as `cargo clean` does.
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and the folder
 tree's width, so it opens the same way next time, whether the viewer shows
-formats side by side, and where Move by Format last moved each format.
+formats side by side, where Move by Format last moved each format, and the
+folders Move to… and Copy to… last used.
 Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists

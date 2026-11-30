@@ -1,9 +1,11 @@
 //! The explorer: the menu bar, a toolbar with the path, the folder tree, the open folder's
-//! contents as thumbnails or in Details mode, and a status bar. It also deletes the photos the
-//! viewer asks it to, once the user has said yes, and opens Move by Format on the folder's
-//! photos or those selected.
+//! contents as thumbnails or in Details mode, and a status bar. It runs the file commands, from
+//! the keys, the menus and the right-click menus, on the photos selected or those the viewer
+//! asks for: deleting them once the user has said yes, Move by Format and the others in
+//! [`file_commands`].
 
 mod details_table;
+mod file_commands;
 mod folder_tree;
 mod path_bar;
 mod selection;
@@ -12,13 +14,14 @@ mod status_bar;
 mod thumbnail_grid;
 mod toolbar;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::menu::{AppMenuBar, PopupMenu};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
@@ -27,28 +30,33 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, Focusable as _, ScrollStrategy, SharedString,
-    Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, Focusable as _, MouseButton, MouseDownEvent,
+    ScrollStrategy, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
-use imangoe_core::browse::{Entry, ListOptions, list_folder};
+use imangoe_core::browse::{Entry, ListOptions, SortDirection, SortKey, list_folder};
 use imangoe_core::delete::Outcome;
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
-    self, APP_CONTEXT, Availability, BROWSER_CONTEXT, Exit, ExtendDown, ExtendFirst, ExtendLast,
-    ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, GoBack, GoForward, GoUp,
-    MoveAllByFormat, MoveSelectedByFormat, OpenSelected, OpenSettings, Refresh, SelectAll,
-    SelectDown, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrevious,
-    SelectUp, ShowDetails, ShowShortcuts, ShowThumbnails,
+    self, APP_CONTEXT, Availability, BROWSER_CONTEXT, ContextMenu, CopyImage, CopyPath, CopyTo,
+    DeleteAllPhotos, DeletePhoto, Exit, ExtendDown, ExtendFirst, ExtendLast, ExtendNext,
+    ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, FileAction, GoBack, GoForward, GoUp,
+    MoveAllByFormat, MoveSelectedByFormat, MoveTo, NewFolder, OpenSelected, OpenSettings, Refresh,
+    Rename, SelectAll, SelectDown, SelectFirst, SelectLast, SelectNext, SelectPageDown,
+    SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowInExplorer, ShowPhotoDetails,
+    ShowProperties, ShowShortcuts, ShowThumbnails, SortAscending, SortByModified, SortByName,
+    SortBySize, SortByType, SortDescending,
 };
-use crate::delete::{self, Bin, Offered, Way};
+use crate::delete::{self, Offered, Way};
 use crate::dialogs;
 use crate::move_by_format::{self, MoveByFormat, MoveEvent, Scope};
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
-use crate::viewer::{Step, Viewer, ViewerEvent, ViewerState};
-use details_table::DetailsTable;
-/// Move by Format counts its photos' sizes as the Details table does.
-pub(crate) use details_table::format_size;
+use crate::system::System;
+use crate::viewer::{AvailabilityOf, Step, Viewer, ViewerEvent, ViewerState};
+use details_table::{DetailsTable, NO_ROW};
+/// Move by Format counts its photos' sizes as the Details table does, and Photo Details gives
+/// sizes and times as it does too.
+pub(crate) use details_table::{format_modified, format_size, format_taken};
 use folder_tree::{FolderTree, FolderTreeEvent};
 use path_bar::{PathBar, PathBarEvent};
 use selection::{InView, Layout, Movement};
@@ -58,6 +66,10 @@ use thumbnail_grid::{MAX_TILE_SIZE, MIN_TILE_SIZE, ThumbnailGrid};
 
 /// Opens the entry at an index in the open folder, for a double-click in either view.
 type OpenEntry = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Builds a right-click menu of the folder, for either view: for the selection, or for the
+/// folder itself.
+type BuildMenu = Rc<dyn Fn(ContextMenu, PopupMenu, &mut Window, &mut App) -> PopupMenu>;
 
 /// How far each step of the thumbnail size slider goes, in logical pixels.
 const TILE_SIZE_STEP: f32 = 8.;
@@ -95,24 +107,32 @@ pub struct Browser {
     viewer_events: Vec<Subscription>,
     /// The version of the contents the viewer last got.
     viewer_contents: u64,
-    /// Where deleted photos go.
-    bin: Arc<dyn Bin>,
+    /// Where deleted photos go, the clipboard and Explorer.
+    system: System,
     /// Finds out whether photos to delete would go to the Recycle Bin, before the dialog asks, or
     /// deletes them. One at a time.
     deleting: Option<Task<()>>,
+    /// Renames a photo, with the others of its shot, or a folder. One rename at a time.
+    renaming: Option<Task<()>>,
+    /// Puts a photo on the clipboard; a newer one takes its place.
+    copying: Option<Task<()>>,
+    /// Asks Windows for a window, or reads a photo's details or makes a folder.
+    asking: Option<Task<()>>,
+    /// Which menu the Details table's last right press opens.
+    table_menu: Rc<Cell<ContextMenu>>,
     /// Hears the last Move by Format dialog say photos were moved, or a folder is to be opened.
     move_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Browser {
-    /// Opens the browser on `start`, keeping thumbnails on disk in `thumbnail_cache` and putting
-    /// deleted photos in `bin`. The settings and key bindings have to be set up first:
-    /// [`AppSettings::init`] and [`commands::init`].
+    /// Opens the browser on `start`, keeping thumbnails on disk in `thumbnail_cache`, and asking
+    /// `system` for the Recycle Bin, the clipboard and Explorer. The settings and key bindings
+    /// have to be set up first: [`AppSettings::init`] and [`commands::init`].
     pub fn new(
         start: Option<PathBuf>,
         thumbnail_cache: Option<Arc<ThumbnailCache>>,
-        bin: Arc<dyn Bin>,
+        system: System,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -132,18 +152,29 @@ impl Browser {
         let open_entry: OpenEntry = Rc::new(move |index, window, cx| {
             let _ = browser.update(cx, |browser, cx| browser.open_entry(index, window, cx));
         });
+        let browser = cx.weak_entity();
+        let build_menu: BuildMenu = Rc::new(move |which, menu, _, cx| match browser.upgrade() {
+            Some(browser) => {
+                browser.update(cx, |browser, cx| browser.context_menu(which, menu, cx))
+            }
+            None => menu,
+        });
+        let table_menu = Rc::new(Cell::new(ContextMenu::Folder));
         let table = cx.new(|cx| {
-            TableState::new(
-                DetailsTable::new(state.clone(), open_entry.clone()),
-                window,
-                cx,
-            )
-            .row_selectable(false)
-            .col_selectable(false)
+            let delegate = DetailsTable::new(
+                state.clone(),
+                open_entry.clone(),
+                build_menu.clone(),
+                table_menu.clone(),
+            );
+            TableState::new(delegate, window, cx)
+                .row_selectable(false)
+                .col_selectable(false)
         });
         let tile_size = settings.thumbnail_size as f32;
         let grid = cx.new(|cx| {
-            let mut grid = ThumbnailGrid::new(state.clone(), open_entry, thumbnail_cache, cx);
+            let mut grid =
+                ThumbnailGrid::new(state.clone(), open_entry, build_menu, thumbnail_cache, cx);
             grid.set_tile_size(tile_size, cx);
             grid
         });
@@ -198,8 +229,12 @@ impl Browser {
             viewer: None,
             viewer_events: Vec::new(),
             viewer_contents: 0,
-            bin,
+            system,
             deleting: None,
+            renaming: None,
+            copying: None,
+            asking: None,
+            table_menu,
             move_events: None,
             _subscriptions: subscriptions,
         };
@@ -337,7 +372,15 @@ impl Browser {
         if let Some(open) = self.viewer.take() {
             open.update(cx, |open, _| open.release(window));
         }
-        let viewer = cx.new(|cx| Viewer::new(photo, preview_cap, cx));
+        let browser = cx.weak_entity();
+        let availability: AvailabilityOf = Rc::new(move |cx| {
+            browser
+                .upgrade()
+                .map(|browser| browser.read(cx).availability(cx))
+                .unwrap_or_default()
+        });
+        let viewer =
+            cx.new(|cx| Viewer::new(photo, preview_cap, cx).with_availability(availability));
         self.viewer_events = vec![
             cx.subscribe_in(&viewer, window, Self::on_viewer_event),
             // The View menu checks Fit to Window or 100%, and greys out zooming past either end.
@@ -386,21 +429,31 @@ impl Browser {
                 });
                 self.update_menus(cx);
             }
-            ViewerEvent::Delete(paths) => self.ask_to_delete(paths.clone(), window, cx),
+            ViewerEvent::Delete(paths) => self.ask_to_delete(paths.clone(), 0, window, cx),
+            ViewerEvent::Act(action, paths) => {
+                self.viewer_command(*action, paths.clone(), window, cx);
+            }
             ViewerEvent::Close => self.close_viewer(window, cx),
         }
     }
 
     /// Asks before deleting the photos at `paths`, once it's known whether they'd go to the
-    /// Recycle Bin. One delete at a time: asked while one is under way, it does nothing.
-    fn ask_to_delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Recycle Bin. The dialog says that the `folders` selected with them stay. One delete at a
+    /// time: asked while one is under way, it does nothing.
+    fn ask_to_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        folders: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(folder) = paths.first().and_then(|path| path.parent()) else {
             return;
         };
-        if self.deleting.is_some() {
+        if self.deleting.is_some() || self.renaming.is_some() {
             return;
         }
-        let (bin, folder) = (self.bin.clone(), folder.to_path_buf());
+        let (bin, folder) = (self.system.bin.clone(), folder.to_path_buf());
         let check = cx.background_spawn(async move { bin.has_recycle_bin(&folder) });
         self.deleting = Some(cx.spawn_in(window, async move |browser, cx| {
             let recycle_bin = check.await;
@@ -411,7 +464,7 @@ impl Browser {
                 } else {
                     Way::NoRecycleBin
                 };
-                browser.offer_to_delete(paths, way, window, cx);
+                browser.offer_to_delete(paths, way, folders, window, cx);
                 browser.update_menus(cx);
             });
         }));
@@ -419,11 +472,12 @@ impl Browser {
     }
 
     /// Opens the dialog that asks before deleting those of the photos at `paths` still in the
-    /// folder, saying they'd go the `way` given.
+    /// folder, saying they'd go the `way` given, and that the `folders` selected with them stay.
     fn offer_to_delete(
         &mut self,
         paths: Vec<PathBuf>,
         way: Way,
+        folders: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -435,6 +489,7 @@ impl Browser {
                 Some(Offered {
                     name: entry.name.clone(),
                     size: entry.size.map(format_size),
+                    bytes: entry.size,
                     path,
                 })
             })
@@ -446,6 +501,7 @@ impl Browser {
         delete::open_dialog(
             photos,
             way,
+            folders,
             move |paths, way, window, cx| {
                 let _ = browser.update(cx, |browser, cx| {
                     browser.delete_photos(paths, way.is_permanent(), window, cx);
@@ -470,7 +526,7 @@ impl Browser {
         if self.deleting.is_some() {
             return;
         }
-        let bin = self.bin.clone();
+        let bin = self.system.bin.clone();
         let work = cx.background_spawn({
             let paths = paths.clone();
             async move {
@@ -516,7 +572,7 @@ impl Browser {
             delete::report_failures(&failed, window, cx);
         }
         if !refused.is_empty() {
-            self.offer_to_delete(refused, Way::Refused, window, cx);
+            self.offer_to_delete(refused, Way::Refused, 0, window, cx);
         }
         self.update_menus(cx);
     }
@@ -567,8 +623,14 @@ impl Browser {
         if photos.is_empty() {
             return;
         }
-        let dialog =
-            move_by_format::open_dialog(folder, &photos, scope, self.bin.clone(), window, cx);
+        let dialog = move_by_format::open_dialog(
+            folder,
+            &photos,
+            scope,
+            self.system.bin.clone(),
+            window,
+            cx,
+        );
         self.move_events = Some(cx.subscribe_in(&dialog, window, Self::on_move_event));
     }
 
@@ -581,12 +643,15 @@ impl Browser {
     ) {
         match event {
             // The photos moved leave the folder, and the folders made for them join it, in the
-            // tree too. Nothing else lists it again: the browser doesn't watch the folder.
-            MoveEvent::Finished(folders) => {
+            // tree too. Nothing else lists it again: the browser doesn't watch the folder. The
+            // viewer moves on from photos moved away, as from those deleted.
+            MoveEvent::Finished { folders, gone } => {
+                self.forget_deleted(gone, cx);
                 self.refresh(cx);
                 self.tree.update(cx, |tree, cx| tree.show_made(folders, cx));
             }
             MoveEvent::Open(folder) => {
+                self.close_viewer(window, cx);
                 self.navigate(folder.clone(), cx);
                 self.focus_contents(window, cx);
             }
@@ -699,11 +764,15 @@ impl Browser {
     fn availability(&self, cx: &App) -> Availability {
         let state = self.state.read(cx);
         let thumbnails = state.view() == ViewMode::Thumbnails;
+        let busy = self.deleting.is_some() || self.renaming.is_some();
         if let Some(viewer) = &self.viewer {
             let viewer = viewer.read(cx);
             return Availability {
                 thumbnails,
+                sort: state.sort(),
+                busy,
                 viewing: true,
+                viewer_photo: viewer.can_delete(),
                 previous_photo: viewer.can_step(Step::Previous),
                 next_photo: viewer.can_step(Step::Next),
                 first_photo: viewer.can_step(Step::First),
@@ -713,11 +782,16 @@ impl Browser {
                 fitted: viewer.is_fitted(),
                 actual_size: viewer.is_actual_size(),
                 side_by_side: viewer.is_side_by_side(),
-                delete: viewer.can_delete() && self.deleting.is_none(),
+                delete: viewer.can_delete() && !busy,
                 ..Availability::default()
             };
         }
         let photo = |entry: &Entry| !entry.is_folder();
+        let selected: Vec<&Entry> = state
+            .selection()
+            .selected_entries(state.entries())
+            .collect();
+        let selected_photos = selected.iter().any(|entry| photo(entry));
         Availability {
             open: state.focus_index().is_some(),
             back: state.can_go_back(),
@@ -726,11 +800,13 @@ impl Browser {
             folder: state.location().is_some(),
             entries: !state.entries().is_empty(),
             photos: state.entries().iter().any(photo),
-            selected_photos: state
-                .selection()
-                .selected_entries(state.entries())
-                .any(photo),
+            selected_photos,
+            one_photo: matches!(selected.as_slice(), [entry] if photo(entry)),
+            one_entry: selected.len() == 1,
+            busy,
             thumbnails,
+            sort: state.sort(),
+            delete: selected_photos && !busy,
             ..Availability::default()
         }
     }
@@ -925,11 +1001,32 @@ impl Browser {
         // The mode that's on stays while a notice shows over it, so it keeps the keyboard focus.
         let view = match self.state.read(cx).view() {
             ViewMode::Thumbnails => self.grid.clone().into_any_element(),
-            ViewMode::Details => DataTable::new(&self.table)
-                .stripe(false)
-                .bordered(false)
-                .focus_ring(false)
-                .into_any_element(),
+            ViewMode::Details => {
+                let (table, menu) = (self.table.clone(), self.table_menu.clone());
+                div()
+                    .id("details")
+                    .size_full()
+                    // Before the rows see it: the folder's menu, unless the press is on a row,
+                    // and a row past the last marked, so the table asks for a menu wherever the
+                    // press is. The table takes the keyboard, which it gets back after the menu.
+                    .capture_any_mouse_down(move |event: &MouseDownEvent, window, cx| {
+                        if event.button == MouseButton::Right {
+                            menu.set(ContextMenu::Folder);
+                            let focus = table.read(cx).focus_handle(cx);
+                            window.focus(&focus, cx);
+                            table.update(cx, |table, cx| {
+                                table.set_right_clicked_row(Some(NO_ROW), cx);
+                            });
+                        }
+                    })
+                    .child(
+                        DataTable::new(&self.table)
+                            .stripe(false)
+                            .bordered(false)
+                            .focus_ring(false),
+                    )
+                    .into_any_element()
+            }
         };
         // Measures the pane for the grid on every frame, in either mode, so the grid knows how
         // many tiles fit in a row before it first shows.
@@ -1058,6 +1155,49 @@ impl Browser {
             .on_action(cx.listener(|this, _: &ShowDetails, window, cx| {
                 this.show_view(ViewMode::Details, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &CopyImage, window, cx| {
+                this.file_command(FileAction::CopyImage, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyPath, window, cx| {
+                this.file_command(FileAction::CopyPath, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Rename, window, cx| {
+                this.file_command(FileAction::Rename, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveTo, window, cx| {
+                this.file_command(FileAction::MoveTo, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyTo, window, cx| {
+                this.file_command(FileAction::CopyTo, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeletePhoto, window, cx| {
+                this.file_command(FileAction::Delete, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteAllPhotos, window, cx| {
+                this.delete_all_photos(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowInExplorer, window, cx| {
+                this.file_command(FileAction::ShowInExplorer, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowProperties, window, cx| {
+                this.file_command(FileAction::ShowProperties, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowPhotoDetails, window, cx| {
+                this.file_command(FileAction::ShowPhotoDetails, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.new_folder(window, cx)))
+            .on_action(cx.listener(|this, _: &SortByName, _, cx| this.sort_by(SortKey::Name, cx)))
+            .on_action(cx.listener(|this, _: &SortByModified, _, cx| {
+                this.sort_by(SortKey::Modified, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SortBySize, _, cx| this.sort_by(SortKey::Size, cx)))
+            .on_action(cx.listener(|this, _: &SortByType, _, cx| this.sort_by(SortKey::Type, cx)))
+            .on_action(cx.listener(|this, _: &SortAscending, _, cx| {
+                this.sort_direction(SortDirection::Ascending, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SortDescending, _, cx| {
+                this.sort_direction(SortDirection::Descending, cx);
+            }))
             .on_action(cx.listener(|this, _: &MoveSelectedByFormat, window, cx| {
                 this.move_by_format(true, window, cx);
             }))
@@ -1144,9 +1284,13 @@ mod tests {
     use super::Browser;
     use super::folder_tree::FolderTreeEvent;
     use super::state::ViewMode;
-    use crate::commands::{self, OpenSettings, ShowDetails, ShowShortcuts};
+    use crate::commands::{
+        self, CopyTo, OpenSettings, ShowDetails, ShowShortcuts, SortBySize, SortDescending,
+    };
     use crate::delete::tests::TestBin;
     use crate::settings::{AppSettings, SavedConflict, SavedSort, SortBy};
+    use crate::system::System;
+    use crate::system::tests::{Shown, TestClipboard, TestShell};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
 
@@ -1195,6 +1339,23 @@ mod tests {
         window_size: Size<Pixels>,
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<Browser>) {
+        let system = System {
+            bin,
+            clipboard: TestClipboard::new(),
+            shell: TestShell::new(),
+        };
+        open_window_on(start, cache, system, window_size, cx)
+    }
+
+    /// Opens another window, as [`open_window_sized`] does, asking `system` for the Recycle Bin,
+    /// the clipboard and Explorer.
+    fn open_window_on(
+        start: &Path,
+        cache: Option<Arc<ThumbnailCache>>,
+        system: System,
+        window_size: Size<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
         let start = start.to_path_buf();
         let (window, browser) = cx.update(|cx| {
             let options = WindowOptions {
@@ -1205,7 +1366,7 @@ mod tests {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Browser::new(Some(start), cache, bin, window, cx))
+                cx.new(|cx| Browser::new(Some(start), cache, system, window, cx))
             })
             .expect("open the browser in a test window")
         });
@@ -2187,15 +2348,24 @@ mod tests {
             window.double_click(("tile", 1_usize), cx)
         });
 
-        // On the first photo. Photos move by format from the folder, not from the viewer.
+        // On the first photo. Photos move by format from the folder, not from the viewer, but the
+        // other file commands work on the photo shown.
         assert_eq!(
             menu("File", cx),
             [
                 "(Open)",
                 "Close Photo",
+                "(New Folder…)",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
                 "(Move Selected Photos by Format…)",
                 "(Move All Photos by Format…)",
                 "Delete…",
+                "(Delete All Photos…)",
+                "Show in Explorer",
+                "Properties",
+                "Photo Details…",
                 "Settings…",
                 "Exit"
             ]
@@ -2231,13 +2401,17 @@ mod tests {
         // Back in the folder, with the last photo seen selected.
         act(window, cx, |window, cx| window.press("escape", cx));
         assert_eq!(
-            menu("File", cx)[..5],
+            menu("File", cx)[..9],
             [
                 "Open",
                 "(Close Photo)",
+                "New Folder…",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
                 "Move Selected Photos by Format…",
                 "Move All Photos by Format…",
-                "(Delete…)"
+                "Delete…"
             ]
         );
     }
@@ -3588,7 +3762,7 @@ mod tests {
         let dir = shoot();
         let (window, _) = open(dir.path(), cx);
         assert_eq!(
-            menu("File", cx)[2..4],
+            menu("File", cx)[6..8],
             [
                 "(Move Selected Photos by Format…)",
                 "Move All Photos by Format…"
@@ -3597,12 +3771,12 @@ mod tests {
 
         // A folder alone has no photos to move.
         act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
-        assert_eq!(menu("File", cx)[2], "(Move Selected Photos by Format…)");
+        assert_eq!(menu("File", cx)[6], "(Move Selected Photos by Format…)");
         act(window, cx, |window, cx| window.press("ctrl-m", cx));
         assert!(!dialog_open(window, cx));
 
         act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
-        assert_eq!(menu("File", cx)[2], "Move Selected Photos by Format…");
+        assert_eq!(menu("File", cx)[6], "Move Selected Photos by Format…");
     }
 
     #[gpui_kit::test]
@@ -3668,5 +3842,661 @@ mod tests {
         });
         assert_eq!(location, Some(dir.path().join("HIF")));
         assert_eq!(names(&browser, cx), ["DSC00001.HIF"]);
+    }
+
+    /// The Recycle Bin, clipboard and Explorer a test's browser asks, for the test to look at.
+    struct Doubles {
+        bin: Arc<TestBin>,
+        clipboard: Arc<TestClipboard>,
+        shell: Arc<TestShell>,
+    }
+
+    /// Opens a browser on `start` as [`open`] does, with a Recycle Bin, clipboard and Explorer of
+    /// the test's.
+    fn open_doubled(
+        start: &Path,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>, Doubles) {
+        init(cx);
+        let doubles = Doubles {
+            bin: TestBin::new(),
+            clipboard: TestClipboard::new(),
+            shell: TestShell::new(),
+        };
+        let system = System {
+            bin: doubles.bin.clone(),
+            clipboard: doubles.clipboard.clone(),
+            shell: doubles.shell.clone(),
+        };
+        let window_size = size(px(1000.), px(700.));
+        let (window, browser) = open_window_on(start, None, system, window_size, cx);
+        (window, browser, doubles)
+    }
+
+    /// The names of the entries selected, in the order shown.
+    fn selected(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<String> {
+        cx.read(|cx| {
+            let state = browser.read(cx).state.read(cx);
+            state
+                .selection()
+                .selected_entries(state.entries())
+                .map(|entry| entry.name.clone())
+                .collect()
+        })
+    }
+
+    /// Where an element is in the window.
+    fn bounds_of(
+        id: impl Into<ElementId>,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Bounds<Pixels> {
+        let id = id.into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        })
+        .expect("find an element")
+    }
+
+    /// Presses the right button at `position` and lets it go, as on a spot no element's id names,
+    /// then lets the menu open.
+    fn right_click_at(position: Point<Pixels>, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        act(window, cx, |window, cx| {
+            window.render_frame(cx);
+            let modifiers = Modifiers::default();
+            let moved = MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            let down = MouseDownEvent {
+                button: MouseButton::Right,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                button: MouseButton::Right,
+                position,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
+    }
+
+    /// The items of the right-click menu open, by label, with `---` for a line; empty when no
+    /// menu is open.
+    fn popup(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            if window.try_find("popup-menu").is_none() {
+                return Vec::new();
+            }
+            let menu = window.within("popup-menu");
+            (0_usize..)
+                .map_while(|at| {
+                    menu.try_find(at)
+                        .map(|item| item.label().unwrap_or("---").to_owned())
+                })
+                .collect()
+        })
+        .expect("read the menu")
+    }
+
+    /// Chooses the item labelled `label` in the right-click menu open.
+    fn choose(label: &str, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        let items = popup(window, cx);
+        let at = items
+            .iter()
+            .position(|item| item == label)
+            .unwrap_or_else(|| panic!("no {label} in the menu: {items:?}"));
+        act(window, cx, |window, cx| {
+            window.within("popup-menu").click(at, cx)
+        });
+    }
+
+    /// A spot of the thumbnail grid below its tiles, the last of which is at `last`.
+    fn below_the_tiles(
+        last: usize,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        let tile = bounds_of(("tile", last), window, cx);
+        point(tile.center().x, tile.bottom() + px(40.))
+    }
+
+    fn control() -> Modifiers {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_right_click_on_a_tile_selects_it_and_offers_the_commands_for_it(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+
+        act(window, cx, |window, cx| {
+            window.right_click(("tile", 1_usize), cx)
+        });
+
+        assert_eq!(selected(&browser, cx), ["a.png"]);
+        assert_eq!(
+            popup(window, cx),
+            [
+                "Open",
+                "---",
+                "Copy Image",
+                "Copy Path",
+                "---",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
+                "Move by Format…",
+                "---",
+                "Delete…",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Photo Details…"
+            ]
+        );
+        // Esc closes it, and the keys move through the grid again.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(popup(window, cx).is_empty());
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_right_click_on_a_selected_tile_keeps_the_selection(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        act(window, cx, |window, cx| {
+            window.click_with_modifiers(("tile", 2_usize), control(), cx);
+        });
+
+        act(window, cx, |window, cx| {
+            window.right_click(("tile", 1_usize), cx)
+        });
+
+        assert_eq!(selected(&browser, cx), ["a.png", "b.png"]);
+        assert_eq!(
+            cx.read(|cx| browser.read(cx).state.read(cx).focus_index()),
+            Some(1)
+        );
+        assert_eq!(popup(window, cx)[0], "Open");
+    }
+
+    #[gpui_kit::test]
+    fn a_click_between_the_tiles_selects_nothing_and_a_right_click_offers_the_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        let empty = below_the_tiles(4, window, cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+
+        right_click_at(empty, window, cx);
+
+        assert!(selected(&browser, cx).is_empty());
+        assert_eq!(
+            popup(window, cx),
+            [
+                "Thumbnails",
+                "Details",
+                "---",
+                "Select All",
+                "Refresh",
+                "---",
+                "New Folder…",
+                "Move All Photos by Format…",
+                "---",
+                "Delete All Photos…",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Copy Path"
+            ]
+        );
+        choose("Select All", window, cx);
+        assert_eq!(selected(&browser, cx).len(), 5);
+
+        // A plain click there selects nothing too.
+        act(window, cx, |window, cx| {
+            window.render_frame(cx);
+            let modifiers = Modifiers::default();
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: empty,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position: empty,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
+        assert!(selected(&browser, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_details_rows_and_the_space_below_them_have_their_menus(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open_in_details(dir.path(), cx);
+
+        act(window, cx, |window, cx| {
+            window.right_click(("row", 2_usize), cx)
+        });
+
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+        assert_eq!(popup(window, cx)[..3], ["Open", "---", "Copy Image"]);
+        // The table's own mark on the row doesn't stay.
+        let marked = cx.read(|cx| browser.read(cx).table.read(cx).right_clicked_row());
+        assert_eq!(marked, None);
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(selected(&browser, cx), ["broken.jpg"]);
+
+        // Below the last row: the folder's.
+        let last = bounds_of(("row", 4_usize), window, cx);
+        right_click_at(point(last.center().x, last.bottom() + px(60.)), window, cx);
+        assert!(selected(&browser, cx).is_empty());
+        assert_eq!(popup(window, cx)[..2], ["Thumbnails", "Details"]);
+    }
+
+    #[gpui_kit::test]
+    fn copies_the_photo_selected_as_a_picture_and_paths_as_text(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+
+        assert_eq!(doubles.clipboard.copied(), [dir.path().join("a.png")]);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied a.png: 30 × 20, ready to paste"
+        );
+
+        act(window, cx, |window, cx| {
+            window.click_with_modifiers(("tile", 2_usize), control(), cx);
+        });
+        // Two selected: no picture for both.
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert_eq!(doubles.clipboard.copied().len(), 1);
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let quoted = |name: &str| format!("\"{}\"", dir.path().join(name).display());
+        assert_eq!(
+            text,
+            Some(format!("{}\n{}", quoted("a.png"), quoted("b.png")))
+        );
+        assert_eq!(says("file-notice", window, cx), "Copied 2 paths");
+
+        // Nothing selected: the folder's path.
+        let empty = below_the_tiles(4, window, cx);
+        right_click_at(empty, window, cx);
+        choose("Copy Path", window, cx);
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(text, Some(format!("\"{}\"", dir.path().display())));
+        assert!(selected(&browser, cx).is_empty());
+
+        // A photo that can't be decoded says why.
+        doubles.clipboard.fail("the photo is damaged");
+        act(window, cx, |window, cx| window.click(("tile", 3_usize), cx));
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't copy broken.jpg: The photo is damaged"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn renames_a_photo_with_the_other_format_of_its_shot(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+
+        act(window, cx, |window, cx| window.press("f2", cx));
+
+        assert!(dialog_open(window, cx), "F2 asks for a name");
+        assert_eq!(says("name-title", window, cx), "Rename");
+        let ticked = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("name-other", 0_usize)).checked()
+            })
+            .unwrap();
+        assert_eq!(ticked, Some(true));
+        // The name is selected, so typing replaces it.
+        act(window, cx, |window, cx| window.input("Harbour", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(!dialog_open(window, cx));
+        assert_eq!(
+            names_in(dir.path()),
+            [
+                "DSC00002.ARW",
+                "Harbour.ARW",
+                "Harbour.HIF",
+                "IMG_0001.JPG",
+                "IMG_0002.JPG",
+                "Selects"
+            ]
+        );
+        assert_eq!(selected(&browser, cx), ["Harbour.ARW"]);
+        assert_eq!(
+            names(&browser, cx),
+            [
+                "Selects",
+                "DSC00002.ARW",
+                "Harbour.ARW",
+                "Harbour.HIF",
+                "IMG_0001.JPG",
+                "IMG_0002.JPG"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_name_that_is_taken_renames_nothing(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 3_usize), cx));
+        act(window, cx, |window, cx| window.press("f2", cx));
+
+        act(window, cx, |window, cx| window.input("DSC00001", cx));
+
+        assert_eq!(
+            says("name-problem", window, cx),
+            "DSC00001.ARW is already in this folder"
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(
+            dialog_open(window, cx),
+            "Enter does nothing with a name taken"
+        );
+        act(window, cx, |window, cx| window.input("?", cx));
+        assert!(says("name-problem", window, cx).starts_with("A name can't have"));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(dir.path().join("DSC00002.ARW").exists());
+    }
+
+    #[gpui_kit::test]
+    fn renames_one_format_alone_and_a_folder(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        act(window, cx, |window, cx| window.press("f2", cx));
+
+        act(window, cx, |window, cx| {
+            window.click(("name-other", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| {
+            window.click("name-input", cx);
+            window.press("ctrl-a", cx);
+            window.input("Solo", cx);
+        });
+        act(window, cx, |window, cx| window.click("name-confirm", cx));
+
+        assert!(dir.path().join("Solo.ARW").exists());
+        assert!(dir.path().join("DSC00001.HIF").exists());
+
+        // A folder keeps no extension.
+        act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
+        act(window, cx, |window, cx| window.press("f2", cx));
+        act(window, cx, |window, cx| window.input("Keepers", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dir.path().join("Keepers").is_dir());
+        assert_eq!(selected(&browser, cx), ["Keepers"]);
+    }
+
+    #[gpui_kit::test]
+    fn makes_a_new_folder_and_selects_it(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open(dir.path(), cx);
+
+        act(window, cx, |window, cx| window.press("ctrl-shift-n", cx));
+
+        assert_eq!(says("name-title", window, cx), "New Folder");
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dir.path().join("New folder").is_dir());
+        assert_eq!(selected(&browser, cx), ["New folder"]);
+
+        // The next one takes a number, and the keyboard is back at the folder at once.
+        act(window, cx, |window, cx| window.press("ctrl-shift-n", cx));
+        assert!(dialog_open(window, cx), "the keys reach the folder again");
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!dialog_open(window, cx), "Enter makes it");
+        assert!(
+            dir.path().join("New folder (2)").is_dir(),
+            "{:?}",
+            names_in(dir.path())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn deletes_the_photos_selected_and_selects_the_next(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+
+        delete_and_press("enter", window, cx);
+
+        assert_eq!(doubles.bin.recycled(), ["a.png"]);
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+        // Again at once: the next goes.
+        delete_and_press("enter", window, cx);
+        assert_eq!(doubles.bin.recycled(), ["a.png", "b.png"]);
+        assert_eq!(selected(&browser, cx), ["broken.jpg"]);
+    }
+
+    #[gpui_kit::test]
+    fn many_photos_to_delete_are_summed_up_and_their_folders_stay(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        for at in 0..10 {
+            fs::write(dir.path().join(format!("DSC{at:05}.ARW")), "1234").unwrap();
+        }
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| window.press("ctrl-a", cx));
+
+        act(window, cx, |window, cx| window.press("delete", cx));
+
+        assert_eq!(
+            says("delete-question", window, cx),
+            "Move these 10 photos to the Recycle Bin?"
+        );
+        assert_eq!(says("delete-amount", window, cx), "10 photos, 40 bytes");
+        assert_eq!(
+            says("delete-note", window, cx),
+            "The folder selected stays where it is. You can restore them from the Recycle Bin."
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(doubles.bin.recycled().len(), 10);
+        assert_eq!(names(&browser, cx), ["Selects"]);
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_selection_in_explorer_and_its_properties(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        let a = dir.path().join("a.png");
+
+        act(window, cx, |window, cx| {
+            window.right_click(("tile", 1_usize), cx)
+        });
+        choose("Show in Explorer", window, cx);
+        act(window, cx, |window, cx| window.press("alt-enter", cx));
+
+        // The folder's, from its menu.
+        let empty = below_the_tiles(4, window, cx);
+        right_click_at(empty, window, cx);
+        choose("Properties", window, cx);
+        right_click_at(empty, window, cx);
+        choose("Show in Explorer", window, cx);
+
+        let folder = dir.path().to_path_buf();
+        assert_eq!(
+            doubles.shell.shown(),
+            [
+                Shown::Explorer(folder.clone(), vec![a.clone()]),
+                Shown::Properties(vec![a]),
+                Shown::Properties(vec![folder.clone()]),
+                Shown::Explorer(folder, Vec::new()),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sorts_from_the_view_menu(cx: &mut TestAppContext) {
+        let dir = folder();
+        let (window, browser) = open(dir.path(), cx);
+
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(SortBySize), cx);
+        });
+        assert_eq!(names(&browser, cx), ["Selects", "c.jpg", "b.jpg", "a.jpg"]);
+
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(SortDescending), cx);
+        });
+        assert_eq!(names(&browser, cx), ["Selects", "a.jpg", "b.jpg", "c.jpg"]);
+        let saved = cx.read(|cx| AppSettings::get(cx).sort);
+        let shown = cx.read(|cx| browser.read(cx).state.read(cx).sort());
+        assert_eq!(saved, SavedSort::of(shown));
+        assert_eq!(saved.by, SortBy::Size);
+        assert!(saved.descending);
+    }
+
+    #[gpui_kit::test]
+    fn moves_and_copies_the_selection_to_a_folder(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        act(window, cx, |window, cx| {
+            window.click_with_modifiers(("tile", 2_usize), control(), cx);
+        });
+
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(CopyTo), cx);
+        });
+        assert_eq!(says("move-title", window, cx), "Copy Photos to a Folder");
+        act(window, cx, |window, cx| {
+            window.click(("move-destination", 0_usize), cx);
+            window.input("Backup", cx);
+        });
+        act(window, cx, |window, cx| window.click("move-start", cx));
+        assert_eq!(says("move-summary", window, cx), "Copied both photos.");
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        assert_eq!(
+            names_in(&dir.path().join("Backup")),
+            ["DSC00001.ARW", "DSC00001.HIF"]
+        );
+        assert!(dir.path().join("DSC00001.ARW").exists());
+
+        act(window, cx, |window, cx| {
+            window.right_click(("tile", 2_usize), cx)
+        });
+        choose("Move to…", window, cx);
+        assert_eq!(says("move-title", window, cx), "Move Photos to a Folder");
+        act(window, cx, |window, cx| {
+            window.click(("move-destination", 0_usize), cx);
+            window.input("Keepers", cx);
+        });
+        act(window, cx, |window, cx| window.click("move-start", cx));
+        assert_eq!(says("move-summary", window, cx), "Moved both photos.");
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        assert_eq!(
+            names_in(&dir.path().join("Keepers")),
+            ["DSC00001.ARW", "DSC00001.HIF"]
+        );
+        assert!(!names(&browser, cx).contains(&"DSC00001.ARW".to_owned()));
+        // The folder each went to is kept for next time.
+        let kept = cx.read(|cx| AppSettings::get(cx).move_by_format.destinations.clone());
+        assert_eq!(kept.get("copy-to").map(String::as_str), Some("Backup"));
+        assert_eq!(kept.get("move-to").map(String::as_str), Some("Keepers"));
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_details_of_the_photo_selected(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+
+        act(window, cx, |window, cx| window.press("ctrl-i", cx));
+
+        let details = says("photo-details", window, cx);
+        assert!(details.contains("Name: a.png"), "{details}");
+        assert!(details.contains("Type: PNG"), "{details}");
+        assert!(details.contains("Dimensions: 30 × 20"), "{details}");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_viewers_menu_acts_on_the_photo_under_the_pointer(cx: &mut TestAppContext) {
+        let dir = pair();
+        init(cx);
+        let clipboard = TestClipboard::new();
+        let system = System {
+            bin: TestBin::new(),
+            clipboard: clipboard.clone(),
+            shell: TestShell::new(),
+        };
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.side_by_side = true));
+        let (window, _) = open_window_on(dir.path(), None, system, size(px(1000.), px(700.)), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+
+        // The cell of the HIF, beside the ARW's.
+        let hif = bounds_of(("viewer-cell", 1_usize), window, cx);
+        right_click_at(hif.center(), window, cx);
+
+        let items = popup(window, cx);
+        assert_eq!(items[..2], ["Copy Image", "Copy Path"]);
+        assert_eq!(items.last().map(String::as_str), Some("Close Photo"));
+        choose("Copy Image", window, cx);
+        assert_eq!(clipboard.copied(), [dir.path().join("DSC00001.HIF")]);
+        // From the keys, the photo open.
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert_eq!(clipboard.copied()[1], dir.path().join("DSC00001.ARW"));
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_renamed_in_the_viewer_stays_on_screen(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        let shown = viewer_picture(&browser, cx);
+
+        act(window, cx, |window, cx| window.press("f2", cx));
+        act(window, cx, |window, cx| window.input("Harbour", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(dir.path().join("Harbour.png").exists());
+        assert_eq!(label("viewer-name", window, cx), "Harbour.png");
+        assert!(viewing(&browser, cx));
+        // The same picture, not one made again.
+        assert!(Arc::ptr_eq(&viewer_picture(&browser, cx), &shown));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(selected(&browser, cx), ["Harbour.png"]);
     }
 }

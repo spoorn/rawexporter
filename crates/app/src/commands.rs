@@ -1,9 +1,10 @@
 //! Every command, listed once with its label, its keys and its place in the menus. The key
-//! bindings, the menu bar and the Keyboard Shortcuts dialog are all built from [`commands`], so
-//! they always agree. Add new commands, such as file actions, here.
+//! bindings, the menu bar, the right-click menus and the Keyboard Shortcuts dialog are all built
+//! from [`commands`], so they always agree. Add new commands, such as file actions, here.
 
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::{Action, App, KeyBinding, Keystroke, Menu, MenuItem, OwnedMenu};
+use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 
 gpui_kit::actions!(
     browser,
@@ -34,10 +35,43 @@ gpui_kit::actions!(
         Refresh,
         ShowThumbnails,
         ShowDetails,
+        SortByName,
+        SortByModified,
+        SortBySize,
+        SortByType,
+        SortAscending,
+        SortDescending,
         /// Moves the photos selected into a folder for each format.
         MoveSelectedByFormat,
         /// Moves every photo of the folder into a folder for each format.
         MoveAllByFormat,
+    ]
+);
+
+gpui_kit::actions!(
+    file,
+    [
+        /// Puts the photo selected, or the one shown, on the clipboard as a picture.
+        CopyImage,
+        /// Puts the paths of what's selected on the clipboard, or with nothing selected, the
+        /// open folder's.
+        CopyPath,
+        /// Asks for a new name for what's selected, or for the photo shown.
+        Rename,
+        /// Moves the photos selected, or those shown, into a folder chosen in a dialog.
+        MoveTo,
+        /// Copies the photos selected, or those shown, into a folder chosen in a dialog.
+        CopyTo,
+        /// Asks before deleting every photo of the folder.
+        DeleteAllPhotos,
+        /// Opens Explorer with what's selected selected, or on the open folder.
+        ShowInExplorer,
+        /// Opens Windows' Properties window for what's selected, or for the open folder.
+        ShowProperties,
+        /// Shows what the photo's file and metadata say about it.
+        ShowPhotoDetails,
+        /// Asks for a name, and makes a folder of that name in the open folder.
+        NewFolder,
     ]
 );
 
@@ -59,7 +93,8 @@ gpui_kit::actions!(
         ToggleFullScreen,
         /// Shows the photo with the folder's other photos of the same name, or alone.
         ToggleSideBySide,
-        /// Asks before deleting the photo shown, or side by side, the photos of its name.
+        /// Asks before deleting the photos selected, or in the viewer, the photo shown, or side
+        /// by side, the photos of its name.
         DeletePhoto,
     ]
 );
@@ -93,6 +128,10 @@ pub const GRID_KEY_CONTEXT: &str = "ThumbnailGrid";
 pub const GRID_CONTEXT: &str = "Browser > ThumbnailGrid";
 /// Where the selection keys work: in either view of the folder.
 const CONTENTS: &[&str] = &[TABLE_CONTEXT, GRID_CONTEXT];
+/// Where the keys of the file commands work: in either view of the folder, for what's selected,
+/// and in the viewer, for the photo shown. Not in the folder tree or the path bar, where Delete or
+/// F2 would act on photos out of sight.
+const FILES: &[&str] = &[TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT];
 
 /// The menus in the menu bar, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +157,18 @@ impl MenuName {
     }
 }
 
+/// The right-click menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenu {
+    /// On a photo or folder of the open folder: for what's selected, once the click has
+    /// selected what it's on.
+    Selection,
+    /// On the space around them: for the open folder.
+    Folder,
+    /// On a photo open in the viewer.
+    Viewer,
+}
+
 /// What can run right now, to grey out the menu items that can't, and which view is on, for the
 /// View menu's check mark. While a photo is open, the browser's commands wait for it to close.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,10 +186,20 @@ pub struct Availability {
     pub photos: bool,
     /// A photo is selected, to move by format.
     pub selected_photos: bool,
+    /// One entry is selected, and it's a photo: to copy as a picture, or to show the details of.
+    pub one_photo: bool,
+    /// One entry is selected, a photo or a folder, to rename.
+    pub one_entry: bool,
+    /// A delete or a rename is under way: the files wait until it's done.
+    pub busy: bool,
     /// The folder shows as thumbnails rather than details.
     pub thumbnails: bool,
+    /// The order the folder is sorted in, for the Sort by menu's check marks.
+    pub sort: SortOrder,
     /// A photo is open in the viewer.
     pub viewing: bool,
+    /// The photo open in the viewer is in the folder, for the file commands there.
+    pub viewer_photo: bool,
     /// The photos the viewer can step to.
     pub previous_photo: bool,
     pub next_photo: bool,
@@ -152,8 +213,46 @@ pub struct Availability {
     pub actual_size: bool,
     /// The photo is shown with the others of its name.
     pub side_by_side: bool,
-    /// The photos shown can be deleted: they're in the folder, and no delete is under way.
+    /// The photos selected, or in the viewer those shown, can be deleted: there's a photo among
+    /// them, and no delete is under way.
     pub delete: bool,
+}
+
+/// The commands that act on files, for a view that chooses the files itself: the viewer's menu
+/// acts on the photo under the pointer, which isn't always the one its keys act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    CopyImage,
+    CopyPath,
+    Rename,
+    MoveTo,
+    CopyTo,
+    Delete,
+    ShowInExplorer,
+    ShowProperties,
+    ShowPhotoDetails,
+}
+
+impl FileAction {
+    /// The file command `action` is, if it's one.
+    pub fn of(action: &dyn Action) -> Option<Self> {
+        let any = action.as_any();
+        let actions = [
+            (any.is::<CopyImage>(), Self::CopyImage),
+            (any.is::<CopyPath>(), Self::CopyPath),
+            (any.is::<Rename>(), Self::Rename),
+            (any.is::<MoveTo>(), Self::MoveTo),
+            (any.is::<CopyTo>(), Self::CopyTo),
+            (any.is::<DeletePhoto>(), Self::Delete),
+            (any.is::<ShowInExplorer>(), Self::ShowInExplorer),
+            (any.is::<ShowProperties>(), Self::ShowProperties),
+            (any.is::<ShowPhotoDetails>(), Self::ShowPhotoDetails),
+        ];
+        actions
+            .into_iter()
+            .find(|(is, _)| *is)
+            .map(|(_, file_action)| file_action)
+    }
 }
 
 pub struct Command {
@@ -164,10 +263,17 @@ pub struct Command {
     pub contexts: &'static [&'static str],
     /// The menu it's in, and its group there; groups are separated by a line.
     pub menu: Option<(MenuName, u8)>,
+    /// The submenu of that menu it's in, and its group there.
+    submenu: Option<(&'static str, u8)>,
+    /// The right-click menus it's in, and its group in each.
+    context_menus: &'static [(ContextMenu, u8)],
+    /// What the right-click menus call it, when that's shorter than its label.
+    context_label: Option<&'static str>,
     action: fn() -> Box<dyn Action>,
     bind: fn(&'static str, Option<&'static str>) -> KeyBinding,
     available: fn(&Availability) -> bool,
-    checked: fn(&Availability) -> bool,
+    /// Whether its item has a check mark, when it can have one.
+    checked: Option<fn(&Availability) -> bool>,
 }
 
 impl Command {
@@ -177,10 +283,13 @@ impl Command {
             keys: &[],
             contexts: &[BROWSER_CONTEXT],
             menu: None,
+            submenu: None,
+            context_menus: &[],
+            context_label: None,
             action: || Box::new(A::default()),
             bind: |keys, context| KeyBinding::new(keys, A::default(), context),
             available: |_| true,
-            checked: |_| false,
+            checked: None,
         }
     }
 
@@ -207,6 +316,12 @@ impl Command {
         self
     }
 
+    /// The keys work on files: in either view of the folder and in the viewer.
+    fn on_files(mut self) -> Self {
+        self.contexts = FILES;
+        self
+    }
+
     /// The keys work everywhere in the window.
     fn in_app(mut self) -> Self {
         self.contexts = &[APP_CONTEXT];
@@ -218,6 +333,25 @@ impl Command {
         self
     }
 
+    /// It's in a submenu of its menu, `title`, in `group` there. The submenu takes the place of
+    /// the first of its commands.
+    fn in_submenu(mut self, title: &'static str, group: u8) -> Self {
+        self.submenu = Some((title, group));
+        self
+    }
+
+    /// It's in these right-click menus, in the group given for each.
+    fn in_context_menus(mut self, menus: &'static [(ContextMenu, u8)]) -> Self {
+        self.context_menus = menus;
+        self
+    }
+
+    /// The right-click menus call it `label`, shorter than its own.
+    fn context_label(mut self, label: &'static str) -> Self {
+        self.context_label = Some(label);
+        self
+    }
+
     fn available_when(mut self, available: fn(&Availability) -> bool) -> Self {
         self.available = available;
         self
@@ -225,7 +359,7 @@ impl Command {
 
     /// The menu item has a check mark when `checked` says so.
     fn checked_when(mut self, checked: fn(&Availability) -> bool) -> Self {
-        self.checked = checked;
+        self.checked = Some(checked);
         self
     }
 
@@ -238,68 +372,223 @@ impl Command {
     }
 
     pub fn is_checked(&self, availability: &Availability) -> bool {
-        (self.checked)(availability)
+        self.checked.is_some_and(|checked| checked(availability))
     }
+}
+
+/// Whether the folder is sorted by `key`, for the Sort by menu.
+fn sorted_by(availability: &Availability, key: SortKey) -> bool {
+    availability.sort.key == key
 }
 
 /// Every command, in menu order.
 pub fn commands() -> Vec<Command> {
+    use ContextMenu::{Folder, Selection, Viewer};
     use MenuName::{Edit, File, Go, Help, View};
     vec![
         Command::new::<OpenSelected>("Open")
             .keys(&["enter"])
             .menu(File, 0)
+            .in_context_menus(&[(Selection, 0)])
             .available_when(|available| available.open),
         Command::new::<ClosePhoto>("Close Photo")
             .keys(&["escape"])
             .in_viewer()
             .menu(File, 0)
+            .in_context_menus(&[(Viewer, 6)])
             .available_when(|available| available.viewing),
+        // Not Explorer's Ctrl+Shift+N alone: it works from the folder tree too, for the folder
+        // that's open, as nothing else is affected.
+        Command::new::<NewFolder>("New Folder…")
+            .keys(&["ctrl-shift-n"])
+            .menu(File, 1)
+            .in_context_menus(&[(Folder, 2)])
+            .available_when(|available| !available.viewing && available.folder),
+        Command::new::<Rename>("Rename…")
+            .keys(&["f2"])
+            .on_files()
+            .menu(File, 1)
+            .in_context_menus(&[(Selection, 2), (Viewer, 1)])
+            .available_when(|available| {
+                !available.busy
+                    && if available.viewing {
+                        available.viewer_photo
+                    } else {
+                        available.one_entry
+                    }
+            }),
+        Command::new::<MoveTo>("Move to…")
+            .menu(File, 1)
+            .in_context_menus(&[(Selection, 2), (Viewer, 1)])
+            .available_when(|available| {
+                !available.busy
+                    && if available.viewing {
+                        available.viewer_photo
+                    } else {
+                        available.selected_photos
+                    }
+            }),
+        Command::new::<CopyTo>("Copy to…")
+            .menu(File, 1)
+            .in_context_menus(&[(Selection, 2), (Viewer, 1)])
+            .available_when(|available| {
+                !available.busy
+                    && if available.viewing {
+                        available.viewer_photo
+                    } else {
+                        available.selected_photos
+                    }
+            }),
         // The selection gets the plain key, as actions go to it; Shift widens it to the folder.
         // Windows types Ctrl+M as a carriage return, which GPUI drops: it's no Enter.
         Command::new::<MoveSelectedByFormat>("Move Selected Photos by Format…")
             .keys(&["ctrl-m"])
             .menu(File, 1)
-            .available_when(|available| available.selected_photos),
+            .in_context_menus(&[(Selection, 2)])
+            .context_label("Move by Format…")
+            .available_when(|available| available.selected_photos && !available.busy),
         Command::new::<MoveAllByFormat>("Move All Photos by Format…")
             .keys(&["ctrl-shift-m"])
             .menu(File, 1)
-            .available_when(|available| available.photos),
+            .in_context_menus(&[(Folder, 2)])
+            .available_when(|available| available.photos && !available.busy),
         // Shift+Delete, which deletes for good in Explorer, stays unbound: photos go to the Recycle
         // Bin wherever there's one.
         Command::new::<DeletePhoto>("Delete…")
             .keys(&["delete"])
-            .in_viewer()
-            .menu(File, 1)
+            .on_files()
+            .menu(File, 2)
+            .in_context_menus(&[(Selection, 3), (Viewer, 2)])
             .available_when(|available| available.delete),
+        Command::new::<DeleteAllPhotos>("Delete All Photos…")
+            .menu(File, 2)
+            .in_context_menus(&[(Folder, 3)])
+            .available_when(|available| !available.viewing && available.photos && !available.busy),
+        Command::new::<ShowInExplorer>("Show in Explorer")
+            .menu(File, 3)
+            .in_context_menus(&[(Selection, 4), (Folder, 4), (Viewer, 3)])
+            .available_when(|available| {
+                if available.viewing {
+                    available.viewer_photo
+                } else {
+                    available.folder
+                }
+            }),
+        // Explorer's key for it.
+        Command::new::<ShowProperties>("Properties")
+            .keys(&["alt-enter"])
+            .on_files()
+            .menu(File, 3)
+            .in_context_menus(&[(Selection, 4), (Folder, 4), (Viewer, 3)])
+            .available_when(|available| {
+                if available.viewing {
+                    available.viewer_photo
+                } else {
+                    available.folder
+                }
+            }),
+        // Windows types Ctrl+I as a tab, which GPUI drops: it's no Tab.
+        Command::new::<ShowPhotoDetails>("Photo Details…")
+            .keys(&["ctrl-i"])
+            .on_files()
+            .menu(File, 3)
+            .in_context_menus(&[(Selection, 4), (Viewer, 3)])
+            .available_when(|available| {
+                if available.viewing {
+                    available.viewer_photo
+                } else {
+                    available.one_photo
+                }
+            }),
         Command::new::<OpenSettings>("Settings…")
             .keys(&["ctrl-,"])
             .in_app()
-            .menu(File, 2),
+            .menu(File, 4),
         Command::new::<Exit>("Exit")
             .keys(&["alt-f4"])
             .in_app()
-            .menu(File, 3),
+            .menu(File, 5),
+        // As Explorer's Ctrl+C copies files, this copies the photo; there's no text to copy.
+        Command::new::<CopyImage>("Copy Image")
+            .keys(&["ctrl-c"])
+            .on_files()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Selection, 1), (Viewer, 0)])
+            .available_when(|available| {
+                if available.viewing {
+                    available.viewer_photo
+                } else {
+                    available.one_photo
+                }
+            }),
+        // Explorer's Copy as Path is Ctrl+Shift+C too.
+        Command::new::<CopyPath>("Copy Path")
+            .keys(&["ctrl-shift-c"])
+            .on_files()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Selection, 1), (Folder, 4), (Viewer, 0)])
+            .available_when(|available| {
+                if available.viewing {
+                    available.viewer_photo
+                } else {
+                    available.folder
+                }
+            }),
         Command::new::<SelectAll>("Select All")
             .keys(&["ctrl-a"])
             .in_contents()
-            .menu(Edit, 0)
+            .menu(Edit, 1)
+            .in_context_menus(&[(Folder, 1)])
             .available_when(|available| available.entries),
         // Not Explorer's Ctrl+Shift+2 and Ctrl+Shift+6: GPUI on Windows reads Shift with a digit as
         // the character it types, such as `@`, which depends on the keyboard layout.
         Command::new::<ShowThumbnails>("Thumbnails")
             .keys(&["ctrl-1"])
             .menu(View, 0)
+            .in_context_menus(&[(Folder, 0)])
             .available_when(|available| !available.viewing)
             .checked_when(|available| available.thumbnails),
         Command::new::<ShowDetails>("Details")
             .keys(&["ctrl-2"])
             .menu(View, 0)
+            .in_context_menus(&[(Folder, 0)])
             .available_when(|available| !available.viewing)
             .checked_when(|available| !available.thumbnails),
+        // The order the Details headers sort by too. No keys: Explorer has none either.
+        Command::new::<SortByName>("Name")
+            .menu(View, 0)
+            .in_submenu("Sort by", 0)
+            .available_when(|available| !available.viewing)
+            .checked_when(|available| sorted_by(available, SortKey::Name)),
+        Command::new::<SortByModified>("Date modified")
+            .menu(View, 0)
+            .in_submenu("Sort by", 0)
+            .available_when(|available| !available.viewing)
+            .checked_when(|available| sorted_by(available, SortKey::Modified)),
+        Command::new::<SortBySize>("Size")
+            .menu(View, 0)
+            .in_submenu("Sort by", 0)
+            .available_when(|available| !available.viewing)
+            .checked_when(|available| sorted_by(available, SortKey::Size)),
+        Command::new::<SortByType>("Type")
+            .menu(View, 0)
+            .in_submenu("Sort by", 0)
+            .available_when(|available| !available.viewing)
+            .checked_when(|available| sorted_by(available, SortKey::Type)),
+        Command::new::<SortAscending>("Ascending")
+            .menu(View, 0)
+            .in_submenu("Sort by", 1)
+            .available_when(|available| !available.viewing)
+            .checked_when(|available| available.sort.direction == SortDirection::Ascending),
+        Command::new::<SortDescending>("Descending")
+            .menu(View, 0)
+            .in_submenu("Sort by", 1)
+            .available_when(|available| !available.viewing)
+            .checked_when(|available| available.sort.direction == SortDirection::Descending),
         Command::new::<Refresh>("Refresh")
             .keys(&["f5"])
             .menu(View, 1)
+            .in_context_menus(&[(Folder, 1)])
             .available_when(|available| available.folder),
         // Zooming. Besides the keys Windows apps use, `+` and `-` alone, the numeric keypad's
         // included, as photo viewers do; the viewer has no text to type into.
@@ -317,6 +606,7 @@ pub fn commands() -> Vec<Command> {
             .keys(&["ctrl-0"])
             .in_viewer()
             .menu(View, 2)
+            .in_context_menus(&[(Viewer, 4)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.fitted),
         // Not Ctrl+1, though the browser's Ctrl+1 can't reach the viewer: one key, one meaning.
@@ -324,12 +614,14 @@ pub fn commands() -> Vec<Command> {
             .keys(&["ctrl-alt-0"])
             .in_viewer()
             .menu(View, 2)
+            .in_context_menus(&[(Viewer, 4)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.actual_size),
         Command::new::<ToggleSideBySide>("Formats Side by Side")
             .keys(&["s"])
             .in_viewer()
             .menu(View, 3)
+            .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.side_by_side),
         // The menu bar hides in full screen, so the item never needs a check mark.
@@ -337,6 +629,7 @@ pub fn commands() -> Vec<Command> {
             .keys(&["f11"])
             .in_viewer()
             .menu(View, 3)
+            .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.viewing),
         Command::new::<GoBack>("Back")
             .keys(&["alt-left"])
@@ -430,7 +723,7 @@ pub fn commands() -> Vec<Command> {
 
 /// How the selection is moved and extended, which the Edit menu and the Keyboard Shortcuts
 /// dialog spell out instead of listing every key: what it does, and how.
-pub const SELECTION_HINTS: [(&str, &str); 4] = [
+pub const SELECTION_HINTS: [(&str, &str); 5] = [
     (
         "Move the selection",
         "Arrow keys, Page Up, Page Down, Home, End",
@@ -441,6 +734,7 @@ pub const SELECTION_HINTS: [(&str, &str); 4] = [
     ),
     ("Add or remove an item", "Ctrl+click"),
     ("Open a folder or photo", "Double-click"),
+    ("Commands for what's under the pointer", "Right-click"),
 ];
 
 /// Binds every command's keys. Call once at start-up, after `gpui_kit::init`, so that these
@@ -477,33 +771,73 @@ pub fn tooltip(label: &'static str) -> String {
     }
 }
 
+/// A command's item in a menu.
+fn menu_item(command: &Command, availability: &Availability) -> MenuItem {
+    MenuItem::Action {
+        name: command.label.into(),
+        action: command.action(),
+        os_action: None,
+        checked: command.is_checked(availability),
+        disabled: !command.is_available(availability),
+    }
+}
+
+/// The items of a menu for `commands`, which are in it, in order: a line between groups, and the
+/// commands of a submenu in one item, where the first of them is.
+fn menu_items(commands: &[&Command], availability: &Availability) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    let mut last_group = None;
+    let mut at = 0;
+    while at < commands.len() {
+        let command = commands[at];
+        let group = command.menu.map(|(_, group)| group);
+        if last_group.is_some() && last_group != group {
+            items.push(MenuItem::separator());
+        }
+        last_group = group;
+        let Some((title, _)) = command.submenu else {
+            items.push(menu_item(command, availability));
+            at += 1;
+            continue;
+        };
+        let end = commands[at..]
+            .iter()
+            .position(|command| command.submenu.map(|(title, _)| title) != Some(title))
+            .map_or(commands.len(), |count| at + count);
+        let mut submenu = Vec::new();
+        let mut last_subgroup = None;
+        for command in &commands[at..end] {
+            let subgroup = command.submenu.map(|(_, group)| group);
+            if last_subgroup.is_some() && last_subgroup != subgroup {
+                submenu.push(MenuItem::separator());
+            }
+            last_subgroup = subgroup;
+            submenu.push(menu_item(command, availability));
+        }
+        let disabled = commands[at..end]
+            .iter()
+            .all(|command| !command.is_available(availability));
+        items.push(MenuItem::submenu(Menu {
+            name: title.into(),
+            items: submenu,
+            disabled,
+        }));
+        at = end;
+    }
+    items
+}
+
 /// The menu bar, with the commands that can't run right now greyed out.
 pub fn menus(availability: &Availability) -> Vec<OwnedMenu> {
     let commands = commands();
     MenuName::ALL
         .iter()
         .map(|&name| {
-            let mut items = Vec::new();
-            let mut last_group = None;
-            for command in &commands {
-                let Some((menu, group)) = command.menu else {
-                    continue;
-                };
-                if menu != name {
-                    continue;
-                }
-                if last_group.is_some_and(|last| last != group) {
-                    items.push(MenuItem::separator());
-                }
-                last_group = Some(group);
-                items.push(MenuItem::Action {
-                    name: command.label.into(),
-                    action: command.action(),
-                    os_action: None,
-                    checked: command.is_checked(availability),
-                    disabled: !command.is_available(availability),
-                });
-            }
+            let in_menu: Vec<&Command> = commands
+                .iter()
+                .filter(|command| command.menu.is_some_and(|(menu, _)| menu == name))
+                .collect();
+            let mut items = menu_items(&in_menu, availability);
             if name == MenuName::Edit {
                 items.push(MenuItem::separator());
                 items.extend(SELECTION_HINTS.iter().map(|(what, how)| MenuItem::Action {
@@ -524,6 +858,51 @@ pub fn menus(availability: &Availability) -> Vec<OwnedMenu> {
         .collect()
 }
 
+/// An item of a right-click menu.
+pub enum ContextItem {
+    Separator,
+    Command {
+        label: &'static str,
+        action: Box<dyn Action>,
+        disabled: bool,
+        /// Whether it has a check mark, for a command that can have one.
+        checked: Option<bool>,
+    },
+}
+
+/// The items of a right-click menu, with a line between groups and the commands that can't run
+/// right now greyed out.
+pub fn context_menu(menu: ContextMenu, availability: &Availability) -> Vec<ContextItem> {
+    let commands = commands();
+    let mut chosen: Vec<(u8, usize, &Command)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(at, command)| {
+            let (_, group) = command
+                .context_menus
+                .iter()
+                .find(|(which, _)| *which == menu)?;
+            Some((*group, at, command))
+        })
+        .collect();
+    chosen.sort_by_key(|(group, at, _)| (*group, *at));
+    let mut items = Vec::new();
+    let mut last_group = None;
+    for (group, _, command) in chosen {
+        if last_group.is_some_and(|last| last != group) {
+            items.push(ContextItem::Separator);
+        }
+        last_group = Some(group);
+        items.push(ContextItem::Command {
+            label: command.context_label.unwrap_or(command.label),
+            action: command.action(),
+            disabled: !command.is_available(availability),
+            checked: command.checked.map(|checked| checked(availability)),
+        });
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -532,26 +911,52 @@ mod tests {
 
     use super::*;
 
-    /// The items of a menu as text: `---` for a separator, `(x)` around a disabled item and a
-    /// `✓ ` before a checked one.
-    fn items(menus: &[OwnedMenu], name: &str) -> Vec<String> {
-        let menu = menus
-            .iter()
-            .find(|menu| menu.name.as_ref() == name)
-            .unwrap_or_else(|| panic!("no {name} menu"));
-        menu.items
+    /// A menu's items as text: `---` for a separator, `(x)` around a disabled item, a `✓ `
+    /// before a checked one, and a submenu as its title and items in brackets.
+    fn texts(items: &[OwnedMenuItem]) -> Vec<String> {
+        items
             .iter()
             .map(|item| match item {
                 OwnedMenuItem::Separator => "---".to_owned(),
                 OwnedMenuItem::Action { name, disabled, .. } if *disabled => format!("({name})"),
                 OwnedMenuItem::Action { name, checked, .. } if *checked => format!("✓ {name}"),
                 OwnedMenuItem::Action { name, .. } => name.clone(),
+                OwnedMenuItem::Submenu(menu) => {
+                    format!("{} [{}]", menu.name, texts(&menu.items).join(", "))
+                }
                 _ => "?".to_owned(),
             })
             .collect()
     }
 
-    /// Browsing a folder where everything the browser does can run.
+    fn items(menus: &[OwnedMenu], name: &str) -> Vec<String> {
+        let menu = menus
+            .iter()
+            .find(|menu| menu.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("no {name} menu"));
+        texts(&menu.items)
+    }
+
+    /// A right-click menu's items as text, as [`items`] gives a menu's.
+    fn context_items(menu: ContextMenu, availability: &Availability) -> Vec<String> {
+        context_menu(menu, availability)
+            .into_iter()
+            .map(|item| match item {
+                ContextItem::Separator => "---".to_owned(),
+                ContextItem::Command {
+                    label, disabled, ..
+                } if disabled => format!("({label})"),
+                ContextItem::Command {
+                    label,
+                    checked: Some(true),
+                    ..
+                } => format!("✓ {label}"),
+                ContextItem::Command { label, .. } => label.to_owned(),
+            })
+            .collect()
+    }
+
+    /// Browsing a folder where everything the browser does can run, with one photo selected.
     fn everything_available() -> Availability {
         Availability {
             open: true,
@@ -562,7 +967,10 @@ mod tests {
             entries: true,
             photos: true,
             selected_photos: true,
+            one_photo: true,
+            one_entry: true,
             thumbnails: true,
+            delete: true,
             ..Availability::default()
         }
     }
@@ -573,6 +981,7 @@ mod tests {
         Availability {
             thumbnails: true,
             viewing: true,
+            viewer_photo: true,
             previous_photo: true,
             next_photo: true,
             first_photo: true,
@@ -583,6 +992,11 @@ mod tests {
             ..Availability::default()
         }
     }
+
+    const SORT_BY: &str =
+        "Sort by [✓ Name, Date modified, Size, Type, ---, ✓ Ascending, Descending]";
+    const SORT_BY_GREYED_OUT: &str =
+        "Sort by [(Name), (Date modified), (Size), (Type), ---, (Ascending), (Descending)]";
 
     #[test]
     fn no_two_commands_share_a_key_in_the_same_context() {
@@ -613,9 +1027,19 @@ mod tests {
                 "Open",
                 "(Close Photo)",
                 "---",
+                "New Folder…",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
                 "Move Selected Photos by Format…",
                 "Move All Photos by Format…",
-                "(Delete…)",
+                "---",
+                "Delete…",
+                "Delete All Photos…",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Photo Details…",
                 "---",
                 "Settings…",
                 "---",
@@ -627,6 +1051,7 @@ mod tests {
             [
                 "✓ Thumbnails",
                 "Details",
+                SORT_BY,
                 "---",
                 "Refresh",
                 "---",
@@ -665,21 +1090,35 @@ mod tests {
                 "(Open)",
                 "Close Photo",
                 "---",
+                "(New Folder…)",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
                 "(Move Selected Photos by Format…)",
                 "(Move All Photos by Format…)",
+                "---",
                 "Delete…",
+                "(Delete All Photos…)",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Photo Details…",
                 "---",
                 "Settings…",
                 "---",
                 "Exit"
             ]
         );
-        assert_eq!(items(&menus, "Edit")[0], "(Select All)");
+        assert_eq!(
+            items(&menus, "Edit")[..4],
+            ["Copy Image", "Copy Path", "---", "(Select All)"]
+        );
         assert_eq!(
             items(&menus, "View"),
             [
                 "(Thumbnails)",
                 "(Details)",
+                SORT_BY_GREYED_OUT,
                 "---",
                 "(Refresh)",
                 "---",
@@ -702,10 +1141,10 @@ mod tests {
         };
         let view = items(&super::menus(&actual_size), "View");
         assert_eq!(
-            view[5..9],
+            view[6..10],
             ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
-        assert_eq!(view[10], "✓ Formats Side by Side");
+        assert_eq!(view[11], "✓ Formats Side by Side");
         assert_eq!(
             items(&menus, "Go"),
             [
@@ -732,6 +1171,22 @@ mod tests {
         assert_eq!(
             items(&menus(&details), "View")[..2],
             ["Thumbnails", "✓ Details"]
+        );
+    }
+
+    #[test]
+    fn checks_the_order_the_folder_is_sorted_in() {
+        let by_size_descending = Availability {
+            sort: SortOrder {
+                key: SortKey::Size,
+                direction: SortDirection::Descending,
+            },
+            ..everything_available()
+        };
+
+        assert_eq!(
+            items(&menus(&by_size_descending), "View")[2],
+            "Sort by [Name, Date modified, ✓ Size, Type, ---, Ascending, ✓ Descending]"
         );
     }
 
@@ -774,12 +1229,29 @@ mod tests {
         assert_eq!(contexts_of("ctrl-0"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("-"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("s"), [VIEWER_CONTEXT]);
-        // Deleting too, for now: the browser can't delete its selection yet.
-        assert_eq!(contexts_of("delete"), [VIEWER_CONTEXT]);
         assert!(contexts_of("shift-delete").is_empty());
         // Moving by format is the browser's, with the folder shown.
         assert_eq!(contexts_of("ctrl-m"), [BROWSER_CONTEXT]);
         assert_eq!(contexts_of("ctrl-shift-m"), [BROWSER_CONTEXT]);
+    }
+
+    #[test]
+    fn the_file_keys_work_on_the_folder_shown_and_in_the_viewer_but_not_in_the_tree() {
+        for key in [
+            "delete",
+            "ctrl-c",
+            "ctrl-shift-c",
+            "f2",
+            "alt-enter",
+            "ctrl-i",
+        ] {
+            assert_eq!(
+                contexts_of(key),
+                [TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT],
+                "{key}"
+            );
+        }
+        assert_eq!(contexts_of("ctrl-shift-n"), [BROWSER_CONTEXT]);
     }
 
     #[test]
@@ -795,12 +1267,15 @@ mod tests {
     fn the_edit_menu_explains_the_selection_keys() {
         let edit = items(&menus(&everything_available()), "Edit");
 
-        assert_eq!(edit[..2], ["Select All", "---"]);
         assert_eq!(
-            edit[2],
+            edit[..5],
+            ["Copy Image", "Copy Path", "---", "Select All", "---"]
+        );
+        assert_eq!(
+            edit[5],
             "(Move the selection: Arrow keys, Page Up, Page Down, Home, End)"
         );
-        assert_eq!(edit.len(), 2 + SELECTION_HINTS.len());
+        assert_eq!(edit.len(), 5 + SELECTION_HINTS.len());
     }
 
     #[test]
@@ -814,13 +1289,20 @@ mod tests {
         let shown = menus(&availability);
 
         assert_eq!(items(&shown, "Go")[..3], ["Back", "(Forward)", "(Up)"]);
-        assert_eq!(items(&shown, "View")[3], "Refresh");
+        assert_eq!(items(&shown, "View")[4], "Refresh");
         assert_eq!(items(&shown, "File")[0], "(Open)");
-        assert_eq!(items(&shown, "Edit")[0], "(Select All)");
+        assert_eq!(
+            items(&shown, "Edit")[..4],
+            ["(Copy Image)", "Copy Path", "---", "(Select All)"]
+        );
         // No photos to move, or none selected.
         assert_eq!(
-            items(&shown, "File")[3..5],
+            items(&shown, "File")[3..9],
             [
+                "New Folder…",
+                "(Rename…)",
+                "(Move to…)",
+                "(Copy to…)",
                 "(Move Selected Photos by Format…)",
                 "(Move All Photos by Format…)"
             ]
@@ -830,10 +1312,30 @@ mod tests {
             ..availability
         };
         assert_eq!(
-            items(&menus(&unselected), "File")[3..5],
+            items(&menus(&unselected), "File")[7..9],
             [
                 "(Move Selected Photos by Format…)",
                 "Move All Photos by Format…"
+            ]
+        );
+        // A delete under way: nothing else is renamed, moved or deleted meanwhile.
+        let busy = Availability {
+            busy: true,
+            delete: false,
+            ..everything_available()
+        };
+        assert_eq!(
+            items(&menus(&busy), "File")[3..12],
+            [
+                "New Folder…",
+                "(Rename…)",
+                "(Move to…)",
+                "(Copy to…)",
+                "(Move Selected Photos by Format…)",
+                "(Move All Photos by Format…)",
+                "---",
+                "(Delete…)",
+                "(Delete All Photos…)"
             ]
         );
 
@@ -852,5 +1354,109 @@ mod tests {
                 "Last Photo"
             ]
         );
+    }
+
+    #[test]
+    fn the_selection_menu_has_the_commands_for_what_is_selected() {
+        assert_eq!(
+            context_items(ContextMenu::Selection, &everything_available()),
+            [
+                "Open",
+                "---",
+                "Copy Image",
+                "Copy Path",
+                "---",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
+                "Move by Format…",
+                "---",
+                "Delete…",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Photo Details…"
+            ]
+        );
+        // A folder and a photo selected: one of them can't be copied as a picture, nor both
+        // renamed at once.
+        let two = Availability {
+            one_photo: false,
+            one_entry: false,
+            ..everything_available()
+        };
+        let items = context_items(ContextMenu::Selection, &two);
+        assert_eq!(items[2], "(Copy Image)");
+        assert_eq!(items[5], "(Rename…)");
+        assert_eq!(items[14], "(Photo Details…)");
+    }
+
+    #[test]
+    fn the_folder_menu_has_the_commands_for_the_folder() {
+        let details = Availability {
+            thumbnails: false,
+            ..everything_available()
+        };
+
+        assert_eq!(
+            context_items(ContextMenu::Folder, &details),
+            [
+                "Thumbnails",
+                "✓ Details",
+                "---",
+                "Select All",
+                "Refresh",
+                "---",
+                "New Folder…",
+                "Move All Photos by Format…",
+                "---",
+                "Delete All Photos…",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Copy Path"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_viewer_menu_has_the_file_commands_and_the_view() {
+        assert_eq!(
+            context_items(ContextMenu::Viewer, &viewing()),
+            [
+                "Copy Image",
+                "Copy Path",
+                "---",
+                "Rename…",
+                "Move to…",
+                "Copy to…",
+                "---",
+                "Delete…",
+                "---",
+                "Show in Explorer",
+                "Properties",
+                "Photo Details…",
+                "---",
+                "✓ Fit to Window",
+                "100%",
+                "---",
+                "Formats Side by Side",
+                "Full Screen",
+                "---",
+                "Close Photo"
+            ]
+        );
+    }
+
+    #[test]
+    fn tells_the_file_commands_from_the_others() {
+        assert_eq!(FileAction::of(&CopyImage), Some(FileAction::CopyImage));
+        assert_eq!(FileAction::of(&DeletePhoto), Some(FileAction::Delete));
+        assert_eq!(
+            FileAction::of(&ShowPhotoDetails),
+            Some(FileAction::ShowPhotoDetails)
+        );
+        assert_eq!(FileAction::of(&FitToWindow), None);
+        assert_eq!(FileAction::of(&ClosePhoto), None);
     }
 }

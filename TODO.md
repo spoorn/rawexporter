@@ -3,34 +3,63 @@
 Work that's planned but not in a milestone yet. Each entry says what's
 missing, what's known, and the ways to do it.
 
-## Delete in the browser
+## Progress and cancel for deleting many photos
 
-The viewer deletes the photo shown, or side by side the formats ticked, but
-the browser can't delete its selection: Delete is bound in the viewer only.
+Delete… on the browser's selection, and Delete All Photos…, send the photos
+to the Recycle Bin in one batch in the background, with no progress and no
+way to stop: the commands that change files are greyed out until it's done.
+A shot's few files take well under a second, but hundreds can take long, on
+a card or a network drive especially, and AGENTS.md asks for both on file
+actions.
 
 What's known:
 
-- `core::delete` already works on many files: `recycle` takes each in an
-  operation of its own, so one Windows won't take doesn't stop the rest, and
-  `delete_permanently` leaves read-only files alone.
-- The Delete dialog (`crates/app/src/delete.rs`) lists the photos offered
-  with a tick each. It suits a shot's few files; a selection of hundreds
-  needs a summary instead, such as `Move 240 photos (6.2 GB) to the Recycle
-  Bin?`.
-- The viewer's Delete has no progress or cancel, as a shot's files take well
-  under a second. A selection can take long, on a card or a network drive
-  especially, and AGENTS.md asks for both on file actions.
-- `BrowserState::remove_entries` takes deleted photos out without listing the
-  folder again.
+- `core::delete::recycle` takes each file in an operation of its own, so one
+  Windows won't take doesn't stop the rest.
+- The Delete dialog (`crates/app/src/delete.rs`) sums up more than eight
+  photos as a count and their size.
 
 Ways to do it:
 
-1. Bind Delete in `Browser` too, on the selection, with the same dialog for a
-   few photos and a summary for many, and recycle in batches, reporting
-   progress between them and stopping between them on cancel.
+1. Recycle in batches, reporting progress between them and stopping between
+   them on cancel, in the dialog as Move by Format does, or in the status bar
+   with the moves (below).
 2. Offer the photos of a selected name as one, as side by side does, so
-   deleting `DSC01234.ARW` can take its HIF with it. Whether that's the
-   default, or a tick in the dialog, is to decide.
+   deleting `DSC01234.ARW` can take its HIF with it, as Rename… offers.
+   Whether that's the default, or a tick in the dialog, is to decide.
+
+## Open the right-click menu from the keyboard
+
+Shift+F10 and the Menu key don't open the menus: GPUI Kit's `ContextMenu`
+opens only on a right press, or a long press.
+
+What's known:
+
+- GPUI on Windows reads the Menu key as `menu` (`VK_APPS`), so both keys can
+  be bound.
+- `commands::context_menu` builds the items without any pointer; the menus
+  only need somewhere to open.
+
+Ways to do it:
+
+1. Bind both keys to an action that builds a `PopupMenu` from
+   `context_menu` and shows it with `anchored()` at the focused entry's
+   tile or row, which the views know as they draw it.
+
+## More file commands
+
+Not in the menus yet, each a command of its own in `commands.rs`:
+
+- A right-click menu in the folder tree, for the folder under the pointer.
+- Rename for several photos at once, with a pattern such as a name and a
+  number.
+- Recent folders under Move to… and Copy to…, as Explorer's Move to has.
+- Export as JPEG for ARWs, from `core::export`, the camera's own full-size
+  JPEG with its EXIF.
+- Moving, copying and deleting folders: the commands act on the photos
+  selected, and the folders selected with them stay, as their dialogs say.
+- Sidecar files, such as an `.xmp` beside a photo, which the browser doesn't
+  list, don't move or get renamed with it.
 
 ## Move by Format in the background
 
@@ -55,17 +84,18 @@ Ways to do it:
    runner lists again the open folder whenever a photo leaves or joins it,
    and refuses a second move of photos still being moved.
 
-## Thumbnails of moved photos
+## Thumbnails of moved and renamed photos
 
-The disk cache keys thumbnails by path, so photos that moved get their
-thumbnails made again in their new folder, and their old entries stay until
-the cache trims them.
+The disk cache keys thumbnails by path, so photos that moved, or were
+renamed or copied, get their thumbnails made again under their new path, and
+the old entries stay until the cache trims them.
 
 Ways to do it:
 
-1. Have Move by Format move each photo's cache entries along: the cache can
-   rename an entry to the new path's hash, rewriting the path in its header,
-   since the size and modified time stay the same.
+1. Have Move by Format, Move to…, Copy to… and Rename… move or copy each
+   photo's cache entries along: the cache can rename an entry to the new
+   path's hash, rewriting the path in its header, since the size and modified
+   time stay the same.
 
 ## The rename that never replaces, for exports and long paths
 

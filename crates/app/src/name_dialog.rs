@@ -1,0 +1,252 @@
+//! The dialog that asks for a name: Rename… for a photo or a folder, with the other formats of a
+//! photo's shot renamed along with it, and New Folder….
+//!
+//! As the name is typed, it says why the name can't be used: a character Windows doesn't take,
+//! or the name of something the folder already shows. Nothing is renamed or made here: the
+//! browser does that with the name given, and the rename itself still never replaces anything.
+
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    App, ClickEvent, Context, Entity, SharedString, Subscription, TestSupportExt as _, Window, div,
+    px,
+};
+use imangoe_core::fileops;
+
+/// What the dialog asks for.
+pub struct Request {
+    /// Its title, as `Rename` or `New Folder`.
+    pub title: &'static str,
+    /// The name it starts with: a file's name without its extension, or a folder's name.
+    pub name: String,
+    /// The extension that stays, shown after the name, as `.ARW`; none for a folder.
+    pub extension: Option<String>,
+    /// The other files of the shot, by name, offered for renaming with it, each ticked.
+    pub others: Vec<String>,
+    /// The names of what else the folder shows, which a new name can't take.
+    pub taken: Vec<String>,
+    /// The label of the button that does it, as `Rename`.
+    pub confirm: &'static str,
+}
+
+/// The name given, and which of the others offered go with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The name typed, without the extension, spaces at either end dropped.
+    pub name: String,
+    pub others: Vec<bool>,
+}
+
+type OnConfirm = Rc<dyn Fn(Named, &mut Window, &mut App)>;
+
+struct NameDialog {
+    request: Request,
+    input: Entity<InputState>,
+    /// Which of the others are ticked.
+    ticked: Vec<bool>,
+    on_confirm: OnConfirm,
+    /// The name was handed over, by Enter or the button; the dialog is closing.
+    confirmed: bool,
+    _subscription: Subscription,
+}
+
+impl NameDialog {
+    fn typed(&self, cx: &App) -> String {
+        self.input.read(cx).value().trim().to_owned()
+    }
+
+    /// The name with its extension, as `typed` would be given.
+    fn full_name(&self, typed: &str) -> String {
+        format!("{typed}{}", self.request.extension.as_deref().unwrap_or(""))
+    }
+
+    /// The names the photo and the others ticked would take, as `typed` gives them.
+    fn new_names(&self, typed: &str) -> Vec<String> {
+        let others = self
+            .request
+            .others
+            .iter()
+            .zip(&self.ticked)
+            .filter(|(_, ticked)| **ticked)
+            .map(|(other, _)| {
+                let extension = other.rfind('.').map_or("", |at| &other[at..]);
+                format!("{typed}{extension}")
+            });
+        std::iter::once(self.full_name(typed))
+            .chain(others)
+            .collect()
+    }
+
+    /// Why the name typed can't be used, if it can't.
+    fn problem(&self, cx: &App) -> Option<String> {
+        let typed = self.typed(cx);
+        if typed.is_empty() {
+            return Some("Type a name".to_owned());
+        }
+        for name in self.new_names(&typed) {
+            if let Some(problem) = fileops::name_problem(&name) {
+                return Some(problem.to_owned());
+            }
+            // Windows doesn't tell names apart by case.
+            let lower = name.to_lowercase();
+            if self
+                .request
+                .taken
+                .iter()
+                .any(|taken| taken.to_lowercase() == lower)
+            {
+                return Some(format!("{name} is already in this folder"));
+            }
+        }
+        None
+    }
+
+    /// Hands over the name, once, unless it can't be used. Returns whether the dialog can close.
+    fn confirm(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        if self.confirmed {
+            return true;
+        }
+        if self.problem(cx).is_some() {
+            return false;
+        }
+        self.confirmed = true;
+        let named = Named {
+            name: self.typed(cx),
+            others: self.ticked.clone(),
+        };
+        (self.on_confirm)(named, window, cx);
+        true
+    }
+}
+
+impl Render for NameDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let problem = self.problem(cx);
+        let note = SharedString::from(problem.clone().unwrap_or_default());
+        let others = self.request.others.iter().enumerate().map(|(at, other)| {
+            Checkbox::new(("name-other", at))
+                .label(SharedString::from(format!("Also rename {other}")))
+                .checked(self.ticked[at])
+                .on_click(cx.listener(move |dialog, ticked: &bool, _, cx| {
+                    dialog.ticked[at] = *ticked;
+                    cx.notify();
+                }))
+        });
+        let confirm = Button::new("name-confirm")
+            .label(self.request.confirm)
+            .primary()
+            .disabled(problem.is_some())
+            .on_click(cx.listener(|dialog, _: &ClickEvent, window, cx| {
+                if dialog.confirm(window, cx) {
+                    window.close_dialog(cx);
+                }
+            }));
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("name-input")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.input)),
+                    )
+                    .children(self.request.extension.clone().map(|extension| {
+                        div().text_color(muted).child(SharedString::from(extension))
+                    })),
+            )
+            .child(
+                div()
+                    .id("name-problem")
+                    .test_support()
+                    .aria_label(note.clone())
+                    .min_h(px(16.))
+                    .text_xs()
+                    .text_color(danger)
+                    .child(note),
+            )
+            .children(others)
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("name-cancel")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(confirm),
+            )
+    }
+}
+
+/// Opens the dialog that asks for a name, as `request` says. Enter or its button hands the name
+/// to `on_confirm`, once it can be used; Esc or Cancel closes it.
+pub fn open_dialog(
+    request: Request,
+    on_confirm: impl Fn(Named, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let name = request.name.clone();
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+    let title = SharedString::from(request.title);
+    // Made before the dialog opens: its builder can run again.
+    let dialog = cx.new(|cx| {
+        // Enter in the field goes on to the dialog, whose `on_ok` takes the name.
+        let subscription = cx.subscribe(&input, |_: &mut NameDialog, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        NameDialog {
+            ticked: vec![true; request.others.len()],
+            request,
+            input: input.clone(),
+            on_confirm: Rc::new(on_confirm),
+            confirmed: false,
+            _subscription: subscription,
+        }
+    });
+    window.open_dialog(cx, move |base, _, _| {
+        let on_ok = dialog.clone();
+        base.title(
+            div()
+                .id("name-title")
+                .test_support()
+                .aria_label(title.clone())
+                .child(title.clone()),
+        )
+        .width(px(420.))
+        .close_button(false)
+        // As the Delete dialog does: it comes and goes at once, and closes itself, so the keys
+        // pressed right after reach the photos again rather than wait for an exit animation.
+        .entrance(DialogEntrance::None)
+        .on_ok(move |_, window, cx| {
+            if on_ok.update(cx, |dialog, cx| dialog.confirm(window, cx)) {
+                window.close_dialog(cx);
+            }
+            false
+        })
+        .child(dialog.clone())
+    });
+    // Once the dialog has taken the keyboard, the name gets it, all selected, ready to be typed
+    // over.
+    window.defer(cx, move |window, cx| {
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    });
+}

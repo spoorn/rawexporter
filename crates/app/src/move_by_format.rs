@@ -4,7 +4,8 @@
 //!
 //! The browser opens it with [`open_dialog`] and hears from it through [`MoveEvent`]: when the
 //! move has stopped, so the folder is listed again, and when a folder photos went to is to be
-//! opened.
+//! opened. Move to… and Copy to… open it with [`open_dialog_to`], with one row for all the
+//! photos and the folder they last went to.
 
 mod state;
 
@@ -31,8 +32,8 @@ use imangoe_core::fileops::{self, OnConflict};
 
 use crate::delete::Bin;
 use crate::settings::{AppSettings, SavedConflict};
-pub use state::Scope;
-use state::{Batch, CONFLICTS, Check, MoveState, Stage};
+use state::{Batch, CONFLICTS, COPY_TO_KEY, Check, MOVE_TO_KEY, MoveState, Stage};
+pub use state::{Kind, Scope};
 
 /// The width of the column of formats, before each row's destination.
 const FORMAT_WIDTH: f32 = 140.;
@@ -40,6 +41,10 @@ const FORMAT_WIDTH: f32 = 140.;
 /// What Cancel does once the move is under way.
 const CANCEL_NOTE: &str = "Cancel stops the move. Photos moved so far stay moved, and the one \
                            being copied to another drive stays where it was.";
+
+/// What Cancel does once a copy is under way.
+const CANCEL_COPY_NOTE: &str = "Cancel stops the copy. Photos copied so far stay copied, and the \
+                                copy being made is removed.";
 
 /// What the choices for a file of the same name do.
 const CONFLICT_NOTE: &str = "Keep both adds a number to the name, as DSC00001 (2).ARW. Replace \
@@ -49,9 +54,13 @@ const CONFLICT_NOTE: &str = "Keep both adds a number to the name, as DSC00001 (2
 /// What the dialog tells the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveEvent {
-    /// The move has stopped, done or cancelled, having put photos in these folders, or made
-    /// them: the folder needs listing again, and the folder tree may show new folders.
-    Finished(Vec<PathBuf>),
+    /// The move has stopped, done or cancelled, having put photos in these `folders`, or made
+    /// them: the folder needs listing again, and the folder tree may show new folders. The photos
+    /// at `gone` left the folder; a copy leaves none.
+    Finished {
+        folders: Vec<PathBuf>,
+        gone: Vec<PathBuf>,
+    },
     /// Open a folder photos went to.
     Open(PathBuf),
 }
@@ -67,12 +76,70 @@ pub fn open_dialog(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<MoveByFormat> {
-    // Made before the dialog opens: its builder can run again.
-    let view = cx.new(|cx| MoveByFormat::new(folder, entries, scope, bin, window, cx));
-    let title = SharedString::from(match scope {
+    let remembered = AppSettings::get(cx).move_by_format.clone();
+    let state = MoveState::new(
+        folder,
+        entries,
+        scope,
+        &remembered.destinations,
+        remembered.on_conflict.choice(),
+    );
+    let title = match scope {
         Scope::Selection { .. } => "Move Selected Photos by Format",
         Scope::Folder => "Move All Photos by Format",
-    });
+    };
+    open(state, title, bin, window, cx)
+}
+
+/// Opens the dialog that moves the photos among `entries`, or copies them as `kind` says, into
+/// one folder: the one Move to… or Copy to… last used. They're in `folder`, chosen as `scope`
+/// says. Returns the dialog, to subscribe to.
+pub fn open_dialog_to(
+    folder: PathBuf,
+    entries: &[Entry],
+    scope: Scope,
+    kind: Kind,
+    bin: Arc<dyn Bin>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<MoveByFormat> {
+    let remembered = AppSettings::get(cx).move_by_format.clone();
+    let key = if kind.copies() {
+        COPY_TO_KEY
+    } else {
+        MOVE_TO_KEY
+    };
+    let destination = remembered
+        .destinations
+        .get(key)
+        .cloned()
+        .unwrap_or_default();
+    let state = MoveState::to_one_folder(
+        folder,
+        entries,
+        scope,
+        kind,
+        destination,
+        remembered.on_conflict.choice(),
+    );
+    let title = if kind.copies() {
+        "Copy Photos to a Folder"
+    } else {
+        "Move Photos to a Folder"
+    };
+    open(state, title, bin, window, cx)
+}
+
+fn open(
+    state: MoveState,
+    title: &'static str,
+    bin: Arc<dyn Bin>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<MoveByFormat> {
+    // Made before the dialog opens: its builder can run again.
+    let view = cx.new(|cx| MoveByFormat::new(state, bin, window, cx));
+    let title = SharedString::from(title);
     let dialog = view.clone();
     window.open_dialog(cx, move |base, _, cx| {
         // While photos move, the dialog stays: nothing but its own button stops the move.
@@ -119,21 +186,11 @@ impl EventEmitter<MoveEvent> for MoveByFormat {}
 
 impl MoveByFormat {
     fn new(
-        folder: PathBuf,
-        entries: &[Entry],
-        scope: Scope,
+        state: MoveState,
         bin: Arc<dyn Bin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let remembered = AppSettings::get(cx).move_by_format.clone();
-        let state = MoveState::new(
-            folder,
-            entries,
-            scope,
-            &remembered.destinations,
-            remembered.on_conflict.choice(),
-        );
         let mut inputs = Vec::new();
         let mut subscriptions = Vec::new();
         for (at, row) in state.rows().iter().enumerate() {
@@ -257,9 +314,16 @@ impl MoveByFormat {
             remembered.on_conflict = SavedConflict::of(on_conflict);
         });
         let from = self.state.folder().to_path_buf();
+        let copies = self.state.kind().copies();
         let (bin, cancel) = (self.bin.clone(), self.cancel.clone());
         self.job = Some(cx.spawn(async move |dialog, cx| {
-            run(batches, from, on_conflict, bin, cancel, dialog, cx).await;
+            let how = How {
+                on_conflict,
+                copies,
+                bin,
+                cancel,
+            };
+            run(batches, from, how, dialog, cx).await;
         }));
         cx.notify();
     }
@@ -280,9 +344,12 @@ impl MoveByFormat {
     fn render_setup(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, warning, border) = (theme.muted_foreground, theme.danger, theme.border);
+        // Each format can be left out; the one row of Move to… and Copy to… is the whole move.
+        let by_format = self.state.kind() == Kind::ByFormat;
         let rows = self.state.rows().iter().enumerate().map(|(at, row)| {
             let hint = self.state.hint(at);
             let included = row.included;
+            let label = SharedString::from(row.label());
             v_flex()
                 .gap_1()
                 .child(
@@ -293,20 +360,25 @@ impl MoveByFormat {
                                 .w(px(FORMAT_WIDTH))
                                 .flex_none()
                                 .gap_0p5()
-                                .child(
-                                    Checkbox::new(("move-include", at))
-                                        .label(SharedString::from(row.label()))
-                                        .checked(included)
-                                        .on_click(cx.listener(
-                                            move |dialog, included: &bool, _, cx| {
-                                                dialog.state.set_included(at, *included);
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
+                                .map(|column| {
+                                    if !by_format {
+                                        return column.child(div().text_sm().child(label));
+                                    }
+                                    column.child(
+                                        Checkbox::new(("move-include", at))
+                                            .label(label)
+                                            .checked(included)
+                                            .on_click(cx.listener(
+                                                move |dialog, included: &bool, _, cx| {
+                                                    dialog.state.set_included(at, *included);
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .pl(px(24.))
+                                        .when(by_format, |amount| amount.pl(px(24.)))
                                         .text_xs()
                                         .text_color(muted)
                                         .child(SharedString::from(row.amount())),
@@ -421,7 +493,16 @@ impl MoveByFormat {
                     .text_color(muted)
                     .child(SharedString::from(bytes)),
             )
-            .child(div().text_xs().text_color(muted).child(CANCEL_NOTE))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(if self.state.kind().copies() {
+                        CANCEL_COPY_NOTE
+                    } else {
+                        CANCEL_NOTE
+                    }),
+            )
             .child(
                 h_flex().justify_end().child(
                     Button::new("move-stop")
@@ -552,18 +633,32 @@ impl Drop for MoveByFormat {
     }
 }
 
-/// Moves the photos of each batch in turn: makes its folder, then moves its photos one at a time
-/// in the background, telling the dialog what became of each.
+/// How a run moves its photos: what to do with a name that's taken, whether it copies them
+/// instead, where files it replaces go, and what tells it to stop.
+struct How {
+    on_conflict: OnConflict,
+    copies: bool,
+    bin: Arc<dyn Bin>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Moves the photos of each batch in turn, or copies them: makes its folder, then moves its
+/// photos one at a time in the background, telling the dialog what became of each.
 async fn run(
     batches: Vec<Batch>,
     from: PathBuf,
-    on_conflict: OnConflict,
-    bin: Arc<dyn Bin>,
-    cancel: Arc<AtomicBool>,
+    how: How,
     dialog: WeakEntity<MoveByFormat>,
     cx: &mut AsyncApp,
 ) {
+    let How {
+        on_conflict,
+        copies,
+        bin,
+        cancel,
+    } = how;
     let mut made = Vec::new();
+    let mut gone = Vec::new();
     'batches: for batch in batches {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -604,11 +699,19 @@ async fn run(
                 let (bin, cancel) = (bin.clone(), cancel.clone());
                 cx.background_executor().spawn(async move {
                     let to_bin = |path: &Path| recycle(bin.as_ref(), path);
-                    fileops::move_file(&source, &folder, on_conflict, &to_bin, &cancel)
+                    let transfer = if copies {
+                        fileops::copy_file
+                    } else {
+                        fileops::move_file
+                    };
+                    transfer(&source, &folder, on_conflict, &to_bin, &cancel)
                         .map_err(|error| reason(&error))
                 })
             };
             let result = work.await;
+            if matches!(result, Ok(fileops::Outcome::Moved { .. })) {
+                gone.push(photo.path.clone());
+            }
             let recorded = dialog.update(cx, |dialog, cx| {
                 dialog.state.record(batch.row, photo, result);
                 cx.notify();
@@ -620,7 +723,10 @@ async fn run(
     }
     let _ = dialog.update(cx, |dialog, cx| {
         dialog.state.finish();
-        cx.emit(MoveEvent::Finished(made));
+        cx.emit(MoveEvent::Finished {
+            folders: made,
+            gone,
+        });
         cx.notify();
     });
 }

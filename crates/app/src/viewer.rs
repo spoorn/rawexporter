@@ -10,6 +10,10 @@
 //! Delete asks the browser to delete the photos shown, or a cell's button the one in it. Once
 //! they're gone, the next photo shows, or the previous one past the last.
 //!
+//! The file commands, such as Copy Image, Rename… and Properties, go to the browser too: from the
+//! keys for the photo open, or the photos shown, and from the right-click menu for the photo
+//! under the pointer. A photo renamed stays on screen under its new name.
+//!
 //! The photo starts fitted to the pane. The mouse wheel zooms around the pointer, as a touchpad's
 //! pinch does, and a double-click switches between Fit and 100% at that point. Dragging pans, as
 //! two fingers on a touchpad do. Zoom In, Zoom Out, Fit to Window and 100% are commands too.
@@ -27,11 +31,13 @@ mod state;
 
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
     v_flex,
@@ -48,8 +54,10 @@ use imangoe_core::browse::Entry;
 
 use crate::browser::notice;
 use crate::commands::{
-    self, ActualSize, ClosePhoto, DeletePhoto, FirstPhoto, FitToWindow, LastPhoto, NextPhoto,
-    PreviousPhoto, ToggleFullScreen, ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
+    self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyImage, CopyPath,
+    CopyTo, DeletePhoto, FileAction, FirstPhoto, FitToWindow, LastPhoto, MoveTo, NextPhoto,
+    PreviousPhoto, Rename, ShowInExplorer, ShowPhotoDetails, ShowProperties, ToggleFullScreen,
+    ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 use pictures::{First, Have, Picture, Wanted};
@@ -78,9 +86,15 @@ pub enum ViewerEvent {
     Showing(PathBuf),
     /// The user asked to delete these photos, which the browser asks about first.
     Delete(Vec<PathBuf>),
+    /// The user asked for a file command on these photos, which the browser runs: from the keys,
+    /// on the photo open or those shown; from the menu, on the photo under the pointer.
+    Act(FileAction, Vec<PathBuf>),
     /// It's done, and the browser shows the folder again.
     Close,
 }
+
+/// What the commands can do right now, which the browser knows, for the right-click menu.
+pub type AvailabilityOf = Rc<dyn Fn(&App) -> Availability>;
 
 /// A picture as a frame draws it: where in the pane, and the cell whose edges cut it off.
 #[derive(Clone)]
@@ -247,6 +261,11 @@ pub struct Viewer {
     preview_cap: u32,
     /// Where the pointer last was, while the picture is dragged.
     drag: Option<Point<Pixels>>,
+    /// The photo under the pointer when it last pressed the right button, which its menu's file
+    /// commands act on.
+    menu_photo: Option<PathBuf>,
+    /// What the right-click menu can offer, as the browser says.
+    availability: Option<AvailabilityOf>,
     /// Every load started, with the photo it was for, for a test.
     #[cfg(test)]
     started: Vec<(PathBuf, Wanted)>,
@@ -278,6 +297,8 @@ impl Viewer {
             pane: None,
             preview_cap: preview_cap.max(1),
             drag: None,
+            menu_photo: None,
+            availability: None,
             #[cfg(test)]
             started: Vec::new(),
         };
@@ -285,6 +306,12 @@ impl Viewer {
         viewer.start_loading_notice(cx);
         viewer.update_loading(cx);
         viewer
+    }
+
+    /// Gives the right-click menu what it can offer, as `availability` says.
+    pub fn with_availability(mut self, availability: AvailabilityOf) -> Self {
+        self.availability = Some(availability);
+        self
     }
 
     /// Whether `step` goes to another photo.
@@ -321,15 +348,119 @@ impl Viewer {
 
     /// Asks to delete the photos shown: the one open, or side by side, those of its name.
     fn delete_shown(&mut self, cx: &mut Context<Self>) {
-        if self.can_delete() {
-            let shown = self
-                .state
-                .shot()
-                .into_iter()
-                .map(Path::to_path_buf)
-                .collect();
-            cx.emit(ViewerEvent::Delete(shown));
+        self.act(FileAction::Delete, None, cx);
+    }
+
+    /// Asks the browser for a file command: on the photo `target` names, which is one of those
+    /// shown, or on the photo open, for a command that takes one photo, and on all the photos
+    /// shown for the others, as Delete does.
+    fn act(&mut self, action: FileAction, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        if !self.can_delete() {
+            return;
         }
+        let shown: Vec<PathBuf> = self
+            .state
+            .shot()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        let one = target
+            .filter(|target| shown.contains(target))
+            .unwrap_or_else(|| self.state.path().to_path_buf());
+        let paths = match action {
+            FileAction::CopyImage
+            | FileAction::Rename
+            | FileAction::ShowProperties
+            | FileAction::ShowPhotoDetails => vec![one],
+            FileAction::CopyPath
+            | FileAction::MoveTo
+            | FileAction::CopyTo
+            | FileAction::Delete
+            | FileAction::ShowInExplorer => shown,
+        };
+        match action {
+            FileAction::Delete => cx.emit(ViewerEvent::Delete(paths)),
+            action => cx.emit(ViewerEvent::Act(action, paths)),
+        }
+    }
+
+    /// The photo under a point of the window, for the right-click menu.
+    fn photo_at(&self, position: Point<Pixels>) -> Option<PathBuf> {
+        let (pane, _) = self.pane?;
+        let at = position - pane.origin;
+        self.state
+            .photo_at(at.x.as_f32(), at.y.as_f32())
+            .map(Path::to_path_buf)
+    }
+
+    /// The right-click menu, with `availability` as the browser gives it: the file commands, for
+    /// the photo under the pointer, then the view.
+    fn context_menu(
+        &mut self,
+        menu: PopupMenu,
+        availability: Availability,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        let target = self.menu_photo.take();
+        let viewer = cx.weak_entity();
+        commands::context_menu(ContextMenu::Viewer, &availability)
+            .into_iter()
+            .fold(menu, |menu, item| match item {
+                ContextItem::Separator => menu.separator(),
+                ContextItem::Command {
+                    label,
+                    action,
+                    disabled,
+                    checked,
+                } => match (FileAction::of(action.as_ref()), checked) {
+                    // The action stays with the item for its key; the click does the rest.
+                    (Some(file_action), _) => {
+                        let (viewer, target) = (viewer.clone(), target.clone());
+                        menu.item(
+                            PopupMenuItem::new(label)
+                                .action(action)
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    let _ = viewer.update(cx, |viewer, cx| {
+                                        viewer.act(file_action, target.clone(), cx);
+                                    });
+                                }),
+                        )
+                    }
+                    (None, Some(checked)) => {
+                        menu.menu_with_check_and_disabled(label, checked, action, disabled)
+                    }
+                    (None, None) => menu.menu_with_disabled(label, action, disabled),
+                },
+            })
+    }
+
+    /// Takes photos renamed, given as their old paths with their new ones, and the folder's
+    /// entries with their new names. The photo open stays on screen as it was, under its new name.
+    pub fn renamed(
+        &mut self,
+        renamed: &[(PathBuf, PathBuf)],
+        entries: &[Entry],
+        cx: &mut Context<Self>,
+    ) {
+        self.state.rename(renamed);
+        let new_path = |path: &Path| {
+            renamed
+                .iter()
+                .find(|(old, _)| old == path)
+                .map(|(_, new)| new.clone())
+        };
+        for photo in self.shown.iter_mut().chain(&mut self.neighbors) {
+            if let Some(new) = new_path(&photo.path) {
+                photo.path = new;
+            }
+        }
+        for load in &mut self.loads {
+            if let Some(new) = new_path(&load.path) {
+                load.path = new;
+            }
+        }
+        self.update_entries(entries, cx);
     }
 
     /// Takes the folder's entries again, as listed after a refresh. The photo stays while it's
@@ -1262,6 +1393,8 @@ impl Viewer {
         } else {
             CursorStyle::Arrow
         };
+        let menu_viewer = cx.entity();
+        let availability = self.availability.clone();
         div()
             .id("viewer-picture")
             .test_support()
@@ -1275,10 +1408,25 @@ impl Viewer {
                 MouseButton::Left,
                 cx.listener(|viewer, event: &MouseDownEvent, _, cx| viewer.mouse_down(event, cx)),
             )
+            // Before the menu opens: its file commands are for the photo under the pointer.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|viewer, event: &MouseDownEvent, _, _| {
+                    viewer.menu_photo = viewer.photo_at(event.position);
+                }),
+            )
             .on_scroll(cx.listener(|viewer, event: &ScrollEvent, _, cx| viewer.scroll(event, cx)))
             .on_pinch(cx.listener(|viewer, event: &PinchEvent, _, cx| viewer.pinch(event, cx)))
             .child(picture)
             .children(self.render_overlays(cx))
+            .context_menu(move |menu, _, cx| {
+                // Read before the viewer is updated: the browser reads the viewer for it.
+                let availability = availability
+                    .as_ref()
+                    .map(|availability| availability(cx))
+                    .unwrap_or_default();
+                menu_viewer.update(cx, |viewer, cx| viewer.context_menu(menu, availability, cx))
+            })
     }
 
     /// What the pane shows over the pictures. A photo alone has nothing there, unless it can't be
@@ -1439,6 +1587,30 @@ impl Render for Viewer {
                 viewer.toggle_side_by_side(cx);
             }))
             .on_action(cx.listener(|viewer, _: &DeletePhoto, _, cx| viewer.delete_shown(cx)))
+            .on_action(cx.listener(|viewer, _: &CopyImage, _, cx| {
+                viewer.act(FileAction::CopyImage, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyPath, _, cx| {
+                viewer.act(FileAction::CopyPath, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &Rename, _, cx| {
+                viewer.act(FileAction::Rename, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &MoveTo, _, cx| {
+                viewer.act(FileAction::MoveTo, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyTo, _, cx| {
+                viewer.act(FileAction::CopyTo, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowInExplorer, _, cx| {
+                viewer.act(FileAction::ShowInExplorer, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowProperties, _, cx| {
+                viewer.act(FileAction::ShowProperties, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowPhotoDetails, _, cx| {
+                viewer.act(FileAction::ShowPhotoDetails, None, cx);
+            }))
             // The mouse's back and forward buttons step, as they go back and forward in a browser.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

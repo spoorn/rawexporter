@@ -6,7 +6,7 @@ use std::io::{BufRead, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow};
-use exif::{In, Reader, Tag, Value};
+use exif::{Exif, In, Reader, Tag, Value};
 use image::ImageDecoder as _;
 use image::codecs::png::PngDecoder;
 
@@ -84,8 +84,8 @@ pub fn image_info(path: &Path) -> Result<ImageInfo> {
 fn read(path: &Path) -> Result<ImageInfo> {
     let (format, mut reader) = open_image(path)?;
     match format {
-        ImageFormat::Jpeg => jpeg_info(reader),
-        ImageFormat::Png => png_info(reader),
+        ImageFormat::Jpeg => Ok(jpeg_headers(reader)?.info()),
+        ImageFormat::Png => Ok(png_headers(reader)?.info()),
         ImageFormat::Arw => {
             let contents = arw::read_arw(&mut reader)?;
             let full = contents
@@ -114,43 +114,60 @@ fn read(path: &Path) -> Result<ImageInfo> {
     }
 }
 
+/// What a JPEG's or a PNG's headers say: its size as stored, before EXIF turns it, and its EXIF.
+pub(crate) struct Headers {
+    pub width: u32,
+    pub height: u32,
+    /// EXIF data, a TIFF structure.
+    pub exif: Option<Vec<u8>>,
+}
+
+impl Headers {
+    /// The size turned the right way up by the EXIF orientation, and the date taken.
+    fn info(self) -> ImageInfo {
+        let fields = self.exif.map(exif_fields).unwrap_or_default();
+        let (width, height) = turned(self.width, self.height, fields.orientation.unwrap_or(1));
+        ImageInfo {
+            width,
+            height,
+            taken: fields.taken,
+        }
+    }
+}
+
 /// Reads a JPEG's headers, up to its frame header, including its EXIF.
-fn jpeg_info<R: Read>(reader: R) -> Result<ImageInfo> {
+pub(crate) fn jpeg_headers<R: Read>(reader: R) -> Result<Headers> {
     let mut decoder = jpeg_decoder::Decoder::new(reader);
     decoder.read_info()?;
     let info = decoder
         .info()
         .ok_or_else(|| anyhow!("missing JPEG frame header"))?;
-    let fields = decoder
-        .exif_data()
-        .map(|tiff| exif_fields(tiff.to_vec()))
-        .unwrap_or_default();
-    let (width, height) = turned(
-        u32::from(info.width),
-        u32::from(info.height),
-        fields.orientation.unwrap_or(1),
-    );
-    Ok(ImageInfo {
-        width,
-        height,
-        taken: fields.taken,
+    Ok(Headers {
+        width: u32::from(info.width),
+        height: u32::from(info.height),
+        exif: decoder.exif_data().map(<[u8]>::to_vec),
     })
 }
 
 /// Reads a PNG's header, and its EXIF chunk, which most PNGs don't have.
-fn png_info<R: BufRead + Seek>(reader: R) -> Result<ImageInfo> {
+pub(crate) fn png_headers<R: BufRead + Seek>(reader: R) -> Result<Headers> {
     let mut decoder = PngDecoder::new(reader)?;
     let (width, height) = decoder.dimensions();
-    let fields = decoder
-        .exif_metadata()?
-        .map(exif_fields)
-        .unwrap_or_default();
-    let (width, height) = turned(width, height, fields.orientation.unwrap_or(1));
-    Ok(ImageInfo {
+    Ok(Headers {
         width,
         height,
-        taken: fields.taken,
+        exif: decoder.exif_metadata()?,
     })
+}
+
+/// Parses EXIF data, a TIFF structure. Damaged data gives what could be read, and data that
+/// can't be read at all gives `None`.
+pub(crate) fn parse_exif(tiff: Vec<u8>) -> Option<Exif> {
+    Reader::new()
+        .continue_on_error(true)
+        .read_raw(tiff)
+        .or_else(|error| error.distill_partial_result(|_| {}))
+        .ok()
 }
 
 /// What the Details columns use from EXIF.
@@ -163,11 +180,7 @@ struct ExifFields {
 /// Reads the orientation and the date taken from EXIF data, a TIFF structure. Damaged data
 /// gives what could be read.
 fn exif_fields(tiff: Vec<u8>) -> ExifFields {
-    let exif = Reader::new()
-        .continue_on_error(true)
-        .read_raw(tiff)
-        .or_else(|error| error.distill_partial_result(|_| {}));
-    let Ok(exif) = exif else {
+    let Some(exif) = parse_exif(tiff) else {
         return ExifFields::default();
     };
     let orientation = exif

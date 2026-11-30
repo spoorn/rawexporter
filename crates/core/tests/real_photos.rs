@@ -12,9 +12,10 @@ use std::time::Instant;
 
 use exif::{In, Reader, Tag};
 use image::imageops::{self, FilterType};
+use imangoe_core::details::photo_details;
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
-use imangoe_core::info::image_info;
+use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::thumbnail::{
     Thumbnail, ThumbnailCache, ThumbnailRequest, preview, thumbnail, thumbnail_with_tile_threads,
 };
@@ -222,6 +223,69 @@ fn keeps_an_a6700_thumbnail_on_disk() {
 }
 
 #[test]
+fn reads_the_details_of_an_a6700_raw_heif_pair() {
+    let arw = photo_details(&fixture()).unwrap();
+    let hif = photo_details(&hif_fixture()).unwrap();
+
+    assert_eq!(arw.format, ImageFormat::Arw);
+    assert_eq!(arw.size, fs::metadata(fixture()).unwrap().len());
+    // The fixture ends before the full-size JPEG, so the preview is the largest picture.
+    let taken = DateTaken {
+        year: 2026,
+        month: 8,
+        day: 2,
+        hour: 16,
+        minute: 10,
+        second: 52,
+    };
+    assert_eq!(
+        arw.info,
+        Some(ImageInfo {
+            width: 1616,
+            height: 1080,
+            taken: Some(taken)
+        })
+    );
+    // The camera wrote no GPS position, artist or copyright, and no lens make for its Sigma
+    // lens.
+    let lines: Vec<(&str, &str)> = arw
+        .exif
+        .iter()
+        .map(|(label, line)| (*label, line.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("Camera", "SONY ILCE-6700"),
+            ("Lens", "18-50mm F2.8 DC DN | Contemporary 021"),
+            ("Shutter speed", "1/250 s"),
+            ("Aperture", "f/2.8"),
+            ("ISO", "ISO 2000"),
+            ("Focal length", "18 mm (27 mm in 35 mm terms)"),
+            ("Exposure compensation", "0 EV"),
+            ("Exposure program", "Manual"),
+            ("Metering mode", "Multi-segment"),
+            ("Flash", "Didn't fire"),
+            ("White balance", "Auto"),
+            ("Time zone", "−08:00"),
+            ("Software", "ILCE-6700 v2.00"),
+        ]
+    );
+
+    // The HIF fixture's Exif item is zeroed, so it has no lines.
+    assert_eq!(hif.format, ImageFormat::Heif);
+    assert_eq!(
+        hif.info,
+        Some(ImageInfo {
+            width: 6192,
+            height: 4128,
+            taken: None
+        })
+    );
+    assert!(hif.exif.is_empty(), "{:?}", hif.exif);
+}
+
+#[test]
 fn makes_thumbnails_of_an_a6700_hif_that_match_its_arw() {
     // 256 pixels come from the 4:2:0 320x212 thumbnail, 512 from the 4:2:2 1616x1080 preview.
     for (side, expected) in [(256, (256, 171)), (512, (512, 341))] {
@@ -330,7 +394,8 @@ fn viewer_pictures(path: &Path, format: ImageFormat, dimensions: (u32, u32)) -> 
 /// - Each ARW's full-size JPEG is exported and gets a thumbnail too, as a real camera JPEG.
 /// - Each HIF with an ARW of the same name, as the camera writes RAW+HEIF pairs, has to match
 ///   it: in thumbnails from their built-in pictures, and in their full-size pictures, which for
-///   the HIF means decoding its grid of tiles.
+///   the HIF means decoding its grid of tiles. Their Photo Details have to say the same, which
+///   reads the HIF's Exif item, zeroed in the fixture.
 /// - Time the viewer's preview, 1080p fit, 1440p fit and full picture. Compare HEIF grid pixels
 ///   with one and multiple tile threads. Include the exported JPEG and one PNG made in the temp
 ///   folder from its pixels, so the same shot exercises all four formats.
@@ -366,6 +431,14 @@ fn handles_the_sample_photos() {
             eprintln!("{}: {hif_info:?}", path.display());
             assert!(hif_info.taken.is_some(), "{} has no date", path.display());
             assert_eq!(hif_info, image_info(&arw).unwrap(), "{}", path.display());
+            let hif_lines = photo_details(&path).unwrap().exif;
+            assert!(!hif_lines.is_empty(), "{} has no EXIF", path.display());
+            assert_eq!(
+                hif_lines,
+                photo_details(&arw).unwrap().exif,
+                "{}",
+                path.display()
+            );
 
             let started = Instant::now();
             let full_hif = thumbnail(&path, 1920).unwrap_or_else(|error| panic!("{error:#}"));

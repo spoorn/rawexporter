@@ -6,30 +6,35 @@
 //!
 //! As in Details mode, the tiles paint the browser's
 //! [`Selection`](super::selection::Selection) and handle their own clicks, and the browser handles
-//! the keys.
+//! the keys. A click between the tiles selects nothing. A right-click on a tile selects it, unless
+//! it's selected already, and opens the menu for the selection; between the tiles, it opens the
+//! menu for the folder.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ImageId, Pixels,
-    Point, RenderImage, ScrollStrategy, SharedString, Size, TestSupportExt as _,
-    UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div, img, px,
-    transparent_black, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ImageId,
+    MouseButton, MouseDownEvent, Pixels, Point, RenderImage, ScrollStrategy, SharedString, Size,
+    TestSupportExt as _, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
+    img, px, transparent_black, uniform_list,
 };
 use imangoe_core::browse::{Entry, EntryKind};
 use imangoe_core::thumbnail::{Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest};
 
-use super::OpenEntry;
 use super::selection::{Click, InView, Layout};
 use super::state::BrowserState;
-use crate::commands::GRID_KEY_CONTEXT;
+use super::{BuildMenu, OpenEntry};
+use crate::commands::{ContextMenu, GRID_KEY_CONTEXT};
 use crate::settings::{DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_SIZES};
 use crate::thumbnails::{self, FileVersion, MEMORY_BUDGET, Made, ThumbnailStore};
 
@@ -55,6 +60,10 @@ const NAME_HEIGHT: f32 = 20.;
 pub struct ThumbnailGrid {
     state: Entity<BrowserState>,
     open_entry: OpenEntry,
+    /// Builds the right-click menu.
+    build_menu: BuildMenu,
+    /// Which menu the last right-click opens: the folder's, unless it was on a tile.
+    menu: Rc<Cell<ContextMenu>>,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     tile_size: f32,
@@ -82,12 +91,15 @@ impl ThumbnailGrid {
     pub fn new(
         state: Entity<BrowserState>,
         open_entry: OpenEntry,
+        build_menu: BuildMenu,
         cache: Option<Arc<ThumbnailCache>>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             state,
             open_entry,
+            build_menu,
+            menu: Rc::new(Cell::new(ContextMenu::Folder)),
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             tile_size: DEFAULT_TILE_SIZE,
@@ -386,7 +398,9 @@ impl ThumbnailGrid {
         );
         let name = SharedString::from(entry.name.clone());
         let browser_state = self.state.clone();
+        let right_clicked = self.state.clone();
         let open_entry = self.open_entry.clone();
+        let menu = self.menu.clone();
         div()
             .id(("tile", index))
             .flex_1()
@@ -401,6 +415,8 @@ impl ThumbnailGrid {
                 tile.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             })
             .on_click(move |event: &ClickEvent, window, cx| {
+                // Not the grid's: a click there selects nothing.
+                cx.stop_propagation();
                 let modifiers = event.modifiers();
                 let click = Click::from_modifiers(modifiers.secondary(cx), modifiers.shift);
                 browser_state.update(cx, |state, cx| {
@@ -410,6 +426,14 @@ impl ThumbnailGrid {
                 if click == Click::Only && event.click_count() == 2 {
                     open_entry(index, window, cx);
                 }
+            })
+            // Before the menu opens, which it does as the press goes on to the grid.
+            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                menu.set(ContextMenu::Selection);
+                right_clicked.update(cx, |state, cx| {
+                    state.right_click(index);
+                    cx.notify();
+                });
             })
             .child(
                 v_flex()
@@ -503,23 +527,53 @@ impl Render for ThumbnailGrid {
             // the last folder's thumbnails leave the GPU here.
             self.hide(window);
         }
+        let (menu, build_menu) = (self.menu.clone(), self.build_menu.clone());
+        let focus_handle = self.focus_handle.clone();
+        let cleared = self.state.clone();
         div()
             .id("thumbnail-grid")
             .key_context(GRID_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            // Before the tiles see it: the folder's menu, unless the press is on a tile. The
+            // grid takes the keyboard, which it gets back once the menu closes.
+            .capture_any_mouse_down(move |event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Right {
+                    menu.set(ContextMenu::Folder);
+                    window.focus(&focus_handle, cx);
+                }
+            })
+            .on_click(move |event: &ClickEvent, _, cx| {
+                let modifiers = event.modifiers();
+                if !modifiers.secondary(cx) && !modifiers.shift {
+                    cleared.update(cx, |state, cx| {
+                        state.clear_selection();
+                        cx.notify();
+                    });
+                }
+            })
             .child(
-                uniform_list(
-                    "thumbnail-rows",
-                    rows,
-                    cx.processor(|grid, rows: Range<usize>, window, cx| {
-                        grid.render_rows(rows, window, cx)
+                // Inside the grid's key context, so the menu shows the keys bound there.
+                div()
+                    .id("thumbnail-menu")
+                    .size_full()
+                    .child(
+                        uniform_list(
+                            "thumbnail-rows",
+                            rows,
+                            cx.processor(|grid, rows: Range<usize>, window, cx| {
+                                grid.render_rows(rows, window, cx)
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .with_decoration(WatchRows(cx.weak_entity()))
+                        .size_full(),
+                    )
+                    .context_menu({
+                        let menu = self.menu.clone();
+                        move |popup, window, cx| build_menu(menu.get(), popup, window, cx)
                     }),
-                )
-                .track_scroll(&self.scroll)
-                .with_decoration(WatchRows(cx.weak_entity()))
-                .size_full(),
             )
             .child(Scrollbar::vertical(&self.scroll))
     }

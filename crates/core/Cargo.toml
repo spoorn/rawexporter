@@ -17,14 +17,28 @@ image = { workspace = true, features = ["jpeg", "png"] }
 jpeg-decoder.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# The shell's IFileOperation, which moves files to the Recycle Bin, is a COM interface.
-windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
+# The shell's IFileOperation, which moves files to the Recycle Bin, is a COM interface, and so
+# are the item lists Explorer and the Properties window are given. ShellExecuteExW, which opens
+# them, takes a registry key, and the shell's thread wakes by its id.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # `#[implement]`, behind the Recycle Bin's progress sink, expands to paths in it.
 windows-core.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_WindowsProgramming",
 ] }
 

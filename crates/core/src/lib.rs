@@ -3,7 +3,9 @@
 
 mod arw;
 pub mod browse;
+pub mod clipboard;
 pub mod delete;
+pub mod details;
 pub mod export;
 pub mod fileops;
 pub mod format;
@@ -11,4 +13,5 @@ mod heif;
 pub mod info;
 mod jpeg;
 mod metadata;
+pub mod shell;
 pub mod thumbnail;

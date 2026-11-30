@@ -179,6 +179,40 @@ impl Selection {
         }
     }
 
+    /// Changes the selection the way a right-click on the entry at `index` does, as in Explorer:
+    /// on an entry that isn't selected, it selects that alone; on one that is, the selection
+    /// stays, and the focus moves to it.
+    pub fn right_click(&mut self, entries: &[Entry], index: usize) {
+        let Some(entry) = entries.get(index) else {
+            return;
+        };
+        if self.selected.contains(&entry.path) {
+            self.focus = Some(entry.path.clone());
+        } else {
+            self.select_only(entries, index);
+        }
+    }
+
+    /// Follows entries that have been renamed, given as their old paths with their new ones.
+    pub fn rename(&mut self, renamed: &[(PathBuf, PathBuf)]) {
+        let new_path = |path: &PathBuf| {
+            renamed
+                .iter()
+                .find(|(old, _)| old == path)
+                .map(|(_, new)| new.clone())
+        };
+        self.selected = self
+            .selected
+            .iter()
+            .map(|path| new_path(path).unwrap_or_else(|| path.clone()))
+            .collect();
+        for path in [&mut self.anchor, &mut self.focus].into_iter().flatten() {
+            if let Some(new) = new_path(path) {
+                *path = new;
+            }
+        }
+    }
+
     /// Forgets entries that are no longer listed, as after a refresh.
     pub fn retain(&mut self, entries: &[Entry]) {
         let listed: HashSet<&Path> = entries.iter().map(|entry| entry.path.as_path()).collect();

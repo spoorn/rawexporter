@@ -1,10 +1,12 @@
-//! Moving photos into another folder, never over a file that's there unless the user says so.
+//! Moving and copying photos into another folder, never over a file that's there unless the user
+//! says so, and renaming them, or making a folder, never over anything at all.
 //!
 //! On the same drive a move is a rename, one that fails rather than replace a file of the same
 //! name. To another drive, the file is copied to a temporary file in the folder, the copy is read
 //! back to check it holds the same bytes, given the original's times and renamed into place, and
 //! only then is the original removed. A read-only original, as a photo protected in the camera,
-//! isn't removed: it's then in both places.
+//! isn't removed: it's then in both places. A copy is made the same way, on any drive, and the
+//! original stays.
 //!
 //! A file of the same name already in the folder is dealt with as [`OnConflict`] says: the new one
 //! stays where it was, or moves in under a name with a number, or takes its place, with the file
@@ -66,6 +68,12 @@ pub enum Outcome {
     /// It was copied to `to` on another drive and the copy checked, but the original stays, for
     /// `reason`, such as [`READ_ONLY`]: it's in both places.
     CopiedOnly { to: PathBuf, reason: String },
+    /// A copy of it is at `to`, checked, as [`copy_file`] makes one. The original stays.
+    Copied {
+        to: PathBuf,
+        /// A file of its name was there, and went to the Recycle Bin.
+        replaced: bool,
+    },
     /// It was gone from its folder already.
     Missing,
     /// The move was cancelled while it was copied. It's where it was, and the copy is gone.
@@ -90,8 +98,156 @@ pub fn move_file(
         on_conflict,
         recycle,
         cancel,
+        keep_source: false,
     }
     .run(source, folder)
+}
+
+/// Copies the file at `source` into `folder`, which has to be there, as [`move_file`] moves one
+/// to another drive: the copy is checked and given the original's times before it takes its
+/// name, and a read-only original makes a read-only copy. The original stays where it is. A file
+/// of the same name there is dealt with as for a move, and a copy stops once `cancel` is set,
+/// leaving nothing behind. Blocks until done, so call it off the UI thread.
+pub fn copy_file(
+    source: &Path,
+    folder: &Path,
+    on_conflict: OnConflict,
+    recycle: &dyn Fn(&Path) -> delete::Outcome,
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    Mover {
+        rename: rename_no_replace,
+        on_conflict,
+        recycle,
+        cancel,
+        keep_source: true,
+    }
+    .run(source, folder)
+}
+
+/// Why Windows wouldn't take `name` as the name of a file or folder, if it wouldn't: it's empty,
+/// has a character names can't have, ends in a space or a dot, which Windows drops, or is one of
+/// the names it keeps for devices, as `CON` or `COM1`.
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("Type a name");
+    }
+    if name
+        .chars()
+        .any(|character| character < ' ' || r#"<>:"/\|?*"#.contains(character))
+    {
+        return Some(r#"A name can't have any of < > : " / \ | ? * in it"#);
+    }
+    if name.ends_with([' ', '.']) {
+        return Some("A name can't end in a space or a dot");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let reserved = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || ["COM", "LPT"].iter().any(|device| {
+            stem.len() == 4
+                && stem.is_char_boundary(3)
+                && stem[..3].eq_ignore_ascii_case(device)
+                && stem[3..].chars().all(|digit| digit.is_ascii_digit())
+        });
+    if reserved {
+        return Some("Windows keeps that name for a device");
+    }
+    None
+}
+
+/// Gives the file or folder at `path` the name `name`, in the same folder, and returns its new
+/// path. It never replaces anything: when another file or folder has the name, nothing changes
+/// and the error says so. A name that differs only in case renames it too.
+pub fn rename(path: &Path, name: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    rename_with(rename_no_replace, path, name)
+}
+
+/// Renames each file or folder of `renames` to the name given with it, as [`rename`] does, and
+/// returns their new paths in the same order. Either all of them are renamed or none is: the
+/// names are looked at first, and should one rename fail even so, those done get their old names
+/// back.
+pub fn rename_all(renames: &[(PathBuf, String)]) -> Result<Vec<PathBuf>> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    rename_all_with(rename_no_replace, renames)
+}
+
+fn rename_with(rename: Rename, path: &Path, name: &str) -> Result<PathBuf> {
+    let old_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no name to change", path.display()))?;
+    if let Some(problem) = name_problem(name) {
+        bail!("{problem}");
+    }
+    let target = path.with_file_name(name);
+    if old_name == OsStr::new(name) {
+        return Ok(target);
+    }
+    match rename(path, &target) {
+        Ok(()) => Ok(target),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            bail!("{name} is already there: a file or folder of that name is in the folder")
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound && !is_taken(path) => {
+            bail!("{} is no longer in the folder", old_name.to_string_lossy())
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("unable to rename {} to {name}", old_name.to_string_lossy())),
+    }
+}
+
+fn rename_all_with(rename: Rename, renames: &[(PathBuf, String)]) -> Result<Vec<PathBuf>> {
+    // Looked at first, so a name that's taken renames nothing. A name only another of these has
+    // now is free once that one is renamed, but order would matter then; it's not offered.
+    for (path, name) in renames {
+        if let Some(problem) = name_problem(name) {
+            bail!("{problem}");
+        }
+        let target = path.with_file_name(name);
+        let same_file = path
+            .file_name()
+            .is_some_and(|old| old.to_string_lossy().eq_ignore_ascii_case(name));
+        if !same_file && is_taken(&target) {
+            bail!("{name} is already there: a file or folder of that name is in the folder");
+        }
+    }
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (path, name) in renames {
+        match rename_with(rename, path, name) {
+            Ok(target) => done.push((path.clone(), target)),
+            Err(error) => {
+                for (old, new) in done.iter().rev() {
+                    let _ = rename(new, old);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(done.into_iter().map(|(_, target)| target).collect())
+}
+
+/// Makes a folder called `name` in `folder`, and returns its path. Fails, making nothing, when a
+/// file or folder has that name already.
+pub fn new_folder(folder: &Path, name: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    if let Some(problem) = name_problem(name) {
+        bail!("{problem}");
+    }
+    let path = folder.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            bail!("{name} is already there: a file or folder of that name is in the folder")
+        }
+        Err(error) => Err(error).with_context(|| format!("unable to make {}", path.display())),
+    }
 }
 
 /// Makes `folder`, and the folders above it that are missing, for photos to be moved into from
@@ -160,6 +316,8 @@ struct Mover<'a> {
     on_conflict: OnConflict,
     recycle: &'a dyn Fn(&Path) -> delete::Outcome,
     cancel: &'a AtomicBool,
+    /// It copies: the original stays where it is, and the file is copied on any drive.
+    keep_source: bool,
 }
 
 impl Mover<'_> {
@@ -167,15 +325,31 @@ impl Mover<'_> {
         let name = source
             .file_name()
             .ok_or_else(|| anyhow!("{} has no file name", source.display()))?;
-        // A checked copy of the file in `folder`, once it's known to go to another drive.
+        // A checked copy of the file in `folder`, once it's known to go to another drive, or at
+        // once for a copy.
         let mut copy: Option<Staged> = None;
         let mut number = 1;
         let mut replaced = false;
         for _ in 0..MAX_ATTEMPTS {
             let target = numbered(folder, name, number);
+            if self.keep_source && copy.is_none() {
+                if !is_taken(source) {
+                    return Ok(Outcome::Missing);
+                }
+                // A name that's taken and kept needs no copy.
+                if self.on_conflict == OnConflict::Skip && is_taken(&target) {
+                    return Ok(Outcome::Skipped { existing: target });
+                }
+                match self.copy(source, folder, name)? {
+                    Some(staged) => copy = Some(staged),
+                    None => return Ok(Outcome::Cancelled),
+                }
+            }
             let from = copy.as_ref().map_or(source, |copy| copy.path.as_path());
             let error = match (self.rename)(from, &target) {
-                Ok(()) => return Ok(placed(source, target, copy, replaced)),
+                Ok(()) => {
+                    return Ok(placed(source, target, copy, replaced, self.keep_source));
+                }
                 Err(error) => error,
             };
             if copy.is_none() && crosses_drives(&error) {
@@ -330,8 +504,15 @@ impl Mover<'_> {
 }
 
 /// What became of a file now at `target`. A copy's original is removed now, unless it's read-only
-/// or can't be, which leaves the file in both places.
-fn placed(source: &Path, target: PathBuf, copy: Option<Staged>, replaced: bool) -> Outcome {
+/// or can't be, which leaves the file in both places, or unless `keep_source` says it was a copy
+/// all along.
+fn placed(
+    source: &Path,
+    target: PathBuf,
+    copy: Option<Staged>,
+    replaced: bool,
+    keep_source: bool,
+) -> Outcome {
     let Some(mut copy) = copy else {
         return Outcome::Moved {
             to: target,
@@ -347,6 +528,14 @@ fn placed(source: &Path, target: PathBuf, copy: Option<Staged>, replaced: bool) 
             permissions.set_readonly(true);
             let _ = fs::set_permissions(&target, permissions);
         }
+    }
+    if keep_source {
+        return Outcome::Copied {
+            to: target,
+            replaced,
+        };
+    }
+    if copy.read_only {
         return Outcome::CopiedOnly {
             to: target,
             reason: READ_ONLY.to_owned(),
@@ -464,9 +653,16 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Elsewhere, for the tests: a hard link fails as the rename should, when the name is taken and
-/// across file systems.
+/// across file systems. A folder can't have one, so its name is looked at first, which leaves a
+/// moment for another to take it; Windows' rename has no such gap.
 #[cfg(not(windows))]
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(from)?.is_dir() {
+        if is_taken(to) {
+            return Err(io::Error::from(ErrorKind::AlreadyExists));
+        }
+        return fs::rename(from, to);
+    }
     fs::hard_link(from, to)?;
     if let Err(error) = fs::remove_file(from) {
         let _ = fs::remove_file(to);
@@ -524,6 +720,21 @@ mod tests {
         /// Moves the photo into `ARW` with `rename`, sending what it replaces into `bin`, or
         /// with `no_bin` saying there's no Recycle Bin there.
         fn move_with(&self, rename: Rename, on_conflict: OnConflict, no_bin: bool) -> Outcome {
+            self.run(rename, on_conflict, no_bin, false)
+        }
+
+        /// Copies the photo into `ARW`, as [`Fixture::move_with`] moves it.
+        fn copy_with(&self, rename: Rename, on_conflict: OnConflict, no_bin: bool) -> Outcome {
+            self.run(rename, on_conflict, no_bin, true)
+        }
+
+        fn run(
+            &self,
+            rename: Rename,
+            on_conflict: OnConflict,
+            no_bin: bool,
+            keep_source: bool,
+        ) -> Outcome {
             let bin = self.folder("bin");
             let recycle = |path: &Path| {
                 if no_bin {
@@ -538,6 +749,7 @@ mod tests {
                 on_conflict,
                 recycle: &recycle,
                 cancel: &cancel,
+                keep_source,
             }
             .run(&self.photo, &self.folder("ARW"))
             .unwrap()
@@ -755,6 +967,7 @@ mod tests {
             on_conflict: OnConflict::Replace,
             recycle: &recycle,
             cancel: &cancel,
+            keep_source: false,
         }
         .run(&fixture.photo, &fixture.folder("ARW"))
         .unwrap();
@@ -779,18 +992,234 @@ mod tests {
         let recycle = |_: &Path| delete::Outcome::Deleted;
         let cancel = AtomicBool::new(true);
 
-        let outcome = Mover {
-            rename: across_drives,
-            on_conflict: OnConflict::Skip,
-            recycle: &recycle,
-            cancel: &cancel,
+        for keep_source in [false, true] {
+            let outcome = Mover {
+                rename: across_drives,
+                on_conflict: OnConflict::Skip,
+                recycle: &recycle,
+                cancel: &cancel,
+                keep_source,
+            }
+            .run(&fixture.photo, &fixture.folder("ARW"))
+            .unwrap();
+
+            assert_eq!(outcome, Outcome::Cancelled);
+            assert!(fixture.names("ARW").is_empty());
+            assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "the photo");
         }
-        .run(&fixture.photo, &fixture.folder("ARW"))
+    }
+
+    fn copied(fixture: &Fixture, name: &str, replaced: bool) -> Outcome {
+        Outcome::Copied {
+            to: fixture.folder("ARW").join(name),
+            replaced,
+        }
+    }
+
+    #[test]
+    fn copies_a_file_on_any_drive_and_keeps_the_original() {
+        let fixture = Fixture::new();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_modified(&fixture.photo, modified);
+
+        for rename in [rename_no_replace as Rename, across_drives] {
+            let outcome = fixture.copy_with(rename, OnConflict::KeepBoth, false);
+            assert!(matches!(outcome, Outcome::Copied { .. }), "{outcome:?}");
+        }
+
+        // The second copy found the first's name taken.
+        assert_eq!(fixture.names("ARW"), ["DSC00001 (2).ARW", "DSC00001.ARW"]);
+        assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "the photo");
+        for name in ["DSC00001.ARW", "DSC00001 (2).ARW"] {
+            let copy = fixture.folder("ARW").join(name);
+            assert_eq!(fs::read_to_string(&copy).unwrap(), "the photo");
+            assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), modified);
+        }
+    }
+
+    #[test]
+    fn a_copy_skips_a_name_that_is_taken_and_replaces_through_the_recycle_bin() {
+        let fixture = Fixture::new();
+        let existing = fixture.existing("DSC00001.ARW", "another photo");
+
+        let skipped = fixture.copy_with(rename_no_replace, OnConflict::Skip, false);
+
+        assert_eq!(
+            skipped,
+            Outcome::Skipped {
+                existing: existing.clone()
+            }
+        );
+        assert_eq!(fixture.names("ARW"), ["DSC00001.ARW"]);
+
+        let not_replaced = fixture.copy_with(rename_no_replace, OnConflict::Replace, true);
+        assert_eq!(
+            not_replaced,
+            Outcome::NotReplaced {
+                existing: existing.clone()
+            }
+        );
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "another photo");
+        assert_eq!(fixture.names("ARW"), ["DSC00001.ARW"]);
+
+        let replaced = fixture.copy_with(rename_no_replace, OnConflict::Replace, false);
+        assert_eq!(replaced, copied(&fixture, "DSC00001.ARW", true));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "the photo");
+        let recycled = fixture.folder("bin").join("DSC00001.ARW");
+        assert_eq!(fs::read_to_string(recycled).unwrap(), "another photo");
+        assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "the photo");
+    }
+
+    #[test]
+    fn a_copy_of_a_read_only_photo_is_read_only_too() {
+        let fixture = Fixture::new();
+        set_read_only(&fixture.photo, true);
+
+        let outcome = fixture.copy_with(rename_no_replace, OnConflict::Skip, false);
+
+        assert_eq!(outcome, copied(&fixture, "DSC00001.ARW", false));
+        let copy = fixture.folder("ARW").join("DSC00001.ARW");
+        assert!(fs::metadata(&copy).unwrap().permissions().readonly());
+        assert!(fixture.photo.exists());
+        set_read_only(&fixture.photo, false);
+        set_read_only(&copy, false);
+    }
+
+    #[test]
+    fn a_copy_of_a_photo_gone_already_is_missing() {
+        let fixture = Fixture::new();
+        fs::remove_file(&fixture.photo).unwrap();
+
+        let outcome = fixture.copy_with(rename_no_replace, OnConflict::KeepBoth, false);
+
+        assert_eq!(outcome, Outcome::Missing);
+        assert!(fixture.names("ARW").is_empty());
+    }
+
+    #[test]
+    fn names_windows_takes_and_those_it_does_not() {
+        for good in ["DSC00001.ARW", "Selects", "Console", "COM10", "Lisbon 2026"] {
+            assert_eq!(name_problem(good), None, "{good}");
+        }
+        for bad in [
+            "", "  ", "a/b", r"a\b", "a:b", "a?", "end.", "end ", "CON", "nul.jpg",
+        ] {
+            assert!(name_problem(bad).is_some(), "{bad:?}");
+        }
+        for device in ["com1", "COM0", "LPT9.txt", "con.txt.bak"] {
+            assert!(name_problem(device).is_some(), "{device}");
+        }
+    }
+
+    #[test]
+    fn renames_a_photo_and_never_over_another() {
+        let fixture = Fixture::new();
+        let taken = fixture.folder("DCIM").join("Taken.ARW");
+        fs::write(&taken, "another photo").unwrap();
+
+        let renamed = rename(&fixture.photo, "Harbour.ARW").unwrap();
+
+        assert_eq!(renamed, fixture.folder("DCIM").join("Harbour.ARW"));
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "the photo");
+        let error = rename(&renamed, "Taken.ARW").unwrap_err().to_string();
+        assert!(error.contains("already there"), "{error}");
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "another photo");
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "the photo");
+        // A bad name changes nothing.
+        assert!(rename(&renamed, "a?b.ARW").is_err());
+        assert_eq!(fixture.names("DCIM"), ["Harbour.ARW", "Taken.ARW"]);
+        // Its own name is no change at all.
+        assert_eq!(rename(&renamed, "Harbour.ARW").unwrap(), renamed);
+    }
+
+    #[test]
+    fn renames_a_folder() {
+        let fixture = Fixture::new();
+
+        let renamed = rename(&fixture.folder("ARW"), "Raw").unwrap();
+
+        assert_eq!(renamed, fixture.folder("Raw"));
+        assert!(renamed.is_dir());
+        assert!(!fixture.folder("ARW").exists());
+    }
+
+    #[test]
+    fn renames_the_formats_of_a_shot_together_or_not_at_all() {
+        let fixture = Fixture::new();
+        let hif = fixture.folder("DCIM").join("DSC00001.HIF");
+        fs::write(&hif, "the other format").unwrap();
+
+        let renamed = rename_all(&[
+            (fixture.photo.clone(), "Harbour.ARW".to_owned()),
+            (hif.clone(), "Harbour.HIF".to_owned()),
+        ])
         .unwrap();
 
-        assert_eq!(outcome, Outcome::Cancelled);
-        assert!(fixture.names("ARW").is_empty());
-        assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "the photo");
+        assert_eq!(
+            renamed,
+            [
+                fixture.folder("DCIM").join("Harbour.ARW"),
+                fixture.folder("DCIM").join("Harbour.HIF")
+            ]
+        );
+        assert_eq!(fixture.names("DCIM"), ["Harbour.ARW", "Harbour.HIF"]);
+
+        // One name taken: neither is renamed.
+        fs::write(fixture.folder("DCIM").join("Pier.HIF"), "taken").unwrap();
+        let error = rename_all(&[
+            (renamed[0].clone(), "Pier.ARW".to_owned()),
+            (renamed[1].clone(), "Pier.HIF".to_owned()),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Pier.HIF is already there"), "{error}");
+        assert_eq!(
+            fixture.names("DCIM"),
+            ["Harbour.ARW", "Harbour.HIF", "Pier.HIF"]
+        );
+    }
+
+    #[test]
+    fn a_rename_that_fails_part_way_puts_the_names_back() {
+        let fixture = Fixture::new();
+        let hif = fixture.folder("DCIM").join("DSC00001.HIF");
+        fs::write(&hif, "the other format").unwrap();
+        // Takes the second name between the look and the rename, as another program could.
+        fn racing(from: &Path, to: &Path) -> io::Result<()> {
+            if to.file_name() == Some(OsStr::new("Harbour.HIF")) {
+                return Err(io::Error::from(ErrorKind::AlreadyExists));
+            }
+            rename_no_replace(from, to)
+        }
+
+        let result = rename_all_with(
+            racing,
+            &[
+                (fixture.photo.clone(), "Harbour.ARW".to_owned()),
+                (hif, "Harbour.HIF".to_owned()),
+            ],
+        );
+
+        assert!(result.is_err());
+        assert_eq!(fixture.names("DCIM"), ["DSC00001.ARW", "DSC00001.HIF"]);
+    }
+
+    #[test]
+    fn makes_a_new_folder_but_not_over_anything() {
+        let fixture = Fixture::new();
+
+        let made = new_folder(&fixture.folder("DCIM"), "Selects").unwrap();
+
+        assert!(made.is_dir());
+        let error = new_folder(&fixture.folder("DCIM"), "Selects")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already there"), "{error}");
+        let error = new_folder(&fixture.folder("DCIM"), "DSC00001.ARW")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already there"), "{error}");
+        assert!(new_folder(&fixture.folder("DCIM"), "a|b").is_err());
     }
 
     #[test]
