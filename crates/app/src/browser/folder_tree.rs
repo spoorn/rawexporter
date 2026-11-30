@@ -1,6 +1,7 @@
 //! The folder tree on the left: the drives, and the folders under them, loaded as they're
-//! expanded. Clicking a folder opens it, and the tree follows the folder that's open. The drives
-//! are checked every few seconds, so a card put in or taken out shows up.
+//! expanded. Clicking a folder opens and expands it, while its arrow only expands or collapses
+//! it, and the tree follows the folder that's open. The drives are checked every few seconds, so
+//! a card put in or taken out shows up.
 
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -59,6 +60,12 @@ impl Node {
     /// Whether to show an expand arrow: unless the node is known to have no subfolders.
     pub fn may_have_children(&self) -> bool {
         self.ready && !matches!(&self.children, Children::Loaded(children) if children.is_empty())
+    }
+
+    /// Whether to show the node as expanded, as an open folder: not once it's known to have no
+    /// subfolders, though a click expanded it, since nothing shows under it.
+    pub fn shows_expanded(&self) -> bool {
+        self.expanded && self.may_have_children()
     }
 }
 
@@ -146,12 +153,19 @@ impl TreeModel {
     /// Expands or collapses a node. Returns the node when its subfolders have to be loaded; they
     /// are then marked as loading.
     pub fn toggle(&mut self, id: NodeId) -> Option<NodeId> {
-        let node = &mut self.nodes[id];
-        if node.expanded {
-            node.expanded = false;
-            self.rebuild_rows();
-            return None;
+        if !self.nodes[id].expanded {
+            return self.expand(id);
         }
+        self.nodes[id].expanded = false;
+        self.rebuild_rows();
+        None
+    }
+
+    /// Expands a node, unless it's a drive with nothing in it. Returns the node when its
+    /// subfolders have to be loaded: the first time, and again after they couldn't be listed.
+    /// They are then marked as loading.
+    pub fn expand(&mut self, id: NodeId) -> Option<NodeId> {
+        let node = &mut self.nodes[id];
         if !node.ready {
             return None;
         }
@@ -424,7 +438,13 @@ impl FolderTree {
         cx.notify();
     }
 
+    /// Opens a folder clicked in the tree, and expands it to show the folders in it. A click
+    /// leaves an expanded folder expanded, so a double-click doesn't expand it and collapse it
+    /// again: its second click is a click too.
     fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(id) = self.model.expand(id) {
+            self.load(id, cx);
+        }
         let path = self.model.node(id).path.clone();
         self.model.select(Some(id));
         cx.emit(FolderTreeEvent::Open(path));
@@ -488,7 +508,7 @@ impl FolderTree {
         let icon = match node.kind {
             NodeKind::Drive(RootKind::Network) => IconName::Network,
             NodeKind::Drive(_) => IconName::HardDrive,
-            NodeKind::Folder if node.expanded => IconName::FolderOpen,
+            NodeKind::Folder if node.shows_expanded() => IconName::FolderOpen,
             NodeKind::Folder => IconName::Folder,
         };
 
@@ -550,6 +570,12 @@ impl Render for FolderTree {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::fs;
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+
     use super::*;
 
     fn drive(letter: char, ready: bool) -> Root {
@@ -618,6 +644,59 @@ mod tests {
     }
 
     #[test]
+    fn expanding_again_keeps_the_subfolders_showing() {
+        let mut model = model();
+
+        assert_eq!(model.expand(0), Some(0));
+        // Nor does it list them twice, as for a double-click while they load.
+        assert_eq!(model.expand(0), None);
+        model.finish_loading(0, folders(r"C:\", &["Photos", "Users"]));
+        assert_eq!(model.expand(0), None);
+
+        assert_eq!(
+            row_names(&model),
+            ["Local Disk (C:)", "Photos", "Users", "Local Disk (E:)"]
+        );
+        // The arrow still collapses it.
+        assert_eq!(model.toggle(0), None);
+        assert_eq!(row_names(&model), ["Local Disk (C:)", "Local Disk (E:)"]);
+    }
+
+    #[test]
+    fn expanding_a_folder_that_could_not_be_listed_tries_again() {
+        let mut model = model();
+        model.expand(0);
+        model.finish_loading(0, None);
+        assert_eq!(model.rows().len(), 2);
+
+        assert_eq!(model.expand(0), Some(0));
+        model.finish_loading(0, folders(r"C:\", &["Users"]));
+        assert_eq!(
+            row_names(&model),
+            ["Local Disk (C:)", "Users", "Local Disk (E:)"]
+        );
+    }
+
+    #[test]
+    fn a_folder_without_subfolders_looks_closed_once_expanded() {
+        let mut model = model();
+        model.expand(0);
+        model.finish_loading(0, folders(r"C:\", &["Empty", "Photos"]));
+        let (empty, photos) = (model.rows()[1], model.rows()[2]);
+
+        model.expand(empty);
+        model.expand(photos);
+        // Until it's listed, it may have some.
+        assert!(model.node(empty).shows_expanded());
+        model.finish_loading(empty, Some(Vec::new()));
+        model.finish_loading(photos, folders(r"C:\Photos", &["2026"]));
+
+        assert!(!model.node(empty).shows_expanded());
+        assert!(model.node(photos).shows_expanded());
+        assert!(model.node(0).shows_expanded());
+    }
+
+    #[test]
     fn hides_the_expand_arrow_of_a_folder_without_subfolders() {
         let mut model = model();
         model.toggle(0);
@@ -635,7 +714,9 @@ mod tests {
         let mut model = model();
 
         assert_eq!(model.toggle(1), None);
+        assert_eq!(model.expand(1), None);
         assert_eq!(model.rows().len(), 2);
+        assert!(!model.node(1).expanded);
     }
 
     #[test]
@@ -757,5 +838,73 @@ mod tests {
             model.reveal(Path::new(r"C:\Users\Locked")),
             Reveal::NotFound
         );
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_folder_expands_it(cx: &mut TestAppContext) {
+        let card = tempfile::tempdir().unwrap();
+        let root = card.path().to_path_buf();
+        let dcim = root.join("DCIM");
+        fs::create_dir_all(dcim.join("100MSDCF")).unwrap();
+        let tree = cx.new(|cx| FolderTree::new(ListOptions::default(), cx));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let opened = opened.clone();
+            cx.subscribe(&tree, move |_, event: &FolderTreeEvent, _| {
+                if let FolderTreeEvent::Open(path) = event {
+                    opened.borrow_mut().push(path.clone());
+                }
+            })
+            .detach();
+        });
+        // Once the drives are listed, the temp folder takes their place, as a card.
+        cx.run_until_parked();
+        tree.update(cx, |tree, cx| {
+            let card = Root {
+                path: root.clone(),
+                name: "Card".to_owned(),
+                kind: RootKind::Removable,
+                ready: true,
+            };
+            tree.drives_changed(vec![card], cx);
+        });
+        // Clicks the folder in `row`, and reveals it, as the browser does once it opens it.
+        let click = |row: usize, cx: &mut TestAppContext| {
+            tree.update(cx, |tree, cx| {
+                let id = tree.model.rows()[row];
+                tree.open(id, cx);
+                let path = tree.model.node(id).path.clone();
+                tree.reveal(Some(path), cx);
+            });
+        };
+        let rows = |cx: &TestAppContext| {
+            tree.read_with(cx, |tree, _| {
+                let names = row_names(&tree.model);
+                names.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            })
+        };
+
+        click(0, cx);
+        cx.run_until_parked();
+        assert_eq!(rows(cx), ["Card", "DCIM"]);
+        // A double-click, whose second click comes before the folder is listed.
+        click(1, cx);
+        click(1, cx);
+        cx.run_until_parked();
+        assert_eq!(rows(cx), ["Card", "DCIM", "100MSDCF"]);
+        // A click once it's expanded leaves it so.
+        click(1, cx);
+        cx.run_until_parked();
+        assert_eq!(rows(cx), ["Card", "DCIM", "100MSDCF"]);
+
+        assert_eq!(
+            *opened.borrow(),
+            [root, dcim.clone(), dcim.clone(), dcim.clone()]
+        );
+        let selected = tree.read_with(cx, |tree, _| {
+            let id = tree.model.selected()?;
+            Some(tree.model.node(id).path.clone())
+        });
+        assert_eq!(selected, Some(dcim));
     }
 }

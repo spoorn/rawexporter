@@ -8,7 +8,8 @@ The app is in early development. It browses folders like a file explorer, with
 a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
 Thumbnails show for all four formats, HIF included, and the Details list shows
 each photo's dimensions and the date it was taken. A camera card shows up in
-the folder tree when it's put in.
+the folder tree when it's put in. Clicking a folder in the tree opens it and
+shows the folders inside.
 
 Double-click a photo, or press Enter, to open it in the viewer, fitted to the
 window. It shows the camera's built-in preview at once, then a sharper picture

@@ -288,9 +288,12 @@ mean rewriting `crates/app`.
   the toolbar. Thumbnails mode is the default; a toolbar slider sets the
   thumbnail size. Both modes show the same entries and selection, and
   switching keeps the same ones in view. The tree's roots are the drives,
-  including removable ones such as the camera's SD card. Sort by name, date,
-  size or type; multi-select with mouse and keyboard. The browser opens with
-  the view, sort order, thumbnail size and tree width it was left with.
+  including removable ones such as the camera's SD card. A click on a folder
+  in the tree opens and expands it, and leaves an expanded one expanded, so a
+  double-click doesn't collapse it; its arrow expands or collapses it without
+  opening it. Sort by name, date, size or type; multi-select with mouse and
+  keyboard. The browser opens with the view, sort order, thumbnail size and
+  tree width it was left with.
 - Drives are checked every 2 seconds, asking only the removable ones, so a
   card put in or taken out shows up in the tree. When it's the open folder's
   drive, the folder is listed again: a card taken out shows the error.
