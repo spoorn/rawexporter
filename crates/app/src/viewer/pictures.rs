@@ -1,9 +1,9 @@
 //! The viewer's pictures of a photo and how they're made, in the background. A photo shows first
-//! as the quick picture built into it, if it has one, then as one fitted to the pane. Zoomed in
+//! as the quick picture built into it, if it has one, then as one fitted to its cell. Zoomed in
 //! past Fit, it's decoded at its full size, and below 50% it's drawn from a copy of that shrunk
 //! to the zoom: GPUI draws without mipmaps, so a picture drawn at less than half its size would
-//! shimmer. [`wanted`] works out what's needed next, [`wanted_ahead`] what to make ahead for the
-//! photos next to it, and [`best`] which picture to draw.
+//! shimmer. [`wanted`] works out what's needed next for each photo shown, [`wanted_ahead`] what
+//! to make ahead for the photos next to them, and [`best`] which picture to draw.
 
 use std::cmp::Reverse;
 use std::path::Path;
@@ -65,26 +65,29 @@ pub struct Have {
     pub scaled: Option<u32>,
 }
 
-/// What to make next for the photo `state` shows, when it `has` these pictures: nothing, until
-/// the photo is listed and the pane measured, or while what it has will do.
+/// What to make next for the photo at `path`, one of those `state` shows, when it `has` these
+/// pictures: nothing, until the photo is listed, the pane measured and the size of the photo the
+/// zoom follows read, or while what it has will do.
 ///
-/// - At Fit, a picture fitted to the pane. One at most 2% short will do, and one at most twice
+/// - At Fit, a picture fitted to its cell. One at most 2% short will do, and one at most twice
 ///   the size, as the camera's 1616-pixel preview does on a 1080p screen.
 /// - Zoomed in past Fit, the full picture, which is drawn as it is from 50% up.
 /// - Below 50%, a copy of the full picture the size it's drawn at.
-pub fn wanted(state: &ViewerState, has: Have) -> Option<Wanted> {
-    state.position()?;
-    if state.dimensions().is_none() {
+pub fn wanted(state: &ViewerState, path: &Path, has: Have) -> Option<Wanted> {
+    if !state.shot().contains(&path) {
+        return None;
+    }
+    if state.size_of(path).is_none() {
         return Some(Wanted::First);
     }
-    match state.picture_size()? {
+    match state.picture_size_of(path)? {
         PictureSize::Fitted(side) => fitted_wanted(side, has.fitted),
         PictureSize::Full(side) => {
-            // A photo no larger than the pane has its full picture fitted already.
+            // A photo no larger than its cell has its full picture fitted already.
             let Some(full) = has.full.or(has.fitted.filter(|&fitted| fitted >= side)) else {
                 return Some(Wanted::Full(side));
             };
-            let drawn = state.drawn_side()?;
+            let drawn = state.drawn_side_of(path)?;
             if clean(full, drawn) {
                 return None;
             }
@@ -96,19 +99,20 @@ pub fn wanted(state: &ViewerState, has: Have) -> Option<Wanted> {
     }
 }
 
-/// What to make next for a photo next to the one `state` shows, so that a step to it shows at
+/// What to make next for a photo next to the ones `state` shows, so that a step to it shows at
 /// once what Fit draws of it in the same pane: its size and quick picture, then, if that won't do,
-/// a picture fitted to the pane. It has `dimensions`, once read, and a fitted picture `fitted`
-/// pixels long.
+/// a picture fitted to its cell, the pane split for the `photos` photos of its shot. It has
+/// `dimensions`, once read, and a fitted picture `fitted` pixels long.
 pub fn wanted_ahead(
     state: &ViewerState,
+    photos: usize,
     dimensions: Option<(u32, u32)>,
     fitted: Option<u32>,
 ) -> Option<Wanted> {
     let Some(dimensions) = dimensions else {
         return Some(Wanted::First);
     };
-    fitted_wanted(state.fit_side(dimensions)?, fitted)
+    fitted_wanted(state.fit_side(dimensions, photos)?, fitted)
 }
 
 /// What Fit needs to draw a photo `side` pixels long, with a picture `fitted` pixels long: nothing
@@ -214,6 +218,11 @@ mod tests {
 
     use super::*;
 
+    /// The photo the tests view.
+    fn photo() -> &'static Path {
+        Path::new("photo.jpg")
+    }
+
     /// The viewer open on the only photo of a folder, before it knows anything about it.
     fn opened() -> (ViewerState, PathBuf) {
         let path = PathBuf::from("photo.jpg");
@@ -224,7 +233,7 @@ mod tests {
             size: None,
             modified: None,
         };
-        (ViewerState::open(&[entry], &path).unwrap(), path)
+        (ViewerState::open(&[entry], &path, false).unwrap(), path)
     }
 
     /// The viewer on a photo of `width` by `height`, in a 900 by 600 pane at `scale`.
@@ -245,14 +254,20 @@ mod tests {
     #[test]
     fn asks_for_the_size_first_then_a_picture_the_size_the_photo_is_drawn_at() {
         let (mut state, path) = opened();
-        assert_eq!(wanted(&state, Have::default()), Some(Wanted::First));
+        assert_eq!(
+            wanted(&state, photo(), Have::default()),
+            Some(Wanted::First)
+        );
 
         // The size alone isn't enough: the pane has to be measured too.
         state.set_dimensions(&path, 6192, 4128);
-        assert_eq!(wanted(&state, Have::default()), None);
+        assert_eq!(wanted(&state, photo(), Have::default()), None);
 
         state.resize(900.0, 600.0, 1.0);
-        assert_eq!(wanted(&state, Have::default()), Some(Wanted::Fitted(900)));
+        assert_eq!(
+            wanted(&state, photo(), Have::default()),
+            Some(Wanted::Fitted(900))
+        );
     }
 
     #[test]
@@ -260,26 +275,38 @@ mod tests {
         // At 1.5x the 900 by 600 pane is 1350 by 900 screen pixels.
         let state = viewing(6192, 4128, 1.5);
 
-        assert_eq!(wanted(&state, fitted(1323)), None);
-        assert_eq!(wanted(&state, fitted(1322)), Some(Wanted::Fitted(1350)));
+        assert_eq!(wanted(&state, photo(), fitted(1323)), None);
+        assert_eq!(
+            wanted(&state, photo(), fitted(1322)),
+            Some(Wanted::Fitted(1350))
+        );
         // A JPEG's eighth-size picture is too small.
-        assert_eq!(wanted(&state, fitted(774)), Some(Wanted::Fitted(1350)));
+        assert_eq!(
+            wanted(&state, photo(), fitted(774)),
+            Some(Wanted::Fitted(1350))
+        );
     }
 
     #[test]
     fn a_picture_shrunk_past_half_its_size_is_made_again_smaller() {
         let state = viewing(6192, 4128, 1.0);
 
-        assert_eq!(wanted(&state, fitted(1800)), None);
-        assert_eq!(wanted(&state, fitted(1801)), Some(Wanted::Fitted(900)));
+        assert_eq!(wanted(&state, photo(), fitted(1800)), None);
+        assert_eq!(
+            wanted(&state, photo(), fitted(1801)),
+            Some(Wanted::Fitted(900))
+        );
     }
 
     #[test]
     fn a_small_image_shows_at_its_own_size() {
         let state = viewing(30, 20, 1.0);
 
-        assert_eq!(wanted(&state, Have::default()), Some(Wanted::Fitted(30)));
-        assert_eq!(wanted(&state, fitted(30)), None);
+        assert_eq!(
+            wanted(&state, photo(), Have::default()),
+            Some(Wanted::Fitted(30))
+        );
+        assert_eq!(wanted(&state, photo(), fitted(30)), None);
     }
 
     #[test]
@@ -288,7 +315,7 @@ mod tests {
 
         state.update_entries(&[]);
 
-        assert_eq!(wanted(&state, Have::default()), None);
+        assert_eq!(wanted(&state, photo(), Have::default()), None);
     }
 
     #[test]
@@ -299,21 +326,25 @@ mod tests {
         let drawn = state.drawn_side().unwrap();
         assert_eq!(drawn, 1548);
 
-        assert_eq!(wanted(&state, fitted(900)), Some(Wanted::Full(6192)));
+        assert_eq!(
+            wanted(&state, photo(), fitted(900)),
+            Some(Wanted::Full(6192))
+        );
         let full = Have {
             full: Some(6192),
             ..fitted(900)
         };
-        assert_eq!(wanted(&state, full), Some(Wanted::Scaled(1548)));
+        assert_eq!(wanted(&state, photo(), full), Some(Wanted::Scaled(1548)));
         let scaled = Have {
             scaled: Some(1548),
             ..full
         };
-        assert_eq!(wanted(&state, scaled), None);
+        assert_eq!(wanted(&state, photo(), scaled), None);
         // A copy made at a lower zoom is too soft now: another is made.
         assert_eq!(
             wanted(
                 &state,
+                photo(),
                 Have {
                     scaled: Some(1200),
                     ..full
@@ -324,12 +355,12 @@ mod tests {
 
         // From 50% up, the full picture is drawn as it is.
         state.zoom_to(0.5, None);
-        assert_eq!(wanted(&state, full), None);
+        assert_eq!(wanted(&state, photo(), full), None);
         state.zoom_to(4.0, None);
-        assert_eq!(wanted(&state, full), None);
+        assert_eq!(wanted(&state, photo(), full), None);
         // Back at Fit, the fitted picture will do again.
         state.zoom_to(0.1, None);
-        assert_eq!(wanted(&state, fitted(900)), None);
+        assert_eq!(wanted(&state, photo(), fitted(900)), None);
     }
 
     #[test]
@@ -338,7 +369,7 @@ mod tests {
 
         state.zoom_to(4.0, None);
 
-        assert_eq!(wanted(&state, fitted(30)), None);
+        assert_eq!(wanted(&state, photo(), fitted(30)), None);
     }
 
     #[test]
@@ -347,32 +378,123 @@ mod tests {
         let mut state = viewing(6192, 4128, 1.5);
 
         // First the size and quick picture, as for the photo shown.
-        assert_eq!(wanted_ahead(&state, None, None), Some(Wanted::First));
+        assert_eq!(wanted_ahead(&state, 1, None, None), Some(Wanted::First));
         // The camera's preview will do; an eighth of a JPEG won't.
-        assert_eq!(wanted_ahead(&state, Some((6192, 4128)), Some(1323)), None);
         assert_eq!(
-            wanted_ahead(&state, Some((6192, 4128)), Some(774)),
+            wanted_ahead(&state, 1, Some((6192, 4128)), Some(1323)),
+            None
+        );
+        assert_eq!(
+            wanted_ahead(&state, 1, Some((6192, 4128)), Some(774)),
             Some(Wanted::Fitted(1350))
         );
         // A photo turned on its side fits by its height.
         assert_eq!(
-            wanted_ahead(&state, Some((4128, 6192)), None),
+            wanted_ahead(&state, 1, Some((4128, 6192)), None),
             Some(Wanted::Fitted(900))
         );
         // A small one shows at its own size.
-        assert_eq!(wanted_ahead(&state, Some((30, 20)), Some(30)), None);
+        assert_eq!(wanted_ahead(&state, 1, Some((30, 20)), Some(30)), None);
 
         // Zoomed in on the photo shown, the next is still asked for as Fit draws it.
         state.zoom_to(1.0, None);
-        assert_eq!(wanted_ahead(&state, Some((6192, 4128)), Some(1323)), None);
+        assert_eq!(
+            wanted_ahead(&state, 1, Some((6192, 4128)), Some(1323)),
+            None
+        );
     }
 
     #[test]
     fn asks_ahead_for_nothing_sized_before_the_pane_is_measured() {
         let (state, _) = opened();
 
-        assert_eq!(wanted_ahead(&state, None, None), Some(Wanted::First));
-        assert_eq!(wanted_ahead(&state, Some((6192, 4128)), None), None);
+        assert_eq!(wanted_ahead(&state, 1, None, None), Some(Wanted::First));
+        assert_eq!(wanted_ahead(&state, 1, Some((6192, 4128)), None), None);
+    }
+
+    fn entry(name: &str) -> Entry {
+        let path = PathBuf::from(name);
+        Entry {
+            kind: EntryKind::Image(ImageFormat::from_path(&path).unwrap()),
+            path,
+            name: name.to_owned(),
+            size: None,
+            modified: None,
+        }
+    }
+
+    /// The viewer on `photo.jpg` with `photo.png` side by side, in two cells of 500 by 602, before
+    /// it knows anything about them.
+    fn side_by_side() -> ViewerState {
+        let entries = [entry("photo.jpg"), entry("photo.png")];
+        let mut state = ViewerState::open(&entries, photo(), true).unwrap();
+        state.resize(1002.0, 602.0, 1.0);
+        state
+    }
+
+    #[test]
+    fn asks_for_each_photo_side_by_side_at_the_size_it_is_drawn() {
+        let png = Path::new("photo.png");
+        let mut state = side_by_side();
+        state.set_dimensions(photo(), 6000, 4000);
+        state.set_dimensions(png, 3000, 2000);
+
+        // The PNG, half the JPEG's size, takes the same rectangle, a cell wide.
+        assert_eq!(
+            wanted(&state, photo(), Have::default()),
+            Some(Wanted::Fitted(500))
+        );
+        assert_eq!(
+            wanted(&state, png, Have::default()),
+            Some(Wanted::Fitted(500))
+        );
+
+        // At 100% of the JPEG, the PNG is at 200%: its full picture is drawn as it is.
+        state.zoom_to(1.0, None);
+        assert_eq!(wanted(&state, png, fitted(500)), Some(Wanted::Full(3000)));
+        let full = Have {
+            full: Some(3000),
+            ..fitted(500)
+        };
+        assert_eq!(wanted(&state, png, full), None);
+        // At 20%, the PNG is drawn 1200 pixels long, from a copy of its full picture.
+        state.zoom_to(0.2, None);
+        assert_eq!(wanted(&state, png, full), Some(Wanted::Scaled(1200)));
+
+        // Nothing for a photo that isn't shown.
+        let other = Path::new("other.png");
+        assert_eq!(wanted(&state, other, Have::default()), None);
+    }
+
+    #[test]
+    fn a_photo_side_by_side_waits_for_the_size_of_the_one_the_zoom_follows() {
+        let png = Path::new("photo.png");
+        let mut state = side_by_side();
+        state.set_dimensions(png, 3000, 2000);
+
+        // The PNG's size is read, but it can't be placed until the JPEG's is.
+        assert_eq!(wanted(&state, png, Have::default()), None);
+        assert_eq!(
+            wanted(&state, photo(), Have::default()),
+            Some(Wanted::First)
+        );
+
+        state.set_dimensions(photo(), 6000, 4000);
+        assert_eq!(
+            wanted(&state, png, Have::default()),
+            Some(Wanted::Fitted(500))
+        );
+    }
+
+    #[test]
+    fn asks_ahead_for_a_cell_of_the_shot_ahead() {
+        // The 900 by 600 pane holds two cells of 449 by 600.
+        let state = viewing(6192, 4128, 1.0);
+
+        assert_eq!(
+            wanted_ahead(&state, 2, Some((6192, 4128)), None),
+            Some(Wanted::Fitted(449))
+        );
     }
 
     #[test]

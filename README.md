@@ -22,6 +22,13 @@ pointer, a double-click switches between fitting the window and 100%, and
 dragging moves a zoomed photo; Ctrl+0 fits, Ctrl+Alt+0 shows 100%, and + and -
 zoom in and out. A touchpad's pinch and two-finger scroll zoom and pan too. F11
 shows the photo alone on black, filling the screen, until F11 or Esc.
+
+S, or Formats Side by Side in the View menu or the toolbar, shows the photo
+with the folder's other photos of the same name, such as the HIF the camera
+wrote with an ARW: two side by side, more in a grid, each with its file name in
+a corner. They zoom and pan together, so each shows the same part of the shot,
+and stepping goes from one name to the next. The viewer stays that way for the
+photos opened later, until S switches it off.
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run
@@ -38,7 +45,8 @@ executable is `target\release\imangoe.exe`.
 
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and the folder
-tree's width, so it opens the same way next time. Thumbnails are kept in
+tree's width, so it opens the same way next time, and whether the viewer shows
+formats side by side. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys.

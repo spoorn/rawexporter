@@ -1,10 +1,18 @@
 //! The open photo and how it fits in the viewer. Input positions, drag distances and drawing
-//! bounds are in logical pixels relative to the picture pane. Zoom is in physical screen
-//! pixels per original photo pixel, so 100% stays 1:1 at any Windows display scale.
+//! bounds are in logical pixels relative to the cell of the picture pane the photo is drawn in,
+//! which for a photo shown alone is the whole pane. Zoom is in physical screen pixels per original
+//! photo pixel, so 100% stays 1:1 at any Windows display scale.
+//!
+//! With Formats Side by Side on, the photo shows with the folder's other photos of the same name,
+//! its shot, each in a cell of its own, and stepping goes from shot to shot. The cells show the
+//! same part of the shot: the zoom and pan are the open photo's, and each other photo of the shot
+//! is drawn in the rectangle that one takes.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry as Slot;
 use std::path::{Path, PathBuf};
 
-use imangoe_core::browse::Entry;
+use imangoe_core::browse::{Entry, shot_key};
 
 /// Longest side the Windows renderer can upload in one texture.
 const MAX_TEXTURE_SIDE: u32 = 16_384;
@@ -35,6 +43,8 @@ const ZOOM_STEPS: [f64; 17] = [
 const WHEEL_NOTCH_ZOOM: f64 = 1.25;
 /// The lines Windows scrolls for a notch of the wheel, unless the user changed it.
 const LINES_PER_NOTCH: f64 = 3.0;
+/// The space between the cells of a shot's photos, in logical pixels.
+const CELL_GAP: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Zoom {
@@ -51,13 +61,31 @@ pub enum Step {
     Last,
 }
 
-/// The whole picture's rectangle, before clipping to the pane.
+/// The whole picture's rectangle in its cell, before clipping to the cell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageBounds {
     pub left: f64,
     pub top: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// Where a photo of the shot is drawn in the pane, from its top left corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cell {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Cell {
+    /// How far a point is from the cell: 0 inside it.
+    fn distance(&self, x: f64, y: f64) -> f64 {
+        let across = (self.left - x).max(x - self.left - self.width).max(0.0);
+        let down = (self.top - y).max(y - self.top - self.height).max(0.0);
+        across.hypot(down)
+    }
 }
 
 /// What to ask the decoder for, in pixels on the longer side of the upright photo.
@@ -98,11 +126,21 @@ pub struct ViewerState {
     /// Only the photos, in the order supplied by the browser. Rebuilt on a listing change,
     /// not on every keystroke or frame.
     photos: Vec<PathBuf>,
+    /// What the viewer steps through, in the order of their first photos: each photo's index in
+    /// `photos`. Side by side, these are the shots, the photos of one name; otherwise each photo
+    /// is one on its own.
+    shots: Vec<Vec<usize>>,
+    side_by_side: bool,
+    /// The photo open: the one opened, or the first of the shot stepped to.
     path: PathBuf,
-    /// The current photo's index, or its former place if the file went away.
+    /// The current shot's index, or its former place if it went away.
     index: usize,
-    /// The original, upright size, independent of which preview is displayed.
-    dimensions: Option<(u32, u32)>,
+    /// The original, upright sizes of the photos shown that have been read, independent of which
+    /// preview is displayed. `None` for one whose size can't be read.
+    sizes: HashMap<PathBuf, Option<(u32, u32)>>,
+    /// The whole pane.
+    pane: Option<Viewport>,
+    /// The cell each photo shown gets in the pane, which the zoom fits it in.
     viewport: Option<Viewport>,
     zoom: Zoom,
     /// Displacement of the photo's center from the viewport's center, in original photo
@@ -111,63 +149,158 @@ pub struct ViewerState {
 }
 
 impl ViewerState {
-    /// Opens the selected path only if it is a photo in this listing. Its dimensions and the
-    /// viewport can arrive in either order.
-    pub fn open(entries: &[Entry], path: &Path) -> Option<Self> {
+    /// Opens the selected path only if it is a photo in this listing, with the other photos of its
+    /// name if `side_by_side`. The photos' sizes and the viewport can arrive in either order.
+    pub fn open(entries: &[Entry], path: &Path, side_by_side: bool) -> Option<Self> {
         let photos = photo_paths(entries);
-        let index = photos.iter().position(|photo| photo == path)?;
-        Some(Self {
+        let mut state = Self {
+            shots: shots(&photos, side_by_side),
             photos,
+            side_by_side,
             path: path.to_owned(),
-            index,
-            dimensions: None,
+            index: 0,
+            sizes: HashMap::new(),
+            pane: None,
             viewport: None,
             zoom: Zoom::Fit,
             pan: (0.0, 0.0),
-        })
+        };
+        state.index = state.shot_of(path)?;
+        Some(state)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn dimensions(&self) -> Option<(u32, u32)> {
-        self.dimensions
+    pub fn is_side_by_side(&self) -> bool {
+        self.side_by_side
     }
 
-    /// One-based place and total for the status bar, or `None` if the photo is no longer listed.
-    pub fn position(&self) -> Option<(usize, usize)> {
-        (self.photos.get(self.index) == Some(&self.path))
-            .then(|| (self.index + 1, self.photos.len()))
-    }
-
-    /// A refresh or re-sort keeps the current photo by path. If it disappeared, keep its old
-    /// place: Next takes the photo that moved into that slot, Previous the one before it.
-    pub fn update_entries(&mut self, entries: &[Entry]) {
-        self.photos = photo_paths(entries);
-        if let Some(index) = self.photos.iter().position(|path| path == &self.path) {
+    /// Shows the photo with the others of its name, or alone. It stays open, at the same zoom
+    /// with the same photo pixel in the middle of its cell, as far as the edges allow.
+    pub fn set_side_by_side(&mut self, on: bool) {
+        if on == self.side_by_side {
+            return;
+        }
+        self.side_by_side = on;
+        self.shots = shots(&self.photos, on);
+        if let Some(index) = self.shot_of(&self.path) {
             self.index = index;
-        } else {
-            self.reset_picture();
+        }
+        self.forget_others();
+        self.relayout();
+    }
+
+    /// The photos shown, one to a cell, in the browser's order: the photo open with the others of
+    /// its name, or alone. None once it's no longer listed.
+    pub fn shot(&self) -> Vec<&Path> {
+        self.members()
+            .unwrap_or_default()
+            .iter()
+            .map(|&photo| self.photos[photo].as_path())
+            .collect()
+    }
+
+    /// The photos shown, as indexes into `photos`.
+    fn members(&self) -> Option<&[usize]> {
+        self.position()?;
+        Some(&self.shots[self.index])
+    }
+
+    fn is_shown(&self, path: &Path) -> bool {
+        self.members()
+            .is_some_and(|members| members.iter().any(|&photo| self.photos[photo] == path))
+    }
+
+    /// The shot `path` is in.
+    fn shot_of(&self, path: &Path) -> Option<usize> {
+        self.shots
+            .iter()
+            .position(|shot| shot.iter().any(|&photo| self.photos[photo] == path))
+    }
+
+    /// The shot of the photos named like `key`.
+    fn shot_named(&self, key: &str) -> Option<usize> {
+        self.shots
+            .iter()
+            .position(|shot| shot_key(&self.photos[shot[0]]) == key)
+    }
+
+    /// The upright size of the photo the zoom follows: the one open, or if its size can't be
+    /// read, the first of the others shown whose size can.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        match self.sizes.get(&self.path)? {
+            Some(size) => Some(*size),
+            None => self.shot().into_iter().find_map(|path| self.size_of(path)),
         }
     }
 
+    /// The upright size of a photo shown, once read.
+    pub fn size_of(&self, path: &Path) -> Option<(u32, u32)> {
+        self.sizes.get(path).copied().flatten()
+    }
+
+    /// One-based place and total for the status bar, or `None` if the photo is no longer listed.
+    /// Side by side, it counts the shots.
+    pub fn position(&self) -> Option<(usize, usize)> {
+        let shot = self.shots.get(self.index)?;
+        shot.iter()
+            .any(|&photo| self.photos[photo] == self.path)
+            .then(|| (self.index + 1, self.shots.len()))
+    }
+
+    /// A refresh or re-sort keeps the current photo by path. If it disappeared, another photo of
+    /// its name takes its place, fitted, or else its old place is kept: Next takes the shot that
+    /// moved into that slot, Previous the one before it.
+    pub fn update_entries(&mut self, entries: &[Entry]) {
+        self.photos = photo_paths(entries);
+        self.shots = shots(&self.photos, self.side_by_side);
+        if let Some(index) = self.shot_of(&self.path) {
+            self.index = index;
+        } else if self.side_by_side
+            && let Some(index) = self.shot_named(&shot_key(&self.path))
+        {
+            self.index = index;
+            self.path.clone_from(&self.photos[self.shots[index][0]]);
+            self.zoom = Zoom::Fit;
+            self.pan = (0.0, 0.0);
+        } else {
+            self.reset_picture();
+        }
+        self.forget_others();
+        self.relayout();
+    }
+
     fn target_index(&self, step: Step) -> Option<usize> {
-        let slot = self.index.min(self.photos.len());
+        let slot = self.index.min(self.shots.len());
         let target = match step {
             Step::First => 0,
             Step::Previous => slot.checked_sub(1)?,
             Step::Next => slot + usize::from(self.position().is_some()),
-            Step::Last => self.photos.len().checked_sub(1)?,
+            Step::Last => self.shots.len().checked_sub(1)?,
         };
-        let path = self.photos.get(target)?;
-        (path != &self.path).then_some(target)
+        let shot = self.shots.get(target)?;
+        (!shot.iter().any(|&photo| self.photos[photo] == self.path)).then_some(target)
     }
 
-    /// Where a command would go, for its availability and for prefetching.
+    /// The photo a command would open, for its availability.
     pub fn destination(&self, step: Step) -> Option<&Path> {
         self.target_index(step)
-            .map(|index| self.photos[index].as_path())
+            .map(|index| self.photos[self.shots[index][0]].as_path())
+    }
+
+    /// The photos a command would show, the one it opens first, for prefetching. None if it goes
+    /// nowhere.
+    pub fn destination_shot(&self, step: Step) -> Vec<&Path> {
+        self.target_index(step)
+            .map(|index| {
+                self.shots[index]
+                    .iter()
+                    .map(|&photo| self.photos[photo].as_path())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn step(&mut self, step: Step) -> bool {
@@ -175,27 +308,44 @@ impl ViewerState {
             return false;
         };
         self.index = index;
-        self.path.clone_from(&self.photos[index]);
+        self.path.clone_from(&self.photos[self.shots[index][0]]);
         self.reset_picture();
+        self.relayout();
         true
     }
 
     fn reset_picture(&mut self) {
-        self.dimensions = None;
+        self.sizes.clear();
         self.zoom = Zoom::Fit;
         self.pan = (0.0, 0.0);
     }
 
-    /// Accept an upright source size only for the listed, currently open path.
+    /// Lets go of the sizes of photos no longer shown.
+    fn forget_others(&mut self) {
+        let shown: Vec<PathBuf> = self.shot().into_iter().map(Path::to_path_buf).collect();
+        self.sizes.retain(|path, _| shown.contains(path));
+    }
+
+    /// Accept an upright source size only for a listed photo shown: a late result for one
+    /// stepped past is ignored.
     pub fn set_dimensions(&mut self, path: &Path, width: u32, height: u32) {
-        if path == self.path && self.position().is_some() && width > 0 && height > 0 {
-            self.dimensions = Some((width, height));
+        if width > 0 && height > 0 && self.is_shown(path) {
+            self.sizes.insert(path.to_owned(), Some((width, height)));
+            self.clamp_pan();
+        }
+    }
+
+    /// Notes that a photo shown has no size that can be read. If it's the one open, the zoom
+    /// follows the first of the others that has one.
+    pub fn set_unreadable(&mut self, path: &Path) {
+        if self.is_shown(path) && self.size_of(path).is_none() {
+            self.sizes.insert(path.to_owned(), None);
             self.clamp_pan();
         }
     }
 
     pub fn resize(&mut self, width: f32, height: f32, display_scale: f32) {
-        self.viewport = [width, height, display_scale]
+        self.pane = [width, height, display_scale]
             .iter()
             .all(|value| value.is_finite() && *value > 0.0)
             .then_some(Viewport {
@@ -203,7 +353,36 @@ impl ViewerState {
                 height: f64::from(height),
                 display_scale: f64::from(display_scale),
             });
+        self.relayout();
+    }
+
+    /// Fits the photos in a cell of the pane, as many as are shown.
+    fn relayout(&mut self) {
+        let photos = self.members().map_or(1, <[usize]>::len);
+        self.viewport = self.pane.and_then(|pane| cell_viewport(pane, photos));
         self.clamp_pan();
+    }
+
+    /// The cell of each photo shown, in order.
+    pub fn cells(&self) -> Vec<Cell> {
+        match (self.pane, self.members()) {
+            (Some(pane), Some(members)) => layout(pane, members.len()),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where a point in the pane is in the cell it's in, or the nearest cell: the photos zoom
+    /// around the same point of each.
+    pub fn in_cell(&self, x: f32, y: f32) -> (f32, f32) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        let nearest = self
+            .cells()
+            .into_iter()
+            .min_by(|a, b| a.distance(x, y).total_cmp(&b.distance(x, y)));
+        match nearest {
+            Some(cell) => ((x - cell.left) as f32, (y - cell.top) as f32),
+            None => (x as f32, y as f32),
+        }
     }
 
     pub fn zoom(&self) -> Zoom {
@@ -224,7 +403,7 @@ impl ViewerState {
         self.zoom != Zoom::Fit && self.scale().is_some()
     }
 
-    /// Whether the photo is larger than the pane, so it can be dragged.
+    /// Whether the photo is larger than its cell, so it can be dragged.
     pub fn can_pan(&self) -> bool {
         let (Some(bounds), Some(viewport)) = (self.bounds(), self.viewport) else {
             return false;
@@ -235,7 +414,7 @@ impl ViewerState {
     /// Physical pixels per photo pixel, including the magnification computed for Fit.
     pub fn scale(&self) -> Option<f64> {
         let viewport = self.viewport?;
-        let dimensions = self.dimensions?;
+        let dimensions = self.dimensions()?;
         Some(match self.zoom {
             Zoom::Fit => viewport.fit(dimensions),
             Zoom::Scale(scale) => f64::from(scale),
@@ -248,7 +427,7 @@ impl ViewerState {
 
     pub fn bounds(&self) -> Option<ImageBounds> {
         let viewport = self.viewport?;
-        let (width, height) = self.dimensions?;
+        let (width, height) = self.dimensions()?;
         let scale = self.logical_scale()?;
         let (width, height) = (f64::from(width) * scale, f64::from(height) * scale);
         Some(ImageBounds {
@@ -259,8 +438,49 @@ impl ViewerState {
         })
     }
 
-    /// Keep the photo pixel under `anchor` at the same logical point, as far as the edges
-    /// allow. A keyboard zoom has no anchor and keeps the pixel at the center. Any scale is
+    /// Where a photo shown is drawn in its cell: in the rectangle of the photo the zoom follows,
+    /// as large as it fits there, in the middle.
+    pub fn bounds_of(&self, path: &Path) -> Option<ImageBounds> {
+        let size = self.size_of(path)?;
+        let lead = self.bounds()?;
+        if Some(size) == self.dimensions() {
+            return Some(lead);
+        }
+        let scale = self.scale_for(size)? / self.viewport?.display_scale;
+        let (width, height) = (f64::from(size.0) * scale, f64::from(size.1) * scale);
+        Some(ImageBounds {
+            left: lead.left + (lead.width - width) / 2.0,
+            top: lead.top + (lead.height - height) / 2.0,
+            width,
+            height,
+        })
+    }
+
+    /// Physical pixels per pixel of a photo of `size` shown: the zoom for one the size of the
+    /// photo it follows, and for another, what fits it in that photo's rectangle.
+    fn scale_for(&self, size: (u32, u32)) -> Option<f64> {
+        let lead = self.dimensions()?;
+        let scale = self.scale()?;
+        Some(if size == lead {
+            scale
+        } else {
+            fitted_into(lead, scale, size)
+        })
+    }
+
+    /// The same, at Fit.
+    fn fit_for(&self, size: (u32, u32)) -> Option<f64> {
+        let lead = self.dimensions()?;
+        let fit = self.viewport?.fit(lead);
+        Some(if size == lead {
+            fit
+        } else {
+            fitted_into(lead, fit, size)
+        })
+    }
+
+    /// Keep the photo pixel under `anchor` at the same logical point, as far as the edges allow.
+    /// A keyboard zoom has no anchor and keeps the pixel at the center. Any scale is
     /// taken; the ways the user zooms go through [`zoom_to`](Self::zoom_to).
     pub fn set_zoom(&mut self, zoom: Zoom, anchor: Option<(f32, f32)>) {
         if let Zoom::Scale(scale) = zoom
@@ -285,7 +505,7 @@ impl ViewerState {
     /// Zooms to `scale`, from Fit to 1600%: a scale at or below Fit's is Fit, which then follows
     /// the pane's size. The photo pixel under `anchor` stays put, as far as the edges allow.
     pub fn zoom_to(&mut self, scale: f64, anchor: Option<(f32, f32)>) {
-        let (Some(viewport), Some(dimensions)) = (self.viewport, self.dimensions) else {
+        let (Some(viewport), Some(dimensions)) = (self.viewport, self.dimensions()) else {
             return;
         };
         if !scale.is_finite() {
@@ -376,7 +596,7 @@ impl ViewerState {
             return;
         }
         let (Some((width, height)), Some(viewport), Some(scale)) =
-            (self.dimensions, self.viewport, self.logical_scale())
+            (self.dimensions(), self.viewport, self.logical_scale())
         else {
             return;
         };
@@ -387,16 +607,25 @@ impl ViewerState {
         self.pan.1 = self.pan.1.clamp(-limit_y, limit_y);
     }
 
-    /// At or below fit, request just the displayed size. Zooming past fit asks for full
-    /// detail rather than a fresh decode at every wheel step. Compare whole device pixels:
-    /// rounding a Fit scale to the input's precision needn't trigger a full decode.
+    /// What to make of the photo the zoom follows, for a test: see
+    /// [`picture_size_of`](Self::picture_size_of).
+    #[cfg(test)]
     pub fn picture_size(&self) -> Option<PictureSize> {
-        let dimensions = self.dimensions?;
-        let fitted = long_side_at(dimensions, self.viewport?.fit(dimensions));
-        let drawn = long_side_at(dimensions, self.scale()?);
-        if let Zoom::Scale(scale) = self.zoom
-            && (drawn > fitted || scale >= 1.0)
-        {
+        self.picture_size_for(self.dimensions()?)
+    }
+
+    /// At or below fit, request just the displayed size of a photo shown. Zooming past fit asks
+    /// for full detail rather than a fresh decode at every wheel step. Compare whole device
+    /// pixels: rounding a Fit scale to the input's precision needn't trigger a full decode.
+    pub fn picture_size_of(&self, path: &Path) -> Option<PictureSize> {
+        self.picture_size_for(self.size_of(path)?)
+    }
+
+    fn picture_size_for(&self, dimensions: (u32, u32)) -> Option<PictureSize> {
+        let fitted = long_side_at(dimensions, self.fit_for(dimensions)?);
+        let scale = self.scale_for(dimensions)?;
+        let drawn = long_side_at(dimensions, scale);
+        if self.zoom != Zoom::Fit && (drawn > fitted || scale >= 1.0) {
             return Some(PictureSize::Full(
                 dimensions.0.max(dimensions.1).min(MAX_TEXTURE_SIDE),
             ));
@@ -404,19 +633,31 @@ impl ViewerState {
         Some(PictureSize::Fitted(drawn.min(MAX_TEXTURE_SIDE)))
     }
 
-    /// The screen pixels the photo's longer side takes as drawn, up to its own pixels: what a
-    /// picture of it needs to look sharp.
+    /// What the photo the zoom follows takes, for a test: see
+    /// [`drawn_side_of`](Self::drawn_side_of).
+    #[cfg(test)]
     pub fn drawn_side(&self) -> Option<u32> {
-        Some(long_side_at(self.dimensions?, self.scale()?).min(MAX_TEXTURE_SIDE))
+        self.drawn_side_for(self.dimensions()?)
     }
 
-    /// The screen pixels the longer side of another photo of `dimensions` would take at Fit in
-    /// this pane: what a picture of it made ahead of a step there needs.
-    pub fn fit_side(&self, dimensions: (u32, u32)) -> Option<u32> {
+    /// The screen pixels a photo shown takes on its longer side as drawn, up to its own pixels:
+    /// what a picture of it needs to look sharp.
+    pub fn drawn_side_of(&self, path: &Path) -> Option<u32> {
+        self.drawn_side_for(self.size_of(path)?)
+    }
+
+    fn drawn_side_for(&self, dimensions: (u32, u32)) -> Option<u32> {
+        Some(long_side_at(dimensions, self.scale_for(dimensions)?).min(MAX_TEXTURE_SIDE))
+    }
+
+    /// The screen pixels the longer side of another photo of `dimensions` would take at Fit in a
+    /// cell of this pane, split for `photos` photos: what a picture of it made ahead of a step
+    /// there needs, or more, for one of another shape than the photo open there.
+    pub fn fit_side(&self, dimensions: (u32, u32), photos: usize) -> Option<u32> {
         if dimensions.0 == 0 || dimensions.1 == 0 {
             return None;
         }
-        let fit = self.viewport?.fit(dimensions);
+        let fit = cell_viewport(self.pane?, photos)?.fit(dimensions);
         Some(long_side_at(dimensions, fit).min(MAX_TEXTURE_SIDE))
     }
 }
@@ -427,6 +668,87 @@ fn photo_paths(entries: &[Entry]) -> Vec<PathBuf> {
         .filter(|entry| !entry.is_folder())
         .map(|entry| entry.path.clone())
         .collect()
+}
+
+/// What the viewer steps through in `photos`, as indexes into it, in the order of their first
+/// photos: side by side, the photos of each name; otherwise each photo alone.
+fn shots(photos: &[PathBuf], side_by_side: bool) -> Vec<Vec<usize>> {
+    if !side_by_side {
+        return (0..photos.len()).map(|photo| vec![photo]).collect();
+    }
+    let mut shots: Vec<Vec<usize>> = Vec::new();
+    let mut named: HashMap<String, usize> = HashMap::new();
+    for (photo, path) in photos.iter().enumerate() {
+        match named.entry(shot_key(path)) {
+            Slot::Occupied(shot) => shots[*shot.get()].push(photo),
+            Slot::Vacant(slot) => {
+                slot.insert(shots.len());
+                shots.push(vec![photo]);
+            }
+        }
+    }
+    shots
+}
+
+/// The cells `count` photos take in `pane`, in rows from the top left: as many columns as rows,
+/// or one more, and the other way round in a pane taller than wide. A photo alone has the whole
+/// pane; more get cells of the same whole number of screen pixels, a thin gap apart, with what's
+/// left over shared out around them.
+fn layout(pane: Viewport, count: usize) -> Vec<Cell> {
+    if count <= 1 {
+        return vec![Cell {
+            left: 0.0,
+            top: 0.0,
+            width: pane.width,
+            height: pane.height,
+        }];
+    }
+    let longer = (1..=count).find(|n| n * n >= count).unwrap_or(count);
+    let shorter = count.div_ceil(longer);
+    let (columns, rows) = if pane.height > pane.width {
+        (shorter, longer)
+    } else {
+        (longer, shorter)
+    };
+    let scale = pane.display_scale;
+    let gap = (CELL_GAP * scale).round().max(1.0);
+    // A cell's length and where the first starts, in screen pixels.
+    let split = |length: f64, cells: usize| {
+        let cells = cells as f64;
+        let room = (length * scale).floor() - gap * (cells - 1.0);
+        let cell = (room / cells).floor().max(0.0);
+        (cell, ((room - cell * cells) / 2.0).floor())
+    };
+    let (width, left) = split(pane.width, columns);
+    let (height, top) = split(pane.height, rows);
+    (0..count)
+        .map(|at| {
+            let (column, row) = ((at % columns) as f64, (at / columns) as f64);
+            Cell {
+                left: (left + column * (width + gap)) / scale,
+                top: (top + row * (height + gap)) / scale,
+                width: width / scale,
+                height: height / scale,
+            }
+        })
+        .collect()
+}
+
+/// A cell of `pane` split for `count` photos, unless that leaves no room.
+fn cell_viewport(pane: Viewport, count: usize) -> Option<Viewport> {
+    let cell = layout(pane, count).into_iter().next()?;
+    (cell.width > 0.0 && cell.height > 0.0).then_some(Viewport {
+        width: cell.width,
+        height: cell.height,
+        display_scale: pane.display_scale,
+    })
+}
+
+/// The scale that fits a photo of `size` in the rectangle a photo of `lead` takes at `scale`.
+fn fitted_into(lead: (u32, u32), scale: f64, size: (u32, u32)) -> f64 {
+    let across = f64::from(lead.0) * scale / f64::from(size.0);
+    let down = f64::from(lead.1) * scale / f64::from(size.1);
+    across.min(down)
 }
 
 /// Device pixels needed on the longer side, without decoding beyond native resolution.
@@ -464,7 +786,7 @@ mod tests {
 
     fn viewing(width: u32, height: u32, dpi: f32) -> ViewerState {
         let path = Path::new(PHOTO);
-        let mut state = ViewerState::open(&entries(&[PHOTO]), path).unwrap();
+        let mut state = ViewerState::open(&entries(&[PHOTO]), path, false).unwrap();
         state.set_dimensions(path, width, height);
         state.resize(800.0, 600.0, dpi);
         state
@@ -496,10 +818,10 @@ mod tests {
             "shot.ARW",
             "a.png",
         ]);
-        assert!(ViewerState::open(&listing, Path::new("Subfolder")).is_none());
-        assert!(ViewerState::open(&listing, Path::new("missing.jpg")).is_none());
-        assert!(ViewerState::open(&[], Path::new(PHOTO)).is_none());
-        let mut state = ViewerState::open(&listing, Path::new("shot.ARW")).unwrap();
+        assert!(ViewerState::open(&listing, Path::new("Subfolder"), false).is_none());
+        assert!(ViewerState::open(&listing, Path::new("missing.jpg"), false).is_none());
+        assert!(ViewerState::open(&[], Path::new(PHOTO), false).is_none());
+        let mut state = ViewerState::open(&listing, Path::new("shot.ARW"), false).unwrap();
         assert_eq!(state.position(), Some((2, 3)));
         assert_eq!(
             state.destination(Step::Previous),
@@ -683,8 +1005,8 @@ mod tests {
             assert!(!fit.covered_by(774));
             assert_eq!(state.drawn_side(), Some(1620));
             // Another photo would take as much at Fit, or less turned on its side.
-            assert_eq!(state.fit_side((6192, 4128)), Some(1620));
-            assert_eq!(state.fit_side((4128, 6192)), Some(1080));
+            assert_eq!(state.fit_side((6192, 4128), 1), Some(1620));
+            assert_eq!(state.fit_side((4128, 6192), 1), Some(1080));
 
             state.set_zoom(Zoom::Scale(0.125), None);
             assert_eq!(state.picture_size(), Some(PictureSize::Fitted(774)));
@@ -699,7 +1021,7 @@ mod tests {
             // Never more than the photo has.
             assert_eq!(state.drawn_side(), Some(6192));
             // Zoomed in or not, another photo is asked for as Fit would draw it.
-            assert_eq!(state.fit_side((6192, 4128)), Some(1620));
+            assert_eq!(state.fit_side((6192, 4128), 1), Some(1620));
         }
         assert!(PictureSize::Fitted(1000).covered_by(980));
         assert!(!PictureSize::Fitted(1000).covered_by(979));
@@ -714,13 +1036,13 @@ mod tests {
         close(state.bounds().unwrap().width * 1.5, 40_000.0);
         state.set_zoom(Zoom::Fit, None);
         assert_eq!(state.drawn_side(), Some(1200));
-        assert_eq!(state.fit_side((40_000, 20_000)), Some(1200));
+        assert_eq!(state.fit_side((40_000, 20_000), 1), Some(1200));
     }
 
     #[test]
     fn waits_for_valid_dimensions_and_layout_in_either_order() {
         let path = Path::new(PHOTO);
-        let mut state = ViewerState::open(&entries(&[PHOTO]), path).unwrap();
+        let mut state = ViewerState::open(&entries(&[PHOTO]), path, false).unwrap();
         state.resize(800.0, 600.0, 1.5);
         state.set_dimensions(path, 0, 300);
         assert!(state.scale().is_none());
@@ -729,7 +1051,7 @@ mod tests {
         state.set_zoom(Zoom::Scale(0.0), None);
         state.pan_by(f32::INFINITY, 10.0);
         assert_eq!(state.zoom(), Zoom::Fit);
-        assert_eq!(state.fit_side((0, 300)), None);
+        assert_eq!(state.fit_side((0, 300), 1), None);
         state.resize(800.0, 600.0, 0.0);
         assert!(state.bounds().is_none());
         state.resize(0.1, 0.1, 1.0);
@@ -829,5 +1151,324 @@ mod tests {
         state.zoom_in(None);
         assert!(state.can_pan());
         assert!(!viewing(300, 200, 1.0).can_pan());
+    }
+
+    /// The photos at these paths, as `shot` gives them.
+    fn paths<'a>(names: &[&'a str]) -> Vec<&'a Path> {
+        names.iter().map(|name| Path::new(*name)).collect()
+    }
+
+    #[test]
+    fn side_by_side_shows_the_photos_of_a_name_and_steps_from_name_to_name() {
+        let listing = entries(&[
+            "Selects", "DSC1.ARW", "DSC1.HIF", "DSC2.ARW", "dsc2.jpg", "DSC3.HIF",
+        ]);
+        let mut state = ViewerState::open(&listing, Path::new("DSC1.HIF"), true).unwrap();
+        assert_eq!(state.shot(), paths(&["DSC1.ARW", "DSC1.HIF"]));
+        assert_eq!(state.path(), Path::new("DSC1.HIF"));
+        assert_eq!(state.position(), Some((1, 3)));
+        assert_eq!(state.destination(Step::Previous), None);
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
+        assert_eq!(
+            state.destination_shot(Step::Next),
+            paths(&["DSC2.ARW", "dsc2.jpg"])
+        );
+        assert!(state.destination_shot(Step::First).is_empty());
+
+        // A step opens the first photo of the next name, whatever the case of its letters.
+        assert!(state.step(Step::Next));
+        assert_eq!(state.path(), Path::new("DSC2.ARW"));
+        assert_eq!(state.shot(), paths(&["DSC2.ARW", "dsc2.jpg"]));
+        assert_eq!(state.position(), Some((2, 3)));
+        // A size read late for a photo stepped past doesn't count.
+        state.set_dimensions(Path::new("DSC1.HIF"), 6192, 4128);
+        assert_eq!(state.size_of(Path::new("DSC1.HIF")), None);
+
+        assert!(state.step(Step::Last));
+        assert_eq!(state.shot(), paths(&["DSC3.HIF"]));
+        assert!(!state.step(Step::Next));
+        assert!(state.step(Step::First));
+        assert_eq!(state.path(), Path::new("DSC1.ARW"));
+
+        // Alone, each photo is a step of its own again, and the place counts photos.
+        state.set_side_by_side(false);
+        assert_eq!(state.shot(), paths(&["DSC1.ARW"]));
+        assert_eq!(state.position(), Some((1, 5)));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC1.HIF")));
+    }
+
+    #[test]
+    fn a_name_is_one_step_wherever_its_photos_are_sorted() {
+        // Sorted by type, the photos of a pair are apart.
+        let listing = entries(&["a.ARW", "b.ARW", "a.HIF", "b.HIF", "c.png"]);
+        let mut state = ViewerState::open(&listing, Path::new("b.HIF"), true).unwrap();
+        assert_eq!(state.shot(), paths(&["b.ARW", "b.HIF"]));
+        assert_eq!(state.position(), Some((2, 3)));
+
+        assert!(state.step(Step::Previous));
+        assert_eq!(state.shot(), paths(&["a.ARW", "a.HIF"]));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("b.ARW")));
+        assert!(state.step(Step::Last));
+        assert_eq!(state.path(), Path::new("c.png"));
+        assert_eq!(state.position(), Some((3, 3)));
+    }
+
+    #[test]
+    fn switching_side_by_side_keeps_the_photo_its_zoom_and_the_pixel_in_the_middle() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF"]);
+        let path = Path::new("DSC1.ARW");
+        let mut state = ViewerState::open(&listing, path, false).unwrap();
+        state.set_dimensions(path, 6000, 4000);
+        state.resize(1000.0, 600.0, 1.0);
+        state.set_zoom(Zoom::Scale(1.0), None);
+        state.pan_by(120.0, -65.0);
+        let middle = pixel_at(&state, 500.0, 300.0);
+
+        // Two cells of 499 by 600: the middle of each shows what the pane's did.
+        state.set_side_by_side(true);
+        assert_eq!(state.shot(), paths(&["DSC1.ARW", "DSC1.HIF"]));
+        assert_eq!(state.zoom(), Zoom::Scale(1.0));
+        let center = pixel_at(&state, 249.5, 300.0);
+        close(center.0, middle.0);
+        close(center.1, middle.1);
+        // The HIF's size isn't known yet, so it isn't drawn.
+        assert!(state.bounds_of(Path::new("DSC1.HIF")).is_none());
+
+        state.set_side_by_side(false);
+        assert_eq!(state.zoom(), Zoom::Scale(1.0));
+        let back = pixel_at(&state, 500.0, 300.0);
+        close(back.0, middle.0);
+        close(back.1, middle.1);
+    }
+
+    /// Splits a pane for `count` photos.
+    fn split(width: f64, height: f64, scale: f64, count: usize) -> Vec<Cell> {
+        let pane = Viewport {
+            width,
+            height,
+            display_scale: scale,
+        };
+        layout(pane, count)
+    }
+
+    #[test]
+    fn splits_the_pane_into_cells_of_whole_screen_pixels() {
+        // A photo alone has the whole pane, as it was.
+        let whole = Cell {
+            left: 0.0,
+            top: 0.0,
+            width: 800.5,
+            height: 600.0,
+        };
+        assert_eq!(split(800.5, 600.0, 1.0, 1), [whole]);
+        // Two side by side, 2 pixels apart.
+        let pair = split(1000.0, 600.0, 1.0, 2);
+        assert_eq!(
+            pair,
+            [
+                Cell {
+                    left: 0.0,
+                    top: 0.0,
+                    width: 499.0,
+                    height: 600.0,
+                },
+                Cell {
+                    left: 501.0,
+                    top: 0.0,
+                    width: 499.0,
+                    height: 600.0,
+                },
+            ]
+        );
+        // In a pane taller than wide, one above the other.
+        let tall = split(600.0, 1000.0, 1.0, 2);
+        assert_eq!((tall[1].left, tall[1].top), (0.0, 501.0));
+
+        // Columns and rows for 2 to 7 photos, wide and tall.
+        let shape = |cells: &[Cell]| {
+            let columns = cells.iter().filter(|cell| cell.top == cells[0].top).count();
+            let rows = cells
+                .iter()
+                .filter(|cell| cell.left == cells[0].left)
+                .count();
+            (columns, rows)
+        };
+        let wide = [(2, 1), (2, 2), (2, 2), (3, 2), (3, 2), (3, 3)];
+        for (count, expected) in (2..=7).zip(wide) {
+            assert_eq!(
+                shape(&split(1000.0, 600.0, 1.0, count)),
+                expected,
+                "{count}"
+            );
+            let turned = (expected.1, expected.0);
+            assert_eq!(shape(&split(600.0, 1000.0, 1.0, count)), turned, "{count}");
+        }
+
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for count in 2..=7 {
+                let cells = split(1001.3, 655.0, scale, count);
+                let first = cells[0];
+                for cell in &cells {
+                    // The same size, on whole screen pixels, within the pane.
+                    assert_eq!((cell.width, cell.height), (first.width, first.height));
+                    for edge in [cell.left, cell.top, cell.width, cell.height] {
+                        let pixels = edge * scale;
+                        assert!((pixels - pixels.round()).abs() < 1e-9, "{edge} at {scale}");
+                    }
+                    assert!(cell.left >= 0.0 && cell.top >= 0.0);
+                    assert!(cell.left + cell.width <= 1001.3 + 1e-9);
+                    assert!(cell.top + cell.height <= 655.0 + 1e-9);
+                }
+                // The gap apart, in whole screen pixels.
+                for (a, b) in cells.iter().zip(&cells[1..]) {
+                    if a.top == b.top {
+                        let gap = (b.left - a.left - a.width) * scale;
+                        assert!((gap - (CELL_GAP * scale).round()).abs() < 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_between_cells_belongs_to_the_nearest() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF"]);
+        let mut state = ViewerState::open(&listing, Path::new("DSC1.ARW"), true).unwrap();
+        // Before the pane is measured, points stay as they are.
+        assert_eq!(state.in_cell(600.0, 50.0), (600.0, 50.0));
+        state.resize(1000.0, 600.0, 1.0);
+
+        assert_eq!(state.in_cell(100.0, 50.0), (100.0, 50.0));
+        assert_eq!(state.in_cell(601.0, 50.0), (100.0, 50.0));
+        // The cells end at 499 and start again at 501.
+        assert_eq!(state.in_cell(499.5, 50.0), (499.5, 50.0));
+        assert_eq!(state.in_cell(500.75, 50.0), (-0.25, 50.0));
+    }
+
+    #[test]
+    fn the_other_photos_of_a_name_are_drawn_in_the_rectangle_of_the_one_open() {
+        let listing = entries(&["DSC1.ARW", "DSC1.jpg", "DSC1.png"]);
+        let (arw, jpg, png) = (
+            Path::new("DSC1.ARW"),
+            Path::new("DSC1.jpg"),
+            Path::new("DSC1.png"),
+        );
+        let mut state = ViewerState::open(&listing, arw, true).unwrap();
+        // Three photos in two rows of two: cells of 500 by 300.
+        state.resize(1002.0, 602.0, 1.0);
+        assert_eq!(state.cells().len(), 3);
+        state.set_dimensions(arw, 6000, 4000);
+        state.set_dimensions(jpg, 3000, 2000);
+        state.set_dimensions(png, 2000, 2000);
+
+        // The ARW is fitted to its cell, and the JPEG, half its size, fills the same rectangle.
+        let lead = state.bounds().unwrap();
+        assert_eq!(state.bounds_of(arw), Some(lead));
+        close(lead.width, 450.0);
+        close(lead.height, 300.0);
+        let half = state.bounds_of(jpg).unwrap();
+        for (got, expected) in [
+            (half.left, lead.left),
+            (half.top, lead.top),
+            (half.width, lead.width),
+            (half.height, lead.height),
+        ] {
+            close(got, expected);
+        }
+        // A square one is as high, in the middle.
+        let square = state.bounds_of(png).unwrap();
+        close(square.height, 300.0);
+        close(square.width, 300.0);
+        close(
+            square.left + square.width / 2.0,
+            lead.left + lead.width / 2.0,
+        );
+
+        // Each is asked for at the size it's drawn.
+        assert_eq!(state.picture_size_of(arw), Some(PictureSize::Fitted(450)));
+        assert_eq!(state.picture_size_of(jpg), Some(PictureSize::Fitted(450)));
+        assert_eq!(state.picture_size_of(png), Some(PictureSize::Fitted(300)));
+
+        // At 100% of the ARW, the JPEG is at 200%: both need their full pictures.
+        state.zoom_to(1.0, None);
+        assert_eq!(state.picture_size_of(arw), Some(PictureSize::Full(6000)));
+        assert_eq!(state.picture_size_of(jpg), Some(PictureSize::Full(3000)));
+        assert_eq!(state.drawn_side_of(jpg), Some(3000));
+        let doubled = state.bounds_of(jpg).unwrap();
+        close(doubled.width, 6000.0);
+        // At 25%, the JPEG is drawn 1500 pixels long, from its full picture.
+        state.zoom_to(0.25, None);
+        assert_eq!(state.picture_size_of(jpg), Some(PictureSize::Full(3000)));
+        assert_eq!(state.drawn_side_of(jpg), Some(1500));
+        assert_eq!(state.drawn_side_of(png), Some(1000));
+    }
+
+    #[test]
+    fn photos_made_ahead_are_fitted_to_a_cell_of_their_shot() {
+        let mut state = viewing(6000, 4000, 1.0);
+        state.resize(1002.0, 602.0, 1.0);
+
+        // Alone, the whole pane; with another photo, half of it.
+        assert_eq!(state.fit_side((6000, 4000), 1), Some(903));
+        assert_eq!(state.fit_side((6000, 4000), 2), Some(500));
+        assert_eq!(state.fit_side((6000, 4000), 3), Some(450));
+    }
+
+    #[test]
+    fn when_the_photo_open_has_no_size_the_others_follow_the_next_one() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF"]);
+        let (arw, hif) = (Path::new("DSC1.ARW"), Path::new("DSC1.HIF"));
+        let mut state = ViewerState::open(&listing, arw, true).unwrap();
+        state.resize(1000.0, 600.0, 1.0);
+        state.set_dimensions(hif, 6000, 4000);
+
+        // Until the ARW's size is read, nothing is placed.
+        assert_eq!(state.dimensions(), None);
+        assert!(state.bounds_of(hif).is_none());
+
+        state.set_unreadable(arw);
+        assert_eq!(state.dimensions(), Some((6000, 4000)));
+        assert_eq!(state.bounds_of(hif), state.bounds());
+        assert!(state.bounds_of(arw).is_none());
+        assert!(state.can_zoom_in());
+        // It's still the photo open.
+        assert_eq!(state.path(), arw);
+        // A size that's known stays.
+        state.set_unreadable(hif);
+        assert_eq!(state.size_of(hif), Some((6000, 4000)));
+    }
+
+    #[test]
+    fn a_photo_gone_from_its_name_gives_way_to_another_of_it() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF", "DSC2.ARW"]);
+        let (arw, hif) = (Path::new("DSC1.ARW"), Path::new("DSC1.HIF"));
+        let mut state = ViewerState::open(&listing, arw, true).unwrap();
+        state.resize(1000.0, 600.0, 1.0);
+        state.set_dimensions(arw, 6000, 4000);
+        state.set_dimensions(hif, 3000, 2000);
+        state.zoom_to(1.0, None);
+
+        // A JPEG made of it joins it, and the zoom stays.
+        state.update_entries(&entries(&["DSC1.ARW", "DSC1.HIF", "DSC1.jpg", "DSC2.ARW"]));
+        assert_eq!(state.shot(), paths(&["DSC1.ARW", "DSC1.HIF", "DSC1.jpg"]));
+        assert_eq!(state.cells().len(), 3);
+        assert_eq!(state.zoom(), Zoom::Scale(1.0));
+        assert_eq!(state.position(), Some((1, 2)));
+
+        // Without the ARW, the HIF is the photo open, fitted, and keeps its size.
+        state.update_entries(&entries(&["DSC1.HIF", "DSC1.jpg", "DSC2.ARW"]));
+        assert_eq!(state.path(), hif);
+        assert_eq!(state.shot(), paths(&["DSC1.HIF", "DSC1.jpg"]));
+        assert_eq!(state.zoom(), Zoom::Fit);
+        assert_eq!(state.dimensions(), Some((3000, 2000)));
+
+        // Without any of them, the photo is gone, and stepping goes on from its place.
+        state.update_entries(&entries(&["DSC2.ARW"]));
+        assert_eq!(state.position(), None);
+        assert!(state.shot().is_empty());
+        assert!(state.cells().is_empty());
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
+        state.set_dimensions(hif, 3000, 2000);
+        assert_eq!(state.dimensions(), None);
     }
 }

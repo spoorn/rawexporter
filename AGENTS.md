@@ -29,6 +29,8 @@ follows cards put in and taken out, and the browser opens the way it was
 left. Double-click or Enter on a photo opens it in the viewer, fitted to the
 window, which zooms and pans, steps through the folder's photos with the
 ones next to it made ahead, and shows a photo full screen; Esc goes back.
+Formats Side by Side shows the photo with the folder's other photos of the
+same name, such as an ARW with its HIF, in cells that zoom and pan together.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -49,7 +51,9 @@ For the explorer, `core` also has:
 - `crates/core/src/format.rs`: the four formats, recognized by extension and
   by their first bytes.
 - `crates/core/src/browse/`: the drive list and whether it has changed
-  (`drives_changed`), folder listings and sort orders.
+  (`drives_changed`), folder listings and sort orders, and `shot_key`, which
+  says which files of a folder are one shot: the file name without its
+  extension, in lower case.
 - `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
   pictures, their properties, thumbnails and grid tiles) and decodes a picture
   to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
@@ -87,23 +91,33 @@ in `crates/app/src/viewer/`:
 - `state.rs`: `ViewerState` holds the current photo by path and its
   position among the folder's photos in browser order. Stepping stops at the
   ends; each new photo starts centered in Fit. The model does no I/O and has
-  no GPUI code. Its input and drawing rectangle use logical pane pixels,
-  zoom uses screen pixels per source pixel, and pan is stored in source
-  pixels so resizing or changing display scale keeps the same center. The
-  ways the user zooms (`zoom_in`, `zoom_out`, `zoom_wheel`, `zoom_by`,
-  `toggle_actual_size`) go through `zoom_to`, which keeps the zoom between
-  Fit and 1600%; `set_zoom` takes any zoom, for tests. `fit_side` gives what
-  Fit would draw of another photo in the same pane.
+  no GPUI code. Its input and drawing rectangle use logical pixels of the
+  photo's cell, which for a photo alone is the whole pane, zoom uses screen
+  pixels per source pixel, and pan is stored in source pixels so resizing or
+  changing display scale keeps the same center. The ways the user zooms
+  (`zoom_in`, `zoom_out`, `zoom_wheel`, `zoom_by`, `toggle_actual_size`) go
+  through `zoom_to`, which keeps the zoom between Fit and 1600%; `set_zoom`
+  takes any zoom, for tests. `fit_side` gives what Fit would draw of another
+  photo in a cell of the same pane.
+- Side by side, `ViewerState` steps through shots instead, the photos of one
+  `shot_key` in the order of their first photo, and `shot` lists the photos
+  shown. `cells` splits the pane for them (`layout`), and `in_cell` puts a
+  point in the cell under it. The zoom and pan are the open photo's, the
+  lead; `bounds_of`, `picture_size_of` and `drawn_side_of` place each other
+  photo in the lead's rectangle, as large as it fits there. A lead whose size
+  can't be read (`set_unreadable`) hands the zoom to the first other photo
+  with a size.
 - `pictures.rs`: making a photo's pictures in the background, `wanted`,
-  which decides what to make next, `wanted_ahead`, what to make ahead for
-  the photos next to it, and `best`, which picks the one to draw. The viewer
-  keeps up to three: the fitted one (the quick picture, or one decoded to
-  fit), the full one once zoomed in past Fit, and below 50% a copy of the
-  full one shrunk to the zoom (`shrink`).
+  which decides what to make next for a photo shown, `wanted_ahead`, what to
+  make ahead for the photos next to them, and `best`, which picks the one to
+  draw. The viewer keeps up to three of each photo shown: the fitted one (the
+  quick picture, or one decoded to fit), the full one once zoomed in past
+  Fit, and below 50% a copy of the full one shrunk to the zoom (`shrink`).
 
-`Viewer` also keeps the previous and next photos' size and fitted picture
-(`Neighbor`), made ahead or kept from a step away, and tracks every load by
-the photo it's for (`Load`), so a result goes to the photo shown, to a
+`Viewer` holds what it has of each photo as a `Photo`: one for each photo
+shown, in the order of their cells, and the previous and next photos' size
+and fitted picture, made ahead or kept from a step away. It tracks every load
+by the photo it's for (`Load`), so a result goes to a photo shown, to a
 neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 `Showing(path)` after each step, which the browser selects, and `Close`. The
 browser gives the viewer the folder's entries again whenever they change
@@ -125,7 +139,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   by default; `in_viewer` and `in_app` put them in the viewer or everywhere.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size, tree
-  width), kept in `%APPDATA%\imangoe\settings.json` and saved through a temp
+  width, and whether the viewer showed formats side by side), kept in
+  `%APPDATA%\imangoe\settings.json` and saved through a temp
   file whenever they change. A missing or damaged file gives the defaults;
   unknown fields are ignored and sizes out of range are clamped. Tests pass
   no file, keeping the settings in memory.
@@ -236,10 +251,12 @@ mean rewriting `crates/app`.
   pixel, so the viewer puts its corner on a whole one (`placed`): half a
   pixel off, a picture drawn at its own size would be stretched by a pixel.
   The canvas measures the pane in the same frame, so the picture follows a
-  resize at once. The first frame that draws a picture copies it to the GPU
-  on the UI thread, 25 to 45 ms for a full-size a6700 picture. The viewer
-  notes the picture each frame draws and drops the last frame's from the GPU
-  when it's another, so only one picture has a GPU copy.
+  resize at once. Side by side, each picture is painted inside its cell's
+  content mask (`Window::with_content_mask`), within the pane's. The first
+  frame that draws a picture copies it to the GPU on the UI thread, 25 to
+  45 ms for a full-size a6700 picture. The viewer notes the pictures each
+  frame draws and drops from the GPU those the last frame drew that this one
+  doesn't, so only the pictures on screen have a GPU copy.
 - GPUI samples pictures bilinearly without mipmaps (`MIN_MAG_MIP_LINEAR`
   with one level): enlarged, a picture is smooth rather than blocky, and
   drawn at less than half its size it aliases.
@@ -258,7 +275,9 @@ mean rewriting `crates/app`.
   to cover its monitor, without being activated. So read `is_fullscreen` while
   drawing. Test windows toggle at once.
 - A plain div is only found by the test helpers (`find`, `click`) once
-  marked `.test_support()`; buttons are found by their ids.
+  marked `.test_support()`; buttons are found by their ids. `find` panics
+  when an id is in the window more than once, as each cell side by side has
+  its own `notice`: scope it with `window.within(("viewer-cell", n))`.
 - Test windows have a display scale of 2.0, so a test's 1000x700 window is
   2000x1400 screen pixels.
 
@@ -309,8 +328,8 @@ mean rewriting `crates/app`.
   Shortcuts dialog, rather than listed one by one.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
   with a toolbar (Close, Previous, Next; Zoom Out, the zoom, Zoom In, Fit,
-  100%, Full Screen) and a status bar (name, dimensions, zoom, place such as
-  `2 / 4`). It's fitted to the pane, never enlarged past its own size. Left
+  100%, Formats Side by Side, Full Screen) and a status bar (name,
+  dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never enlarged past its own size. Left
   or Page Up and Right or Page Down, and the mouse's back and forward
   buttons, step through the folder's photos in the browser's order,
   skipping folders, and Home and End go to the first and last; stepping
@@ -321,6 +340,24 @@ mean rewriting `crates/app`.
   black, filling the screen, without the menu bar, toolbar and status bar;
   the keys and the mouse work as before. F11 puts it back in the window, and
   Esc closes the photo and leaves full screen with it.
+- Formats Side by Side: S, the View menu or the toolbar shows the photo with
+  the folder's other photos of the same name, whatever the case of their
+  letters, such as `DSC01234.ARW` with `DSC01234.HIF`. Each has a cell of
+  its own, in the browser's order, with its file name in a corner, full
+  screen too: two side by side, three or four in two rows, five or six in
+  three columns, seven in three rows, and the other way round in a pane
+  taller than wide. A photo with no other of its name is shown alone, as
+  before. The cells show the same part of the shot: the zoom and pan are the
+  open photo's, and another photo is drawn in its rectangle, as large as it
+  fits there, so only the open photo's zoom is exact. Zooming and dragging in
+  any cell move them all. Stepping goes from name to name, opening the first
+  photo of each, and the place counts names; the status bar lists the photos
+  shown. A photo of the name that can't be shown says why in its cell, and
+  if it's the open one, the zoom follows the next photo with a size. A photo
+  that joins the name while it's shown, as a JPEG made of it, gets a cell,
+  and if the open photo goes, the next of its name takes its place. Switching
+  keeps the photo, its zoom and the part in view, and the viewer opens the
+  way it was left.
 - Zoom: from Fit to 1600%. The mouse wheel zooms around the pointer, by a
   quarter a notch, coming to rest on 100% on the way; a touchpad's pinch
   zooms around the pointer too. A double-click switches between Fit and
@@ -343,8 +380,10 @@ mean rewriting `crates/app`.
   after 300 ms. A file that can't be shown says why, and a photo that goes
   from the folder while open, as when its card is taken out, says so;
   stepping goes on either way. After a resize, a new picture is made once
-  the size has settled for 150 ms. Only the picture drawn last has a copy on
-  the GPU, and it goes when the viewer closes.
+  the size has settled for 150 ms. Only the pictures drawn last have a copy
+  on the GPU, and they go when the viewer closes. Side by side, each photo
+  gets its pictures this way, all at once, and the last photos stay on
+  screen until every cell has a picture or says why it can't.
 - Stepping: while a photo shows, the photos before and after it get their
   size and the picture Fit draws made ahead, the one in the direction of
   travel first. They're made one at a time, only while nothing else is
@@ -357,12 +396,15 @@ mean rewriting `crates/app`.
   by whether the photo left had shown doesn't work: the previews decode in
   25 to 55 ms, about as fast as a key repeats, so nearly every photo would
   be decoded. A decode that has started runs to the end, its result
-  dropped, and holds back the pictures made ahead until it's done.
+  dropped, and holds back the pictures made ahead until it's done. Side by
+  side, every photo of the names before and after is made ahead, fitted to a
+  cell of the pane split for its name.
 - Actions apply to the selection in both views, from a context menu and a
   shortcut. Register each in one place (name, shortcut, formats, one or many
   files) so adding one is cheap.
 - The camera writes RAW+HEIF pairs with the same base name (`DSC01234.ARW`,
-  `DSC01234.HIF`). Keep it possible to treat a pair as one item later.
+  `DSC01234.HIF`). Keep it possible to treat a pair as one item later, by
+  `shot_key` in `core`, as the viewer's Formats Side by Side does.
 
 ## Image pipeline
 
@@ -446,7 +488,10 @@ mean rewriting `crates/app`.
 - Memory: a decoded 6192x4128 RGBA frame is about 100 MB. The viewer keeps
   the current photo's pictures, the full one only while zoomed in past Fit,
   and the fitted pictures of the photos before and after it, a few MB each
-  at 1080p. Only the one drawn has a GPU copy.
+  at 1080p. Only the one drawn has a GPU copy. Side by side, each photo shown
+  has its own, so zoomed in past Fit an a6700 pair holds two full pictures,
+  about 200 MB of RAM and as much on the GPU, and four photos twice that.
+  This is reckoned from one photo's figures, not measured.
   GPUI gives a picture over 1024 pixels a texture of its own, freed once
   the picture is dropped, but the D3D driver keeps the memory of a large
   upload while the viewer is open: once a full-size picture has been drawn,

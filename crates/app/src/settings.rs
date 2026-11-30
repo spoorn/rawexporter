@@ -1,7 +1,7 @@
 //! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
 //! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
-//! the folder tree's width. They live in `%APPDATA%\imangoe\settings.json` and are saved whenever
-//! they change.
+//! the folder tree's width, and whether the viewer showed photos side by side. They live in
+//! `%APPDATA%\imangoe\settings.json` and are saved whenever they change.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -147,6 +147,9 @@ pub struct Settings {
     pub thumbnail_size: u32,
     /// The width of the folder tree, in logical pixels. Kept to [`TREE_WIDTHS`] when read.
     pub tree_width: u32,
+    /// Whether the viewer shows a photo with the folder's other photos of the same name, as
+    /// Formats Side by Side was left.
+    pub side_by_side: bool,
 }
 
 impl Default for Settings {
@@ -160,6 +163,7 @@ impl Default for Settings {
             sort: SavedSort::default(),
             thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
             tree_width: DEFAULT_TREE_WIDTH,
+            side_by_side: false,
         }
     }
 }
@@ -292,6 +296,7 @@ mod tests {
             },
             thumbnail_size: 224,
             tree_width: 320,
+            side_by_side: true,
         }
     }
 
@@ -341,6 +346,7 @@ mod tests {
         assert_eq!(settings.sort.order(), SortOrder::default());
         assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
         assert_eq!(settings.tree_width, DEFAULT_TREE_WIDTH);
+        assert!(!settings.side_by_side);
     }
 
     #[test]

@@ -53,6 +53,8 @@ gpui_kit::actions!(
         ActualSize,
         /// Shows the photo alone on black, filling the screen, or back in the window.
         ToggleFullScreen,
+        /// Shows the photo with the folder's other photos of the same name, or alone.
+        ToggleSideBySide,
     ]
 );
 
@@ -138,6 +140,8 @@ pub struct Availability {
     /// The photo is fitted to the window, or shown at 100%, for the View menu's check marks.
     pub fitted: bool,
     pub actual_size: bool,
+    /// The photo is shown with the others of its name.
+    pub side_by_side: bool,
 }
 
 pub struct Command {
@@ -293,6 +297,12 @@ pub fn commands() -> Vec<Command> {
             .menu(View, 2)
             .available_when(|available| available.viewing)
             .checked_when(|available| available.actual_size),
+        Command::new::<ToggleSideBySide>("Formats Side by Side")
+            .keys(&["s"])
+            .in_viewer()
+            .menu(View, 3)
+            .available_when(|available| available.viewing)
+            .checked_when(|available| available.side_by_side),
         // The menu bar hides in full screen, so the item never needs a check mark.
         Command::new::<ToggleFullScreen>("Full Screen")
             .keys(&["f11"])
@@ -582,6 +592,7 @@ mod tests {
                 "(Fit to Window)",
                 "(100%)",
                 "---",
+                "(Formats Side by Side)",
                 "(Full Screen)"
             ]
         );
@@ -623,20 +634,24 @@ mod tests {
                 "✓ Fit to Window",
                 "100%",
                 "---",
+                "Formats Side by Side",
                 "Full Screen"
             ]
         );
-        // Zoomed in to 100%.
+        // Zoomed in to 100%, with the other formats of the photo side by side.
         let actual_size = Availability {
             zoom_out: true,
             fitted: false,
             actual_size: true,
+            side_by_side: true,
             ..viewing()
         };
+        let view = items(&super::menus(&actual_size), "View");
         assert_eq!(
-            items(&super::menus(&actual_size), "View")[5..9],
+            view[5..9],
             ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
+        assert_eq!(view[10], "✓ Formats Side by Side");
         assert_eq!(
             items(&menus, "Go"),
             [
@@ -701,9 +716,10 @@ mod tests {
         assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT]);
         assert_eq!(contexts_of("ctrl-,"), [APP_CONTEXT]);
         assert_eq!(contexts_of("alt-f4"), [APP_CONTEXT]);
-        // Zooming is the viewer's.
+        // Zooming is the viewer's, and so is showing a photo's formats side by side.
         assert_eq!(contexts_of("ctrl-0"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("-"), [VIEWER_CONTEXT]);
+        assert_eq!(contexts_of("s"), [VIEWER_CONTEXT]);
     }
 
     #[test]

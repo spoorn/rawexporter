@@ -3,6 +3,10 @@
 //! folder's photos in the browser's order, and Esc goes back to the browser, which has the last
 //! photo seen selected. F11 shows the photo alone on black, filling the screen.
 //!
+//! Formats Side by Side shows the photo with the folder's other photos of the same name, such as
+//! the HIF the camera wrote with an ARW, each in a cell of the pane with its name in a corner.
+//! They zoom and pan together, and stepping goes from name to name.
+//!
 //! The photo starts fitted to the pane. The mouse wheel zooms around the pointer, as a touchpad's
 //! pinch does, and a double-click switches between Fit and 100% at that point. Dragging pans, as
 //! two fingers on a touchpad do. Zoom In, Zoom Out, Fit to Window and 100% are commands too.
@@ -11,9 +15,9 @@
 //! size it's fitted at. Zoomed in, it's drawn from its full picture, or below 50% from a copy of
 //! that shrunk to the zoom. All are made in the background. Meanwhile the photos before and after
 //! it get the picture Fit draws made ahead, so a step shows the next one at once. Stepping keeps
-//! the last photo on screen until the next one has a picture, so the pane doesn't flash empty in
-//! between, and a held key decodes only the photo it stops on. Only the picture the last frame
-//! drew has a copy on the GPU.
+//! the last photos on screen until the next ones have pictures, so the pane doesn't flash empty in
+//! between, and a held key decodes only the photos it stops on. Only the pictures the last frame
+//! drew have copies on the GPU.
 
 mod pictures;
 mod state;
@@ -31,21 +35,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, Corners, CursorStyle, DispatchPhase,
+    AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
     EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point, RenderImage, ScrollDelta,
     ScrollEvent, SharedString, Task, TestSupportExt as _, Window, black, canvas, div, point, px,
-    size,
+    size, white,
 };
 use imangoe_core::browse::Entry;
 
 use crate::browser::notice;
 use crate::commands::{
     self, ActualSize, ClosePhoto, FirstPhoto, FitToWindow, LastPhoto, NextPhoto, PreviousPhoto,
-    ToggleFullScreen, VIEWER_CONTEXT, ZoomIn, ZoomOut,
+    ToggleFullScreen, ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
 };
+use crate::settings::AppSettings;
 use pictures::{First, Have, Picture, Wanted};
-use state::{ImageBounds, PictureSize, Zoom};
+use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
 
 /// How long a photo may take to show before "Loading…" does, as in the browser.
@@ -72,38 +77,89 @@ pub enum ViewerEvent {
     Close,
 }
 
-/// The photo shown before a step, kept on screen where it was until the next one has a picture.
-struct Stale {
+/// A picture as a frame draws it: where in the pane, and the cell whose edges cut it off.
+#[derive(Clone)]
+struct PlacedPicture {
     image: Arc<RenderImage>,
     bounds: ImageBounds,
+    cell: Cell,
 }
 
-/// A photo next to the one shown: its size and the picture Fit draws of it, made ahead of a step
-/// there, or kept from the step away from it. Its picture has no copy on the GPU.
-struct Neighbor {
+/// The photos shown before a step, kept on screen where they were until the next ones have
+/// pictures.
+#[derive(Clone)]
+struct Stale {
+    pictures: Vec<PlacedPicture>,
+    /// The names in the cells' corners, side by side.
+    names: Vec<(Cell, SharedString)>,
+}
+
+/// A photo shown, or one next to those shown with what's been made of it ahead of a step there or
+/// kept from the step away from it. A photo that isn't shown keeps only its size and the picture
+/// Fit draws, which have no copy on the GPU.
+struct Photo {
     path: PathBuf,
+    /// Its upright size, once read.
     dimensions: Option<(u32, u32)>,
+    /// The quick picture, or one fitted to its cell: what Fit draws.
     fitted: Option<Picture>,
-    /// The last load that finished for it, as for the photo shown.
+    /// The photo at its full size, made once it's zoomed in past Fit.
+    full: Option<Picture>,
+    /// The full picture shrunk to the zoom, for below 50%.
+    scaled: Option<Picture>,
+    /// The last load that finished for it, so a picture that came out smaller than asked for
+    /// isn't asked for again and again.
     loaded: Option<Wanted>,
     /// Why it can't be shown.
     error: Option<SharedString>,
 }
 
-impl Neighbor {
+impl Photo {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
             dimensions: None,
             fitted: None,
+            full: None,
+            scaled: None,
             loaded: None,
             error: None,
         }
     }
 
-    /// Takes what a load made for it. Only what Fit draws is kept: a full picture, or a copy of
-    /// one, made while it was the photo shown, is let go.
-    fn take(&mut self, wanted: Wanted, made: Result<Made, SharedString>) {
+    fn have(&self) -> Have {
+        let side = |picture: &Option<Picture>| picture.as_ref().map(|picture| picture.side);
+        Have {
+            fitted: side(&self.fitted),
+            full: side(&self.full),
+            scaled: side(&self.scaled),
+        }
+    }
+
+    fn has_picture(&self) -> bool {
+        self.fitted.is_some() || self.full.is_some() || self.scaled.is_some()
+    }
+
+    /// Whether its cell is ready: it has a picture, or says why it can't.
+    fn settled(&self) -> bool {
+        self.has_picture() || self.error.is_some()
+    }
+
+    /// What's kept of it once it's no longer shown: what Fit draws of it.
+    fn set_aside(self) -> Self {
+        Self {
+            full: None,
+            scaled: None,
+            loaded: self
+                .loaded
+                .filter(|loaded| matches!(loaded, Wanted::First | Wanted::Fitted(_))),
+            ..self
+        }
+    }
+
+    /// Takes what a load made for it while it's next to the photos shown. Only what Fit draws is
+    /// kept: a full picture, or a copy of one, made while it was shown, is let go.
+    fn take_ahead(&mut self, wanted: Wanted, made: Result<Made, SharedString>) {
         match (wanted, made) {
             (Wanted::First, Ok(Made::First(first))) => {
                 self.loaded = Some(wanted);
@@ -153,25 +209,18 @@ struct Load {
 pub struct Viewer {
     state: ViewerState,
     focus_handle: FocusHandle,
-    /// The quick picture, or one fitted to the pane: what Fit draws.
-    fitted: Option<Picture>,
-    /// The photo at its full size, made once it's zoomed in past Fit.
-    full: Option<Picture>,
-    /// The full picture shrunk to the zoom, for below 50%.
-    scaled: Option<Picture>,
+    /// The photos shown, in the order of their cells: the one open alone, or side by side with
+    /// the others of its name.
+    shown: Vec<Photo>,
     stale: Option<Stale>,
-    /// The picture the last frame drew, the only one with a copy on the GPU.
-    drawn: Option<Arc<RenderImage>>,
-    /// The photos before and after this one, with what's been made of them.
-    neighbors: Vec<Neighbor>,
-    /// The pictures being made, for this photo and its neighbors. A load for a photo stepped past
-    /// is kept until it's done, its result dropped, and holds back making pictures ahead.
+    /// The pictures the last frame drew, the only ones with copies on the GPU.
+    drawn: Vec<Arc<RenderImage>>,
+    /// The photos before and after those shown, with what's been made of them.
+    neighbors: Vec<Photo>,
+    /// The pictures being made, for the photos shown and their neighbors. A load for a photo
+    /// stepped past is kept until it's done, its result dropped, and holds back making pictures
+    /// ahead.
     loads: Vec<Load>,
-    /// The last load that finished for this photo, so a picture that came out smaller than
-    /// asked for isn't asked for again and again.
-    loaded: Option<Wanted>,
-    /// Why the photo can't be shown.
-    error: Option<SharedString>,
     /// Waits until "Loading…" may show; replacing it starts the wait over.
     loading_notice: Option<Task<()>>,
     show_loading: bool,
@@ -201,21 +250,18 @@ pub struct Viewer {
 impl EventEmitter<ViewerEvent> for Viewer {}
 
 impl Viewer {
-    /// Shows the photo `state` has open. Until the pane is measured, quick pictures are made at
-    /// most `preview_cap` pixels on their longer side: the window's, in screen pixels.
+    /// Shows the photo `state` has open, with the others of its name if it's side by side. Until
+    /// the pane is measured, quick pictures are made at most `preview_cap` pixels on their longer
+    /// side: the window's, in screen pixels.
     pub fn new(state: ViewerState, preview_cap: u32, cx: &mut Context<Self>) -> Self {
         let mut viewer = Self {
             state,
             focus_handle: cx.focus_handle(),
-            fitted: None,
-            full: None,
-            scaled: None,
+            shown: Vec::new(),
             stale: None,
-            drawn: None,
+            drawn: Vec::new(),
             neighbors: Vec::new(),
             loads: Vec::new(),
-            loaded: None,
-            error: None,
             loading_notice: None,
             show_loading: false,
             resize_settle: None,
@@ -230,6 +276,7 @@ impl Viewer {
             #[cfg(test)]
             started: Vec::new(),
         };
+        viewer.sync_shown();
         viewer.start_loading_notice(cx);
         viewer.update_loading(cx);
         viewer
@@ -257,68 +304,67 @@ impl Viewer {
         self.state.is_actual_size()
     }
 
+    /// Whether the photo is shown with the others of its name.
+    pub fn is_side_by_side(&self) -> bool {
+        self.state.is_side_by_side()
+    }
+
     /// Takes the folder's entries again, as listed after a refresh. The photo stays while it's
-    /// listed. If it went away, as when the card it's on is taken out, the viewer says so, and
-    /// stepping goes on from its place.
+    /// listed. If it went away, as when the card it's on is taken out, another of its name shown
+    /// with it takes its place. Without one, the viewer says so, and stepping goes on from its
+    /// place.
     pub fn update_entries(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
         let was_listed = self.state.position().is_some();
+        let was_open = self.state.path().to_path_buf();
         self.state.update_entries(entries);
-        match (was_listed, self.state.position().is_some()) {
-            (true, false) => {
-                let gone = self.state.path().to_path_buf();
-                self.loads.retain(|load| load.path != gone);
-                self.loaded = None;
-                self.resize_settle = None;
-                self.zoom_settle = None;
-                self.loading_notice = None;
-                self.show_loading = false;
-                self.error = None;
-                self.drag = None;
-                self.forget_pictures();
-            }
-            // Back again, as when the card is put back in: it loads from the start.
-            (false, true) => self.start_loading_notice(cx),
-            _ => {}
+        if was_listed && self.state.position().is_none() {
+            let gone: Vec<PathBuf> = self.shown.iter().map(|photo| photo.path.clone()).collect();
+            self.loads.retain(|load| !gone.contains(&load.path));
+            self.resize_settle = None;
+            self.zoom_settle = None;
+            self.drag = None;
+            self.stale = None;
         }
+        // A photo may have joined those shown, as a JPEG made of them, or left them. Back
+        // again, as when the card is put back in, the photo loads from the start.
+        self.sync_shown();
         // The photos next to it may be others now, as after sorting.
         self.keep_neighbors();
+        self.prune();
+        self.await_pictures(cx);
         self.update_loading(cx);
+        // Another of its name took the place of the photo open: the browser selects it.
+        if self.state.position().is_some() && self.state.path() != was_open {
+            cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
+        }
         cx.notify();
     }
 
-    /// Frees the copy of the picture on the GPU, as the viewer closes.
+    /// Frees the copies of the pictures on the GPU, as the viewer closes.
     pub fn release(&mut self, window: &mut Window) {
         self.loads.clear();
+        self.shown.clear();
         self.neighbors.clear();
+        self.stale = None;
         self.resize_settle = None;
         self.zoom_settle = None;
         self.step_settle = None;
         self.loading_notice = None;
-        self.forget_pictures();
-        if let Some(image) = self.drawn.take() {
+        for image in self.drawn.drain(..) {
             let _ = window.drop_image(image);
         }
     }
 
     /// Moves on to another photo, unless `step` leads nowhere. What's on screen stays until the
-    /// next photo has a picture, which it has at once if it was made ahead. The photo left is
-    /// kept as a neighbor, for a step back.
+    /// next photos have pictures, which they have at once if they were made ahead. The photos
+    /// left are kept as neighbors, for a step back.
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
-        let shown = self.drawing();
-        let left = Neighbor {
-            path: self.state.path().to_path_buf(),
-            dimensions: self.state.dimensions(),
-            fitted: self.fitted.clone(),
-            loaded: self
-                .loaded
-                .filter(|loaded| matches!(loaded, Wanted::First | Wanted::Fitted(_))),
-            error: self.error.clone(),
-        };
+        let on_screen = self.on_screen();
         if !self.state.step(step) {
             return;
         }
         // A step soon after the last passes photos by, as a held key does: what's passed isn't
-        // decoded, only the photo stepping stops on.
+        // decoded, only the photos stepping stops on.
         let now = cx.background_executor().now();
         let passing = self
             .last_step
@@ -329,66 +375,102 @@ impl Viewer {
             Step::Next | Step::Last => Step::Next,
         };
 
-        self.forget_pictures();
-        self.stale = shown.map(|(image, bounds)| Stale { image, bounds });
-        self.error = None;
-        self.loaded = None;
+        let left: Vec<Photo> = mem::take(&mut self.shown)
+            .into_iter()
+            .map(Photo::set_aside)
+            .collect();
+        self.stale = on_screen;
         self.resize_settle = None;
         self.zoom_settle = None;
         self.zoom_settled = true;
         self.drag = None;
         self.start_loading_notice(cx);
 
-        let path = self.state.path().to_path_buf();
-        let arrived = self
-            .neighbors
-            .iter()
-            .position(|neighbor| neighbor.path == path)
-            .map(|at| self.neighbors.remove(at));
-        self.neighbors.retain(|neighbor| neighbor.path != left.path);
-        self.neighbors.push(left);
-        self.keep_neighbors();
-        if let Some(arrived) = arrived {
-            self.adopt(arrived);
+        // The photos stepped to take what was made of them ahead, before the others next to
+        // them are let go.
+        self.sync_shown();
+        for photo in left {
+            self.neighbors
+                .retain(|neighbor| neighbor.path != photo.path);
+            self.neighbors.push(photo);
         }
+        self.keep_neighbors();
+        self.check_arrived();
 
         self.step_settle = passing.then(|| Self::settle_stepping(cx));
         self.update_loading(cx);
-        cx.emit(ViewerEvent::Showing(path));
+        cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
         cx.notify();
     }
 
-    /// Takes what was made of the photo stepped to while it was a neighbor.
-    fn adopt(&mut self, neighbor: Neighbor) {
-        if let Some((width, height)) = neighbor.dimensions {
-            self.state.set_dimensions(&neighbor.path, width, height);
-        }
-        self.loaded = neighbor.loaded;
-        if let Some(error) = neighbor.error {
-            self.fail(error);
-        } else if let Some(picture) = neighbor.fitted {
-            self.fitted = Some(picture);
-            self.arrived();
+    /// Makes the photos shown those the state shows, in its order. Each keeps what it has, or
+    /// takes what was made of it as a neighbor; those no longer shown are let go.
+    fn sync_shown(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .state
+            .shot()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        let mut before = mem::take(&mut self.shown);
+        for path in paths {
+            let photo = if let Some(at) = before.iter().position(|photo| photo.path == path) {
+                before.remove(at)
+            } else if let Some(at) = self.neighbors.iter().position(|photo| photo.path == path) {
+                self.neighbors.remove(at)
+            } else {
+                Photo::new(path)
+            };
+            // The state learns what was read of a photo before it was shown.
+            match photo.dimensions {
+                Some((width, height)) => self.state.set_dimensions(&photo.path, width, height),
+                None if photo.error.is_some() => self.state.set_unreadable(&photo.path),
+                None => {}
+            }
+            self.shown.push(photo);
         }
     }
 
-    /// The photos next to this one, the one stepping heads for first.
-    fn neighbor_paths(&self) -> Vec<PathBuf> {
+    /// Once every photo shown has a picture or says why it can't, the last photos' pictures go,
+    /// and so does "Loading…".
+    fn check_arrived(&mut self) {
+        if self.shown.iter().all(Photo::settled) {
+            self.stale = None;
+            self.loading_notice = None;
+            self.show_loading = false;
+        }
+    }
+
+    /// After photos joined those shown: "Loading…" shows in their cells if they take a while.
+    fn await_pictures(&mut self, cx: &mut Context<Self>) {
+        self.check_arrived();
+        let waiting = self.loading_notice.is_some() || self.show_loading;
+        if !waiting && !self.shown.iter().all(Photo::settled) {
+            self.start_loading_notice(cx);
+        }
+    }
+
+    /// The photos next to those shown, the ones stepping heads for first, each with how many
+    /// photos are shown with it.
+    fn neighbor_paths(&self) -> Vec<(PathBuf, usize)> {
         let back = match self.heading {
             Step::Previous => Step::Next,
             _ => Step::Previous,
         };
-        [self.heading, back]
-            .into_iter()
-            .filter_map(|step| self.state.destination(step).map(Path::to_path_buf))
-            .collect()
+        let mut paths = Vec::new();
+        for step in [self.heading, back] {
+            let shot = self.state.destination_shot(step);
+            let photos = shot.len();
+            paths.extend(shot.into_iter().map(|path| (path.to_path_buf(), photos)));
+        }
+        paths
     }
 
-    /// Lets go of what was made for photos no longer next to this one.
+    /// Lets go of what was made for photos no longer next to those shown.
     fn keep_neighbors(&mut self) {
         let next_to = self.neighbor_paths();
         self.neighbors
-            .retain(|neighbor| next_to.contains(&neighbor.path));
+            .retain(|neighbor| next_to.iter().any(|(path, _)| path == &neighbor.path));
     }
 
     /// Waits for stepping to stop, then makes what's needed.
@@ -408,15 +490,30 @@ impl Viewer {
         window.focus(&self.focus_handle, cx);
     }
 
-    fn forget_pictures(&mut self) {
-        self.fitted = None;
-        self.full = None;
-        self.scaled = None;
-        self.stale = None;
+    /// Shows the photo with the others of its name, or alone, as Formats Side by Side does. It
+    /// stays at the same zoom, and photos opened later are shown the same way.
+    fn toggle_side_by_side(&mut self, cx: &mut Context<Self>) {
+        let on = !self.state.is_side_by_side();
+        self.state.set_side_by_side(on);
+        AppSettings::update(cx, |settings| settings.side_by_side = on);
+        self.sync_shown();
+        // The photos next to it are others now, from name to name or from photo to photo.
+        self.keep_neighbors();
+        // Its cell is another size: what it no longer needs goes, and what it needs is made.
+        self.prune();
+        self.await_pictures(cx);
+        self.update_loading(cx);
+        cx.notify();
+    }
+
+    /// Toggles side by side from the toolbar, leaving the keyboard with the viewer.
+    fn toggle_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_side_by_side(cx);
+        window.focus(&self.focus_handle, cx);
     }
 
     fn has_picture(&self) -> bool {
-        self.fitted.is_some() || self.full.is_some() || self.scaled.is_some()
+        self.shown.iter().any(Photo::has_picture)
     }
 
     /// Changes the zoom, as a command does.
@@ -436,8 +533,8 @@ impl Viewer {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// After the zoom has changed: the pictures it no longer needs go, the full picture is made if
-    /// it's needed now, and once the zoom keeps still, a copy at its level if that's needed.
+    /// After the zoom has changed: the pictures it no longer needs go, the full pictures are made
+    /// if they're needed now, and once the zoom keeps still, copies at its level if those are.
     fn zoomed(&mut self, cx: &mut Context<Self>) {
         self.prune();
         self.zoom_settled = false;
@@ -452,14 +549,15 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Where a point in the window is in the pane.
+    /// Where a point in the window is in the cell under it, or the nearest one: the photos zoom
+    /// around the same point of each cell.
     fn local(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
         let (pane, _) = self.pane?;
         let at = position - pane.origin;
-        Some((at.x.as_f32(), at.y.as_f32()))
+        Some(self.state.in_cell(at.x.as_f32(), at.y.as_f32()))
     }
 
-    /// A press starts a drag, if the photo is larger than the pane; a double-click switches
+    /// A press starts a drag, if the photo is larger than its cell; a double-click switches
     /// between Fit and 100% at its point.
     fn mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if event.click_count == 2 {
@@ -516,52 +614,57 @@ impl Viewer {
         self.zoom(|state| state.zoom_by(1.0 + event.delta, anchor), cx);
     }
 
-    fn have(&self) -> Have {
-        let side = |picture: &Option<Picture>| picture.as_ref().map(|picture| picture.side);
-        Have {
-            fitted: side(&self.fitted),
-            full: side(&self.full),
-            scaled: side(&self.scaled),
-        }
-    }
-
-    /// The picture a copy at the zoom's level is made from: the full one, or the fitted one when
-    /// the photo is so small that it's the full one.
-    fn full_source(&self) -> Option<Picture> {
-        let Some(PictureSize::Full(side)) = self.state.picture_size() else {
+    /// The picture a copy of a photo at the zoom's level is made from: its full one, or its
+    /// fitted one when the photo is so small that it's the full one.
+    fn full_source(&self, photo: &Photo) -> Option<Picture> {
+        let Some(PictureSize::Full(side)) = self.state.picture_size_of(&photo.path) else {
             return None;
         };
-        self.full
+        photo
+            .full
             .clone()
-            .or_else(|| self.fitted.clone().filter(|fitted| fitted.side >= side))
+            .or_else(|| photo.fitted.clone().filter(|fitted| fitted.side >= side))
     }
 
-    /// Starts making what's needed next, unless it's under way. What the photo shown needs comes
-    /// first. Then the pictures Fit would draw of its neighbors are made, the one stepping heads
-    /// for first, one at a time and only while nothing else is being made. Nothing starts while
-    /// stepping passes photos by.
+    /// Starts making what's needed next, unless it's under way. What the photos shown need comes
+    /// first, each making one picture at a time. Then the pictures Fit would draw of their
+    /// neighbors are made, those stepping heads for first, one at a time and only while nothing
+    /// else is being made. Nothing starts while stepping passes photos by.
     fn update_loading(&mut self, cx: &mut Context<Self>) {
-        let shown = self.state.path().to_path_buf();
-        let wanted = self.wanted_now();
-        // What the photo shown no longer needs gives way, as a copy at a zoom left behind.
-        self.loads
-            .retain(|load| load.path != shown || Some(load.wanted) == wanted);
+        let wanted: Vec<Option<Wanted>> = self
+            .shown
+            .iter()
+            .map(|photo| self.wanted_now(photo))
+            .collect();
+        // What the photos shown no longer need gives way, as a copy at a zoom left behind.
+        let shown = &self.shown;
+        self.loads.retain(|load| {
+            shown
+                .iter()
+                .position(|photo| photo.path == load.path)
+                .is_none_or(|at| wanted[at] == Some(load.wanted))
+        });
         if self.step_settle.is_some() {
             return;
         }
-        if let Some(wanted) = wanted {
-            if !self.loads.iter().any(|load| load.path == shown) {
-                self.start(shown, wanted, cx);
+        let mut busy = false;
+        for (at, wanted) in wanted.into_iter().enumerate() {
+            let Some(wanted) = wanted else {
+                continue;
+            };
+            busy = true;
+            let path = self.shown[at].path.clone();
+            if !self.loads.iter().any(|load| load.path == path) {
+                self.start(path, wanted, cx);
             }
+        }
+        if busy || !self.loads.is_empty() {
             return;
         }
-        if !self.loads.is_empty() {
-            return;
-        }
-        for path in self.neighbor_paths() {
-            if let Some(wanted) = self.wanted_ahead(&path) {
+        for (path, photos) in self.neighbor_paths() {
+            if let Some(wanted) = self.wanted_ahead(&path, photos) {
                 if !self.neighbors.iter().any(|neighbor| neighbor.path == path) {
-                    self.neighbors.push(Neighbor::new(path.clone()));
+                    self.neighbors.push(Photo::new(path.clone()));
                 }
                 self.start(path, wanted, cx);
                 return;
@@ -569,20 +672,20 @@ impl Viewer {
         }
     }
 
-    /// What to make next for the photo shown, if it can be made now. A copy at the zoom's level
+    /// What to make next for a photo shown, if it can be made now. A copy at the zoom's level
     /// waits for the zoom to keep still.
-    fn wanted_now(&self) -> Option<Wanted> {
-        if self.error.is_some() {
+    fn wanted_now(&self, photo: &Photo) -> Option<Wanted> {
+        if photo.error.is_some() {
             return None;
         }
-        let wanted = pictures::wanted(&self.state, self.have())?;
-        let made = self.loaded == Some(wanted);
+        let wanted = pictures::wanted(&self.state, &photo.path, photo.have())?;
+        let made = photo.loaded == Some(wanted);
         let unsettled = matches!(wanted, Wanted::Scaled(_)) && !self.zoom_settled;
         (!made && !unsettled).then_some(wanted)
     }
 
-    /// What to make next for the neighbor at `path`.
-    fn wanted_ahead(&self, path: &Path) -> Option<Wanted> {
+    /// What to make next for the neighbor at `path`, one of `photos` shown together.
+    fn wanted_ahead(&self, path: &Path, photos: usize) -> Option<Wanted> {
         let Some(neighbor) = self.neighbors.iter().find(|neighbor| neighbor.path == path) else {
             return Some(Wanted::First);
         };
@@ -590,7 +693,7 @@ impl Viewer {
             return None;
         }
         let fitted = neighbor.fitted.as_ref().map(|picture| picture.side);
-        pictures::wanted_ahead(&self.state, neighbor.dimensions, fitted)
+        pictures::wanted_ahead(&self.state, photos, neighbor.dimensions, fitted)
             .filter(|&wanted| neighbor.loaded != Some(wanted))
     }
 
@@ -610,7 +713,12 @@ impl Viewer {
                 )
             }
             Wanted::Scaled(side) => {
-                let Some(source) = self.full_source() else {
+                let source = self
+                    .shown
+                    .iter()
+                    .find(|photo| photo.path == path)
+                    .and_then(|photo| self.full_source(photo));
+                let Some(source) = source else {
                     return;
                 };
                 cx.background_spawn(async move {
@@ -636,7 +744,7 @@ impl Viewer {
         });
     }
 
-    /// Takes what a load made, for the photo shown or a neighbor. A photo stepped past gets
+    /// Takes what a load made, for a photo shown or a neighbor. A photo stepped past gets
     /// nothing: its result is dropped.
     fn loaded(
         &mut self,
@@ -647,92 +755,88 @@ impl Viewer {
     ) {
         self.loads
             .retain(|load| load.path != path || load.wanted != wanted);
-        if path == self.state.path() {
-            self.made(wanted, made);
+        if let Some(at) = self.shown.iter().position(|photo| photo.path == path) {
+            self.made(at, wanted, made);
         } else if let Some(neighbor) = self
             .neighbors
             .iter_mut()
             .find(|neighbor| neighbor.path == path)
         {
-            neighbor.take(wanted, made);
+            neighbor.take_ahead(wanted, made);
         }
         self.update_loading(cx);
         cx.notify();
     }
 
-    /// Takes what was made of the photo shown.
-    fn made(&mut self, wanted: Wanted, made: Result<Made, SharedString>) {
-        self.loaded = Some(wanted);
+    /// Takes what was made of the photo shown at `at`.
+    fn made(&mut self, at: usize, wanted: Wanted, made: Result<Made, SharedString>) {
+        let photo = &mut self.shown[at];
+        photo.loaded = Some(wanted);
         match made {
             Ok(Made::First(first)) => {
-                let path = self.state.path().to_path_buf();
                 let (width, height) = first.size;
-                self.state.set_dimensions(&path, width, height);
-                if self.state.dimensions().is_none() {
+                self.state.set_dimensions(&photo.path, width, height);
+                if self.state.size_of(&photo.path).is_none() {
                     // Without a size there's nothing to fit, and asking again would read the same.
-                    self.fail("the photo has no size".into());
-                } else if let Some(picture) = first.picture {
-                    self.fitted = Some(picture);
-                    self.arrived();
+                    photo.error = Some("the photo has no size".into());
+                    self.state.set_unreadable(&photo.path);
+                } else {
+                    photo.dimensions = Some(first.size);
+                    if let Some(picture) = first.picture {
+                        photo.fitted = Some(picture);
+                    }
                 }
             }
             Ok(Made::Picture(picture)) => {
                 match wanted {
-                    Wanted::First | Wanted::Fitted(_) => self.fitted = Some(picture),
-                    Wanted::Full(_) => self.full = Some(picture),
-                    Wanted::Scaled(_) => self.scaled = Some(picture),
+                    Wanted::First | Wanted::Fitted(_) => photo.fitted = Some(picture),
+                    Wanted::Full(_) => photo.full = Some(picture),
+                    Wanted::Scaled(_) => photo.scaled = Some(picture),
                 }
-                self.arrived();
                 self.prune();
             }
-            Err(error) if wanted == Wanted::First || !self.has_picture() => self.fail(error),
+            Err(error) if wanted == Wanted::First || !photo.has_picture() => {
+                photo.error = Some(error);
+                if wanted == Wanted::First {
+                    self.state.set_unreadable(&photo.path);
+                }
+            }
             // What's shown stays: better than nothing.
             Err(_) => {}
         }
+        self.check_arrived();
     }
 
-    /// The photo has a picture: the last photo's goes, and so does "Loading…".
-    fn arrived(&mut self) {
-        self.stale = None;
-        self.loading_notice = None;
-        self.show_loading = false;
-    }
-
-    fn fail(&mut self, error: SharedString) {
-        self.error = Some(error);
-        self.stale = None;
-        self.loading_notice = None;
-        self.show_loading = false;
-    }
-
-    /// Lets go of the pictures the zoom no longer needs: the full one and its copy back at Fit,
-    /// and the copy once the full one is drawn as it is.
+    /// Lets go of the pictures the zoom no longer needs: the full ones and their copies back at
+    /// Fit, and a copy once the full picture is drawn as it is.
     fn prune(&mut self) {
-        let dropped = match self.state.picture_size() {
-            Some(PictureSize::Fitted(_)) => {
-                let full = self.full.take().is_some();
-                let scaled = self.scaled.take().is_some();
-                full || scaled
-            }
-            Some(PictureSize::Full(_)) => {
-                let full = self.full.as_ref().map(|full| u64::from(full.side));
-                match (full, self.state.drawn_side()) {
-                    (Some(full), Some(drawn)) if full <= u64::from(drawn) * 2 => {
-                        self.scaled.take().is_some()
-                    }
-                    _ => false,
+        for photo in &mut self.shown {
+            let dropped = match self.state.picture_size_of(&photo.path) {
+                Some(PictureSize::Fitted(_)) => {
+                    let full = photo.full.take().is_some();
+                    let scaled = photo.scaled.take().is_some();
+                    full || scaled
                 }
+                Some(PictureSize::Full(_)) => {
+                    let full = photo.full.as_ref().map(|full| u64::from(full.side));
+                    match (full, self.state.drawn_side_of(&photo.path)) {
+                        (Some(full), Some(drawn)) if full <= u64::from(drawn) * 2 => {
+                            photo.scaled.take().is_some()
+                        }
+                        _ => false,
+                    }
+                }
+                None => false,
+            };
+            // What was let go can be made again when it's needed again.
+            if dropped {
+                photo.loaded = None;
             }
-            None => false,
-        };
-        // What was let go can be made again when it's needed again.
-        if dropped {
-            self.loaded = None;
         }
     }
 
-    /// Shows "Loading…" once the photo has gone without a picture for a while, in place of the
-    /// last photo's.
+    /// Shows "Loading…" once the photos have gone without pictures for a while, in place of the
+    /// last photos'.
     fn start_loading_notice(&mut self, cx: &mut Context<Self>) {
         self.show_loading = false;
         self.loading_notice = Some(cx.spawn(async move |viewer, cx| {
@@ -746,7 +850,7 @@ impl Viewer {
     }
 
     /// Takes where the pane is and the display's scale, measured as it's drawn. A new size can
-    /// need another picture, which is made once the size settles.
+    /// need other pictures, which are made once the size settles.
     fn measure(&mut self, pane: Bounds<Pixels>, scale: f32, cx: &mut Context<Self>) {
         let first = self.pane.is_none();
         let resized = self
@@ -772,46 +876,114 @@ impl Viewer {
         cx.notify();
     }
 
-    /// The picture to draw, and where in the pane: the photo's, or else the last photo's.
-    fn drawing(&self) -> Option<(Arc<RenderImage>, ImageBounds)> {
-        self.current()
-            .map(|(picture, bounds)| (picture.image.clone(), bounds))
-            .or_else(|| {
-                self.stale
-                    .as_ref()
-                    .map(|stale| (stale.image.clone(), stale.bounds))
-            })
+    /// The pictures to draw, and where in the pane: the photos', or else the last photos'.
+    fn drawing(&self) -> Vec<PlacedPicture> {
+        match &self.stale {
+            Some(stale) => stale.pictures.clone(),
+            None => self.placed_pictures(),
+        }
     }
 
-    /// The photo's picture to draw at the zoom, and where: the sharpest that doesn't shimmer.
-    fn current(&self) -> Option<(&Picture, ImageBounds)> {
-        let bounds = self.state.bounds()?;
-        let drawn = self.state.drawn_side()?;
-        let pictures = [&self.scaled, &self.full, &self.fitted];
+    /// The picture of each photo shown to draw at the zoom, in its cell.
+    fn placed_pictures(&self) -> Vec<PlacedPicture> {
+        self.shown
+            .iter()
+            .zip(self.state.cells())
+            .filter_map(|(photo, cell)| {
+                let (picture, at) = self.current(photo)?;
+                Some(PlacedPicture {
+                    image: picture.image.clone(),
+                    bounds: ImageBounds {
+                        left: cell.left + at.left,
+                        top: cell.top + at.top,
+                        ..at
+                    },
+                    cell,
+                })
+            })
+            .collect()
+    }
+
+    /// What's on screen, to keep there through a step until the next photos have pictures.
+    fn on_screen(&self) -> Option<Stale> {
+        if let Some(stale) = &self.stale {
+            return Some(stale.clone());
+        }
+        let pictures = self.placed_pictures();
+        (!pictures.is_empty()).then(|| Stale {
+            pictures,
+            names: self.names(),
+        })
+    }
+
+    /// The name of each photo shown with its cell, when there's more than one.
+    fn names(&self) -> Vec<(Cell, SharedString)> {
+        if self.shown.len() < 2 {
+            return Vec::new();
+        }
+        self.shown
+            .iter()
+            .zip(self.state.cells())
+            .map(|(photo, cell)| (cell, file_name(&photo.path).into()))
+            .collect()
+    }
+
+    /// A photo's picture to draw at the zoom, and where in its cell: the sharpest that doesn't
+    /// shimmer.
+    fn current<'a>(&self, photo: &'a Photo) -> Option<(&'a Picture, ImageBounds)> {
+        let bounds = self.state.bounds_of(&photo.path)?;
+        let drawn = self.state.drawn_side_of(&photo.path)?;
+        let pictures = [&photo.scaled, &photo.full, &photo.fitted];
         let sides = pictures.map(|picture| picture.as_ref().map(|picture| picture.side));
         let best = pictures[pictures::best(drawn, &sides)?].as_ref()?;
         Some((best, bounds))
     }
 
-    /// Notes the picture this frame draws, and gives back the one the last frame drew if that's
-    /// another: its copy on the GPU can go.
-    fn swap_drawn(&mut self, now: Option<&Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
-        if self.drawn.as_ref().map(|image| image.id) == now.map(|image| image.id) {
-            return None;
-        }
-        mem::replace(&mut self.drawn, now.cloned())
+    /// Notes the pictures this frame draws, and gives back those the last frame drew that it
+    /// doesn't: their copies on the GPU can go.
+    fn swap_drawn(&mut self, now: &[PlacedPicture]) -> Vec<Arc<RenderImage>> {
+        let now: Vec<Arc<RenderImage>> = now.iter().map(|picture| picture.image.clone()).collect();
+        let before = mem::replace(&mut self.drawn, now);
+        before
+            .into_iter()
+            .filter(|old| !self.drawn.iter().any(|new| new.id == old.id))
+            .collect()
     }
 
-    /// The picture of the photo shown, for a test.
+    /// The photo open, among those shown.
+    #[cfg(test)]
+    fn open_photo(&self) -> Option<&Photo> {
+        self.shown
+            .iter()
+            .find(|photo| photo.path == self.state.path())
+    }
+
+    /// The picture of the photo open, for a test.
     #[cfg(test)]
     pub fn picture(&self) -> Option<Arc<RenderImage>> {
-        self.current().map(|(picture, _)| picture.image.clone())
+        self.current(self.open_photo()?)
+            .map(|(picture, _)| picture.image.clone())
     }
 
-    /// The longer sides of the pictures the viewer has of the photo, for a test.
+    /// The longer sides of the pictures the viewer has of the photo open, for a test.
     #[cfg(test)]
     pub fn pictures(&self) -> Have {
-        self.have()
+        self.open_photo().map(Photo::have).unwrap_or_default()
+    }
+
+    /// Each photo shown, as its file name, the longer sides of its pictures and the picture it
+    /// draws, for a test.
+    #[cfg(test)]
+    pub fn shown(&self) -> Vec<(String, Have, Option<Arc<RenderImage>>)> {
+        self.shown
+            .iter()
+            .map(|photo| {
+                let picture = self
+                    .current(photo)
+                    .map(|(picture, _)| picture.image.clone());
+                (file_name(&photo.path), photo.have(), picture)
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -829,13 +1001,17 @@ impl Viewer {
             .collect()
     }
 
-    /// Every photo besides this one that the viewer keeps pictures of, as its file name and its
-    /// fitted picture: the ones next to this one, the one stepping heads for first, and then any
-    /// other, for a test.
+    /// Every photo besides those shown that the viewer keeps pictures of, as its file name and
+    /// its fitted picture: the ones next to those shown, those stepping heads for first, and then
+    /// any other, for a test.
     #[cfg(test)]
     pub fn neighbors(&self) -> Vec<(String, Option<Arc<RenderImage>>)> {
-        let order = self.neighbor_paths();
-        let mut kept: Vec<&Neighbor> = self.neighbors.iter().collect();
+        let order: Vec<PathBuf> = self
+            .neighbor_paths()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let mut kept: Vec<&Photo> = self.neighbors.iter().collect();
         kept.sort_by_key(|neighbor| {
             order
                 .iter()
@@ -944,6 +1120,18 @@ impl Viewer {
                             viewer.zoom_from_toolbar(|state| state.zoom_to(1.0, None), window, cx);
                         }),
                     ))
+                    .child(
+                        tool_button(
+                            "viewer-side-by-side",
+                            Lucide::Columns2,
+                            "Formats Side by Side",
+                            true,
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.toggle_from_toolbar(window, cx);
+                            }),
+                        )
+                        .selected(self.is_side_by_side()),
+                    )
                     .child(tool_button(
                         "viewer-full-screen",
                         Lucide::Maximize,
@@ -958,10 +1146,10 @@ impl Viewer {
             )
     }
 
-    /// The pane the photo is drawn in: on the theme's background, or on black in full screen.
+    /// The pane the photos are drawn in: on the theme's background, or on black in full screen.
     fn render_picture(&self, full_screen: bool, cx: &Context<Self>) -> impl IntoElement {
-        // The pane is measured as it's drawn, so the picture goes where the zoom and the pane's
-        // size put it in this very frame, even while the window is resized.
+        // The pane is measured as it's drawn, so the pictures go where the zoom and the pane's
+        // size put them in this very frame, even while the window is resized.
         let viewer = cx.entity();
         let dragged = viewer.clone();
         let picture = canvas(
@@ -970,22 +1158,29 @@ impl Viewer {
                 let (drawing, dropped) = viewer.update(cx, |viewer, cx| {
                     viewer.measure(bounds, scale, cx);
                     let drawing = viewer.drawing();
-                    let dropped = viewer.swap_drawn(drawing.as_ref().map(|(image, _)| image));
+                    let dropped = viewer.swap_drawn(&drawing);
                     (drawing, dropped)
                 });
-                if let Some(image) = dropped {
+                for image in dropped {
                     let _ = window.drop_image(image);
                 }
                 drawing
             },
             move |bounds, drawing, window, _| {
-                if let Some((image, at)) = drawing {
-                    let placed = placed(bounds, at, window.scale_factor());
-                    // The whole picture is drawn, and the pane's content mask hides what's outside
-                    // it. Asked to draw only the part inside the pane, GPUI would cut that part out
-                    // of the texture at whole photo pixels, so a zoomed-in picture would move in
-                    // jumps: 16 screen pixels at 1600%.
-                    let _ = window.paint_image(placed, placed, Corners::default(), image, 0, false);
+                let scale = window.scale_factor();
+                for picture in drawing {
+                    let at = placed(bounds, picture.bounds, scale);
+                    // The whole picture is drawn, and the content mask of its cell, inside the
+                    // pane's, hides what's outside. Asked to draw only the part inside, GPUI
+                    // would cut that part out of the texture at whole photo pixels, so a
+                    // zoomed-in picture would move in jumps: 16 screen pixels at 1600%.
+                    let mask = ContentMask {
+                        bounds: cell_in(bounds, picture.cell),
+                    };
+                    window.with_content_mask(Some(mask), |window| {
+                        let _ =
+                            window.paint_image(at, at, Corners::default(), picture.image, 0, false);
+                    });
                 }
                 // A drag goes on wherever the pointer goes, until the button is let go.
                 let viewer = dragged.clone();
@@ -1028,24 +1223,54 @@ impl Viewer {
             .on_scroll(cx.listener(|viewer, event: &ScrollEvent, _, cx| viewer.scroll(event, cx)))
             .on_pinch(cx.listener(|viewer, event: &PinchEvent, _, cx| viewer.pinch(event, cx)))
             .child(picture)
-            .children(
-                self.render_notice(cx)
-                    .map(|notice| div().absolute().top_0().left_0().size_full().child(notice)),
-            )
+            .children(self.render_overlays(cx))
     }
 
-    /// What the pane says in place of the photo, when it can't show it.
-    fn render_notice(&self, cx: &App) -> Option<AnyElement> {
+    /// What the pane shows over the pictures. A photo alone has nothing there, unless it can't be
+    /// shown; side by side, each cell has the photo's name in its corner, and anything it says in
+    /// place of the photo.
+    fn render_overlays(&self, cx: &App) -> Vec<AnyElement> {
         if self.state.position().is_none() {
-            return Some(notice(
+            let gone = notice(
                 None,
                 "This photo is no longer in the folder.",
                 None,
                 None,
                 cx,
-            ));
+            );
+            return vec![whole_pane(gone)];
         }
-        if let Some(error) = &self.error {
+        // The last photos' names stay with their pictures.
+        if let Some(stale) = &self.stale {
+            return stale
+                .names
+                .iter()
+                .enumerate()
+                .map(|(at, (cell, name))| cell_overlay(at, *cell, name.clone(), None))
+                .collect();
+        }
+        let names = self.names();
+        if names.is_empty() {
+            return self
+                .shown
+                .iter()
+                .filter_map(|photo| self.render_notice(photo, cx))
+                .map(whole_pane)
+                .collect();
+        }
+        self.shown
+            .iter()
+            .zip(names)
+            .enumerate()
+            .map(|(at, (photo, (cell, name)))| {
+                cell_overlay(at, cell, name, self.render_notice(photo, cx))
+            })
+            .collect()
+    }
+
+    /// What a photo's cell says in place of the photo, when it can't show it.
+    fn render_notice(&self, photo: &Photo, cx: &App) -> Option<AnyElement> {
+        if let Some(error) = &photo.error {
             return Some(notice(
                 Some(IconName::TriangleAlert),
                 "Can't show this photo",
@@ -1054,11 +1279,19 @@ impl Viewer {
                 cx,
             ));
         }
-        (self.show_loading && !self.has_picture()).then(|| notice(None, "Loading…", None, None, cx))
+        (self.show_loading && !photo.has_picture())
+            .then(|| notice(None, "Loading…", None, None, cx))
     }
 
     fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let name = file_name(self.state.path());
+        // Side by side, the names of the photos shown.
+        let shot = self.state.shot();
+        let name = if shot.is_empty() {
+            file_name(self.state.path())
+        } else {
+            let names: Vec<String> = shot.into_iter().map(file_name).collect();
+            names.join(", ")
+        };
         let place = self
             .state
             .position()
@@ -1114,6 +1347,9 @@ impl Render for Viewer {
             .on_action(cx.listener(|_, _: &ToggleFullScreen, window, cx| {
                 window.toggle_fullscreen();
                 cx.notify();
+            }))
+            .on_action(cx.listener(|viewer, _: &ToggleSideBySide, _, cx| {
+                viewer.toggle_side_by_side(cx);
             }))
             // The mouse's back and forward buttons step, as they go back and forward in a browser.
             .on_mouse_down(
@@ -1196,6 +1432,52 @@ fn status_text(id: &'static str, text: String) -> impl IntoElement + Styled {
         .child(text)
 }
 
+/// Something shown over the whole pane.
+fn whole_pane(element: AnyElement) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(element)
+        .into_any_element()
+}
+
+/// A cell of photos side by side, over the picture: the photo's file name in the corner, and
+/// whatever the cell says in place of the photo. A test reads the name as the cell's label.
+fn cell_overlay(
+    at: usize,
+    cell: Cell,
+    name: SharedString,
+    notice: Option<AnyElement>,
+) -> AnyElement {
+    div()
+        .id(("viewer-cell", at))
+        .test_support()
+        .aria_label(name.clone())
+        .absolute()
+        .left(px(cell.left as f32))
+        .top(px(cell.top as f32))
+        .w(px(cell.width as f32))
+        .h(px(cell.height as f32))
+        .children(notice)
+        .child(
+            div()
+                .absolute()
+                .top_2()
+                .left_2()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(black().opacity(0.6))
+                .text_color(white())
+                .text_xs()
+                .whitespace_nowrap()
+                .child(name),
+        )
+        .into_any_element()
+}
+
 /// Where in the window to draw a picture placed `at` in the pane `pane`, on a display with `scale`
 /// screen pixels per logical one. Its corner goes on a whole screen pixel: GPUI rounds each edge to
 /// one, so a corner half a pixel off would stretch a picture drawn at its own size by a pixel, and
@@ -1209,6 +1491,17 @@ fn placed(pane: Bounds<Pixels>, at: ImageBounds, scale: f32) -> Bounds<Pixels> {
             snap(f64::from(pane.origin.y.as_f32()) + at.top),
         ),
         size(px(at.width as f32), px(at.height as f32)),
+    )
+}
+
+/// Where in the window a cell of the pane `pane` is.
+fn cell_in(pane: Bounds<Pixels>, cell: Cell) -> Bounds<Pixels> {
+    Bounds::new(
+        point(
+            pane.origin.x + px(cell.left as f32),
+            pane.origin.y + px(cell.top as f32),
+        ),
+        size(px(cell.width as f32), px(cell.height as f32)),
     )
 }
 

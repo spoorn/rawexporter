@@ -302,10 +302,12 @@ impl Browser {
         }
     }
 
-    /// Opens the photo at `path` in the viewer, in place of the folder, with the keyboard.
+    /// Opens the photo at `path` in the viewer, in place of the folder, with the keyboard. It's
+    /// shown with the others of its name if that's how the viewer was left.
     fn open_photo(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let Some(photo) = ViewerState::open(state.entries(), path) else {
+        let side_by_side = AppSettings::get(cx).side_by_side;
+        let Some(photo) = ViewerState::open(state.entries(), path, side_by_side) else {
             return;
         };
         self.viewer_contents = state.contents_version();
@@ -488,6 +490,7 @@ impl Browser {
                 zoom_out: viewer.can_zoom_out(),
                 fitted: viewer.is_fitted(),
                 actual_size: viewer.is_actual_size(),
+                side_by_side: viewer.is_side_by_side(),
                 ..Availability::default()
             };
         }
@@ -894,7 +897,7 @@ mod tests {
         OwnedMenuItem, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Size,
         TestAppContext, TouchPhase, WindowBounds, WindowOptions, point, px, size,
     };
-    use image::{Rgba, RgbaImage};
+    use image::{Rgb, RgbImage, Rgba, RgbaImage};
     use tempfile::TempDir;
 
     use gpui_kit::component::slider::SliderEvent;
@@ -2334,5 +2337,302 @@ mod tests {
         let scaled = pictures(cx).scaled.expect("a copy at the zoom");
         assert_eq!(f64::from(scaled), (1800. * zoomed).round());
         assert_eq!(drawn_side(cx), i32::try_from(scaled).unwrap());
+    }
+
+    /// Saves a small JPEG of one color.
+    fn jpeg(path: &Path, width: u32, height: u32) {
+        RgbImage::from_pixel(width, height, Rgb([30, 60, 200]))
+            .save(path)
+            .unwrap();
+    }
+
+    /// A folder with a subfolder, an a6700 shot as a RAW+HEIF pair, the cut-down fixtures, and a
+    /// PNG of another name.
+    fn pair() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures");
+        fs::copy(
+            format!("{fixtures}/a6700.arw"),
+            dir.path().join("DSC00001.ARW"),
+        )
+        .unwrap();
+        fs::copy(
+            format!("{fixtures}/a6700.hif"),
+            dir.path().join("DSC00001.HIF"),
+        )
+        .unwrap();
+        png(&dir.path().join("DSC00002.png"), 30, 20);
+        dir
+    }
+
+    /// Opens the viewer with Formats Side by Side on, as it was left, on the photo at `tile` of a
+    /// browser on `start`, `window_size` logical pixels in size.
+    fn open_side_by_side(
+        start: &Path,
+        tile: usize,
+        window_size: Size<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.side_by_side = true));
+        let (window, browser) = open_window_sized(start, None, window_size, cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", tile), cx)
+        });
+        (window, browser)
+    }
+
+    /// The photos the viewer shows, in the order of their cells: each one's file name, the longer
+    /// side of its full picture if it has one, and the picture it draws.
+    fn shown(
+        browser: &Entity<Browser>,
+        cx: &TestAppContext,
+    ) -> Vec<(String, Option<u32>, Option<Arc<RenderImage>>)> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer
+                .read(cx)
+                .shown()
+                .into_iter()
+                .map(|(name, have, picture)| (name, have.full, picture))
+                .collect()
+        })
+    }
+
+    /// The names in the corners of the viewer's cells: none for a photo shown alone.
+    fn cell_names(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (0_usize..)
+                .map_while(|at| window.try_find(("viewer-cell", at)))
+                .map(|cell| cell.label().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .expect("read the cells")
+    }
+
+    /// What a cell of the viewer says in place of its photo, if anything.
+    fn cell_notice(at: usize, window: AnyWindowHandle, cx: &mut TestAppContext) -> Option<String> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .within(("viewer-cell", at))
+                .try_find("notice")
+                .and_then(|notice| notice.label().map(str::to_owned))
+        })
+        .expect("read a cell")
+    }
+
+    /// The viewer's cells in its pane, each as its left, top, width and height.
+    fn cells(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<(f64, f64, f64, f64)> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            let cells = viewer.read(cx).state().cells();
+            cells
+                .into_iter()
+                .map(|cell| (cell.left, cell.top, cell.width, cell.height))
+                .collect()
+        })
+    }
+
+    /// Where a photo shown is drawn in its cell: its left, top, width and height.
+    fn bounds_in_cell(
+        browser: &Entity<Browser>,
+        path: &Path,
+        cx: &TestAppContext,
+    ) -> (f64, f64, f64, f64) {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            let bounds = viewer
+                .read(cx)
+                .state()
+                .bounds_of(path)
+                .expect("the photo placed");
+            (bounds.left, bounds.top, bounds.width, bounds.height)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_formats_of_a_photo_side_by_side_and_steps_by_name(cx: &mut TestAppContext) {
+        let dir = pair();
+        // Entries: Selects, DSC00001.ARW, DSC00001.HIF, DSC00002.png.
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 2_usize), cx)
+        });
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.HIF");
+        assert_eq!(label("viewer-place", window, cx), "2 / 3");
+        assert!(cell_names(window, cx).is_empty());
+
+        // S shows the HIF with the ARW of the same name, in the folder's order, and the place
+        // counts names.
+        act(window, cx, |window, cx| window.press("s", cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+        assert_eq!(
+            label("viewer-name", window, cx),
+            "DSC00001.ARW, DSC00001.HIF"
+        );
+        assert_eq!(label("viewer-place", window, cx), "1 / 2");
+        // The zoom follows the HIF, the photo open.
+        assert_eq!(label("viewer-dimensions", window, cx), "6192 × 4128");
+        let view = menu("View", cx);
+        assert!(
+            view.contains(&"✓ Formats Side by Side".to_owned()),
+            "{view:?}"
+        );
+        assert!(cx.read(|cx| AppSettings::get(cx).side_by_side));
+
+        // Each is drawn in a half of the pane, with a copy on the GPU.
+        let halves = cells(&browser, cx);
+        assert_eq!(halves.len(), 2);
+        assert!(halves[0].0 + halves[0].2 < halves[1].0);
+        assert_eq!((halves[0].1, halves[0].2), (halves[1].1, halves[1].2));
+        let pair: Vec<Arc<RenderImage>> = shown(&browser, cx)
+            .into_iter()
+            .map(|(name, _, picture)| picture.unwrap_or_else(|| panic!("{name}'s picture")))
+            .collect();
+        for picture in &pair {
+            assert!(on_gpu(picture, window, cx));
+        }
+
+        // Right goes to the next name, a photo alone, and the pair's pictures leave the GPU.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+        assert_eq!(label("viewer-place", window, cx), "2 / 2");
+        assert!(cell_names(window, cx).is_empty());
+        for picture in &pair {
+            assert!(!on_gpu(picture, window, cx));
+        }
+
+        // Left comes back to the pair, at once from what was kept of it, opening its first photo:
+        // the zoom follows the ARW, whose largest picture is the fixture's preview.
+        press_now("left", window, cx);
+        let back: Vec<_> = shown(&browser, cx)
+            .into_iter()
+            .map(|(_, _, picture)| picture.map(|picture| picture.id))
+            .collect();
+        assert_eq!(
+            back,
+            pair.iter()
+                .map(|picture| Some(picture.id))
+                .collect::<Vec<_>>()
+        );
+        settle(window, cx);
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+        assert_eq!(label("viewer-dimensions", window, cx), "1616 × 1080");
+
+        // Esc goes back to the folder with the ARW selected, and the next photo opened shows
+        // side by side too.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(focus(&browser, cx), Some(1));
+        for picture in &pair {
+            assert!(!on_gpu(picture, window, cx));
+        }
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 2_usize), cx)
+        });
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+
+        // S again shows the photo open alone, and the place counts photos again.
+        act(window, cx, |window, cx| {
+            window.click("viewer-side-by-side", cx)
+        });
+        assert!(cell_names(window, cx).is_empty());
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.HIF");
+        assert_eq!(label("viewer-place", window, cx), "2 / 3");
+        assert!(!cx.read(|cx| AppSettings::get(cx).side_by_side));
+        // The keyboard stays with the viewer.
+        act(window, cx, |window, cx| window.press("s", cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+    }
+
+    #[gpui_kit::test]
+    fn zooms_and_pans_the_formats_of_a_photo_together(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("large.png"), 1800, 1200);
+        jpeg(&dir.path().join("large.jpg"), 900, 600);
+        // Entries: large.jpg, large.png. The PNG is opened, in two cells about 500 by 250.
+        let (window, browser) = open_side_by_side(dir.path(), 1, size(px(1000.), px(350.)), cx);
+        assert_eq!(cell_names(window, cx), ["large.jpg", "large.png"]);
+        assert_eq!(label("viewer-dimensions", window, cx), "1800 × 1200");
+        let (jpg, png) = (dir.path().join("large.jpg"), dir.path().join("large.png"));
+        // The JPEG, half the PNG's size, takes the same place in its cell.
+        let same_place = |cx: &TestAppContext| {
+            let (a, b) = (
+                bounds_in_cell(&browser, &jpg, cx),
+                bounds_in_cell(&browser, &png, cx),
+            );
+            close_to((a.0, a.1), (b.0, b.1)) && close_to((a.2, a.3), (b.2, b.3))
+        };
+        assert!(same_place(cx));
+
+        // At 50% of the PNG, the JPEG is at 100%: each is drawn from its full picture.
+        act(window, cx, |window, cx| window.press("ctrl-=", cx));
+        assert_eq!(zoom(&browser, cx), 0.5);
+        let full: Vec<Option<u32>> = shown(&browser, cx)
+            .into_iter()
+            .map(|(_, full, _)| full)
+            .collect();
+        assert_eq!(full, [Some(900), Some(1800)]);
+        assert!(same_place(cx));
+
+        // Dragging in either cell moves both photos.
+        let cell = cells(&browser, cx)[1];
+        let spot = (cell.0 as f32 + 200., cell.1 as f32 + 100.);
+        let at = in_pane(spot, window, cx);
+        let before = photo_bounds(&browser, cx);
+        act(window, cx, |window, cx| {
+            window.drag(at, at - point(px(0.), px(10.)), cx);
+        });
+        let dragged = photo_bounds(&browser, cx);
+        assert!(close_to((dragged.0, dragged.1), (before.0, before.1 - 10.)));
+        assert!(same_place(cx));
+
+        // The wheel over the second cell zooms around the same point of each.
+        let local = (spot.0 - cell.0 as f32, spot.1 - cell.1 as f32);
+        let under = pixel_under(&browser, local, cx);
+        scroll_at(at, ScrollDelta::Lines(point(0., 3.)), window, cx);
+        assert!((zoom(&browser, cx) - 0.625).abs() < 1e-6);
+        assert!(close_to(pixel_under(&browser, local, cx), under));
+        assert!(same_place(cx));
+
+        // Back at Fit, the full pictures go.
+        act(window, cx, |window, cx| window.press("ctrl-0", cx));
+        let full: Vec<Option<u32>> = shown(&browser, cx)
+            .into_iter()
+            .map(|(_, full, _)| full)
+            .collect();
+        assert_eq!(full, [None, None]);
+    }
+
+    #[gpui_kit::test]
+    fn a_cell_says_why_its_photo_cannot_be_shown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), "not a photo").unwrap();
+        png(&dir.path().join("a.png"), 30, 20);
+        // Entries: a.jpg, a.png. The JPEG that isn't one is opened.
+        let (window, browser) = open_side_by_side(dir.path(), 0, size(px(1000.), px(700.)), cx);
+
+        assert_eq!(cell_names(window, cx), ["a.jpg", "a.png"]);
+        assert_eq!(
+            cell_notice(0, window, cx).as_deref(),
+            Some("Can't show this photo: not a JPEG, PNG, HEIF or ARW image")
+        );
+        assert_eq!(cell_notice(1, window, cx), None);
+        // The PNG has a size, so the zoom follows it.
+        assert_eq!(label("viewer-dimensions", window, cx), "30 × 20");
+        assert_eq!(label("viewer-zoom", window, cx), "100%");
+        let photos = shown(&browser, cx);
+        assert!(photos[0].2.is_none());
+        assert!(photos[1].2.is_some());
+
+        // Alone, the JPEG says why over the whole pane.
+        act(window, cx, |window, cx| window.press("s", cx));
+        assert_eq!(
+            label("notice", window, cx),
+            "Can't show this photo: not a JPEG, PNG, HEIF or ARW image"
+        );
+        assert_eq!(label("viewer-dimensions", window, cx), "");
     }
 }

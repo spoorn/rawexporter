@@ -8,7 +8,7 @@ use gpui_kit::{AssetSource, Result, SharedString};
 // Lucide icons outside GPUI Kit's default bundle. Add any other icon the app uses here.
 icon_assets!(
     ExtraIcons,
-    [Image, ImageOff, LayoutGrid, List, ZoomIn, ZoomOut]
+    [Columns2, Image, ImageOff, LayoutGrid, List, ZoomIn, ZoomOut]
 );
 
 /// GPUI Kit's default icon bundle and the extra icons, as one asset source.
@@ -38,6 +38,7 @@ mod tests {
     #[test]
     fn has_the_default_icons_and_the_extra_ones() {
         for icon in [
+            IconName::Columns2,
             IconName::Folder,
             IconName::Image,
             IconName::ImageOff,
