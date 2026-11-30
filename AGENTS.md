@@ -329,13 +329,14 @@ mean rewriting `crates/app`.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
   with a toolbar (Close, Previous, Next; Zoom Out, the zoom, Zoom In, Fit,
   100%, Formats Side by Side, Full Screen) and a status bar (name,
-  dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never enlarged past its own size. Left
-  or Page Up and Right or Page Down, and the mouse's back and forward
-  buttons, step through the folder's photos in the browser's order,
-  skipping folders, and Home and End go to the first and last; stepping
-  stops at the ends. Each step selects the photo in the browser, so Esc goes
-  back to the folder as it was, with the last photo seen selected and in
-  view. Opening and closing without a step keeps the selection as it was.
+  dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never
+  enlarged past its own size. Left or Page Up and Right or Page Down, and
+  the mouse's back and forward buttons, step through the folder's photos in
+  the browser's order, skipping folders, and Home and End go to the first
+  and last; stepping stops at the ends. Each step selects the photo in the
+  browser, so Esc goes back to the folder as it was, with the last photo
+  seen selected and in view. Opening and closing without a step keeps the
+  selection as it was.
 - Full screen: F11, the View menu or the toolbar shows the photo alone on
   black, filling the screen, without the menu bar, toolbar and status bar;
   the keys and the mouse work as before. F11 puts it back in the window, and
