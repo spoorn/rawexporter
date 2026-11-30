@@ -7,6 +7,7 @@
 mod assets;
 mod browser;
 mod commands;
+mod delete;
 mod dialogs;
 mod settings;
 mod thumbnails;
@@ -19,6 +20,7 @@ use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, si
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use browser::Browser;
+use delete::SystemBin;
 use settings::AppSettings;
 
 const APP_NAME: &str = "imangoe";
@@ -57,7 +59,7 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
     let thumbnail_cache = thumbnails::cache_dir()
         .map(|dir| Arc::new(ThumbnailCache::new(dir, thumbnails::DISK_CACHE_LIMIT)));
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Browser::new(start, thumbnail_cache, window, cx))
+        cx.new(|cx| Browser::new(start, thumbnail_cache, Arc::new(SystemBin), window, cx))
     })?;
     Ok(())
 }

@@ -7,6 +7,9 @@
 //! the HIF the camera wrote with an ARW, each in a cell of the pane with its name in a corner.
 //! They zoom and pan together, and stepping goes from name to name.
 //!
+//! Delete asks the browser to delete the photos shown, or a cell's button the one in it. Once
+//! they're gone, the next photo shows, or the previous one past the last.
+//!
 //! The photo starts fitted to the pane. The mouse wheel zooms around the pointer, as a touchpad's
 //! pinch does, and a double-click switches between Fit and 100% at that point. Dragging pans, as
 //! two fingers on a touchpad do. Zoom In, Zoom Out, Fit to Window and 100% are commands too.
@@ -28,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
     v_flex,
@@ -45,8 +48,8 @@ use imangoe_core::browse::Entry;
 
 use crate::browser::notice;
 use crate::commands::{
-    self, ActualSize, ClosePhoto, FirstPhoto, FitToWindow, LastPhoto, NextPhoto, PreviousPhoto,
-    ToggleFullScreen, ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
+    self, ActualSize, ClosePhoto, DeletePhoto, FirstPhoto, FitToWindow, LastPhoto, NextPhoto,
+    PreviousPhoto, ToggleFullScreen, ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 use pictures::{First, Have, Picture, Wanted};
@@ -73,6 +76,8 @@ const STEP_SETTLE_DELAY: Duration = Duration::from_millis(100);
 pub enum ViewerEvent {
     /// It moved on to the photo at this path.
     Showing(PathBuf),
+    /// The user asked to delete these photos, which the browser asks about first.
+    Delete(Vec<PathBuf>),
     /// It's done, and the browser shows the folder again.
     Close,
 }
@@ -309,6 +314,24 @@ impl Viewer {
         self.state.is_side_by_side()
     }
 
+    /// Whether the photos shown can be deleted: they're still in the folder.
+    pub fn can_delete(&self) -> bool {
+        self.state.position().is_some()
+    }
+
+    /// Asks to delete the photos shown: the one open, or side by side, those of its name.
+    fn delete_shown(&mut self, cx: &mut Context<Self>) {
+        if self.can_delete() {
+            let shown = self
+                .state
+                .shot()
+                .into_iter()
+                .map(Path::to_path_buf)
+                .collect();
+            cx.emit(ViewerEvent::Delete(shown));
+        }
+    }
+
     /// Takes the folder's entries again, as listed after a refresh. The photo stays while it's
     /// listed. If it went away, as when the card it's on is taken out, another of its name shown
     /// with it takes its place. Without one, the viewer says so, and stepping goes on from its
@@ -338,6 +361,27 @@ impl Viewer {
             cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
         }
         cx.notify();
+    }
+
+    /// Takes the folder's entries once photos were deleted from it. Side by side, a photo of the
+    /// name that's left shows as when another leaves it. Once the photos shown are all gone, the
+    /// next photo shows, or the previous one past the last, and the viewer closes when no photo is
+    /// left.
+    pub fn deleted(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
+        let was_listed = self.state.position().is_some();
+        self.update_entries(entries, cx);
+        if !was_listed || self.state.position().is_some() {
+            return;
+        }
+        // A step of its own, not one that passes photos by, however soon after the last.
+        self.last_step = None;
+        if self.can_step(Step::Next) {
+            self.go(Step::Next, cx);
+        } else if self.can_step(Step::Previous) {
+            self.go(Step::Previous, cx);
+        } else {
+            cx.emit(ViewerEvent::Close);
+        }
     }
 
     /// Frees the copies of the pictures on the GPU, as the viewer closes.
@@ -1067,7 +1111,18 @@ impl Viewer {
                         cx.listener(|viewer, _: &ClickEvent, window, cx| {
                             viewer.go_from_toolbar(Step::Next, window, cx);
                         }),
-                    )),
+                    ))
+                    // Set apart from stepping, so a click that misses Next doesn't land on it.
+                    .child(div().pl_3().child(tool_button(
+                        "viewer-delete",
+                        Lucide::Trash,
+                        "Delete…",
+                        self.can_delete(),
+                        cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                            viewer.delete_shown(cx);
+                            window.focus(&viewer.focus_handle, cx);
+                        }),
+                    ))),
             )
             .child(
                 h_flex()
@@ -1227,9 +1282,9 @@ impl Viewer {
     }
 
     /// What the pane shows over the pictures. A photo alone has nothing there, unless it can't be
-    /// shown; side by side, each cell has the photo's name in its corner, and anything it says in
-    /// place of the photo.
-    fn render_overlays(&self, cx: &App) -> Vec<AnyElement> {
+    /// shown; side by side, each cell has the photo's name in its corner with a button to delete
+    /// it, and anything it says in place of the photo.
+    fn render_overlays(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         if self.state.position().is_none() {
             let gone = notice(
                 None,
@@ -1246,7 +1301,7 @@ impl Viewer {
                 .names
                 .iter()
                 .enumerate()
-                .map(|(at, (cell, name))| cell_overlay(at, *cell, name.clone(), None))
+                .map(|(at, (cell, name))| cell_overlay(at, *cell, name.clone(), None, None))
                 .collect();
         }
         let names = self.names();
@@ -1263,9 +1318,41 @@ impl Viewer {
             .zip(names)
             .enumerate()
             .map(|(at, (photo, (cell, name)))| {
-                cell_overlay(at, cell, name, self.render_notice(photo, cx))
+                let delete = self.render_cell_delete(at, photo, &name, cx);
+                cell_overlay(at, cell, name, Some(delete), self.render_notice(photo, cx))
             })
             .collect()
+    }
+
+    /// The button by a cell's name that asks to delete the photo in it alone.
+    fn render_cell_delete(
+        &self,
+        at: usize,
+        photo: &Photo,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let path = photo.path.clone();
+        let chip = ButtonCustomVariant::new(cx)
+            .color(black().opacity(0.6))
+            .foreground(white())
+            .hover(black().opacity(0.8))
+            .active(black().opacity(0.9));
+        div()
+            // The press stops here: on the pane it would start a drag, or twice, zoom.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new(("viewer-cell-delete", at))
+                    .icon(Lucide::Trash)
+                    .custom(chip)
+                    .xsmall()
+                    .tooltip(format!("Delete {name}…"))
+                    .on_click(cx.listener(move |viewer, _: &ClickEvent, window, cx| {
+                        cx.emit(ViewerEvent::Delete(vec![path.clone()]));
+                        window.focus(&viewer.focus_handle, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     /// What a photo's cell says in place of the photo, when it can't show it.
@@ -1351,6 +1438,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|viewer, _: &ToggleSideBySide, _, cx| {
                 viewer.toggle_side_by_side(cx);
             }))
+            .on_action(cx.listener(|viewer, _: &DeletePhoto, _, cx| viewer.delete_shown(cx)))
             // The mouse's back and forward buttons step, as they go back and forward in a browser.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -1443,12 +1531,14 @@ fn whole_pane(element: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-/// A cell of photos side by side, over the picture: the photo's file name in the corner, and
-/// whatever the cell says in place of the photo. A test reads the name as the cell's label.
+/// A cell of photos side by side, over the picture: the photo's file name in the corner, with the
+/// button to delete it if it has one, and whatever the cell says in place of the photo. A test
+/// reads the name as the cell's label.
 fn cell_overlay(
     at: usize,
     cell: Cell,
     name: SharedString,
+    delete: Option<AnyElement>,
     notice: Option<AnyElement>,
 ) -> AnyElement {
     div()
@@ -1462,18 +1552,23 @@ fn cell_overlay(
         .h(px(cell.height as f32))
         .children(notice)
         .child(
-            div()
+            h_flex()
                 .absolute()
                 .top_2()
                 .left_2()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(black().opacity(0.6))
-                .text_color(white())
-                .text_xs()
-                .whitespace_nowrap()
-                .child(name),
+                .gap_1()
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(black().opacity(0.6))
+                        .text_color(white())
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .child(name),
+                )
+                .children(delete),
         )
         .into_any_element()
 }

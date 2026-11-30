@@ -3,6 +3,7 @@
 
 mod arw;
 pub mod browse;
+pub mod delete;
 pub mod export;
 pub mod format;
 mod heif;

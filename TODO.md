@@ -3,6 +3,35 @@
 Work that's planned but not in a milestone yet. Each entry says what's
 missing, what's known, and the ways to do it.
 
+## Delete in the browser
+
+The viewer deletes the photo shown, or side by side the formats ticked, but
+the browser can't delete its selection: Delete is bound in the viewer only.
+
+What's known:
+
+- `core::delete` already works on many files: `recycle` takes each in an
+  operation of its own, so one Windows won't take doesn't stop the rest, and
+  `delete_permanently` leaves read-only files alone.
+- The Delete dialog (`crates/app/src/delete.rs`) lists the photos offered
+  with a tick each. It suits a shot's few files; a selection of hundreds
+  needs a summary instead, such as `Move 240 photos (6.2 GB) to the Recycle
+  Bin?`.
+- The viewer's Delete has no progress or cancel, as a shot's files take well
+  under a second. A selection can take long, on a card or a network drive
+  especially, and AGENTS.md asks for both on file actions.
+- `BrowserState::remove_entries` takes deleted photos out without listing the
+  folder again.
+
+Ways to do it:
+
+1. Bind Delete in `Browser` too, on the selection, with the same dialog for a
+   few photos and a summary for many, and recycle in batches, reporting
+   progress between them and stopping between them on cancel.
+2. Offer the photos of a selected name as one, as side by side does, so
+   deleting `DSC01234.ARW` can take its HIF with it. Whether that's the
+   default, or a tick in the dialog, is to decide.
+
 ## Crisp pixels when zoomed in past 100%
 
 Above 100%, the viewer blurs a photo's pixels into each other rather than

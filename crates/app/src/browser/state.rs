@@ -194,6 +194,23 @@ impl BrowserState {
         true
     }
 
+    /// Takes the entries at `paths` out of what's shown, as once they're deleted, without listing
+    /// the folder again. The others keep their order and their selection. Returns false, changing
+    /// nothing, when none of them is shown.
+    pub fn remove_entries(&mut self, paths: &[PathBuf]) -> bool {
+        let Contents::Loaded { entries, .. } = &mut self.contents else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|entry| !paths.contains(&entry.path));
+        if entries.len() == before {
+            return false;
+        }
+        self.selection.retain(entries);
+        self.contents_version += 1;
+        true
+    }
+
     /// Changes the sort order, re-sorting what's shown. The selection stays with its entries.
     pub fn set_sort(&mut self, sort: SortOrder) {
         self.sort = sort;
@@ -609,6 +626,25 @@ mod tests {
         assert!(!state.select_path(Path::new(r"C:\Photos\gone.jpg")));
         assert_eq!(selected(&state), ["c.jpg"]);
         assert_eq!(state.take_reveal(), None);
+    }
+
+    #[test]
+    fn deleted_entries_leave_without_a_new_listing() {
+        let mut state = photos();
+        state.click(0, Click::Only);
+        state.click(1, Click::Toggle);
+        let listed = state.contents_version();
+
+        assert!(state.remove_entries(&[path(r"C:\Photos\a.jpg")]));
+
+        assert_eq!(names(&state), ["b.jpg", "c.jpg"]);
+        assert_eq!(selected(&state), ["b.jpg"]);
+        assert_eq!(state.focus_index(), Some(0));
+        assert_ne!(state.contents_version(), listed);
+        // Gone already: nothing changes.
+        let removed = state.contents_version();
+        assert!(!state.remove_entries(&[path(r"C:\Photos\a.jpg")]));
+        assert_eq!(state.contents_version(), removed);
     }
 
     #[test]

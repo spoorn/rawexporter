@@ -3,13 +3,15 @@
 
 use std::fs::Metadata;
 use std::iter;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
+use windows_sys::Win32::Foundation::MAX_PATH;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, GetDriveTypeW, GetLogicalDrives,
-    GetVolumeInformationW,
+    GetVolumeInformationW, GetVolumePathNameW,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
@@ -98,17 +100,42 @@ fn letter_of(root: &Root) -> Option<u8> {
     }
 }
 
-fn drive(letter: char) -> Root {
-    let path = format!("{letter}:\\");
-    let wide_path: Vec<u16> = path.encode_utf16().chain(iter::once(0)).collect();
-    // SAFETY: `wide_path` is a NUL-terminated UTF-16 string that outlives the call.
-    let kind = match unsafe { GetDriveTypeW(wide_path.as_ptr()) } {
+/// What kind of drive `path` is on: the drive, network share or mounted folder it's under.
+pub(super) fn drive_kind(path: &Path) -> RootKind {
+    let _no_dialogs = CriticalErrorDialogsOff::new();
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect();
+    // The volume's root is at most as long as the path, or a drive's root such as `C:\`.
+    let mut root = vec![0_u16; wide_path.len().max(MAX_PATH as usize) + 1];
+    // SAFETY: `wide_path` is NUL-terminated, and `root` is writable for the length passed.
+    let found =
+        unsafe { GetVolumePathNameW(wide_path.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+    if found == 0 {
+        return RootKind::Other;
+    }
+    // SAFETY: on success, `root` holds a NUL-terminated path.
+    kind_of(unsafe { GetDriveTypeW(root.as_ptr()) })
+}
+
+/// The kind of drive `GetDriveTypeW` says a root is.
+fn kind_of(drive_type: u32) -> RootKind {
+    match drive_type {
         DRIVE_FIXED | DRIVE_RAMDISK => RootKind::Fixed,
         DRIVE_REMOVABLE => RootKind::Removable,
         DRIVE_REMOTE => RootKind::Network,
         DRIVE_CDROM => RootKind::Optical,
         _ => RootKind::Other,
-    };
+    }
+}
+
+fn drive(letter: char) -> Root {
+    let path = format!("{letter}:\\");
+    let wide_path: Vec<u16> = path.encode_utf16().chain(iter::once(0)).collect();
+    // SAFETY: `wide_path` is a NUL-terminated UTF-16 string that outlives the call.
+    let kind = kind_of(unsafe { GetDriveTypeW(wide_path.as_ptr()) });
     // A disconnected network drive can take many seconds to answer, so don't ask it.
     let (label, ready) = if kind == RootKind::Network {
         (None, true)

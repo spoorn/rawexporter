@@ -31,6 +31,9 @@ window, which zooms and pans, steps through the folder's photos with the
 ones next to it made ahead, and shows a photo full screen; Esc goes back.
 Formats Side by Side shows the photo with the folder's other photos of the
 same name, such as an ARW with its HIF, in cells that zoom and pan together.
+Delete moves the photo shown, or side by side the formats ticked, to the
+Recycle Bin after asking, or on a drive without one, such as the camera's
+card, deletes them for good once the dialog has said so.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -51,9 +54,16 @@ For the explorer, `core` also has:
 - `crates/core/src/format.rs`: the four formats, recognized by extension and
   by their first bytes.
 - `crates/core/src/browse/`: the drive list and whether it has changed
-  (`drives_changed`), folder listings and sort orders, and `shot_key`, which
-  says which files of a folder are one shot: the file name without its
-  extension, in lower case.
+  (`drives_changed`), what kind of drive a path is on (`drive_kind`), folder
+  listings and sort orders, and `shot_key`, which says which files of a
+  folder are one shot: the file name without its extension, in lower case.
+- `crates/core/src/delete.rs`: deleting photos. `recycle` moves files to the
+  Recycle Bin through the shell's `IFileOperation` (`delete/windows.rs`, COM
+  on a thread of its own) and stops the shell from deleting any of them
+  outright: a file it can't recycle, as on a card, stays where it is and comes
+  back as `Outcome::NoRecycleBin`. `delete_permanently` deletes for good,
+  never a read-only file, and `has_recycle_bin` says beforehand whether a
+  folder's drive has a Recycle Bin: fixed drives only.
 - `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
   pictures, their properties, thumbnails and grid tiles) and decodes a picture
   to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
@@ -70,8 +80,9 @@ ties the parts together and lists folders off the UI thread, and its modules
 in `crates/app/src/browser/`:
 
 - `state.rs`: `BrowserState`, which holds the open folder, its history, its
-  contents, their sort order, the view mode and the selection. It has no UI
-  code and is unit-tested.
+  contents, their sort order, the view mode and the selection, and takes
+  deleted photos out without listing the folder again (`remove_entries`). It
+  has no UI code and is unit-tested.
 - `selection.rs`: `Selection`, the selected entries by path, with the rules
   for clicks, Ctrl and Shift clicks and keyboard moves through a list or a
   grid (`Layout`), and `InView`, which keeps the same entries in view when
@@ -119,9 +130,10 @@ shown, in the order of their cells, and the previous and next photos' size
 and fitted picture, made ahead or kept from a step away. It tracks every load
 by the photo it's for (`Load`), so a result goes to a photo shown, to a
 neighbor, or nowhere. It tells the browser through `ViewerEvent`:
-`Showing(path)` after each step, which the browser selects, and `Close`. The
-browser gives the viewer the folder's entries again whenever they change
-(`contents_version`).
+`Showing(path)` after each step, which the browser selects, `Delete(paths)`
+for the photos the user asked to delete, and `Close`. The browser gives the
+viewer the folder's entries again whenever they change (`contents_version`),
+and after a delete through `deleted`, which steps on from the photos gone.
 
 Around the explorer and the viewer, in `crates/app/src/`:
 
@@ -146,6 +158,13 @@ Around the explorer and the viewer, in `crates/app/src/`:
   no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
   components, and the Keyboard Shortcuts dialog.
+- `delete.rs`: `Bin`, where deleted photos go: `SystemBin`, core's, in the
+  app, and in tests `TestBin`, a temp folder, so no test touches the real
+  Recycle Bin. Also the Delete dialog (`open_dialog`), which says where the
+  photos would go and, offered more than one, lists them with a tick each,
+  and the notification of those that couldn't be deleted
+  (`report_failures`). The browser asks the bin, opens the dialog and
+  deletes in the background, one delete at a time.
 
 ## Layout
 
@@ -231,7 +250,23 @@ mean rewriting `crates/app`.
   interrupted, and shows the keys bound for that focus: while browsing, the
   greyed-out photo commands show no key, and the other way round.
 - Dialogs open with `window.open_dialog`. Their builder can run again, so
-  create any entities before opening.
+  create any entities before opening. A dialog binds Enter to its OK handler
+  and Esc to Cancel; a checkbox in it toggles on Space, and Enter still runs
+  OK. An OK handler that returns true closes the dialog deferred, and the
+  keyboard only goes back to what had it 250 ms later, after the exit
+  animation, so keys pressed in between are lost. The Delete dialog closes
+  itself with `window.close_dialog` in its handler and returns false. A
+  dialog with an exit animation keeps drawing its content until the
+  animation ends, which in a test needs the clock advanced, so a second
+  dialog would put each id in the window twice. The Delete dialog has
+  `DialogEntrance::None`, which comes and goes at once.
+- A `Button` doesn't keep a press from the elements under it. The delete
+  button over a cell of the viewer sits in a div that stops the mouse down,
+  or the pane would start a drag, or for a second press, zoom.
+- `window.push_notification` shows a notification over everything, full
+  screen too. Its title and message have no ids for the test helpers, so the
+  delete failure's text goes in `.content(..)`, in a `.test_support()`
+  element.
 - Resizable panes: pass a `ResizableState` with `h_resizable(..)
   .with_state(..)`. A panel's `.size()` is only its starting size. The state
   emits `ResizablePanelEvent::Resized` when a drag ends; read the widths from
@@ -330,8 +365,8 @@ mean rewriting `crates/app`.
   selection are only described there, in the Edit menu and the Keyboard
   Shortcuts dialog, rather than listed one by one.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
-  with a toolbar (Close, Previous, Next; Zoom Out, the zoom, Zoom In, Fit,
-  100%, Formats Side by Side, Full Screen) and a status bar (name,
+  with a toolbar (Close, Previous, Next, Delete; Zoom Out, the zoom, Zoom In,
+  Fit, 100%, Formats Side by Side, Full Screen) and a status bar (name,
   dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never
   enlarged past its own size. Left or Page Up and Right or Page Down, and
   the mouse's back and forward buttons, step through the folder's photos in
@@ -362,6 +397,22 @@ mean rewriting `crates/app`.
   and if the open photo goes, the next of its name takes its place. Switching
   keeps the photo, its zoom and the part in view, and the viewer opens the
   way it was left.
+- Delete: Del, File > Delete… or the toolbar's trash button asks before
+  deleting the photo shown, or side by side, the photos of its name, listed
+  with a tick each, all ticked; the trash button by a cell's name asks about
+  that photo alone. Enter deletes, Esc keeps them, in full screen too. On a
+  drive with a Recycle Bin they go there. On one without, such as a card in
+  a reader or a network drive, the dialog says they'll be deleted
+  permanently, and its button reads Delete Permanently. A photo Windows
+  won't take into the Recycle Bin, as when it's turned off for the drive,
+  stays, and a second dialog offers to delete it permanently. A deleted photo
+  leaves the folder without it being listed again: the next photo shows, or
+  the previous one past the last, and the viewer closes when no photo is
+  left. Side by side, the name stays with the formats kept, and if the open
+  photo went, the next of its name takes its place. A photo that can't be
+  deleted stays, and a notification says why: one another program has open,
+  or for good, a read-only one, as photos protected in the camera are.
+  Shift+Delete does nothing, and the browser can't delete its selection yet.
 - Zoom: from Fit to 1600%. The mouse wheel zooms around the pointer, by a
   quarter a notch, coming to rest on 100% on the way; a touchpad's pinch
   zooms around the pointer too. A double-click switches between Fit and
@@ -513,14 +564,22 @@ These are original photos. Every action follows these rules:
   write new files.
 - Never overwrite an existing file without an explicit choice: skip, rename or
   replace.
-- Delete sends files to the Recycle Bin (`trash` crate). Permanent deletion
-  happens only on explicit request.
+- Delete sends files to the Recycle Bin through the shell's `IFileOperation`,
+  with a progress sink that stops the shell from deleting a file outright
+  (`core/src/delete/windows.rs`), as Electron's `shell.trashItem` does. The
+  `trash` crate has no such guard: with the shell's prompts off, as they have
+  to be in the background, a file on a drive without a Recycle Bin, such as a
+  card, would be deleted for good without a word. Permanent deletion happens
+  only on explicit request, in a dialog that says so, and never to a
+  read-only file.
 - Write to a temp file in the destination folder and rename it into place, as
   `export_embedded_jpeg` in `crates/core/src/export.rs` does. A move across
   volumes copies, verifies, then removes the source.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
-  reported and the rest of the batch continues.
+  reported and the rest of the batch continues. The viewer's Delete has no
+  progress or cancel: a shot's few files take well under a second. Deleting
+  the browser's selection will need them (`TODO.md`).
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
@@ -532,9 +591,10 @@ These are original photos. Every action follows these rules:
   `unwrap` or `expect` on data read from files.
 - Parsers never panic on malformed or truncated files. Bounds-check every
   offset (see `Tiff::read_at` in `arw.rs`) and return an error.
-- `unsafe` is only for Win32 calls through `windows-sys`, kept in
-  platform modules such as `core/src/browse/windows.rs`, each with a
-  `// SAFETY:` comment.
+- `unsafe` is only for Win32 calls, through `windows-sys`, and COM, through
+  `windows` for the shell's file operations, kept in platform modules such
+  as `core/src/browse/windows.rs` and `core/src/delete/windows.rs`, each with
+  a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -565,8 +625,8 @@ the repo root:
 Plain `cargo build` or `cargo test` at the root builds every member, the app
 included, and the app is only built on Windows. In WSL, always pass
 `-p imangoe-core`. Code in `core` behind `cfg(windows)`, such as the drive
-list, only compiles in the Windows commands; the WSL checks never see it, so
-run the Windows ones too when changing it. From a Windows terminal,
+list and the Recycle Bin, only compiles in the Windows commands; the WSL
+checks never see it, so run the Windows ones too when changing it. From a Windows terminal,
 `cargo run -p imangoe` builds and opens the app. The `justfile` does the same
 from a Windows terminal or WSL: `just dev` runs the debug build and
 `just release` the release build, always on Windows, through `cmd.exe` from
@@ -630,12 +690,13 @@ entries stay until trimmed; say so, or clean up only what the check added.
   same way, a HIF turned by `irot` against the ARW turned by EXIF orientation.
 - Never commit full photos. They go in the git-ignored `samples/` folder at
   the repo root, which only the `#[ignore]` test in `real_photos.rs` reads:
-  `cargo test -p imangoe-core -- --ignored`. It fails if the folder is missing
-  or has no ARW; it never passes silently. It thumbnails every photo there,
-  and each ARW's full-size JPEG, exported to a temp folder. A HIF with an ARW
-  of the same name has to match it, in thumbnails and in the full-size
-  picture decoded from its grid of tiles. A file with "portrait" in its name
-  has to come out taller than wide.
+  `cargo test -p imangoe-core --test real_photos -- --ignored`. That test
+  fails if the folder is missing or has no ARW; it never passes silently. It
+  thumbnails every photo there, and each ARW's full-size JPEG, exported to a
+  temp folder. A HIF with an ARW of the same name has to match it, in
+  thumbnails and in the full-size picture decoded from its grid of tiles. A
+  file with "portrait" in its name has to come out taller than wide. A bare
+  `-- --ignored` also runs the Recycle Bin's ignored tests, below.
 - To time viewer loading, run `cargo test -p imangoe-core --release --test
   real_photos -- --ignored --nocapture`. It times the quick preview, fit at
   1920x1080 and 2560x1440, and full resolution. It also compares serial and
@@ -643,8 +704,19 @@ entries stay until trimmed; say so, or clean up only what the check added.
   PNG made from it.
 - Still missing from `samples/` for HEIF: a 4:2:0 HIF (the 320x212 thumbnail
   covers 4:2:0 decoding, not a 4:2:0 file), an HLG one and a portrait shot.
+- Deleting: UI tests delete into `TestBin` (`crate::delete::tests`), a temp
+  folder that also plays a drive without a Recycle Bin
+  (`without_recycle_bin`), a photo Windows won't take (`refuse`) and one
+  that can't be deleted (`fail`). Two `#[ignore]` tests in
+  `core/src/delete.rs` try the real Recycle Bin on Windows:
+  `cargo test -p imangoe-core --lib delete -- --ignored`. One recycles a
+  temp file, which stays in the Recycle Bin. The other needs a card in a
+  reader, with `IMANGOE_CARD_FOLDER` naming an empty folder of its own on it:
+  it writes a small file there, checks that recycling leaves it in place, and
+  deletes it. It fails without the variable, or if the folder holds anything.
 - Tests, scripts and manual checks only touch temp directories, never real
-  photo folders.
+  photo folders. The card test's folder is the one exception, and it has to
+  be empty.
 
 ## Docs
 

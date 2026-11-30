@@ -22,6 +22,10 @@ imangoe-core = { path = "crates/core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
+# COM, for the shell's file operations on Windows, such as moving a file to the Recycle Bin. GPUI
+# builds the same version.
+windows = "0.62.2"
+windows-core = "0.62.2"
 windows-sys = "0.61.2"
 
 # HEVC decoding unoptimized is too slow for thumbnails, so debug builds and tests optimize the

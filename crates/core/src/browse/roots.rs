@@ -1,6 +1,6 @@
-//! The places the folder tree starts from.
+//! The places the folder tree starts from, and what kind of drive a path is on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A drive at the top of the folder tree, or on systems without drive letters, the root folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,20 @@ pub fn drives_changed(_known: &[Root]) -> bool {
     false
 }
 
+/// What kind of drive `path` is on, such as [`RootKind::Removable`] for a camera's card in a
+/// reader. A path Windows can't place on a drive is [`RootKind::Other`]. Asks the drive, which
+/// for a network share can take a moment, so call this off the UI thread.
+#[cfg(windows)]
+pub fn drive_kind(path: &Path) -> RootKind {
+    super::windows::drive_kind(path)
+}
+
+/// Everything is under the one file system root, taken for a fixed drive.
+#[cfg(not(windows))]
+pub fn drive_kind(_path: &Path) -> RootKind {
+    RootKind::Fixed
+}
+
 /// The file system root. The app targets Windows; this exists so `core` builds and tests
 /// elsewhere.
 #[cfg(not(windows))]
@@ -83,6 +97,12 @@ mod tests {
             "{}",
             system.name
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_temp_folder_is_on_a_fixed_drive() {
+        assert_eq!(drive_kind(&std::env::temp_dir()), RootKind::Fixed);
     }
 
     #[test]

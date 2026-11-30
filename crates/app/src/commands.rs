@@ -55,6 +55,8 @@ gpui_kit::actions!(
         ToggleFullScreen,
         /// Shows the photo with the folder's other photos of the same name, or alone.
         ToggleSideBySide,
+        /// Asks before deleting the photo shown, or side by side, the photos of its name.
+        DeletePhoto,
     ]
 );
 
@@ -142,6 +144,8 @@ pub struct Availability {
     pub actual_size: bool,
     /// The photo is shown with the others of its name.
     pub side_by_side: bool,
+    /// The photos shown can be deleted: they're in the folder, and no delete is under way.
+    pub delete: bool,
 }
 
 pub struct Command {
@@ -243,14 +247,21 @@ pub fn commands() -> Vec<Command> {
             .in_viewer()
             .menu(File, 0)
             .available_when(|available| available.viewing),
+        // Shift+Delete, which deletes for good in Explorer, stays unbound: photos go to the Recycle
+        // Bin wherever there's one.
+        Command::new::<DeletePhoto>("Delete…")
+            .keys(&["delete"])
+            .in_viewer()
+            .menu(File, 1)
+            .available_when(|available| available.delete),
         Command::new::<OpenSettings>("Settings…")
             .keys(&["ctrl-,"])
             .in_app()
-            .menu(File, 1),
+            .menu(File, 2),
         Command::new::<Exit>("Exit")
             .keys(&["alt-f4"])
             .in_app()
-            .menu(File, 2),
+            .menu(File, 3),
         Command::new::<SelectAll>("Select All")
             .keys(&["ctrl-a"])
             .in_contents()
@@ -548,6 +559,7 @@ mod tests {
             last_photo: true,
             zoom_in: true,
             fitted: true,
+            delete: true,
             ..Availability::default()
         }
     }
@@ -577,7 +589,16 @@ mod tests {
         assert_eq!(names, ["File", "Edit", "View", "Go", "Help"]);
         assert_eq!(
             items(&menus, "File"),
-            ["Open", "(Close Photo)", "---", "Settings…", "---", "Exit"]
+            [
+                "Open",
+                "(Close Photo)",
+                "---",
+                "(Delete…)",
+                "---",
+                "Settings…",
+                "---",
+                "Exit"
+            ]
         );
         assert_eq!(
             items(&menus, "View"),
@@ -618,7 +639,16 @@ mod tests {
 
         assert_eq!(
             items(&menus, "File"),
-            ["(Open)", "Close Photo", "---", "Settings…", "---", "Exit"]
+            [
+                "(Open)",
+                "Close Photo",
+                "---",
+                "Delete…",
+                "---",
+                "Settings…",
+                "---",
+                "Exit"
+            ]
         );
         assert_eq!(items(&menus, "Edit")[0], "(Select All)");
         assert_eq!(
@@ -720,6 +750,9 @@ mod tests {
         assert_eq!(contexts_of("ctrl-0"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("-"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("s"), [VIEWER_CONTEXT]);
+        // Deleting too, for now: the browser can't delete its selection yet.
+        assert_eq!(contexts_of("delete"), [VIEWER_CONTEXT]);
+        assert!(contexts_of("shift-delete").is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The explorer: the menu bar, a toolbar with the path, the folder tree, the open folder's
-//! contents as thumbnails or in Details mode, and a status bar.
+//! contents as thumbnails or in Details mode, and a status bar. It also deletes the photos the
+//! viewer asks it to, once the user has said yes.
 
 mod details_table;
 mod folder_tree;
@@ -29,6 +30,7 @@ use gpui_kit::{
     Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
 use imangoe_core::browse::{ListOptions, list_folder};
+use imangoe_core::delete::Outcome;
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
@@ -38,10 +40,11 @@ use crate::commands::{
     SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowShortcuts,
     ShowThumbnails,
 };
+use crate::delete::{self, Bin, Offered, Way};
 use crate::dialogs;
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::viewer::{Step, Viewer, ViewerEvent, ViewerState};
-use details_table::DetailsTable;
+use details_table::{DetailsTable, format_size};
 use folder_tree::{FolderTree, FolderTreeEvent};
 use path_bar::{PathBar, PathBarEvent};
 use selection::{InView, Layout, Movement};
@@ -88,15 +91,22 @@ pub struct Browser {
     viewer_events: Vec<Subscription>,
     /// The version of the contents the viewer last got.
     viewer_contents: u64,
+    /// Where deleted photos go.
+    bin: Arc<dyn Bin>,
+    /// Finds out whether photos to delete would go to the Recycle Bin, before the dialog asks, or
+    /// deletes them. One at a time.
+    deleting: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Browser {
-    /// Opens the browser on `start`, keeping thumbnails on disk in `thumbnail_cache`. The settings
-    /// and key bindings have to be set up first: [`AppSettings::init`] and [`commands::init`].
+    /// Opens the browser on `start`, keeping thumbnails on disk in `thumbnail_cache` and putting
+    /// deleted photos in `bin`. The settings and key bindings have to be set up first:
+    /// [`AppSettings::init`] and [`commands::init`].
     pub fn new(
         start: Option<PathBuf>,
         thumbnail_cache: Option<Arc<ThumbnailCache>>,
+        bin: Arc<dyn Bin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -182,6 +192,8 @@ impl Browser {
             viewer: None,
             viewer_events: Vec::new(),
             viewer_contents: 0,
+            bin,
+            deleting: None,
             _subscriptions: subscriptions,
         };
         browser.update_menus(cx);
@@ -367,8 +379,163 @@ impl Browser {
                 });
                 self.update_menus(cx);
             }
+            ViewerEvent::Delete(paths) => self.ask_to_delete(paths.clone(), window, cx),
             ViewerEvent::Close => self.close_viewer(window, cx),
         }
+    }
+
+    /// Asks before deleting the photos at `paths`, once it's known whether they'd go to the
+    /// Recycle Bin. One delete at a time: asked while one is under way, it does nothing.
+    fn ask_to_delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = paths.first().and_then(|path| path.parent()) else {
+            return;
+        };
+        if self.deleting.is_some() {
+            return;
+        }
+        let (bin, folder) = (self.bin.clone(), folder.to_path_buf());
+        let check = cx.background_spawn(async move { bin.has_recycle_bin(&folder) });
+        self.deleting = Some(cx.spawn_in(window, async move |browser, cx| {
+            let recycle_bin = check.await;
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.deleting = None;
+                let way = if recycle_bin {
+                    Way::Recycle
+                } else {
+                    Way::NoRecycleBin
+                };
+                browser.offer_to_delete(paths, way, window, cx);
+                browser.update_menus(cx);
+            });
+        }));
+        self.update_menus(cx);
+    }
+
+    /// Opens the dialog that asks before deleting those of the photos at `paths` still in the
+    /// folder, saying they'd go the `way` given.
+    fn offer_to_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        way: Way,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.state.read(cx).entries();
+        let photos: Vec<Offered> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let entry = entries.iter().find(|entry| entry.path == path)?;
+                Some(Offered {
+                    name: entry.name.clone(),
+                    size: entry.size.map(format_size),
+                    path,
+                })
+            })
+            .collect();
+        if photos.is_empty() {
+            return;
+        }
+        let browser = cx.weak_entity();
+        delete::open_dialog(
+            photos,
+            way,
+            move |paths, way, window, cx| {
+                let _ = browser.update(cx, |browser, cx| {
+                    browser.delete_photos(paths, way.is_permanent(), window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Deletes the photos at `paths` in the background: to the Recycle Bin, or with
+    /// `permanently`, for good.
+    fn delete_photos(
+        &mut self,
+        paths: Vec<PathBuf>,
+        permanently: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The dialog is modal, so nothing else can be under way. Were it, its result would be
+        // lost with its task.
+        if self.deleting.is_some() {
+            return;
+        }
+        let bin = self.bin.clone();
+        let work = cx.background_spawn({
+            let paths = paths.clone();
+            async move {
+                if permanently {
+                    bin.delete_permanently(&paths)
+                } else {
+                    bin.recycle(&paths)
+                }
+            }
+        });
+        self.deleting = Some(cx.spawn_in(window, async move |browser, cx| {
+            let outcomes = work.await;
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.deleting = None;
+                browser.finish_delete(paths, outcomes, window, cx);
+            });
+        }));
+        self.update_menus(cx);
+    }
+
+    /// Takes what became of the photos at `paths`. Those gone leave the folder, and the viewer
+    /// moves on from them. Those Windows wouldn't take into the Recycle Bin are offered for
+    /// deleting for good, and a notification says why the others couldn't be deleted.
+    fn finish_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        outcomes: Vec<Outcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut gone, mut refused, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, outcome) in paths.into_iter().zip(outcomes) {
+            match outcome {
+                Outcome::Deleted | Outcome::Missing => gone.push(path),
+                Outcome::NoRecycleBin => refused.push(path),
+                Outcome::Failed(reason) => failed.push((path, reason)),
+            }
+        }
+        if !gone.is_empty() {
+            self.forget_deleted(&gone, cx);
+        }
+        if !failed.is_empty() {
+            delete::report_failures(&failed, window, cx);
+        }
+        if !refused.is_empty() {
+            self.offer_to_delete(refused, Way::Refused, window, cx);
+        }
+        self.update_menus(cx);
+    }
+
+    /// Takes deleted photos out of the folder as shown, without listing it again, and gives the
+    /// viewer what's left.
+    fn forget_deleted(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        let removed = self.state.update(cx, |state, cx| {
+            let removed = state.remove_entries(gone);
+            if removed {
+                cx.notify();
+            }
+            removed
+        });
+        if !removed {
+            return;
+        }
+        let Some(viewer) = self.viewer.clone() else {
+            return;
+        };
+        let state = self.state.read(cx);
+        // The viewer gets the entries here, knowing photos were deleted, rather than when the
+        // browser hears its state changed.
+        let entries = state.entries().to_vec();
+        self.viewer_contents = state.contents_version();
+        viewer.update(cx, |viewer, cx| viewer.deleted(&entries, cx));
     }
 
     fn move_selection(&mut self, movement: Movement, extend: bool, cx: &mut Context<Self>) {
@@ -491,6 +658,7 @@ impl Browser {
                 fitted: viewer.is_fitted(),
                 actual_size: viewer.is_actual_size(),
                 side_by_side: viewer.is_side_by_side(),
+                delete: viewer.can_delete() && self.deleting.is_none(),
                 ..Availability::default()
             };
         }
@@ -908,6 +1076,7 @@ mod tests {
     use super::folder_tree::FolderTreeEvent;
     use super::state::ViewMode;
     use crate::commands::{self, OpenSettings, ShowDetails, ShowShortcuts};
+    use crate::delete::tests::TestBin;
     use crate::settings::{AppSettings, SavedSort, SortBy};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
@@ -946,6 +1115,17 @@ mod tests {
         window_size: Size<Pixels>,
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<Browser>) {
+        open_window_with(start, cache, TestBin::new(), window_size, cx)
+    }
+
+    /// Opens another window, as [`open_window_sized`] does, putting deleted photos in `bin`.
+    fn open_window_with(
+        start: &Path,
+        cache: Option<Arc<ThumbnailCache>>,
+        bin: Arc<TestBin>,
+        window_size: Size<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
         let start = start.to_path_buf();
         let (window, browser) = cx.update(|cx| {
             let options = WindowOptions {
@@ -956,7 +1136,7 @@ mod tests {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Browser::new(Some(start), cache, window, cx))
+                cx.new(|cx| Browser::new(Some(start), cache, bin, window, cx))
             })
             .expect("open the browser in a test window")
         });
@@ -1889,7 +2069,7 @@ mod tests {
         // On the first photo.
         assert_eq!(
             menu("File", cx),
-            ["(Open)", "Close Photo", "Settings…", "Exit"]
+            ["(Open)", "Close Photo", "Delete…", "Settings…", "Exit"]
         );
         assert_eq!(
             menu("View", cx)[..3],
@@ -1920,7 +2100,10 @@ mod tests {
         );
 
         act(window, cx, |window, cx| window.press("escape", cx));
-        assert_eq!(menu("File", cx)[..2], ["Open", "(Close Photo)"]);
+        assert_eq!(
+            menu("File", cx)[..3],
+            ["Open", "(Close Photo)", "(Delete…)"]
+        );
     }
 
     #[gpui_kit::test]
@@ -2634,5 +2817,281 @@ mod tests {
             "Can't show this photo: not a JPEG, PNG, HEIF or ARW image"
         );
         assert_eq!(label("viewer-dimensions", window, cx), "");
+    }
+
+    /// Opens the viewer on the photo at `tile` of a browser on `start`, side by side if
+    /// `side_by_side`, putting deleted photos in `bin`.
+    fn open_deleting(
+        start: &Path,
+        bin: &Arc<TestBin>,
+        side_by_side: bool,
+        tile: usize,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.side_by_side = side_by_side));
+        let window_size = size(px(1000.), px(700.));
+        let (window, browser) = open_window_with(start, None, bin.clone(), window_size, cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", tile), cx)
+        });
+        (window, browser)
+    }
+
+    fn dialog_open(window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, cx| window.has_active_dialog(cx))
+            .expect("read the window")
+    }
+
+    /// Whether the Delete dialog has the photo it lists at `at` ticked.
+    fn ticked(at: usize, window: AnyWindowHandle, cx: &mut TestAppContext) -> Option<bool> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(("delete-file", at)).checked()
+        })
+        .expect("read the dialog")
+    }
+
+    /// Presses Delete, then `key` in the dialog that opens.
+    fn delete_and_press(key: &str, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        act(window, cx, |window, cx| window.press("delete", cx));
+        assert!(dialog_open(window, cx), "Delete asks first");
+        act(window, cx, |window, cx| window.press(key, cx));
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_photo_shows_the_next_and_closes_after_the_last(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            png(&dir.path().join(name), 30, 20);
+        }
+        let bin = TestBin::new();
+        // Entries: Selects, a.png, b.png, c.png. The middle photo is opened.
+        let (window, browser) = open_deleting(dir.path(), &bin, false, 2, cx);
+
+        act(window, cx, |window, cx| window.press("delete", cx));
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Move b.png to the Recycle Bin?"
+        );
+        assert_eq!(
+            label("delete-note", window, cx),
+            "You can restore it from the Recycle Bin."
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        // It's in the Recycle Bin, and the photo that took its place shows, selected.
+        assert!(!dialog_open(window, cx));
+        assert_eq!(bin.recycled(), ["b.png"]);
+        assert_eq!(names(&browser, cx), ["Selects", "a.png", "c.png"]);
+        assert_eq!(label("viewer-name", window, cx), "c.png");
+        assert_eq!(label("viewer-place", window, cx), "2 / 2");
+        assert_eq!(focus(&browser, cx), Some(2));
+
+        // Past the last photo, the one before it shows.
+        delete_and_press("enter", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        assert_eq!(label("viewer-place", window, cx), "1 / 1");
+
+        // With no photo left, the folder shows again.
+        delete_and_press("enter", window, cx);
+        assert!(!viewing(&browser, cx));
+        assert_eq!(names(&browser, cx), ["Selects"]);
+        assert_eq!(bin.recycled(), ["a.png", "b.png", "c.png"]);
+        assert_eq!(label("status-summary", window, cx), "1 folder, 0 images");
+    }
+
+    #[gpui_kit::test]
+    fn esc_keeps_the_photo_and_the_keyboard_with_the_viewer(cx: &mut TestAppContext) {
+        let dir = photos();
+        let bin = TestBin::new();
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        let (window, browser) = open_deleting(dir.path(), &bin, false, 1, cx);
+
+        delete_and_press("escape", window, cx);
+
+        // Esc closed the dialog, not the photo.
+        assert!(!dialog_open(window, cx));
+        assert!(viewing(&browser, cx));
+        assert!(dir.path().join("a.png").exists());
+        assert!(bin.recycled().is_empty());
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+    }
+
+    #[gpui_kit::test]
+    fn side_by_side_deletes_the_formats_ticked(cx: &mut TestAppContext) {
+        let dir = pair();
+        let bin = TestBin::new();
+        // Entries: Selects, DSC00001.ARW, DSC00001.HIF, DSC00002.png. The HIF is opened.
+        let (window, browser) = open_deleting(dir.path(), &bin, true, 2, cx);
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+
+        // Both formats are offered, ticked.
+        act(window, cx, |window, cx| window.press("delete", cx));
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Move these photos to the Recycle Bin?"
+        );
+        assert_eq!(ticked(0, window, cx), Some(true));
+        assert_eq!(ticked(1, window, cx), Some(true));
+
+        // With nothing ticked, there's nothing to delete, and Enter does nothing.
+        for at in [0_usize, 1] {
+            act(window, cx, |window, cx| {
+                window.click(("delete-file", at), cx)
+            });
+        }
+        assert_eq!(ticked(1, window, cx), Some(false));
+        let confirm = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("delete-confirm").disabled()
+            })
+            .expect("read the dialog");
+        assert_eq!(confirm, Some(true));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dialog_open(window, cx));
+
+        // The ARW ticked again goes; the HIF is kept, and shows alone.
+        act(window, cx, |window, cx| {
+            window.click(("delete-file", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(bin.recycled(), ["DSC00001.ARW"]);
+        assert!(cell_names(window, cx).is_empty());
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.HIF");
+        assert_eq!(label("viewer-place", window, cx), "1 / 2");
+
+        // The last format of the name goes too, and the next name shows.
+        act(window, cx, |window, cx| window.press("delete", cx));
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Move DSC00001.HIF to the Recycle Bin?"
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+        assert_eq!(names(&browser, cx), ["Selects", "DSC00002.png"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_cells_button_deletes_the_format_in_it(cx: &mut TestAppContext) {
+        let dir = pair();
+        let bin = TestBin::new();
+        // Entries: Selects, DSC00001.ARW, DSC00001.HIF, DSC00002.png. The HIF is opened.
+        let (window, browser) = open_deleting(dir.path(), &bin, true, 2, cx);
+        let fitted = zoom(&browser, cx);
+
+        // Pressed twice, the button asks once, and the presses stay with it: on the pane, a
+        // double-click would zoom to 100%.
+        act(window, cx, |window, cx| {
+            window.double_click(("viewer-cell-delete", 1_usize), cx)
+        });
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Move DSC00001.HIF to the Recycle Bin?"
+        );
+        assert_eq!(zoom(&browser, cx), fitted);
+
+        act(window, cx, |window, cx| window.click("delete-confirm", cx));
+        // The ARW, the other of its name, takes the place of the HIF, and is selected.
+        assert_eq!(bin.recycled(), ["DSC00001.HIF"]);
+        assert!(cell_names(window, cx).is_empty());
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.ARW");
+        assert_eq!(focus(&browser, cx), Some(1));
+    }
+
+    #[gpui_kit::test]
+    fn without_a_recycle_bin_a_photo_is_deleted_for_good_once_confirmed(cx: &mut TestAppContext) {
+        let dir = photos();
+        let bin = TestBin::new();
+        bin.without_recycle_bin();
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        let (window, _) = open_deleting(dir.path(), &bin, false, 1, cx);
+
+        act(window, cx, |window, cx| window.press("delete", cx));
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Delete a.png permanently?"
+        );
+        assert_eq!(
+            label("delete-note", window, cx),
+            "This drive has no Recycle Bin, so it can't be restored."
+        );
+        assert_eq!(label("delete-confirm", window, cx), "Delete Permanently");
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(!dir.path().join("a.png").exists());
+        assert!(bin.recycled().is_empty());
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_windows_wont_recycle_is_offered_for_deleting_for_good(cx: &mut TestAppContext) {
+        let dir = photos();
+        let bin = TestBin::new();
+        bin.refuse(&dir.path().join("a.png"));
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        let (window, _) = open_deleting(dir.path(), &bin, false, 1, cx);
+
+        // Windows wouldn't take it: it stays, and the dialog asks again.
+        delete_and_press("enter", window, cx);
+        assert!(dialog_open(window, cx));
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Delete a.png permanently?"
+        );
+        assert_eq!(
+            label("delete-note", window, cx),
+            "Windows can't put it in the Recycle Bin, so it can't be restored."
+        );
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+
+        // Esc keeps it.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(dir.path().join("a.png").exists());
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+
+        // Asked again, it goes for good.
+        delete_and_press("enter", window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!dir.path().join("a.png").exists());
+        assert!(bin.recycled().is_empty());
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_that_cannot_be_deleted_stays_and_a_notification_says_why(cx: &mut TestAppContext) {
+        let dir = photos();
+        let bin = TestBin::new();
+        bin.fail(&dir.path().join("a.png"), "another program is using it");
+        // Entries: Selects, a.png, b.png, broken.jpg, c.hif.
+        let (window, browser) = open_deleting(dir.path(), &bin, false, 1, cx);
+
+        delete_and_press("enter", window, cx);
+
+        assert_eq!(
+            label("delete-failure", window, cx),
+            "Another program is using it"
+        );
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        assert_eq!(names(&browser, cx)[1], "a.png");
+    }
+
+    #[gpui_kit::test]
+    fn delete_asks_in_full_screen_too(cx: &mut TestAppContext) {
+        let dir = photos();
+        let bin = TestBin::new();
+        let (window, browser) = open_deleting(dir.path(), &bin, false, 1, cx);
+        act(window, cx, |window, cx| window.press("f11", cx));
+        assert!(full_screen(window, cx));
+
+        // Esc closes the dialog, not the photo, which stays full screen.
+        delete_and_press("escape", window, cx);
+        assert!(!dialog_open(window, cx));
+        assert!(viewing(&browser, cx));
+        assert!(full_screen(window, cx));
     }
 }

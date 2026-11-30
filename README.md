@@ -30,6 +30,19 @@ wrote with an ARW: two side by side, more in a grid, each with its file name in
 a corner. They zoom and pan together, so each shows the same part of the shot,
 and stepping goes from one name to the next. The viewer stays that way for the
 photos opened later, until S switches it off.
+
+Del, or Delete… in the File menu or the toolbar, deletes the photo shown, after
+asking. Side by side, the dialog lists every format of the name, all ticked:
+Enter deletes the whole shot, or untick the ones to keep. The trash button by a
+format's name deletes that one alone. The photos go to the Recycle Bin, where
+they can be restored. The camera's card has no Recycle Bin, so for a card in a
+reader the dialog says the photos will be deleted permanently, and its button
+reads Delete Permanently. A photo Windows won't take into the Recycle Bin is
+left where it is, and a second dialog asks about deleting it permanently.
+Photos protected in the camera are read-only and are never deleted
+permanently. After a delete the next photo shows, and the viewer closes once no
+photo is left.
+
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run
