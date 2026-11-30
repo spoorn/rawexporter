@@ -34,6 +34,7 @@ use jiff::tz::TimeZone;
 
 use super::selection::Click;
 use super::state::BrowserState;
+use super::thumbnail_grid::CUT_OPACITY;
 use super::{BuildMenu, OpenEntry};
 use crate::commands::ContextMenu;
 use crate::settings::{AppSettings, SavedSort};
@@ -353,14 +354,20 @@ impl TableDelegate for DetailsTable {
                 } else {
                     IconName::File
                 };
+                // Cut to the clipboard: the icon fades, as in Explorer.
+                let cut = self.state.read(cx).is_cut(&entry.path);
                 h_flex()
                     .gap_2()
                     .min_w_0()
                     .child(
-                        Icon::new(icon)
-                            .size_4()
+                        div()
                             .flex_none()
-                            .text_color(cx.theme().muted_foreground),
+                            .when(cut, |icon| icon.opacity(CUT_OPACITY))
+                            .child(
+                                Icon::new(icon)
+                                    .size_4()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
                     )
                     .child(
                         div()

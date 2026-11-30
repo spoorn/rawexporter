@@ -1,20 +1,35 @@
-//! What the app asks of Windows besides its window: the Recycle Bin, a picture on the clipboard,
-//! and Explorer's own windows. The app's are the system's. Tests have their own, which touch
-//! nothing outside the test and remember what they were asked.
+//! What the app asks of Windows besides its window: the Recycle Bin, the clipboard's files, with
+//! a picture of one, and Explorer's own windows. The app's are the system's. Tests have their own,
+//! which touch nothing outside the test and remember what they were asked.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use imangoe_core::{clipboard, shell};
+use imangoe_core::clipboard::{self, ClipboardFiles};
+use imangoe_core::shell;
 
 use crate::delete::{Bin, SystemBin};
 
-/// Puts photos on the clipboard as pictures.
+/// Puts files on the clipboard, with a picture of one, and reads files from it.
 pub trait Clipboard: Send + Sync {
-    /// Decodes the photo at `path` and puts it on the clipboard, returning its size the right way
-    /// up. Slow for a full-size photo, so call it off the UI thread.
-    fn copy_image(&self, path: &Path) -> Result<(u32, u32)>;
+    /// Puts `paths` on the clipboard as files, as Explorer's Copy does, or with `cut`, its Cut.
+    /// With `picture`, one of them, a photo, a picture of it is promised too, for Paint and
+    /// editors: it's made only when one asks. Returns the clipboard's sequence number after.
+    fn copy_files(&self, paths: &[PathBuf], cut: bool, picture: Option<&Path>) -> Result<u32>;
+    /// Makes a JPEG of each photo at `paths` to share, the camera's own for an ARW, one made of
+    /// a HIF, a JPEG or PNG as it is, and puts those made on the clipboard as files. Gives what
+    /// became of each, in order, or why they couldn't be put on the clipboard. Slow for a HIF, so
+    /// call it off the UI thread.
+    fn copy_as_jpeg(&self, paths: &[PathBuf]) -> Result<Vec<Result<PathBuf>>>;
+    /// The files on the clipboard, if it holds any, and whether they were cut.
+    fn files(&self) -> Result<Option<ClipboardFiles>>;
+    /// Whether the clipboard holds files. Quick: it doesn't open the clipboard.
+    fn has_files(&self) -> bool;
+    /// A number that changes whenever anything is put on the clipboard.
+    fn sequence(&self) -> u32;
+    /// Empties the clipboard if it still holds `files`, as once files cut have been pasted.
+    fn clear_files(&self, files: &ClipboardFiles) -> Result<()>;
 }
 
 /// Opens Windows' own windows for files.
@@ -29,10 +44,37 @@ pub trait Shell: Send + Sync {
 pub struct SystemClipboard;
 
 impl Clipboard for SystemClipboard {
-    fn copy_image(&self, path: &Path) -> Result<(u32, u32)> {
-        let picture = clipboard::picture(path)?;
-        clipboard::put(&picture)?;
-        Ok((picture.width, picture.height))
+    fn copy_files(&self, paths: &[PathBuf], cut: bool, picture: Option<&Path>) -> Result<u32> {
+        clipboard::put_files(paths, cut, picture)
+    }
+
+    fn copy_as_jpeg(&self, paths: &[PathBuf]) -> Result<Vec<Result<PathBuf>>> {
+        let made = clipboard::jpegs_for(paths, &clipboard::temp_folder());
+        let jpegs: Vec<PathBuf> = made
+            .iter()
+            .filter_map(|made| made.as_ref().ok())
+            .cloned()
+            .collect();
+        if !jpegs.is_empty() {
+            clipboard::put_files(&jpegs, false, None)?;
+        }
+        Ok(made)
+    }
+
+    fn files(&self) -> Result<Option<ClipboardFiles>> {
+        clipboard::files()
+    }
+
+    fn has_files(&self) -> bool {
+        clipboard::has_files()
+    }
+
+    fn sequence(&self) -> u32 {
+        clipboard::sequence_number()
+    }
+
+    fn clear_files(&self, files: &ClipboardFiles) -> Result<()> {
+        clipboard::clear_files(files)
     }
 }
 
@@ -70,16 +112,19 @@ impl System {
 #[cfg(test)]
 pub mod tests {
     use std::sync::Mutex;
-
-    use anyhow::bail;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
 
-    /// A clipboard that remembers the photos put on it, and says each is 30x20.
+    /// A clipboard for tests: it holds files as the system's would, with the photo whose picture
+    /// was promised, and remembers the photos asked for as JPEGs, which it gives as they are.
     #[derive(Default)]
     pub struct TestClipboard {
-        copied: Mutex<Vec<PathBuf>>,
-        failing: Mutex<Option<String>>,
+        files: Mutex<Option<ClipboardFiles>>,
+        picture: Mutex<Option<PathBuf>>,
+        as_jpeg: Mutex<Vec<PathBuf>>,
+        sequence: AtomicU32,
+        failing: Mutex<Vec<(PathBuf, String)>>,
     }
 
     impl TestClipboard {
@@ -87,24 +132,96 @@ pub mod tests {
             Arc::new(Self::default())
         }
 
-        /// The photos copied, in order.
-        pub fn copied(&self) -> Vec<PathBuf> {
-            self.copied.lock().unwrap().clone()
+        /// The files on the clipboard now.
+        pub fn held(&self) -> Option<ClipboardFiles> {
+            self.files.lock().unwrap().clone()
         }
 
-        /// From now on, copying fails for `reason`.
-        pub fn fail(&self, reason: &str) {
-            *self.failing.lock().unwrap() = Some(reason.to_owned());
+        /// The photo whose picture goes with the files on the clipboard, if one does.
+        pub fn picture(&self) -> Option<PathBuf> {
+            self.picture.lock().unwrap().clone()
+        }
+
+        /// The photos asked for as JPEGs, in order.
+        pub fn as_jpeg(&self) -> Vec<PathBuf> {
+            self.as_jpeg.lock().unwrap().clone()
+        }
+
+        /// Puts files on the clipboard as another program would, Explorer's Copy or with `cut`
+        /// its Cut.
+        pub fn put_from_elsewhere(&self, paths: &[PathBuf], cut: bool) {
+            self.hold(Some(ClipboardFiles {
+                paths: paths.to_vec(),
+                cut,
+            }));
+        }
+
+        /// From now on, no JPEG can be made of the photo at `path`, for `reason`.
+        pub fn fail(&self, path: &Path, reason: &str) {
+            let mut failing = self.failing.lock().unwrap();
+            failing.push((path.to_path_buf(), reason.to_owned()));
+        }
+
+        fn hold(&self, files: Option<ClipboardFiles>) -> u32 {
+            *self.files.lock().unwrap() = files;
+            *self.picture.lock().unwrap() = None;
+            self.sequence.fetch_add(1, Ordering::Relaxed) + 1
         }
     }
 
     impl Clipboard for TestClipboard {
-        fn copy_image(&self, path: &Path) -> Result<(u32, u32)> {
-            if let Some(reason) = self.failing.lock().unwrap().clone() {
-                bail!("{reason}");
+        fn copy_files(&self, paths: &[PathBuf], cut: bool, picture: Option<&Path>) -> Result<u32> {
+            let sequence = self.hold(Some(ClipboardFiles {
+                paths: paths.to_vec(),
+                cut,
+            }));
+            *self.picture.lock().unwrap() = picture.map(Path::to_path_buf);
+            Ok(sequence)
+        }
+
+        fn copy_as_jpeg(&self, paths: &[PathBuf]) -> Result<Vec<Result<PathBuf>>> {
+            self.as_jpeg.lock().unwrap().extend(paths.iter().cloned());
+            let failing = self.failing.lock().unwrap().clone();
+            let made: Vec<Result<PathBuf>> = paths
+                .iter()
+                .map(
+                    |path| match failing.iter().find(|(failing, _)| failing == path) {
+                        Some((_, reason)) => Err(anyhow::anyhow!("{reason}")),
+                        None => Ok(path.clone()),
+                    },
+                )
+                .collect();
+            let jpegs: Vec<PathBuf> = made
+                .iter()
+                .filter_map(|made| made.as_ref().ok())
+                .cloned()
+                .collect();
+            if !jpegs.is_empty() {
+                self.hold(Some(ClipboardFiles {
+                    paths: jpegs,
+                    cut: false,
+                }));
             }
-            self.copied.lock().unwrap().push(path.to_path_buf());
-            Ok((30, 20))
+            Ok(made)
+        }
+
+        fn files(&self) -> Result<Option<ClipboardFiles>> {
+            Ok(self.held())
+        }
+
+        fn has_files(&self) -> bool {
+            self.files.lock().unwrap().is_some()
+        }
+
+        fn sequence(&self) -> u32 {
+            self.sequence.load(Ordering::Relaxed)
+        }
+
+        fn clear_files(&self, files: &ClipboardFiles) -> Result<()> {
+            if self.held().as_ref() == Some(files) {
+                self.hold(None);
+            }
+            Ok(())
         }
     }
 

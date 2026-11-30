@@ -12,6 +12,17 @@ pub struct EncodedMetadata {
 }
 
 pub fn encode_standard_exif(raw: Vec<u8>, width: u32, height: u32) -> Result<EncodedMetadata> {
+    encode(raw, width, height, false)
+}
+
+/// Like [`encode_standard_exif`], for a JPEG whose pixels are already the right way up, as those
+/// of one made of a HEIF picture are: its Orientation is 1, whatever `raw` says, so nothing turns
+/// them again.
+pub fn encode_upright_exif(raw: Vec<u8>, width: u32, height: u32) -> Result<EncodedMetadata> {
+    encode(raw, width, height, true)
+}
+
+fn encode(raw: Vec<u8>, width: u32, height: u32, upright: bool) -> Result<EncodedMetadata> {
     let mut warnings = Vec::new();
     let exif = Reader::new()
         .continue_on_error(true)
@@ -83,6 +94,14 @@ pub fn encode_standard_exif(raw: Vec<u8>, width: u32, height: u32) -> Result<Enc
         ifd_num: In::PRIMARY,
         value: Value::Long(vec![height]),
     });
+    if upright {
+        fields.retain(|field| field.tag != Tag::Orientation);
+        fields.push(Field {
+            tag: Tag::Orientation,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![1]),
+        });
+    }
 
     let tiff = write_fields(&fields, exif.little_endian())?;
     if tiff.len() + 8 > usize::from(u16::MAX) {
@@ -166,5 +185,51 @@ mod tests {
                 .get_field(Tag::DateTimeOriginal, In::PRIMARY)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn says_upright_pixels_need_no_turning() {
+        let field = |tag, value| Field {
+            tag,
+            ifd_num: In::PRIMARY,
+            value,
+        };
+        let turned = vec![
+            field(Tag::Make, Value::Ascii(vec![b"SONY".to_vec()])),
+            field(Tag::Orientation, Value::Short(vec![6])),
+            field(Tag::PixelXDimension, Value::Long(vec![6192])),
+            field(Tag::GPSLatitudeRef, Value::Ascii(vec![b"N".to_vec()])),
+            field(
+                Tag::GPSLatitude,
+                Value::Rational(vec![(1, 1).into(), (2, 1).into(), (3, 1).into()]),
+            ),
+            field(Tag::MakerNote, Value::Undefined(vec![1, 2, 3, 4], 0)),
+        ];
+        // Without an orientation of its own, it gets one too.
+        let unturned = turned[..1].to_vec();
+
+        for (fields, little_endian) in [(turned, true), (unturned, false)] {
+            let raw = write_fields(&fields, little_endian).unwrap();
+
+            let encoded = encode_upright_exif(raw, 1616, 1080).unwrap();
+
+            let parsed = Reader::new().read_raw(encoded.tiff).unwrap();
+            assert_eq!(parsed.little_endian(), little_endian);
+            let number = |tag| {
+                parsed
+                    .get_field(tag, In::PRIMARY)
+                    .and_then(|field| field.value.get_uint(0))
+            };
+            assert_eq!(number(Tag::Orientation), Some(1));
+            assert_eq!(number(Tag::PixelXDimension), Some(1616));
+            assert_eq!(number(Tag::PixelYDimension), Some(1080));
+            assert!(parsed.get_field(Tag::Make, In::PRIMARY).is_some());
+            assert!(parsed.get_field(Tag::MakerNote, In::PRIMARY).is_none());
+            assert_eq!(
+                parsed.get_field(Tag::GPSLatitude, In::PRIMARY).is_some(),
+                little_endian,
+                "GPS stays where there is some"
+            );
+        }
     }
 }

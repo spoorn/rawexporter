@@ -51,8 +51,18 @@ gpui_kit::actions!(
 gpui_kit::actions!(
     file,
     [
-        /// Puts the photo selected, or the one shown, on the clipboard as a picture.
-        CopyImage,
+        /// Puts what's selected on the clipboard as files, as Explorer's Copy does, to paste in
+        /// Explorer, a chat or the app. One photo goes with a picture of it too, for Paint and
+        /// editors, made only once one asks.
+        CopyFiles,
+        /// As Copy, marked to move: a paste moves the files.
+        CutFiles,
+        /// Copies the photos on the clipboard into the open folder, or moves them once they were
+        /// cut.
+        PasteFiles,
+        /// Puts a JPEG of each photo selected, or of the one shown, on the clipboard as files,
+        /// for sharing: the camera's own JPEG of an ARW, one made of a HIF.
+        CopyAsJpeg,
         /// Puts the paths of what's selected on the clipboard, or with nothing selected, the
         /// open folder's.
         CopyPath,
@@ -190,6 +200,10 @@ pub struct Availability {
     pub one_photo: bool,
     /// One entry is selected, a photo or a folder, to rename.
     pub one_entry: bool,
+    /// Something is selected, to copy or cut.
+    pub selected: bool,
+    /// The clipboard holds files, to paste.
+    pub clipboard_files: bool,
     /// A delete or a rename is under way: the files wait until it's done.
     pub busy: bool,
     /// The folder shows as thumbnails rather than details.
@@ -222,7 +236,8 @@ pub struct Availability {
 /// acts on the photo under the pointer, which isn't always the one its keys act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAction {
-    CopyImage,
+    Copy,
+    CopyAsJpeg,
     CopyPath,
     Rename,
     MoveTo,
@@ -238,7 +253,8 @@ impl FileAction {
     pub fn of(action: &dyn Action) -> Option<Self> {
         let any = action.as_any();
         let actions = [
-            (any.is::<CopyImage>(), Self::CopyImage),
+            (any.is::<CopyFiles>(), Self::Copy),
+            (any.is::<CopyAsJpeg>(), Self::CopyAsJpeg),
             (any.is::<CopyPath>(), Self::CopyPath),
             (any.is::<Rename>(), Self::Rename),
             (any.is::<MoveTo>(), Self::MoveTo),
@@ -328,6 +344,14 @@ impl Command {
         self
     }
 
+    /// Each key that runs it, with each context it works in, for the tests that look at them all.
+    #[cfg(test)]
+    pub fn bindings(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.keys
+            .iter()
+            .flat_map(|&key| self.contexts.iter().map(move |&context| (key, context)))
+    }
+
     fn menu(mut self, menu: MenuName, group: u8) -> Self {
         self.menu = Some((menu, group));
         self
@@ -402,7 +426,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<NewFolder>("New Folder…")
             .keys(&["ctrl-shift-n"])
             .menu(File, 1)
-            .in_context_menus(&[(Folder, 2)])
+            .in_context_menus(&[(Folder, 3)])
             .available_when(|available| !available.viewing && available.folder),
         Command::new::<Rename>("Rename…")
             .keys(&["f2"])
@@ -450,7 +474,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<MoveAllByFormat>("Move All Photos by Format…")
             .keys(&["ctrl-shift-m"])
             .menu(File, 1)
-            .in_context_menus(&[(Folder, 2)])
+            .in_context_menus(&[(Folder, 3)])
             .available_when(|available| available.photos && !available.busy),
         // Shift+Delete, which deletes for good in Explorer, stays unbound: photos go to the Recycle
         // Bin wherever there's one.
@@ -462,11 +486,11 @@ pub fn commands() -> Vec<Command> {
             .available_when(|available| available.delete),
         Command::new::<DeleteAllPhotos>("Delete All Photos…")
             .menu(File, 2)
-            .in_context_menus(&[(Folder, 3)])
+            .in_context_menus(&[(Folder, 4)])
             .available_when(|available| !available.viewing && available.photos && !available.busy),
         Command::new::<ShowInExplorer>("Show in Explorer")
             .menu(File, 3)
-            .in_context_menus(&[(Selection, 4), (Folder, 4), (Viewer, 3)])
+            .in_context_menus(&[(Selection, 4), (Folder, 5), (Viewer, 3)])
             .available_when(|available| {
                 if available.viewing {
                     available.viewer_photo
@@ -479,7 +503,7 @@ pub fn commands() -> Vec<Command> {
             .keys(&["alt-enter"])
             .on_files()
             .menu(File, 3)
-            .in_context_menus(&[(Selection, 4), (Folder, 4), (Viewer, 3)])
+            .in_context_menus(&[(Selection, 4), (Folder, 5), (Viewer, 3)])
             .available_when(|available| {
                 if available.viewing {
                     available.viewer_photo
@@ -508,8 +532,17 @@ pub fn commands() -> Vec<Command> {
             .keys(&["alt-f4"])
             .in_app()
             .menu(File, 5),
-        // As Explorer's Ctrl+C copies files, this copies the photo; there's no text to copy.
-        Command::new::<CopyImage>("Copy Image")
+        // The keys Explorer has, on the files selected; folders go too, for Explorer to paste.
+        Command::new::<CutFiles>("Cut")
+            .keys(&["ctrl-x"])
+            .in_contents()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Selection, 1)])
+            .available_when(|available| {
+                !available.viewing && available.selected && !available.busy
+            }),
+        // One photo goes with its picture, so Ctrl+C pastes into Paint as into Explorer.
+        Command::new::<CopyFiles>("Copy")
             .keys(&["ctrl-c"])
             .on_files()
             .menu(Edit, 0)
@@ -518,15 +551,39 @@ pub fn commands() -> Vec<Command> {
                 if available.viewing {
                     available.viewer_photo
                 } else {
-                    available.one_photo
+                    available.selected
                 }
             }),
-        // Explorer's Copy as Path is Ctrl+Shift+C too.
-        Command::new::<CopyPath>("Copy Path")
+        // For chats, under their limits: an ARW's 30 MB raw can't be shown there.
+        Command::new::<CopyAsJpeg>("Copy as JPEG")
             .keys(&["ctrl-shift-c"])
             .on_files()
             .menu(Edit, 0)
-            .in_context_menus(&[(Selection, 1), (Folder, 4), (Viewer, 0)])
+            .in_context_menus(&[(Selection, 1), (Viewer, 0)])
+            .available_when(|available| {
+                if available.viewing {
+                    available.viewer_photo
+                } else {
+                    available.selected_photos
+                }
+            }),
+        Command::new::<PasteFiles>("Paste")
+            .keys(&["ctrl-v"])
+            .in_contents()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Folder, 2)])
+            .available_when(|available| {
+                !available.viewing
+                    && available.folder
+                    && available.clipboard_files
+                    && !available.busy
+            }),
+        // VS Code's key for it: Ctrl+Shift+C copies as JPEG.
+        Command::new::<CopyPath>("Copy Path")
+            .keys(&["alt-shift-c"])
+            .on_files()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Selection, 1), (Folder, 5), (Viewer, 0)])
             .available_when(|available| {
                 if available.viewing {
                     available.viewer_photo
@@ -969,6 +1026,8 @@ mod tests {
             selected_photos: true,
             one_photo: true,
             one_entry: true,
+            selected: true,
+            clipboard_files: true,
             thumbnails: true,
             delete: true,
             ..Availability::default()
@@ -1002,11 +1061,7 @@ mod tests {
     fn no_two_commands_share_a_key_in_the_same_context() {
         let mut seen = HashSet::new();
         for command in commands() {
-            for (key, context) in command
-                .keys
-                .iter()
-                .flat_map(|key| command.contexts.iter().map(move |context| (key, context)))
-            {
+            for (key, context) in command.bindings() {
                 assert!(
                     seen.insert((context, key)),
                     "{key} is bound twice in {context}"
@@ -1109,9 +1164,18 @@ mod tests {
                 "Exit"
             ]
         );
+        // The photo shown can be copied, as a file or a picture; nothing is cut or pasted there.
         assert_eq!(
-            items(&menus, "Edit")[..4],
-            ["Copy Image", "Copy Path", "---", "(Select All)"]
+            items(&menus, "Edit")[..7],
+            [
+                "(Cut)",
+                "Copy",
+                "Copy as JPEG",
+                "(Paste)",
+                "Copy Path",
+                "---",
+                "(Select All)"
+            ]
         );
         assert_eq!(
             items(&menus, "View"),
@@ -1193,12 +1257,25 @@ mod tests {
     /// The key contexts where `key` runs a command, in alphabetical order.
     fn contexts_of(key: &str) -> Vec<&'static str> {
         let mut contexts: Vec<&str> = commands()
-            .into_iter()
-            .filter(|command| command.keys.contains(&key))
-            .flat_map(|command| command.contexts.iter().copied())
+            .iter()
+            .flat_map(|command| command.bindings().collect::<Vec<_>>())
+            .filter(|(bound, _)| *bound == key)
+            .map(|(_, context)| context)
             .collect();
         contexts.sort_unstable();
         contexts
+    }
+
+    /// The label of the command `key` runs in `context`.
+    fn command_of(key: &str, context: &str) -> Option<&'static str> {
+        commands()
+            .iter()
+            .find(|command| {
+                command
+                    .bindings()
+                    .any(|(bound, bound_in)| bound == key && bound_in == context)
+            })
+            .map(|command| command.label)
     }
 
     #[test]
@@ -1241,6 +1318,7 @@ mod tests {
             "delete",
             "ctrl-c",
             "ctrl-shift-c",
+            "alt-shift-c",
             "f2",
             "alt-enter",
             "ctrl-i",
@@ -1251,13 +1329,34 @@ mod tests {
                 "{key}"
             );
         }
+        // Cut and Paste are the folder's.
+        for key in ["ctrl-x", "ctrl-v"] {
+            assert_eq!(contexts_of(key), [TABLE_CONTEXT, GRID_CONTEXT], "{key}");
+        }
         assert_eq!(contexts_of("ctrl-shift-n"), [BROWSER_CONTEXT]);
+    }
+
+    #[test]
+    fn ctrl_c_copies_and_ctrl_shift_c_copies_as_jpeg_in_the_folder_and_the_viewer() {
+        for context in [GRID_CONTEXT, TABLE_CONTEXT, VIEWER_CONTEXT] {
+            assert_eq!(command_of("ctrl-c", context), Some("Copy"), "{context}");
+            assert_eq!(
+                command_of("ctrl-shift-c", context),
+                Some("Copy as JPEG"),
+                "{context}"
+            );
+            assert_eq!(
+                command_of("alt-shift-c", context),
+                Some("Copy Path"),
+                "{context}"
+            );
+        }
     }
 
     #[test]
     fn every_key_is_one_gpui_reads() {
         for command in commands() {
-            for key in command.keys {
+            for (key, _) in command.bindings() {
                 assert!(Keystroke::parse(key).is_ok(), "{}: {key}", command.label);
             }
         }
@@ -1268,14 +1367,23 @@ mod tests {
         let edit = items(&menus(&everything_available()), "Edit");
 
         assert_eq!(
-            edit[..5],
-            ["Copy Image", "Copy Path", "---", "Select All", "---"]
+            edit[..8],
+            [
+                "Cut",
+                "Copy",
+                "Copy as JPEG",
+                "Paste",
+                "Copy Path",
+                "---",
+                "Select All",
+                "---"
+            ]
         );
         assert_eq!(
-            edit[5],
+            edit[8],
             "(Move the selection: Arrow keys, Page Up, Page Down, Home, End)"
         );
-        assert_eq!(edit.len(), 5 + SELECTION_HINTS.len());
+        assert_eq!(edit.len(), 8 + SELECTION_HINTS.len());
     }
 
     #[test]
@@ -1291,9 +1399,18 @@ mod tests {
         assert_eq!(items(&shown, "Go")[..3], ["Back", "(Forward)", "(Up)"]);
         assert_eq!(items(&shown, "View")[4], "Refresh");
         assert_eq!(items(&shown, "File")[0], "(Open)");
+        // Nothing selected and nothing to paste: only the folder's path can be copied.
         assert_eq!(
-            items(&shown, "Edit")[..4],
-            ["(Copy Image)", "Copy Path", "---", "(Select All)"]
+            items(&shown, "Edit")[..7],
+            [
+                "(Cut)",
+                "(Copy)",
+                "(Copy as JPEG)",
+                "(Paste)",
+                "Copy Path",
+                "---",
+                "(Select All)"
+            ]
         );
         // No photos to move, or none selected.
         assert_eq!(
@@ -1363,7 +1480,9 @@ mod tests {
             [
                 "Open",
                 "---",
-                "Copy Image",
+                "Cut",
+                "Copy",
+                "Copy as JPEG",
                 "Copy Path",
                 "---",
                 "Rename…",
@@ -1378,17 +1497,27 @@ mod tests {
                 "Photo Details…"
             ]
         );
-        // A folder and a photo selected: one of them can't be copied as a picture, nor both
-        // renamed at once.
+        // A folder and a photo selected: both can be copied, and the photo as a JPEG, but not
+        // both renamed at once.
         let two = Availability {
             one_photo: false,
             one_entry: false,
             ..everything_available()
         };
         let items = context_items(ContextMenu::Selection, &two);
-        assert_eq!(items[2], "(Copy Image)");
-        assert_eq!(items[5], "(Rename…)");
-        assert_eq!(items[14], "(Photo Details…)");
+        assert_eq!(items[3], "Copy");
+        assert_eq!(items[4], "Copy as JPEG");
+        assert_eq!(items[7], "(Rename…)");
+        assert_eq!(items[16], "(Photo Details…)");
+        // Folders alone: nothing to make JPEGs of.
+        let folders = Availability {
+            selected_photos: false,
+            ..two
+        };
+        assert_eq!(
+            context_items(ContextMenu::Selection, &folders)[4],
+            "(Copy as JPEG)"
+        );
     }
 
     #[test]
@@ -1407,6 +1536,8 @@ mod tests {
                 "Select All",
                 "Refresh",
                 "---",
+                "Paste",
+                "---",
                 "New Folder…",
                 "Move All Photos by Format…",
                 "---",
@@ -1417,6 +1548,12 @@ mod tests {
                 "Copy Path"
             ]
         );
+        // Nothing on the clipboard to paste.
+        let empty = Availability {
+            clipboard_files: false,
+            ..details
+        };
+        assert_eq!(context_items(ContextMenu::Folder, &empty)[6], "(Paste)");
     }
 
     #[test]
@@ -1424,7 +1561,8 @@ mod tests {
         assert_eq!(
             context_items(ContextMenu::Viewer, &viewing()),
             [
-                "Copy Image",
+                "Copy",
+                "Copy as JPEG",
                 "Copy Path",
                 "---",
                 "Rename…",
@@ -1450,7 +1588,8 @@ mod tests {
 
     #[test]
     fn tells_the_file_commands_from_the_others() {
-        assert_eq!(FileAction::of(&CopyImage), Some(FileAction::CopyImage));
+        assert_eq!(FileAction::of(&CopyFiles), Some(FileAction::Copy));
+        assert_eq!(FileAction::of(&CopyAsJpeg), Some(FileAction::CopyAsJpeg));
         assert_eq!(FileAction::of(&DeletePhoto), Some(FileAction::Delete));
         assert_eq!(
             FileAction::of(&ShowPhotoDetails),

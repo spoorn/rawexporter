@@ -38,14 +38,14 @@ use imangoe_core::delete::Outcome;
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
-    self, APP_CONTEXT, Availability, BROWSER_CONTEXT, ContextMenu, CopyImage, CopyPath, CopyTo,
-    DeleteAllPhotos, DeletePhoto, Exit, ExtendDown, ExtendFirst, ExtendLast, ExtendNext,
-    ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, FileAction, GoBack, GoForward, GoUp,
-    MoveAllByFormat, MoveSelectedByFormat, MoveTo, NewFolder, OpenSelected, OpenSettings, Refresh,
-    Rename, SelectAll, SelectDown, SelectFirst, SelectLast, SelectNext, SelectPageDown,
-    SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowInExplorer, ShowPhotoDetails,
-    ShowProperties, ShowShortcuts, ShowThumbnails, SortAscending, SortByModified, SortByName,
-    SortBySize, SortByType, SortDescending,
+    self, APP_CONTEXT, Availability, BROWSER_CONTEXT, ContextMenu, CopyAsJpeg, CopyFiles, CopyPath,
+    CopyTo, CutFiles, DeleteAllPhotos, DeletePhoto, Exit, ExtendDown, ExtendFirst, ExtendLast,
+    ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, FileAction, GoBack,
+    GoForward, GoUp, MoveAllByFormat, MoveSelectedByFormat, MoveTo, NewFolder, OpenSelected,
+    OpenSettings, PasteFiles, Refresh, Rename, SelectAll, SelectDown, SelectFirst, SelectLast,
+    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails,
+    ShowInExplorer, ShowPhotoDetails, ShowProperties, ShowShortcuts, ShowThumbnails, SortAscending,
+    SortByModified, SortByName, SortBySize, SortByType, SortDescending,
 };
 use crate::delete::{self, Offered, Way};
 use crate::dialogs;
@@ -120,6 +120,10 @@ pub struct Browser {
     asking: Option<Task<()>>,
     /// Which menu the Details table's last right press opens.
     table_menu: Rc<Cell<ContextMenu>>,
+    /// What the browser cut to the clipboard, while it may still be there.
+    cut_on_clipboard: Option<file_commands::CutOnClipboard>,
+    /// The paste under way.
+    pasting: Option<file_commands::Pasting>,
     /// Hears the last Move by Format dialog say photos were moved, or a folder is to be opened.
     move_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -193,6 +197,12 @@ impl Browser {
             cx.observe_window_appearance(window, |_, window, cx| {
                 settings::apply_theme(Some(window), cx);
             }),
+            // Another program may have put something on the clipboard meanwhile.
+            cx.observe_window_activation(window, |browser, window, cx| {
+                if window.is_window_active() {
+                    browser.clipboard_may_have_changed(cx);
+                }
+            }),
             cx.observe_global::<AppSettings>(Self::on_settings_changed),
             cx.observe(&state, Self::on_state_changed),
             // The status bar shows how many thumbnails are left to make.
@@ -235,6 +245,8 @@ impl Browser {
             copying: None,
             asking: None,
             table_menu,
+            cut_on_clipboard: None,
+            pasting: None,
             move_events: None,
             _subscriptions: subscriptions,
         };
@@ -645,10 +657,16 @@ impl Browser {
             // The photos moved leave the folder, and the folders made for them join it, in the
             // tree too. Nothing else lists it again: the browser doesn't watch the folder. The
             // viewer moves on from photos moved away, as from those deleted.
-            MoveEvent::Finished { folders, gone } => {
+            MoveEvent::Finished {
+                folders,
+                gone,
+                cancelled,
+                troubles,
+            } => {
                 self.forget_deleted(gone, cx);
                 self.refresh(cx);
                 self.tree.update(cx, |tree, cx| tree.show_made(folders, cx));
+                self.finish_paste(*cancelled, *troubles, window, cx);
             }
             MoveEvent::Open(folder) => {
                 self.close_viewer(window, cx);
@@ -803,6 +821,8 @@ impl Browser {
             selected_photos,
             one_photo: matches!(selected.as_slice(), [entry] if photo(entry)),
             one_entry: selected.len() == 1,
+            selected: !selected.is_empty(),
+            clipboard_files: self.system.clipboard.has_files(),
             busy,
             thumbnails,
             sort: state.sort(),
@@ -1155,8 +1175,13 @@ impl Browser {
             .on_action(cx.listener(|this, _: &ShowDetails, window, cx| {
                 this.show_view(ViewMode::Details, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CopyImage, window, cx| {
-                this.file_command(FileAction::CopyImage, window, cx);
+            .on_action(cx.listener(|this, _: &CopyFiles, window, cx| {
+                this.file_command(FileAction::Copy, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CutFiles, window, cx| this.cut(window, cx)))
+            .on_action(cx.listener(|this, _: &PasteFiles, window, cx| this.paste(window, cx)))
+            .on_action(cx.listener(|this, _: &CopyAsJpeg, window, cx| {
+                this.file_command(FileAction::CopyAsJpeg, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyPath, window, cx| {
                 this.file_command(FileAction::CopyPath, window, cx);
@@ -3992,7 +4017,9 @@ mod tests {
             [
                 "Open",
                 "---",
-                "Copy Image",
+                "Cut",
+                "Copy",
+                "Copy as JPEG",
                 "Copy Path",
                 "---",
                 "Rename…",
@@ -4056,6 +4083,8 @@ mod tests {
                 "Select All",
                 "Refresh",
                 "---",
+                "Paste",
+                "---",
                 "New Folder…",
                 "Move All Photos by Format…",
                 "---",
@@ -4102,7 +4131,7 @@ mod tests {
         });
 
         assert_eq!(selected(&browser, cx), ["b.png"]);
-        assert_eq!(popup(window, cx)[..3], ["Open", "---", "Copy Image"]);
+        assert_eq!(popup(window, cx)[..4], ["Open", "---", "Cut", "Copy"]);
         // The table's own mark on the row doesn't stay.
         let marked = cx.read(|cx| browser.read(cx).table.read(cx).right_clicked_row());
         assert_eq!(marked, None);
@@ -4118,26 +4147,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn copies_the_photo_selected_as_a_picture_and_paths_as_text(cx: &mut TestAppContext) {
+    fn copies_one_photo_with_its_picture_and_paths_as_text(cx: &mut TestAppContext) {
         let dir = photos();
         let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        let a = dir.path().join("a.png");
         act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
 
         act(window, cx, |window, cx| window.press("ctrl-c", cx));
 
-        assert_eq!(doubles.clipboard.copied(), [dir.path().join("a.png")]);
+        // Its file, and a picture of it promised, for Paint.
+        let held = doubles.clipboard.held().unwrap();
+        assert_eq!(held.paths, std::slice::from_ref(&a));
+        assert!(!held.cut);
+        assert_eq!(doubles.clipboard.picture(), Some(a.clone()));
         assert_eq!(
             says("file-notice", window, cx),
-            "Copied a.png: 30 × 20, ready to paste"
+            "Copied a.png: ready to paste"
         );
 
         act(window, cx, |window, cx| {
             window.click_with_modifiers(("tile", 2_usize), control(), cx);
         });
-        // Two selected: no picture for both.
+        // Two selected: their files, and no picture for both.
         act(window, cx, |window, cx| window.press("ctrl-c", cx));
-        assert_eq!(doubles.clipboard.copied().len(), 1);
-        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(doubles.clipboard.held().unwrap().paths.len(), 2);
+        assert_eq!(doubles.clipboard.picture(), None);
+        // Nor for a folder alone.
+        act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert_eq!(doubles.clipboard.picture(), None);
+
+        select_tiles(&[1, 2], window, cx);
+        act(window, cx, |window, cx| window.press("alt-shift-c", cx));
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         let quoted = |name: &str| format!("\"{}\"", dir.path().join(name).display());
         assert_eq!(
@@ -4153,14 +4194,44 @@ mod tests {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(text, Some(format!("\"{}\"", dir.path().display())));
         assert!(selected(&browser, cx).is_empty());
+    }
 
-        // A photo that can't be decoded says why.
-        doubles.clipboard.fail("the photo is damaged");
-        act(window, cx, |window, cx| window.click(("tile", 3_usize), cx));
-        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+    #[gpui_kit::test]
+    fn copies_photos_as_jpegs_to_share_and_says_which_could_not_be(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        let (a, broken, hif) = (
+            dir.path().join("a.png"),
+            dir.path().join("broken.jpg"),
+            dir.path().join("c.hif"),
+        );
+        // The folder too, which has no JPEG to make.
+        select_tiles(&[0, 1, 4], window, cx);
+
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+
+        assert_eq!(doubles.clipboard.as_jpeg(), [a.clone(), hif.clone()]);
         assert_eq!(
             says("file-notice", window, cx),
-            "Couldn't copy broken.jpg: The photo is damaged"
+            "Copied 2 photos to share: ready to paste"
+        );
+        assert_eq!(doubles.clipboard.held().unwrap().paths, [a.clone(), hif]);
+        assert_eq!(doubles.clipboard.picture(), None, "files alone, for chats");
+
+        // One that can't be made is named; the others go.
+        doubles.clipboard.fail(&broken, "the photo is damaged");
+        select_tiles(&[1, 3], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied 1 of 2 photos to share: broken.jpg: The photo is damaged"
+        );
+        assert_eq!(doubles.clipboard.held().unwrap().paths, [a]);
+        select_tiles(&[3], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't make a JPEG of broken.jpg: The photo is damaged"
         );
     }
 
@@ -4469,13 +4540,27 @@ mod tests {
         right_click_at(hif.center(), window, cx);
 
         let items = popup(window, cx);
-        assert_eq!(items[..2], ["Copy Image", "Copy Path"]);
+        assert_eq!(items[..3], ["Copy", "Copy as JPEG", "Copy Path"]);
         assert_eq!(items.last().map(String::as_str), Some("Close Photo"));
-        choose("Copy Image", window, cx);
-        assert_eq!(clipboard.copied(), [dir.path().join("DSC00001.HIF")]);
+        choose("Copy", window, cx);
+        // That cell's file, with its picture.
+        let (arw, hif_path) = (
+            dir.path().join("DSC00001.ARW"),
+            dir.path().join("DSC00001.HIF"),
+        );
+        let held = clipboard.held().unwrap();
+        assert_eq!(held.paths, std::slice::from_ref(&hif_path));
+        assert!(!held.cut);
+        assert_eq!(clipboard.picture(), Some(hif_path.clone()));
         // From the keys, the photo open.
         act(window, cx, |window, cx| window.press("ctrl-c", cx));
-        assert_eq!(clipboard.copied()[1], dir.path().join("DSC00001.ARW"));
+        assert_eq!(clipboard.held().unwrap().paths, std::slice::from_ref(&arw));
+        assert_eq!(clipboard.picture(), Some(arw));
+
+        // Copy as JPEG, from the menu, that cell's photo too.
+        right_click_at(hif.center(), window, cx);
+        choose("Copy as JPEG", window, cx);
+        assert_eq!(clipboard.as_jpeg(), [hif_path]);
     }
 
     #[gpui_kit::test]
@@ -4498,5 +4583,169 @@ mod tests {
         assert!(Arc::ptr_eq(&viewer_picture(&browser, cx), &shown));
         act(window, cx, |window, cx| window.press("escape", cx));
         assert_eq!(selected(&browser, cx), ["Harbour.png"]);
+    }
+
+    /// Whether the entry at `path` shows as cut.
+    fn is_cut(browser: &Entity<Browser>, path: &Path, cx: &TestAppContext) -> bool {
+        cx.read(|cx| browser.read(cx).state.read(cx).is_cut(path))
+    }
+
+    /// Selects the entries at `tiles`, the first alone and the others with Ctrl.
+    fn select_tiles(tiles: &[usize], window: AnyWindowHandle, cx: &mut TestAppContext) {
+        for (at, &tile) in tiles.iter().enumerate() {
+            act(window, cx, |window, cx| {
+                if at == 0 {
+                    window.click(("tile", tile), cx);
+                } else {
+                    window.click_with_modifiers(("tile", tile), control(), cx);
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_copies_the_files_selected_and_ctrl_x_cuts_them(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        let (arw, hif) = (
+            dir.path().join("DSC00001.ARW"),
+            dir.path().join("DSC00001.HIF"),
+        );
+        // The folder too: Explorer pastes folders.
+        select_tiles(&[0, 1, 2], window, cx);
+
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+
+        let held = doubles.clipboard.held().unwrap();
+        assert_eq!(
+            held.paths,
+            [dir.path().join("Selects"), arw.clone(), hif.clone()]
+        );
+        assert!(!held.cut);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied 3 items: ready to paste"
+        );
+        assert_eq!(doubles.clipboard.picture(), None, "no picture of three");
+
+        select_tiles(&[1, 2], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-x", cx));
+        assert!(doubles.clipboard.held().unwrap().cut);
+        assert!(is_cut(&browser, &arw, cx) && is_cut(&browser, &hif, cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Cut 2 items: paste to move"
+        );
+
+        // Copied instead, they show as they were.
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert!(!is_cut(&browser, &arw, cx));
+        assert!(!doubles.clipboard.held().unwrap().cut);
+    }
+
+    #[gpui_kit::test]
+    fn something_else_on_the_clipboard_ends_the_cut(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        let arw = dir.path().join("DSC00001.ARW");
+        select_tiles(&[1], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-x", cx));
+        assert!(is_cut(&browser, &arw, cx));
+
+        // Another program puts something there while the window doesn't have the keyboard.
+        doubles
+            .clipboard
+            .put_from_elsewhere(&[dir.path().join("IMG_0001.JPG")], false);
+        cx.update(|cx| browser.update(cx, |browser, cx| browser.clipboard_may_have_changed(cx)));
+        assert!(!is_cut(&browser, &arw, cx));
+
+        // As does the app's own Copy Path.
+        act(window, cx, |window, cx| window.press("ctrl-x", cx));
+        assert!(is_cut(&browser, &arw, cx));
+        act(window, cx, |window, cx| window.press("alt-shift-c", cx));
+        assert!(!is_cut(&browser, &arw, cx));
+    }
+
+    #[gpui_kit::test]
+    fn pastes_the_photos_copied_elsewhere_and_says_what_it_left_out(cx: &mut TestAppContext) {
+        let dir = photos();
+        let elsewhere = shoot();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        let copied = [
+            elsewhere.path().join("DSC00002.ARW"),
+            elsewhere.path().join("Selects"),
+            elsewhere.path().join("notes.txt"),
+        ];
+        fs::write(&copied[2], "not a photo").unwrap();
+        assert_eq!(menu("Edit", cx)[3], "(Paste)", "nothing to paste yet");
+        doubles.clipboard.put_from_elsewhere(&copied, false);
+        cx.update(|cx| browser.update(cx, |browser, cx| browser.clipboard_may_have_changed(cx)));
+        assert_eq!(menu("Edit", cx)[3], "Paste");
+
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+
+        // Something left out: the report stays.
+        assert_eq!(says("move-title", window, cx), "Pasting Photos");
+        assert_eq!(says("move-summary", window, cx), "Copied the photo.");
+        assert_eq!(
+            says(("move-trouble", 0_usize), window, cx),
+            "2 left out, as only photos are pasted\nSelects, notes.txt"
+        );
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        assert!(dir.path().join("DSC00002.ARW").exists());
+        assert!(copied[0].exists(), "a copy leaves the original");
+        assert!(names(&browser, cx).contains(&"DSC00002.ARW".to_owned()));
+        assert!(
+            doubles.clipboard.held().is_some(),
+            "a copy stays on the clipboard"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_paste_into_the_photos_own_folder_numbers_the_copy(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser, _) = open_doubled(dir.path(), cx);
+        select_tiles(&[1], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+
+        // All went well: no report.
+        assert!(!dialog_open(window, cx));
+        assert_eq!(says("file-notice", window, cx), "Pasted 1 photo here");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("DSC00001 (2).ARW")).unwrap(),
+            "DSC00001.ARW"
+        );
+        assert!(names(&browser, cx).contains(&"DSC00001 (2).ARW".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn cut_and_paste_moves_the_photos_and_empties_the_clipboard(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let destination = tempfile::tempdir().unwrap();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        let arw = dir.path().join("DSC00002.ARW");
+        select_tiles(&[3], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-x", cx));
+
+        // Pasted back where it is: nothing happens.
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(arw.exists() && is_cut(&browser, &arw, cx));
+
+        let there = destination.path().to_path_buf();
+        cx.update(|cx| browser.update(cx, |browser, cx| browser.navigate(there, cx)));
+        settle(window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+
+        assert!(!dialog_open(window, cx));
+        assert_eq!(says("file-notice", window, cx), "Moved 1 photo here");
+        assert!(!arw.exists());
+        assert_eq!(names_in(destination.path()), ["DSC00002.ARW"]);
+        assert_eq!(names(&browser, cx), ["DSC00002.ARW"]);
+        assert_eq!(doubles.clipboard.held(), None, "Explorer empties it too");
+        assert!(!is_cut(&browser, &arw, cx));
+        assert_eq!(menu("Edit", cx)[3], "(Paste)");
     }
 }

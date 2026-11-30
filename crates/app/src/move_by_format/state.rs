@@ -320,6 +320,11 @@ pub struct MoveState {
     rows: Vec<Row>,
     on_conflict: OnConflict,
     stage: Stage,
+    /// It's a paste: the photos go to the open folder, which can be their own, at once.
+    paste: bool,
+    /// What a paste leaves out, by name: the folders and files on the clipboard that aren't
+    /// photos.
+    left_out: Vec<String>,
 }
 
 impl MoveState {
@@ -371,6 +376,8 @@ impl MoveState {
             rows,
             on_conflict,
             stage: Stage::Setup,
+            paste: false,
+            left_out: Vec::new(),
         }
     }
 
@@ -419,11 +426,46 @@ impl MoveState {
             rows,
             on_conflict,
             stage: Stage::Setup,
+            paste: false,
+            left_out: Vec::new(),
         }
+    }
+
+    /// The paste of `photos`, from the clipboard, into `destination`, the folder open: copied,
+    /// or moved as `kind` says once they were cut. A name that's taken there takes a number, as
+    /// a paste into the photos' own folder does. `left_out` names what the clipboard held that
+    /// isn't a photo.
+    pub fn pasting(
+        photos: &[Entry],
+        left_out: Vec<String>,
+        kind: Kind,
+        destination: &Path,
+    ) -> Self {
+        let mut state = Self::to_one_folder(
+            destination.to_path_buf(),
+            photos,
+            Scope::Folder,
+            kind,
+            destination.display().to_string(),
+            OnConflict::KeepBoth,
+        );
+        state.paste = true;
+        state.left_out = left_out;
+        state
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// Whether it's a paste, which starts at once and goes to the open folder.
+    pub fn is_paste(&self) -> bool {
+        self.paste
+    }
+
+    /// Once done: whether the move was cancelled before every photo was dealt with.
+    pub fn was_cancelled(&self) -> bool {
+        matches!(&self.stage, Stage::Done(run) if run.cancelled)
     }
 
     pub fn kind(&self) -> Kind {
@@ -464,8 +506,12 @@ impl MoveState {
         }
     }
 
-    /// The folder the photos of `row` go to, as typed.
+    /// The folder the photos of `row` go to, as typed. A paste's is the folder open, even when
+    /// that's the photos' own.
     pub fn destination(&self, row: usize) -> Result<PathBuf, Problem> {
+        if self.paste {
+            return Ok(PathBuf::from(&self.rows[row].destination));
+        }
         resolve(&self.folder, &self.rows[row].destination)
     }
 
@@ -549,8 +595,11 @@ impl MoveState {
     }
 
     /// Where each format included went, as typed, by [`format_key`], to be kept for next time.
-    /// Move to… and Copy to… keep their one folder under keys of their own.
+    /// Move to… and Copy to… keep their one folder under keys of their own; a paste keeps none.
     pub fn destinations_to_keep(&self) -> Vec<(String, String)> {
+        if self.paste {
+            return Vec::new();
+        }
         self.rows
             .iter()
             .filter(|row| row.included)
@@ -850,6 +899,15 @@ impl MoveState {
             troubles.push(Trouble {
                 title: format!("{} couldn't be {done}", run.failed.len()),
                 lines: reasons(&run.failed),
+            });
+        }
+        if !self.left_out.is_empty() {
+            troubles.push(Trouble {
+                title: format!(
+                    "{} left out, as only photos are pasted",
+                    self.left_out.len()
+                ),
+                lines: vec![names(&self.left_out)],
             });
         }
         troubles
@@ -1379,6 +1437,42 @@ mod tests {
                 "1 couldn't be copied"
             ]
         );
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_folder_open_even_the_photos_own_and_keeps_both() {
+        let mut state = MoveState::pasting(
+            &card()[1..3],
+            vec!["Selects".to_owned(), "notes.txt".to_owned()],
+            Kind::CopyTo,
+            Path::new(r"C:\Photos"),
+        );
+
+        assert!(state.is_paste());
+        assert_eq!(state.on_conflict(), OnConflict::KeepBoth);
+        assert_eq!(state.destination(0), Ok(PathBuf::from(r"C:\Photos")));
+        assert!(state.can_start());
+        assert!(state.destinations_to_keep().is_empty());
+        let batches = state.start().unwrap();
+        for photo in &batches[0].photos {
+            let copy = format!(r"C:\Photos\{}", photo.name.replace('.', " (2)."));
+            state.record(
+                0,
+                photo,
+                Ok(Outcome::Copied {
+                    to: PathBuf::from(copy),
+                    replaced: false,
+                }),
+            );
+        }
+        state.finish();
+
+        assert_eq!(state.summary().unwrap(), "Copied both photos.");
+        assert!(!state.was_cancelled());
+        let troubles = state.troubles();
+        assert_eq!(troubles.len(), 1);
+        assert_eq!(troubles[0].title, "2 left out, as only photos are pasted");
+        assert_eq!(troubles[0].lines, ["Selects, notes.txt"]);
     }
 
     #[test]

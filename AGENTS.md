@@ -38,9 +38,10 @@ the folder's photos, or those selected, into a folder for each format, such
 as the ARWs to one and the HIFs to another, making the folders, and says
 how it went. Right-click menus, in both views and the viewer, and the File
 and Edit menus have the file commands for the selection or the photo shown:
-Copy Image, Copy Path, Rename… (with the other formats of a shot), Move to…,
-Copy to…, Delete…, Show in Explorer, Windows' Properties and Photo Details…,
-and for the folder New Folder… and Delete All Photos…. The View menu sorts.
+Cut, Copy and Paste of files as in Explorer, Copy as JPEG, Copy Path, Rename…
+(with the other formats of a shot), Move to…, Copy to…, Delete…, Show in
+Explorer, Windows' Properties and Photo Details…, and for the folder New
+Folder… and Delete All Photos…. The View menu sorts.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -84,11 +85,34 @@ For the explorer, `core` also has:
   `rename_all` (a shot's formats, all or none, undone if one fails) and
   `new_folder` never replace anything, and `name_problem` says why Windows
   wouldn't take a name.
-- `crates/core/src/clipboard.rs`: Copy Image. `picture` decodes a photo at
-  full size, the right way up, into a `CF_DIB` (24-bit, bottom-up rows, over
-  white where it's transparent), plus a PNG only when it has transparency;
-  `put` writes them in `clipboard/windows.rs`. GPUI's own clipboard writes
-  only the registered "PNG" format, which many programs don't paste.
+- `crates/core/src/clipboard.rs`: the clipboard's files, and a photo's
+  picture. `put_files` puts files there as Explorer's Copy does
+  (`CF_HDROP`), or as its Cut, with "Preferred DropEffect" saying move, and
+  with a photo, promises its picture: `CF_DIB`, and "PNG" for a PNG photo,
+  set with no data, which Windows asks the clipboard's owner for once a
+  program pastes it (delayed rendering). The owner is a hidden window on a
+  thread of the module's own (`clipboard/windows.rs`), which decodes the
+  photo then, at full size, the right way up, into a 24-bit bottom-up DIB,
+  over white where it's transparent. `shutdown`, as the app quits, has it make
+  what's still promised before it goes. The copy is marked not for Windows'
+  clipboard history or its cloud clipboard, which would otherwise ask for the
+  picture after every copy. A promise that doesn't take leaves the files
+  copied. `files` reads files back, with whether they were cut, `has_files`
+  says whether there are any without opening the clipboard, and
+  `clear_files` empties it once a cut is pasted. Copy as JPEG's `jpegs_for`
+  makes a JPEG of each photo (`jpeg_for`) in `temp_folder`: an ARW's camera
+  JPEG with its EXIF, or one made of a HIF at quality 90, with its EXIF and
+  Orientation 1; a JPEG or PNG is the photo itself. The same photo copied
+  again gets the JPEG made before, by its name and modified time; an ARW and
+  the HIF of its shot have both the same, so the JFIF segment a JPEG encoded
+  here has, and the camera's lacks, tells theirs apart. The newest
+  `JPEGS_KEPT` stay, and all of the last batch, as a chat app may read a
+  file pasted into it only when the message is sent. `remove_old` clears
+  what's a day old at start, going on Windows by when a file was made, as a
+  JPEG has its photo's modified time. GPUI's own clipboard writes only the
+  registered "PNG" format, which many programs don't paste, and no files. A
+  chat app pasting a 77 MB DIB makes a PNG of it, over Discord's 20 MB: with
+  a file there too, it sends the file instead.
 - `crates/core/src/shell.rs`: Show in Explorer (`SHOpenFolderAndSelectItems`,
   or the "explore" verb for a folder alone) and Windows' Properties window
   (the "properties" verb, `SHMultiFileProperties` for several). In
@@ -204,9 +228,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
   tree or the path bar. `FileAction` names the file commands, for the
   viewer's menu, which runs them on a photo of its choosing.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
-  `Clipboard` for pictures and a `Shell` for Explorer's windows. The app's
-  call core; tests have `TestClipboard` and `TestShell`, which remember what
-  they were asked and touch nothing.
+  `Clipboard` for files and pictures and a `Shell` for Explorer's windows.
+  The app's call core; tests have `TestClipboard` and `TestShell`, which
+  remember what they were asked and touch nothing. `TestClipboard` holds
+  files as the system's would, and takes some as if from Explorer
+  (`put_from_elsewhere`).
 - `name_dialog.rs`: the dialog that asks for a name, for Rename… and New
   Folder…: it keeps a file's extension, offers the shot's other formats, and
   says as the name is typed why it can't be used.
@@ -233,10 +259,14 @@ Around the explorer and the viewer, in `crates/app/src/`:
   a time in the background through `core::fileops`, files replaced going to
   the browser's `Bin`. Move to… and Copy to… are the same dialog with one row
   for all the photos (`open_dialog_to`, `Kind::MoveTo` and `Kind::CopyTo`),
-  remembering their folders under keys of their own. It tells the browser
-  through `MoveEvent`: `Finished { folders, gone }`, so the folder is listed
-  again, the tree shows the folders made and the viewer steps on from the
-  photos moved away, and `Open(folder)` from the report. Its model is
+  remembering their folders under keys of their own. Paste is too
+  (`open_paste`): it starts at once into the folder open, which may be the
+  photos' own, keeping both of a name that's taken, and its report lists what
+  the clipboard held that isn't a photo. It tells the browser through
+  `MoveEvent`: `Finished { folders, gone, cancelled, troubles }`, so the
+  folder is listed again, the tree shows the folders made, the viewer steps
+  on from the photos moved away and a paste that went well closes, and
+  `Open(folder)` from the report. Its model is
   `move_by_format/state.rs`, UI-free and unit-tested: the rows, one per
   format, where each goes (`resolve`, which checks the text typed), the hint
   under each row, and the run, then the report.
@@ -382,8 +412,12 @@ mean rewriting `crates/app`.
   tiles, selects nothing. The table's header doesn't, so Details has no such
   click; a right-click below its rows clears the selection.
 - Text goes on the clipboard with `cx.write_to_clipboard`, and a test reads
-  it back with `cx.read_from_clipboard`. Pictures don't: see
-  `core::clipboard`.
+  it back with `cx.read_from_clipboard`. Pictures and files don't: GPUI
+  writes neither a DIB nor `CF_HDROP`, and reads files without whether they
+  were cut. See `core::clipboard`.
+- `cx.observe_window_activation` tells when the window gets the keyboard
+  back, or loses it, with `window.is_window_active()` saying which: the
+  browser looks at the clipboard's sequence number then.
 - Resizable panes: pass a `ResizableState` with `h_resizable(..)
   .with_state(..)`. A panel's `.size()` is only its starting size. The state
   emits `ResizablePanelEvent::Resized` when a drag ends; read the widths from
@@ -479,17 +513,32 @@ mean rewriting `crates/app`.
   is kept by path, so it survives re-sorting and refreshing. A click between
   the tiles selects nothing.
 - Right-click menus: on an entry, it's selected alone unless it's selected
-  already, and the menu is for the selection: Open, Copy Image, Copy Path,
-  Rename…, Move to…, Copy to…, Move by Format…, Delete…, Show in Explorer,
-  Properties, Photo Details…. Between the tiles or below the rows, nothing
-  is selected, and the menu is for the folder: Thumbnails, Details, Select
-  All, Refresh, New Folder…, Move All Photos by Format…, Delete All
-  Photos…, Show in Explorer, Properties, Copy Path. Commands that can't run
-  are greyed out, with the key each has. The menu can't be opened from the
-  keyboard yet (`TODO.md`).
-- File commands, in the File and Edit menus too: Copy Image (Ctrl+C) puts the
-  one photo selected on the clipboard as a picture, at full size. Copy Path
-  (Ctrl+Shift+C) puts each path selected in quotes on a line, or the
+  already, and the menu is for the selection: Open, Cut, Copy, Copy as JPEG,
+  Copy Path, Rename…, Move to…, Copy to…, Move by Format…, Delete…, Show in
+  Explorer, Properties, Photo Details…. Between the tiles or below the rows,
+  nothing is selected, and the menu is for the folder: Thumbnails, Details,
+  Select All, Refresh, Paste, New Folder…, Move All Photos by Format…,
+  Delete All Photos…, Show in Explorer, Properties, Copy Path. Commands that
+  can't run are greyed out, with the key each has. The menu can't be opened
+  from the keyboard yet (`TODO.md`).
+- File commands, in the File and Edit menus too: Copy (Ctrl+C) and Cut
+  (Ctrl+X) put the entries selected, folders too, on the clipboard as files,
+  as Explorer does, Cut marked to move; those cut show faded, their picture
+  or icon, until they're pasted, another copy or cut, or the clipboard
+  changes, which the browser looks at when its window gets the keyboard
+  back. Paste (Ctrl+V) takes the photos on the clipboard, from the app or
+  Explorer, into the folder open, through the move dialog, at once: copied,
+  or moved once cut, a name that's taken getting a number, folders and other
+  files left out. It closes when all went well, and says so; otherwise its
+  report stays. A cut pasted back into its own folder does nothing, and
+  once a cut is pasted the clipboard is emptied, as Explorer does. One photo
+  copied alone goes with its picture, promised and made only once a program
+  such as Paint asks for it; several, or a folder, go as files alone. Copy as
+  JPEG (Ctrl+Shift+C) puts a JPEG of each photo selected on the clipboard as
+  files, for sharing: an ARW's camera JPEG, one made of a HIF, a JPEG or PNG
+  as it is; a notification says when a HIF's is being made, and names any
+  that couldn't be. Copy Path
+  (Alt+Shift+C) puts each path selected in quotes on a line, or the
   folder's. Rename… (F2) asks for a name, keeping the extension, and renames
   the other formats of the shot with it unless they're unticked; a name the
   folder shows already, or one Windows doesn't take, is refused before
@@ -565,7 +614,7 @@ mean rewriting `crates/app`.
   photo went, the next of its name takes its place. A photo that can't be
   deleted stays, and a notification says why: one another program has open,
   or for good, a read-only one, as photos protected in the camera are.
-  Shift+Delete does nothing, and the browser can't delete its selection yet.
+  Shift+Delete does nothing; in the browser, Delete… deletes the selection.
 - Move by Format: File > Move Selected Photos by Format… (Ctrl+M) moves the
   photos selected, and Move All Photos by Format… (Ctrl+Shift+M) every photo
   the folder lists; folders selected stay. The dialog has a row for each
@@ -637,12 +686,13 @@ mean rewriting `crates/app`.
 - Actions apply to the selection in both views, from a context menu and a
   shortcut. Register each in one place, `commands.rs` (label, keys, menus,
   right-click menus, when it can run), so adding one is cheap.
-- In the viewer, the file commands' keys act on the photo open (Copy Image,
-  Rename…, Properties, Photo Details…) or on the photos shown (the others),
-  and its right-click menu, on the photo under the pointer, has them with
-  Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo. A
-  photo renamed stays on screen under its new name; one moved away goes, as
-  a deleted one does.
+- In the viewer, the file commands' keys act on the photo open (Copy, Copy
+  as JPEG, Rename…, Properties, Photo Details…) or on the photos shown (the
+  others), and its right-click menu, on the photo under the pointer, has
+  them with Fit to Window, 100%, Formats Side by Side, Full Screen and Close
+  Photo. Ctrl+C copies the photo open there, with its picture. A photo
+  renamed stays on screen under its new name; one moved away goes, as a
+  deleted one does.
 - The camera writes RAW+HEIF pairs with the same base name (`DSC01234.ARW`,
   `DSC01234.HIF`). Keep it possible to treat a pair as one item later, by
   `shot_key` in `core`, as the viewer's Formats Side by Side and Rename… do.
@@ -779,6 +829,10 @@ These are original photos. Every action follows these rules:
   formats are renamed all or none: every new name is looked at first, and if
   a rename fails even so, those done get their old names back. New Folder
   makes the folder with `create_dir`, which fails on a name that's taken.
+- Paste copies as Copy to… does, or after a Cut moves as Move to… does, and
+  never replaces: a name that's taken gets a number, as Explorer's paste into
+  the same folder does. Copy and Cut only put paths on the clipboard; they
+  change no file.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. The viewer's Delete has no
@@ -940,13 +994,19 @@ entries stay until trimmed; say so, or clean up only what the check added.
   `right_click_at`, which sends the mouse events itself. The menu's items
   have their place in it as ids and their labels for assistive technology,
   in `popup-menu`: `popup` reads them, `---` for a line, and `choose` clicks
-  one. Copy Image puts photos on `TestClipboard` and Explorer's windows open
-  in `TestShell` (`crate::system::tests`), through `open_doubled`; copied
-  text is read back from the test clipboard.
-- The clipboard and Explorer: `#[ignore]` tests in `core/src/clipboard.rs`
-  and `core/src/shell/windows.rs` try the real ones on Windows. The first
-  replaces what's on the clipboard; the others open windows on the desktop,
-  which take the focus. Run them only when the user agrees:
+  one. Copy and Cut put files on `TestClipboard` (`held`), with the photo
+  whose picture is promised (`picture`), Copy as JPEG asks it for JPEGs
+  (`as_jpeg`), which it gives as the photos themselves, and Explorer's
+  windows open in `TestShell` (`crate::system::tests`), through
+  `open_doubled`; copied text is read back from the test clipboard. A test
+  puts files on `TestClipboard` as Explorer would
+  (`put_from_elsewhere`) for Paste, then has the browser look again
+  (`clipboard_may_have_changed`) as when its window gets the keyboard back.
+- The clipboard and Explorer: `#[ignore]` tests in
+  `core/src/clipboard/windows.rs` and `core/src/shell/windows.rs` try the
+  real ones on Windows. The first replace what's on the clipboard, files
+  copied and cut and a picture with its file; the others open windows on
+  the desktop, which take the focus. Run them only when the user agrees:
   `cargo test -p imangoe-core --lib clipboard -- --ignored` and
   `cargo test -p imangoe-core --lib shell:: -- --ignored`.
 - Tests, scripts and manual checks only touch temp directories, never real

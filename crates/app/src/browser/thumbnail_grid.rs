@@ -56,6 +56,8 @@ const TILE_PADDING: f32 = 6.;
 const NAME_GAP: f32 = 4.;
 /// The height of a tile's name: one line.
 const NAME_HEIGHT: f32 = 20.;
+/// How opaque the picture of an entry cut to the clipboard is drawn, as Explorer fades its icon.
+pub const CUT_OPACITY: f32 = 0.45;
 
 pub struct ThumbnailGrid {
     state: Entity<BrowserState>,
@@ -324,6 +326,7 @@ impl ThumbnailGrid {
                         let looks = Looks {
                             selected: selection.is_selected(&entry.path),
                             focused: selection.is_focused(&entry.path),
+                            cut: state.is_cut(&entry.path),
                             scale,
                         };
                         self.render_tile(index, entry, looks, cx)
@@ -463,6 +466,7 @@ impl ThumbnailGrid {
                             .flex()
                             .items_end()
                             .justify_center()
+                            .when(looks.cut, |square| square.opacity(CUT_OPACITY))
                             .child(picture),
                     )
                     .child(
@@ -502,6 +506,8 @@ impl ThumbnailGrid {
 struct Looks {
     selected: bool,
     focused: bool,
+    /// It was cut to the clipboard: its picture is faded, as in Explorer.
+    cut: bool,
     /// The display's device pixels per logical pixel.
     scale: f32,
 }

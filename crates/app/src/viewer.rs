@@ -10,7 +10,7 @@
 //! Delete asks the browser to delete the photos shown, or a cell's button the one in it. Once
 //! they're gone, the next photo shows, or the previous one past the last.
 //!
-//! The file commands, such as Copy Image, Rename… and Properties, go to the browser too: from the
+//! The file commands, such as Copy, Rename… and Properties, go to the browser too: from the
 //! keys for the photo open, or the photos shown, and from the right-click menu for the photo
 //! under the pointer. A photo renamed stays on screen under its new name.
 //!
@@ -54,10 +54,10 @@ use imangoe_core::browse::Entry;
 
 use crate::browser::notice;
 use crate::commands::{
-    self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyImage, CopyPath,
-    CopyTo, DeletePhoto, FileAction, FirstPhoto, FitToWindow, LastPhoto, MoveTo, NextPhoto,
-    PreviousPhoto, Rename, ShowInExplorer, ShowPhotoDetails, ShowProperties, ToggleFullScreen,
-    ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
+    self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
+    CopyPath, CopyTo, DeletePhoto, FileAction, FirstPhoto, FitToWindow, LastPhoto, MoveTo,
+    NextPhoto, PreviousPhoto, Rename, ShowInExplorer, ShowPhotoDetails, ShowProperties,
+    ToggleFullScreen, ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 use pictures::{First, Have, Picture, Wanted};
@@ -368,7 +368,8 @@ impl Viewer {
             .filter(|target| shown.contains(target))
             .unwrap_or_else(|| self.state.path().to_path_buf());
         let paths = match action {
-            FileAction::CopyImage
+            FileAction::Copy
+            | FileAction::CopyAsJpeg
             | FileAction::Rename
             | FileAction::ShowProperties
             | FileAction::ShowPhotoDetails => vec![one],
@@ -1587,8 +1588,11 @@ impl Render for Viewer {
                 viewer.toggle_side_by_side(cx);
             }))
             .on_action(cx.listener(|viewer, _: &DeletePhoto, _, cx| viewer.delete_shown(cx)))
-            .on_action(cx.listener(|viewer, _: &CopyImage, _, cx| {
-                viewer.act(FileAction::CopyImage, None, cx);
+            .on_action(cx.listener(|viewer, _: &CopyFiles, _, cx| {
+                viewer.act(FileAction::Copy, None, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyAsJpeg, _, cx| {
+                viewer.act(FileAction::CopyAsJpeg, None, cx);
             }))
             .on_action(cx.listener(|viewer, _: &CopyPath, _, cx| {
                 viewer.act(FileAction::CopyPath, None, cx);

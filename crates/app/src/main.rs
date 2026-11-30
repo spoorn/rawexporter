@@ -18,9 +18,11 @@ mod thumbnails;
 mod viewer;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use imangoe_core::clipboard;
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use browser::Browser;
@@ -40,11 +42,28 @@ fn main() {
             gpui_kit::init(cx);
             AppSettings::init(settings::settings_file(), cx);
             commands::init(cx);
+            // What Copy as JPEG left for pasting can go once it's a day old.
+            cx.background_executor()
+                .spawn(async {
+                    let folder = clipboard::temp_folder();
+                    let _ = clipboard::remove_old(&folder, Duration::from_secs(24 * 60 * 60));
+                })
+                .detach();
+            // A photo's picture a copy promised is made before the app goes, so it can still be
+            // pasted after.
+            cx.on_app_quit(|_| {
+                clipboard::shutdown();
+                async {}
+            })
+            .detach();
             if let Err(error) = open_main_window(cx) {
                 eprintln!("error: unable to open the main window: {error:#}");
                 cx.quit();
             }
         });
+    // Should the event loop end without quitting the app first: the same, once. It does nothing
+    // the second time.
+    clipboard::shutdown();
 }
 
 fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {

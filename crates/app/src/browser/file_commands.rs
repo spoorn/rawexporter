@@ -1,11 +1,12 @@
-//! The file commands: Copy Image, Copy Path, Rename…, Move to…, Copy to…, Delete…, Show in
-//! Explorer, Properties, Photo Details… and New Folder…, for what's selected or, in the viewer,
-//! for the photos it says, and the right-click menus that offer them.
+//! The file commands: Cut, Copy, Paste, Copy as JPEG, Copy Path, Rename…, Move to…, Copy to…,
+//! Delete…, Show in Explorer, Properties, Photo Details… and New Folder…, for what's selected
+//! or, in the viewer, for the photos it says, and the right-click menus that offer them.
 //!
 //! Everything that touches a file or asks Windows runs in the background; what became of it
 //! shows in a notification, which takes the place of the last one, in the viewer too.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::WindowExt as _;
@@ -13,11 +14,13 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, SharedString, TestSupportExt as _, Window, div};
-use imangoe_core::browse::{Entry, SortDirection, SortKey, SortOrder, shot_key};
+use imangoe_core::browse::{Entry, EntryKind, SortDirection, SortKey, SortOrder, shot_key};
+use imangoe_core::clipboard::ClipboardFiles;
+use imangoe_core::format::ImageFormat;
 use imangoe_core::{details, fileops};
 
 use super::Browser;
-use crate::commands::{self, ContextItem, ContextMenu, FileAction};
+use crate::commands::{self, ContextItem, ContextMenu, CutFiles, FileAction, PasteFiles};
 use crate::move_by_format::{self, Kind, Scope};
 use crate::name_dialog::{self, Named, Request};
 use crate::photo_details;
@@ -25,6 +28,42 @@ use crate::settings::{AppSettings, SavedSort};
 
 /// Names the notification that says how a file command went.
 struct FileNotice;
+
+/// The clipboard's sequence number once the browser had cut files to it, to tell when something
+/// else has been put there.
+pub(super) struct CutOnClipboard {
+    sequence: u32,
+}
+
+/// A paste under way: what it took from the clipboard, and how many photos.
+pub(super) struct Pasting {
+    files: ClipboardFiles,
+    photos: usize,
+}
+
+/// The photos among `paths`, from the clipboard, as entries to paste, and the names of the rest,
+/// which are left out: folders, and files the browser doesn't list. A photo no longer there is
+/// kept, for the paste to say so.
+fn photos_among(paths: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
+    let mut photos = Vec::new();
+    let mut left_out = Vec::new();
+    for path in paths {
+        let format = ImageFormat::from_path(path);
+        let metadata = fs::metadata(path).ok();
+        let is_folder = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
+        match format {
+            Some(format) if !is_folder => photos.push(Entry {
+                path: path.clone(),
+                name: name_of(path),
+                kind: EntryKind::Image(format),
+                size: metadata.as_ref().map(fs::Metadata::len),
+                modified: metadata.and_then(|metadata| metadata.modified().ok()),
+            }),
+            _ => left_out.push(name_of(path)),
+        }
+    }
+    (photos, left_out)
+}
 
 impl Browser {
     /// Builds a right-click menu. The folder's is for the folder, so it selects nothing first.
@@ -101,11 +140,15 @@ impl Browser {
             .map(|entry| entry.path.clone())
             .collect();
         match action {
-            FileAction::CopyImage => {
-                if let [photo] = photos.as_slice() {
-                    self.copy_image(photo.clone(), window, cx);
-                }
+            FileAction::Copy => {
+                // One photo alone goes with its picture, as a photo viewer copies it.
+                let picture = match (paths.as_slice(), photos.as_slice()) {
+                    ([_], [photo]) => Some(photo.clone()),
+                    _ => None,
+                };
+                self.copy_files(paths, false, picture, window, cx);
             }
+            FileAction::CopyAsJpeg => self.copy_as_jpeg(photos, window, cx),
             FileAction::CopyPath => {
                 let paths = if paths.is_empty() {
                     self.location(cx).into_iter().collect()
@@ -158,7 +201,12 @@ impl Browser {
             return;
         }
         match (action, paths.as_slice()) {
-            (FileAction::CopyImage, [photo]) => self.copy_image(photo.clone(), window, cx),
+            (FileAction::Copy, [photo]) => {
+                let picture = Some(photo.clone());
+                self.copy_files(paths, false, picture, window, cx);
+            }
+            (FileAction::Copy, _) => self.copy_files(paths, false, None, window, cx),
+            (FileAction::CopyAsJpeg, _) => self.copy_as_jpeg(paths, window, cx),
             (FileAction::CopyPath, _) => self.copy_paths(&paths, window, cx),
             (FileAction::Rename, [photo]) => self.rename(photo.clone(), window, cx),
             (FileAction::MoveTo | FileAction::CopyTo, _) => {
@@ -194,32 +242,272 @@ impl Browser {
         self.state.read(cx).location().map(Path::to_path_buf)
     }
 
-    /// Puts the photo at `path` on the clipboard as a picture, decoded in the background. Asked
-    /// again meanwhile, the newer photo goes there instead.
-    fn copy_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = name_of(&path);
+    /// Cuts what's selected to the clipboard: Copy, marked to move.
+    pub(super) fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let availability = self.availability(cx);
+        let can_cut = commands::commands()
+            .iter()
+            .find(|command| command.action().as_any().is::<CutFiles>())
+            .is_some_and(|command| command.is_available(&availability));
+        if can_cut {
+            let paths = self.selected(cx).into_iter().map(|e| e.path).collect();
+            self.copy_files(paths, true, None, window, cx);
+        }
+    }
+
+    /// Puts `paths` on the clipboard as files, as Explorer's Copy does, or with `cut`, as its
+    /// Cut does: those then show faded until they're pasted, or the clipboard holds something
+    /// else. With `picture`, one of them, a picture of that photo is promised too.
+    fn copy_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cut: bool,
+        picture: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
         let clipboard = self.system.clipboard.clone();
-        let work = cx.background_spawn(async move { clipboard.copy_image(&path) });
+        let work = cx.background_spawn({
+            let paths = paths.clone();
+            async move { clipboard.copy_files(&paths, cut, picture.as_deref()) }
+        });
         self.copying = Some(cx.spawn_in(window, async move |browser, cx| {
             let result = work.await;
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.copying = None;
+                let what = match paths.as_slice() {
+                    [path] => name_of(path),
+                    _ => format!("{} items", paths.len()),
+                };
                 match result {
-                    Ok((width, height)) => tell(
-                        NotificationType::Success,
-                        format!("Copied {name}"),
-                        Some(format!("{width} × {height}, ready to paste")),
-                        window,
-                        cx,
-                    ),
+                    Ok(sequence) => {
+                        browser.forget_cut(cx);
+                        if cut {
+                            browser.state.update(cx, |state, cx| {
+                                state.set_cut(&paths);
+                                cx.notify();
+                            });
+                            browser.cut_on_clipboard = Some(CutOnClipboard { sequence });
+                        }
+                        let (verb, then) = if cut {
+                            ("Cut", "paste to move")
+                        } else {
+                            ("Copied", "ready to paste")
+                        };
+                        tell(
+                            NotificationType::Success,
+                            format!("{verb} {what}"),
+                            Some(then.to_owned()),
+                            window,
+                            cx,
+                        );
+                    }
                     Err(error) => tell(
                         NotificationType::Error,
-                        format!("Couldn't copy {name}"),
+                        format!("Couldn't copy {what}"),
                         Some(reason(&error)),
                         window,
                         cx,
                     ),
                 }
+                browser.update_menus(cx);
+            });
+        }));
+    }
+
+    /// Nothing shows as cut any more: the clipboard holds something else now.
+    pub(super) fn forget_cut(&mut self, cx: &mut Context<Self>) {
+        self.cut_on_clipboard = None;
+        self.state.update(cx, |state, cx| {
+            if state.clear_cut() {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Looks again at the clipboard, which another program may have changed while the window
+    /// didn't have the keyboard: what was cut stops showing faded once something else is there,
+    /// and Paste is offered while files are.
+    pub(super) fn clipboard_may_have_changed(&mut self, cx: &mut Context<Self>) {
+        let sequence = self.system.clipboard.sequence();
+        if self
+            .cut_on_clipboard
+            .as_ref()
+            .is_some_and(|cut| cut.sequence != sequence)
+        {
+            self.forget_cut(cx);
+        }
+        self.update_menus(cx);
+    }
+
+    /// Pastes the photos on the clipboard into the open folder: copies them, or moves them once
+    /// they were cut. Folders, and files that aren't photos, are left out, and a cut pasted back
+    /// into its own folder does nothing.
+    pub(super) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let availability = self.availability(cx);
+        let can_paste = commands::commands()
+            .iter()
+            .find(|command| command.action().as_any().is::<PasteFiles>())
+            .is_some_and(|command| command.is_available(&availability));
+        let Some(folder) = self.location(cx).filter(|_| can_paste) else {
+            return;
+        };
+        let clipboard = self.system.clipboard.clone();
+        let read = cx.background_spawn(async move {
+            let files = clipboard.files()?;
+            anyhow::Ok(files.map(|files| {
+                let (photos, left_out) = photos_among(&files.paths);
+                (files, photos, left_out)
+            }))
+        });
+        self.asking = Some(cx.spawn_in(window, async move |browser, cx| {
+            let result = read.await;
+            let _ = browser.update_in(cx, |browser, window, cx| match result {
+                Ok(Some((files, photos, left_out))) => {
+                    browser.start_paste(files, photos, left_out, &folder, window, cx);
+                }
+                Ok(None) => {}
+                Err(error) => tell(
+                    NotificationType::Error,
+                    "Couldn't paste".to_owned(),
+                    Some(reason(&error)),
+                    window,
+                    cx,
+                ),
+            });
+        }));
+    }
+
+    fn start_paste(
+        &mut self,
+        files: ClipboardFiles,
+        mut photos: Vec<Entry>,
+        left_out: Vec<String>,
+        folder: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Cut photos in this folder already stay as they are, as Explorer leaves them: moved
+        // onto themselves, they'd take a number.
+        let all = photos.len();
+        if files.cut {
+            photos.retain(|photo| photo.path.parent() != Some(folder));
+            if photos.is_empty() && all > 0 {
+                return;
+            }
+        }
+        if photos.is_empty() {
+            if !left_out.is_empty() {
+                tell(
+                    NotificationType::Info,
+                    "Nothing to paste".to_owned(),
+                    Some(format!("Only photos are pasted: {}", left_out.join(", "))),
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        let kind = if files.cut {
+            Kind::MoveTo
+        } else {
+            Kind::CopyTo
+        };
+        let bin = self.system.bin.clone();
+        let dialog = move_by_format::open_paste(&photos, left_out, kind, folder, bin, window, cx);
+        self.move_events = Some(cx.subscribe_in(&dialog, window, Self::on_move_event));
+        self.pasting = Some(Pasting {
+            files,
+            photos: photos.len(),
+        });
+    }
+
+    /// A paste has stopped. Photos cut and pasted leave the clipboard, as Explorer has them
+    /// do, and a paste that went well closes and says so.
+    pub(super) fn finish_paste(
+        &mut self,
+        cancelled: bool,
+        troubles: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pasting) = self.pasting.take() else {
+            return;
+        };
+        if pasting.files.cut && !cancelled {
+            self.forget_cut(cx);
+            let clipboard = self.system.clipboard.clone();
+            let files = pasting.files.clone();
+            let cleared = cx.background_spawn(async move { clipboard.clear_files(&files) });
+            cx.spawn(async move |browser, cx| {
+                let _ = cleared.await;
+                let _ = browser.update(cx, |browser, cx| browser.update_menus(cx));
+            })
+            .detach();
+        }
+        if !cancelled && !troubles {
+            window.close_dialog(cx);
+            let photos = match pasting.photos {
+                1 => "1 photo".to_owned(),
+                count => format!("{count} photos"),
+            };
+            let verb = if pasting.files.cut { "Moved" } else { "Pasted" };
+            tell(
+                NotificationType::Success,
+                format!("{verb} {photos} here"),
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Puts a JPEG of each of the photos at `photos` on the clipboard as files, to share, made in
+    /// the background. Those that can't be made are named in the notification; the rest go.
+    /// Asked again meanwhile, the newer photos go there instead.
+    fn copy_as_jpeg(&mut self, photos: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if photos.is_empty() {
+            return;
+        }
+        self.forget_cut(cx);
+        let what = match photos.as_slice() {
+            [photo] => name_of(photo),
+            _ => format!("{} photos", photos.len()),
+        };
+        // A HIF is decoded and made into a JPEG, which takes a moment: say so meanwhile.
+        let heif = photos
+            .iter()
+            .any(|photo| ImageFormat::from_path(photo) == Some(ImageFormat::Heif));
+        if heif {
+            let making = match photos.as_slice() {
+                [photo] => format!("Making a JPEG of {}…", name_of(photo)),
+                _ => format!("Making JPEGs of {what}…"),
+            };
+            tell(NotificationType::Info, making, None, window, cx);
+        }
+        let clipboard = self.system.clipboard.clone();
+        let work = cx.background_spawn({
+            let photos = photos.clone();
+            async move { clipboard.copy_as_jpeg(&photos) }
+        });
+        self.copying = Some(cx.spawn_in(window, async move |browser, cx| {
+            let result = work.await;
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.copying = None;
+                match result {
+                    Ok(made) => said_how_jpegs_went(&photos, made, window, cx),
+                    Err(error) => tell(
+                        NotificationType::Error,
+                        format!("Couldn't copy {what}"),
+                        Some(reason(&error)),
+                        window,
+                        cx,
+                    ),
+                }
+                browser.update_menus(cx);
             });
         }));
     }
@@ -236,6 +524,8 @@ impl Browser {
             .collect::<Vec<_>>()
             .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.forget_cut(cx);
+        self.update_menus(cx);
         let title = match paths {
             [path] => format!("Copied the path of {}", name_of(path)),
             _ => format!("Copied {} paths", paths.len()),
@@ -582,6 +872,55 @@ impl Browser {
         });
         AppSettings::update(cx, |settings| settings.sort = SavedSort::of(order));
     }
+}
+
+/// Says how Copy as JPEG went for `photos`, given what became of each, in order: the JPEG put on
+/// the clipboard, or why none could be made.
+fn said_how_jpegs_went(
+    photos: &[PathBuf],
+    made: Vec<anyhow::Result<PathBuf>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut jpegs = Vec::new();
+    let mut failed = Vec::new();
+    for (photo, made) in photos.iter().zip(made) {
+        match made {
+            Ok(jpeg) => jpegs.push(jpeg),
+            Err(error) => failed.push(format!("{}: {}", name_of(photo), reason(&error))),
+        }
+    }
+    let (kind, title) = match (jpegs.as_slice(), failed.len()) {
+        ([jpeg], 0) => (
+            NotificationType::Success,
+            format!("Copied {}", name_of(jpeg)),
+        ),
+        (_, 0) => (
+            NotificationType::Success,
+            format!("Copied {} photos to share", jpegs.len()),
+        ),
+        ([], _) => (
+            NotificationType::Error,
+            match photos {
+                [photo] => format!("Couldn't make a JPEG of {}", name_of(photo)),
+                _ => format!("Couldn't make JPEGs of {} photos", photos.len()),
+            },
+        ),
+        (_, _) => (
+            NotificationType::Warning,
+            format!("Copied {} of {} photos to share", jpegs.len(), photos.len()),
+        ),
+    };
+    let detail = if failed.is_empty() {
+        "ready to paste".to_owned()
+    } else if let ([], [only]) = (jpegs.as_slice(), failed.as_slice()) {
+        // The title names the photo already.
+        only.split_once(": ")
+            .map_or(only.clone(), |(_, why)| why.to_owned())
+    } else {
+        failed.join("; ")
+    };
+    tell(kind, title, Some(detail), window, cx);
 }
 
 /// Says how a file command went, in a notification that takes the place of the last one. A test

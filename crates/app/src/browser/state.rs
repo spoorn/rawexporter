@@ -5,6 +5,7 @@
 //! [`LoadRequest`] whenever the folder changes, lists that folder off the UI thread, and hands the
 //! result back through [`BrowserState::finish_load`].
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, EntryKind, Listing, SortOrder, sort_entries};
@@ -61,6 +62,9 @@ pub struct BrowserState {
     reveal: Option<usize>,
     /// Counts the changes to the contents.
     contents_version: u64,
+    /// The entries cut to the clipboard, which the views draw faded until they're pasted, or
+    /// the clipboard holds something else.
+    cut: HashSet<PathBuf>,
 }
 
 impl BrowserState {
@@ -290,6 +294,25 @@ impl BrowserState {
     /// Selects nothing, as a click on the space between the entries does.
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+    }
+
+    /// The entries at `paths` were cut to the clipboard, in place of any cut before.
+    pub fn set_cut(&mut self, paths: &[PathBuf]) {
+        self.cut = paths.iter().cloned().collect();
+    }
+
+    /// Nothing is cut any more. Returns false, changing nothing, when nothing was.
+    pub fn clear_cut(&mut self) -> bool {
+        if self.cut.is_empty() {
+            return false;
+        }
+        self.cut.clear();
+        true
+    }
+
+    /// Whether the entry at `path` was cut to the clipboard.
+    pub fn is_cut(&self, path: &Path) -> bool {
+        self.cut.contains(path)
     }
 
     /// Changes the sort order, re-sorting what's shown. The selection stays with its entries.
@@ -765,6 +788,23 @@ mod tests {
         state.clear_selection();
         assert!(state.selection().is_empty());
         assert_eq!(state.focus_index(), None);
+    }
+
+    #[test]
+    fn remembers_what_was_cut_until_told_otherwise() {
+        let mut state = photos();
+        let (a, b) = (path(r"C:\Photos\a.jpg"), path(r"C:\Photos\b.jpg"));
+
+        state.set_cut(&[a.clone(), b.clone()]);
+        assert!(state.is_cut(&a) && state.is_cut(&b));
+        assert!(!state.is_cut(&path(r"C:\Photos\c.jpg")));
+
+        // Another cut takes its place.
+        state.set_cut(std::slice::from_ref(&b));
+        assert!(!state.is_cut(&a));
+        assert!(state.clear_cut());
+        assert!(!state.is_cut(&b));
+        assert!(!state.clear_cut());
     }
 
     #[test]

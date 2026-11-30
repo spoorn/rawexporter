@@ -28,6 +28,18 @@ Ways to do it:
    deleting `DSC01234.ARW` can take its HIF with it, as Rename… offers.
    Whether that's the default, or a tick in the dialog, is to decide.
 
+## Listing the folder again when Explorer moves its photos
+
+Photos cut here and pasted in Explorer stay listed here until F5: nothing
+watches the folder.
+
+Ways to do it:
+
+1. When the window gets the keyboard back, and the clipboard no longer holds
+   the files cut from the folder open, list it again.
+2. Watch the open folder (`ReadDirectoryChangesW`), which would also catch
+   photos added by the camera's software or another program.
+
 ## Open the right-click menu from the keyboard
 
 Shift+F10 and the Menu key don't open the menus: GPUI Kit's `ContextMenu`

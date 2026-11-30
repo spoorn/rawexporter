@@ -66,9 +66,22 @@ everything selected. Right-click the space around them for the folder itself.
 The same commands are in the File and Edit menus, with these keys, which work
 on the selection in the folder and on the photo shown in the viewer:
 
-- Copy Image (Ctrl+C) puts the photo on the clipboard as a picture, at full
-  size, to paste into Paint, a browser or a chat. Copy Path (Ctrl+Shift+C)
-  copies the paths of what's selected, each in quotes, or the folder's.
+- Copy (Ctrl+C) and Cut (Ctrl+X) put what's selected on the clipboard as
+  files, as Explorer does: paste them into Explorer, attach them to a chat or
+  an email at their own size, or paste them into another folder here with
+  Paste (Ctrl+V). One photo copied on its own goes with its picture too, so
+  it pastes into Paint or an editor as well; the picture is only made when
+  one of them asks for it, so copying stays instant. A paste copies them, or
+  moves them once they were cut, and a name that's taken gets a number, as
+  `DSC00001 (2).ARW`; only photos are pasted. Photos cut show faded until
+  they're pasted, or something else is copied. Paste also takes photos
+  copied or cut in Explorer.
+- Copy as JPEG (Ctrl+Shift+C) puts a JPEG of each photo selected on the
+  clipboard, for sharing in a chat, where a raw file can't be shown and is
+  often too large: the camera's own full-size JPEG of an ARW, and one made of
+  a HIF, which takes a moment each. A JPEG or PNG goes as it is. Copy Path
+  (Alt+Shift+C) copies the paths of what's selected, each in quotes, or the
+  folder's.
 - Rename… (F2) keeps the extension, and renames the photo's other formats,
   such as the HIF of an ARW, along with it, unless you untick them. A name
   the folder already has, or one Windows doesn't take, says so and renames
@@ -88,7 +101,9 @@ on the selection in the folder and on the photo shown in the viewer:
 View > Sort by sorts by name, date modified, size or type, either way, in
 either view. In the viewer, right-click a photo for the same file commands,
 which then act on the photo under the pointer, side by side too, along with
-Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo.
+Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo; Cut
+and Paste are the folder's. Ctrl+C there copies the photo shown, with its
+picture.
 
 `AGENTS.md` describes the goal, the layout and the conventions.
 
