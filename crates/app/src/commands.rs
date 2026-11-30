@@ -35,6 +35,10 @@ gpui_kit::actions!(
         Refresh,
         ShowThumbnails,
         ShowDetails,
+        /// Fits the thumbnails into 3:2 tiles, the camera's shape.
+        ThreeByTwoThumbnails,
+        /// Fits the thumbnails into square tiles, as Explorer does.
+        SquareThumbnails,
         SortByName,
         SortByModified,
         SortBySize,
@@ -209,6 +213,8 @@ pub struct Availability {
     pub busy: bool,
     /// The folder shows as thumbnails rather than details.
     pub thumbnails: bool,
+    /// The thumbnails' tiles are square rather than 3:2, for the View menu's check mark.
+    pub square_thumbnails: bool,
     /// The order the folder is sorted in, for the Sort by menu's check marks.
     pub sort: SortOrder,
     /// A photo is open in the viewer.
@@ -647,9 +653,18 @@ pub fn commands() -> Vec<Command> {
             .in_submenu("Sort by", 1)
             .available_when(|available| !available.viewing)
             .checked_when(|available| available.sort.direction == SortDirection::Descending),
+        // Only Thumbnails mode has tiles, so Details greys these out.
+        Command::new::<ThreeByTwoThumbnails>("3:2 Thumbnails")
+            .menu(View, 1)
+            .available_when(|available| available.thumbnails && !available.viewing)
+            .checked_when(|available| !available.square_thumbnails),
+        Command::new::<SquareThumbnails>("Square Thumbnails")
+            .menu(View, 1)
+            .available_when(|available| available.thumbnails && !available.viewing)
+            .checked_when(|available| available.square_thumbnails),
         Command::new::<Refresh>("Refresh")
             .keys(&["f5"])
-            .menu(View, 1)
+            .menu(View, 2)
             .in_context_menus(&[(Folder, 1)])
             .available_when(|available| available.folder),
         // Zooming. Besides the keys Windows apps use, `+` and `-` alone, the numeric keypad's
@@ -657,17 +672,17 @@ pub fn commands() -> Vec<Command> {
         Command::new::<ZoomIn>("Zoom In")
             .keys(&["ctrl-=", "ctrl-+", "=", "+"])
             .in_viewer()
-            .menu(View, 2)
+            .menu(View, 3)
             .available_when(|available| available.zoom_in),
         Command::new::<ZoomOut>("Zoom Out")
             .keys(&["ctrl--", "-"])
             .in_viewer()
-            .menu(View, 2)
+            .menu(View, 3)
             .available_when(|available| available.zoom_out),
         Command::new::<FitToWindow>("Fit to Window")
             .keys(&["ctrl-0"])
             .in_viewer()
-            .menu(View, 2)
+            .menu(View, 3)
             .in_context_menus(&[(Viewer, 4)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.fitted),
@@ -675,14 +690,14 @@ pub fn commands() -> Vec<Command> {
         Command::new::<ActualSize>("100%")
             .keys(&["ctrl-alt-0"])
             .in_viewer()
-            .menu(View, 2)
+            .menu(View, 3)
             .in_context_menus(&[(Viewer, 4)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.actual_size),
         Command::new::<ToggleSideBySide>("Formats Side by Side")
             .keys(&["s"])
             .in_viewer()
-            .menu(View, 3)
+            .menu(View, 4)
             .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.side_by_side),
@@ -690,7 +705,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<ToggleFullScreen>("Full Screen")
             .keys(&["f11"])
             .in_viewer()
-            .menu(View, 3)
+            .menu(View, 4)
             .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.viewing),
         Command::new::<GoBack>("Back")
@@ -1113,6 +1128,9 @@ mod tests {
                 "Details",
                 SORT_BY,
                 "---",
+                "✓ 3:2 Thumbnails",
+                "Square Thumbnails",
+                "---",
                 "Refresh",
                 "---",
                 "(Zoom In)",
@@ -1189,6 +1207,9 @@ mod tests {
                 "(Details)",
                 SORT_BY_GREYED_OUT,
                 "---",
+                "(3:2 Thumbnails)",
+                "(Square Thumbnails)",
+                "---",
                 "(Refresh)",
                 "---",
                 "Zoom In",
@@ -1210,10 +1231,10 @@ mod tests {
         };
         let view = items(&super::menus(&actual_size), "View");
         assert_eq!(
-            view[6..10],
+            view[9..13],
             ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
-        assert_eq!(view[11], "✓ Formats Side by Side");
+        assert_eq!(view[14], "✓ Formats Side by Side");
         assert_eq!(
             items(&menus, "Go"),
             [
@@ -1240,6 +1261,27 @@ mod tests {
         assert_eq!(
             items(&menus(&details), "View")[..2],
             ["Thumbnails", "✓ Details"]
+        );
+    }
+
+    #[test]
+    fn checks_the_shape_of_the_thumbnails_which_details_has_none_of() {
+        let square = Availability {
+            square_thumbnails: true,
+            ..everything_available()
+        };
+        assert_eq!(
+            items(&menus(&square), "View")[3..7],
+            ["---", "3:2 Thumbnails", "✓ Square Thumbnails", "---"]
+        );
+
+        let details = Availability {
+            thumbnails: false,
+            ..square
+        };
+        assert_eq!(
+            items(&menus(&details), "View")[4..6],
+            ["(3:2 Thumbnails)", "(Square Thumbnails)"]
         );
     }
 
@@ -1402,7 +1444,7 @@ mod tests {
         let shown = menus(&availability);
 
         assert_eq!(items(&shown, "Go")[..3], ["Back", "(Forward)", "(Up)"]);
-        assert_eq!(items(&shown, "View")[4], "Refresh");
+        assert_eq!(items(&shown, "View")[7], "Refresh");
         assert_eq!(items(&shown, "File")[0], "(Open)");
         // Nothing selected and nothing to paste: only the folder's path can be copied.
         assert_eq!(

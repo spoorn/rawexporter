@@ -4,6 +4,9 @@
 //! memory budget. Only the thumbnails in view have a copy on the GPU. A [`ThumbnailCache`] keeps
 //! them on disk, for the next time.
 //!
+//! Each tile fits its thumbnail into a space as wide as the tile size, 3:2 by default, the
+//! camera's shape, or square: see [`ThumbnailShape`].
+//!
 //! As in Details mode, the tiles paint the browser's
 //! [`Selection`](super::selection::Selection) and handle their own clicks, and the browser handles
 //! the keys. A click between the tiles selects nothing. A right-click on a tile selects it, unless
@@ -26,10 +29,11 @@ use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, ImageId,
     MouseButton, MouseDownEvent, Pixels, Point, RenderImage, ScrollStrategy, SharedString, Size,
     TestSupportExt as _, UniformListDecoration, UniformListScrollHandle, WeakEntity, Window, div,
-    img, px, transparent_black, uniform_list,
+    img, px, size, transparent_black, uniform_list,
 };
 use imangoe_core::browse::{Entry, EntryKind};
 use imangoe_core::thumbnail::{Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest};
+use serde::{Deserialize, Serialize};
 
 use super::selection::{Click, InView, Layout};
 use super::state::BrowserState;
@@ -38,8 +42,8 @@ use crate::commands::{ContextMenu, GRID_KEY_CONTEXT};
 use crate::settings::{DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_SIZES};
 use crate::thumbnails::{self, FileVersion, MEMORY_BUDGET, Made, ThumbnailStore};
 
-/// The side of the square each thumbnail is fitted into, in logical pixels: the size the grid
-/// starts with, and the size slider's range.
+/// The width of the space each thumbnail is fitted into, in logical pixels: the size the grid
+/// starts with, and the size slider's range. How high it is depends on the [`ThumbnailShape`].
 pub const DEFAULT_TILE_SIZE: f32 = DEFAULT_THUMBNAIL_SIZE as f32;
 pub const MIN_TILE_SIZE: f32 = *THUMBNAIL_SIZES.start() as f32;
 pub const MAX_TILE_SIZE: f32 = *THUMBNAIL_SIZES.end() as f32;
@@ -50,6 +54,8 @@ const GRID_PADDING: f32 = 8.;
 const SCROLLBAR_ROOM: f32 = 8.;
 /// Space around each tile, between it and its neighbors.
 const TILE_MARGIN: f32 = 3.;
+/// The width of each tile's border, `border_1`, which shows the focus.
+const TILE_BORDER: f32 = 1.;
 /// Space inside a tile, around its picture and name.
 const TILE_PADDING: f32 = 6.;
 /// Space between a tile's picture and its name.
@@ -58,6 +64,27 @@ const NAME_GAP: f32 = 4.;
 const NAME_HEIGHT: f32 = 20.;
 /// How opaque the picture of an entry cut to the clipboard is drawn, as Explorer fades its icon.
 pub const CUT_OPACITY: f32 = 0.45;
+
+/// The shape of the space a tile fits its thumbnail into, which is as wide as the tile size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailShape {
+    /// The camera's shape: a landscape fills the space, and a portrait is as high as one.
+    #[default]
+    ThreeByTwo,
+    /// As in Explorer: a portrait is as large as a landscape, which leaves room above it.
+    Square,
+}
+
+impl ThumbnailShape {
+    /// How high the space is in tiles `tile_size` wide, in whole logical pixels.
+    fn picture_height(self, tile_size: f32) -> f32 {
+        match self {
+            Self::ThreeByTwo => (tile_size * 2. / 3.).round(),
+            Self::Square => tile_size,
+        }
+    }
+}
 
 pub struct ThumbnailGrid {
     state: Entity<BrowserState>,
@@ -69,6 +96,7 @@ pub struct ThumbnailGrid {
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     tile_size: f32,
+    shape: ThumbnailShape,
     /// The content pane's size, which the browser measures on every frame, in either mode.
     pane: Size<Pixels>,
     /// Entries per row, as the grid was last drawn.
@@ -105,6 +133,7 @@ impl ThumbnailGrid {
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             tile_size: DEFAULT_TILE_SIZE,
+            shape: ThumbnailShape::default(),
             pane: Size::default(),
             drawn_columns: 1,
             side: thumbnail_side(DEFAULT_TILE_SIZE, 1.),
@@ -193,6 +222,22 @@ impl ThumbnailGrid {
         cx.notify();
     }
 
+    /// Changes the shape of the tiles, keeping the same entries in view.
+    pub fn set_shape(&mut self, shape: ThumbnailShape, cx: &mut Context<Self>) {
+        if shape == self.shape {
+            return;
+        }
+        let in_view = self.in_view(cx);
+        self.shape = shape;
+        self.show(in_view);
+        cx.notify();
+    }
+
+    /// The shape of the tiles, for the View menu's check mark.
+    pub fn shape(&self) -> ThumbnailShape {
+        self.shape
+    }
+
     /// Takes the pane's size, which the browser measures while drawing. When that changes how
     /// many tiles fit in a row, the grid is drawn again with the same entries in view.
     pub fn set_pane_size(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
@@ -216,7 +261,7 @@ impl ThumbnailGrid {
 
     /// How many whole rows fit in the pane.
     fn rows_in_view(&self) -> usize {
-        let rows = (self.pane.height.as_f32() / row_height(self.tile_size)).floor();
+        let rows = (self.pane.height.as_f32() / row_height(self.tile_size, self.shape)).floor();
         (rows as usize).max(1)
     }
 
@@ -316,7 +361,7 @@ impl ThumbnailGrid {
         let (entries, selection) = (state.entries(), state.selection());
         let columns = self.drawn_columns;
         let scale = window.scale_factor();
-        let height = row_height(self.tile_size);
+        let height = row_height(self.tile_size, self.shape);
         let mut drawn = Vec::with_capacity(rows.len());
         for row in rows {
             let mut tiles = Vec::with_capacity(columns);
@@ -357,6 +402,7 @@ impl ThumbnailGrid {
         cx: &Context<Self>,
     ) -> AnyElement {
         let tile = self.tile_size;
+        let picture_height = self.shape.picture_height(tile);
         // What the tile shows, what it says it shows, and the tooltip that explains it.
         let (picture, description, tooltip): (AnyElement, SharedString, Option<SharedString>) =
             match entry.kind {
@@ -373,7 +419,8 @@ impl ThumbnailGrid {
                     match (found.picture, found.failure) {
                         (Some(image), _) => {
                             self.drawing.insert(image.id, Arc::downgrade(&image));
-                            (picture(image, tile, looks.scale), "Thumbnail".into(), None)
+                            let room = size(tile, picture_height);
+                            (picture(image, room, looks.scale), "Thumbnail".into(), None)
                         }
                         (None, Some(failure)) => {
                             let message =
@@ -458,15 +505,15 @@ impl ThumbnailGrid {
                     .when(!looks.selected, |tile| {
                         tile.hover(|tile| tile.bg(hover_color))
                     })
-                    // At the bottom of its square, as in Explorer, so the name sits right under it.
+                    // At the bottom of its space, as in Explorer, so the name sits right under it.
                     .child(
                         div()
                             .w_full()
-                            .h(px(tile))
+                            .h(px(picture_height))
                             .flex()
                             .items_end()
                             .justify_center()
-                            .when(looks.cut, |square| square.opacity(CUT_OPACITY))
+                            .when(looks.cut, |space| space.opacity(CUT_OPACITY))
                             .child(picture),
                     )
                     .child(
@@ -615,15 +662,27 @@ fn version_of(entry: &Entry) -> FileVersion {
     }
 }
 
-/// A thumbnail, shrunk to fit the tile but never enlarged past its pixels.
-fn picture(image: Arc<RenderImage>, tile: f32, scale: f32) -> AnyElement {
-    let size = image.size(0);
-    let (width, height) = (size.width.0 as f32 / scale, size.height.0 as f32 / scale);
-    let shrink = (tile / width.max(height).max(1.)).min(1.);
+/// A thumbnail, shrunk to fit `room`, in logical pixels, but never enlarged past its pixels.
+fn picture(image: Arc<RenderImage>, room: Size<f32>, scale: f32) -> AnyElement {
+    let pixels = image.size(0);
+    let own = size(
+        pixels.width.0 as f32 / scale,
+        pixels.height.0 as f32 / scale,
+    );
+    let drawn = fitted(own, room);
     img(image)
-        .w(px(width * shrink))
-        .h(px(height * shrink))
+        .w(px(drawn.width))
+        .h(px(drawn.height))
         .into_any_element()
+}
+
+/// The size a picture of `own` size is drawn at in `room`: shrunk to fit, keeping its shape, but
+/// never enlarged.
+fn fitted(own: Size<f32>, room: Size<f32>) -> Size<f32> {
+    let shrink = (room.width / own.width.max(1.))
+        .min(room.height / own.height.max(1.))
+        .min(1.);
+    size(own.width * shrink, own.height * shrink)
 }
 
 /// A stand-in for a thumbnail: an icon in a muted box shaped like a 3:2 photo.
@@ -644,14 +703,17 @@ fn placeholder(icon: Lucide, tile: f32, cx: &App) -> AnyElement {
 /// How many tiles of `tile_size` fit side by side in a pane `width` wide; at least one.
 fn columns_for(width: f32, tile_size: f32) -> usize {
     let room = width - 2. * GRID_PADDING - SCROLLBAR_ROOM;
-    let tile_width = tile_size + 2. * (TILE_MARGIN + TILE_PADDING);
+    let tile_width = tile_size + 2. * (TILE_MARGIN + TILE_BORDER + TILE_PADDING);
     // A negative count becomes zero.
     ((room / tile_width).floor() as usize).max(1)
 }
 
-/// The height of a row of tiles of `tile_size`, with their names.
-fn row_height(tile_size: f32) -> f32 {
-    tile_size + 2. * (TILE_MARGIN + TILE_PADDING) + NAME_GAP + NAME_HEIGHT
+/// The height of a row of tiles of `tile_size` and `shape`, with their names.
+fn row_height(tile_size: f32, shape: ThumbnailShape) -> f32 {
+    shape.picture_height(tile_size)
+        + 2. * (TILE_MARGIN + TILE_BORDER + TILE_PADDING)
+        + NAME_GAP
+        + NAME_HEIGHT
 }
 
 /// The size to make thumbnails at for tiles of `tile_size` on a display with `scale` device
@@ -675,9 +737,10 @@ mod tests {
 
     #[test]
     fn fits_as_many_tiles_as_the_width_allows() {
-        // A 160-pixel tile takes 178 with its margins, and the grid keeps 24 to its sides.
-        assert_eq!(columns_for(24. + 4. * 178., 160.), 4);
-        assert_eq!(columns_for(24. + 4. * 178. - 1., 160.), 3);
+        // A 160-pixel tile takes 180 with its margins, border and padding, and the grid keeps 24
+        // to its sides.
+        assert_eq!(columns_for(24. + 4. * 180., 160.), 4);
+        assert_eq!(columns_for(24. + 4. * 180. - 1., 160.), 3);
         // However narrow the pane, a row holds a tile.
         assert_eq!(columns_for(50., 160.), 1);
         assert_eq!(columns_for(0., 160.), 1);
@@ -685,7 +748,34 @@ mod tests {
 
     #[test]
     fn a_row_holds_the_tiles_and_their_names() {
-        assert_eq!(row_height(160.), 202.);
+        // A 3:2 tile is two thirds as high as wide, to the nearest pixel.
+        assert_eq!(ThumbnailShape::ThreeByTwo.picture_height(96.), 64.);
+        assert_eq!(ThumbnailShape::ThreeByTwo.picture_height(160.), 107.);
+        assert_eq!(row_height(160., ThumbnailShape::ThreeByTwo), 151.);
+        assert_eq!(row_height(160., ThumbnailShape::Square), 204.);
+    }
+
+    /// The size a picture `width` by `height` is drawn at in a tile of `shape` 160 pixels wide, to
+    /// the nearest pixel.
+    fn drawn(width: f32, height: f32, shape: ThumbnailShape) -> (f32, f32) {
+        let room = size(160., shape.picture_height(160.));
+        let drawn = fitted(size(width, height), room);
+        (drawn.width.round(), drawn.height.round())
+    }
+
+    #[test]
+    fn fits_a_thumbnail_to_its_tile_but_never_enlarges_it() {
+        use ThumbnailShape::{Square, ThreeByTwo};
+        // The camera's landscape fills a 3:2 tile, and a portrait is as high as one.
+        assert_eq!(drawn(256., 171., ThreeByTwo), (160., 107.));
+        assert_eq!(drawn(171., 256., ThreeByTwo), (71., 107.));
+        // A square tile has room above a landscape, and a portrait is as large as one.
+        assert_eq!(drawn(256., 171., Square), (160., 107.));
+        assert_eq!(drawn(171., 256., Square), (107., 160.));
+        // A wider picture fills the width either way.
+        assert_eq!(drawn(256., 144., ThreeByTwo), (160., 90.));
+        // A small one stays at its own size.
+        assert_eq!(drawn(64., 48., ThreeByTwo), (64., 48.));
     }
 
     #[test]

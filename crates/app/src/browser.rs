@@ -47,7 +47,8 @@ use crate::commands::{
     OpenSettings, PasteFiles, Refresh, Rename, SelectAll, SelectDown, SelectFirst, SelectLast,
     SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails,
     ShowInExplorer, ShowPhotoDetails, ShowProperties, ShowShortcuts, ShowThumbnails, SortAscending,
-    SortByModified, SortByName, SortBySize, SortByType, SortDescending,
+    SortByModified, SortByName, SortBySize, SortByType, SortDescending, SquareThumbnails,
+    ThreeByTwoThumbnails,
 };
 use crate::delete::{self, Offered, Way};
 use crate::dialogs;
@@ -68,6 +69,7 @@ use selection::{InView, Layout, Movement};
 pub use state::ViewMode;
 use state::{BrowserState, Contents, LoadRequest};
 pub(crate) use status_bar::job_status;
+pub use thumbnail_grid::ThumbnailShape;
 use thumbnail_grid::{MAX_TILE_SIZE, MIN_TILE_SIZE, ThumbnailGrid};
 
 /// Opens the entry at an index in the open folder, for a double-click in either view.
@@ -217,11 +219,12 @@ impl Browser {
                 .row_selectable(false)
                 .col_selectable(false)
         });
-        let tile_size = settings.thumbnail_size as f32;
+        let (tile_size, shape) = (settings.thumbnail_size as f32, settings.thumbnail_shape);
         let grid = cx.new(|cx| {
             let mut grid =
                 ThumbnailGrid::new(state.clone(), open_entry, build_menu, thumbnail_cache, cx);
             grid.set_tile_size(tile_size, cx);
+            grid.set_shape(shape, cx);
             grid
         });
         let size_slider = cx.new(|_| {
@@ -872,6 +875,15 @@ impl Browser {
         self.focus_contents(window, cx);
     }
 
+    /// Gives the thumbnails' tiles another shape, with the same entries in view, and keeps it for
+    /// next time.
+    fn set_thumbnail_shape(&mut self, shape: ThumbnailShape, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| grid.set_shape(shape, cx));
+        AppSettings::update(cx, |settings| settings.thumbnail_shape = shape);
+        // The View menu checks the new shape.
+        self.update_menus(cx);
+    }
+
     /// What the mode that's on shows: the first entry in view, and the focus if it's in view.
     fn in_view(&self, cx: &App) -> InView {
         match self.state.read(cx).view() {
@@ -928,11 +940,13 @@ impl Browser {
     fn availability(&self, cx: &App) -> Availability {
         let state = self.state.read(cx);
         let thumbnails = state.view() == ViewMode::Thumbnails;
+        let square_thumbnails = self.grid.read(cx).shape() == ThumbnailShape::Square;
         let busy = self.deleting.is_some() || self.renaming.is_some() || self.job.is_some();
         if let Some(viewer) = &self.viewer {
             let viewer = viewer.read(cx);
             return Availability {
                 thumbnails,
+                square_thumbnails,
                 sort: state.sort(),
                 busy,
                 viewing: true,
@@ -971,6 +985,7 @@ impl Browser {
             clipboard_files: self.system.clipboard.has_files(),
             busy,
             thumbnails,
+            square_thumbnails,
             sort: state.sort(),
             delete: selected_photos && !busy,
             ..Availability::default()
@@ -1321,6 +1336,12 @@ impl Browser {
             .on_action(cx.listener(|this, _: &ShowDetails, window, cx| {
                 this.show_view(ViewMode::Details, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ThreeByTwoThumbnails, _, cx| {
+                this.set_thumbnail_shape(ThumbnailShape::ThreeByTwo, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SquareThumbnails, _, cx| {
+                this.set_thumbnail_shape(ThumbnailShape::Square, cx);
+            }))
             .on_action(cx.listener(|this, _: &CopyFiles, window, cx| {
                 this.file_command(FileAction::Copy, window, cx);
             }))
@@ -1452,11 +1473,12 @@ mod tests {
     use imangoe_core::info::ImageInfo;
     use imangoe_core::thumbnail::ThumbnailCache;
 
-    use super::Browser;
     use super::folder_tree::FolderTreeEvent;
     use super::state::ViewMode;
+    use super::{Browser, ThumbnailShape};
     use crate::commands::{
         self, CopyTo, OpenSettings, ShowDetails, ShowShortcuts, SortBySize, SortDescending,
+        SquareThumbnails, ThreeByTwoThumbnails,
     };
     use crate::delete::tests::TestBin;
     use crate::settings::{AppSettings, SavedConflict, SavedSort, SortBy};
@@ -2297,17 +2319,20 @@ mod tests {
                     descending: false,
                 };
                 settings.thumbnail_size = 224;
+                settings.thumbnail_shape = ThumbnailShape::Square;
                 settings.tree_width = 320;
             });
         });
 
         let (_, browser) = open_window(dir.path(), None, cx);
 
-        let (view, tile_size, tree_width) = cx.read(|cx| {
+        let (view, tile_size, shape, tree_width) = cx.read(|cx| {
             let browser = browser.read(cx);
+            let grid = browser.grid.read(cx);
             (
                 browser.state.read(cx).view(),
-                browser.grid.read(cx).tile_size(),
+                grid.tile_size(),
+                grid.shape(),
                 browser.panes.read(cx).sizes().first().copied(),
             )
         });
@@ -2315,7 +2340,46 @@ mod tests {
         // Smallest first: c.jpg is 1 byte, a.jpg 4.
         assert_eq!(names(&browser, cx), ["Selects", "c.jpg", "b.jpg", "a.jpg"]);
         assert_eq!(tile_size, 224.);
+        assert_eq!(shape, ThumbnailShape::Square);
         assert_eq!(tree_width, Some(px(320.)));
+    }
+
+    #[gpui_kit::test]
+    fn the_view_menu_makes_the_tiles_three_by_two_or_square(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser) = open(dir.path(), cx);
+        let tile_height = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("tile", 1_usize)).bounds().size.height
+            })
+            .expect("find a tile")
+        };
+        let shape_items = |cx: &TestAppContext| menu("View", cx)[2..4].to_vec();
+        assert_eq!(shape_items(cx), ["✓ 3:2 Thumbnails", "Square Thumbnails"]);
+        let three_by_two = tile_height(cx);
+
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(SquareThumbnails), cx);
+        });
+
+        // Higher by what a square space has over a 3:2 one: 160 less 107 pixels.
+        assert_eq!(tile_height(cx) - three_by_two, px(53.));
+        assert_eq!(shape_items(cx), ["3:2 Thumbnails", "✓ Square Thumbnails"]);
+        let shape = cx.read(|cx| AppSettings::get(cx).thumbnail_shape);
+        assert_eq!(shape, ThumbnailShape::Square);
+
+        // Details has no tiles to shape.
+        act(window, cx, |window, cx| window.press("ctrl-2", cx));
+        assert_eq!(shape_items(cx), ["(3:2 Thumbnails)", "(Square Thumbnails)"]);
+
+        act(window, cx, |window, cx| window.press("ctrl-1", cx));
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(ThreeByTwoThumbnails), cx);
+        });
+        assert_eq!(tile_height(cx), three_by_two);
+        let shape = cx.read(|cx| browser.read(cx).grid.read(cx).shape());
+        assert_eq!(shape, ThumbnailShape::ThreeByTwo);
     }
 
     #[gpui_kit::test]
@@ -2542,8 +2606,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            menu("View", cx)[..3],
-            ["(Thumbnails)", "(Details)", "(Refresh)"]
+            menu("View", cx)[..5],
+            [
+                "(Thumbnails)",
+                "(Details)",
+                "(3:2 Thumbnails)",
+                "(Square Thumbnails)",
+                "(Refresh)"
+            ]
         );
         assert_eq!(
             menu("Go", cx),
@@ -2847,7 +2917,7 @@ mod tests {
     fn zooms_with_the_keys_the_toolbar_and_the_menus(cx: &mut TestAppContext) {
         let (_dir, window, browser) = open_large_photo(cx);
         let fit = zoom(&browser, cx);
-        let zoom_items = |cx: &TestAppContext| menu("View", cx)[3..7].to_vec();
+        let zoom_items = |cx: &TestAppContext| menu("View", cx)[5..9].to_vec();
         assert_eq!(
             zoom_items(cx),
             ["Zoom In", "(Zoom Out)", "✓ Fit to Window", "100%"]

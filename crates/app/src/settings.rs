@@ -1,8 +1,8 @@
 //! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
 //! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
-//! the folder tree's width, whether the viewer showed photos side by side, and where Move by
-//! Format last moved each format. They live in `%APPDATA%\imangoe\settings.json` and are saved
-//! whenever they change.
+//! shape and the folder tree's width, whether the viewer showed photos side by side, and where
+//! Move by Format last moved each format. They live in `%APPDATA%\imangoe\settings.json` and are
+//! saved whenever they change.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -16,7 +16,7 @@ use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use imangoe_core::fileops::OnConflict;
 use serde::{Deserialize, Serialize};
 
-use crate::browser::ViewMode;
+use crate::browser::{ThumbnailShape, ViewMode};
 
 /// The thumbnail size the grid starts with, in logical pixels, and the range it may have.
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 160;
@@ -186,6 +186,8 @@ pub struct Settings {
     /// The size of the thumbnails in the grid, in logical pixels. Kept to [`THUMBNAIL_SIZES`]
     /// when read.
     pub thumbnail_size: u32,
+    /// The shape of the grid's tiles: 3:2, or square.
+    pub thumbnail_shape: ThumbnailShape,
     /// The width of the folder tree, in logical pixels. Kept to [`TREE_WIDTHS`] when read.
     pub tree_width: u32,
     /// Whether the viewer shows a photo with the folder's other photos of the same name, as
@@ -204,6 +206,7 @@ impl Default for Settings {
             view: ViewMode::default(),
             sort: SavedSort::default(),
             thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
+            thumbnail_shape: ThumbnailShape::default(),
             tree_width: DEFAULT_TREE_WIDTH,
             side_by_side: false,
             move_by_format: MoveSettings::default(),
@@ -338,6 +341,7 @@ mod tests {
                 descending: true,
             },
             thumbnail_size: 224,
+            thumbnail_shape: ThumbnailShape::Square,
             tree_width: 320,
             side_by_side: true,
             move_by_format: MoveSettings {
@@ -395,6 +399,8 @@ mod tests {
         assert_eq!(settings.view, ViewMode::Thumbnails);
         assert_eq!(settings.sort.order(), SortOrder::default());
         assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
+        // Settings kept before the thumbnails had a shape show them 3:2.
+        assert_eq!(settings.thumbnail_shape, ThumbnailShape::ThreeByTwo);
         assert_eq!(settings.tree_width, DEFAULT_TREE_WIDTH);
         assert!(!settings.side_by_side);
         assert_eq!(settings.move_by_format, MoveSettings::default());
@@ -442,6 +448,21 @@ mod tests {
         let text = serde_json::to_string(&customized()).unwrap();
         assert!(
             text.contains(r#""view":"details","sort":{"by":"modified","descending":true}"#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn stores_the_shape_of_the_thumbnails() {
+        let text = serde_json::to_string(&customized()).unwrap();
+        assert!(text.contains(r#""thumbnail_shape":"square""#), "{text}");
+        let three_by_two = Settings {
+            thumbnail_shape: ThumbnailShape::ThreeByTwo,
+            ..customized()
+        };
+        let text = serde_json::to_string(&three_by_two).unwrap();
+        assert!(
+            text.contains(r#""thumbnail_shape":"three_by_two""#),
             "{text}"
         );
     }

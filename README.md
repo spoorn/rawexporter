@@ -106,7 +106,10 @@ photos it hadn't got to. Until it's done, the commands that change files or
 the clipboard are greyed out; browsing and viewing photos go on.
 
 View > Sort by sorts by name, date modified, size or type, either way, in
-either view. In the viewer, right-click a photo for the same file commands,
+either view. Thumbnails sit in tiles of the camera's 3:2 shape, which its
+landscapes fill; View > Square Thumbnails makes the tiles square, as in
+Explorer, so portraits show as large as landscapes, and View > 3:2 Thumbnails
+goes back. In the viewer, right-click a photo for the same file commands,
 which then act on the photo under the pointer, side by side too, along with
 Fit to Window, 100%, Formats Side by Side, Full Screen and Close Photo; Cut
 and Paste are the folder's. Ctrl+C there copies the photo shown, with its
@@ -134,10 +137,10 @@ from WSL. Either way the app is built and opens on Windows: from WSL, the
 build artifacts, as `cargo clean` does.
 
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
-browser was left: the view, the sort order, the thumbnail size and the folder
-tree's width, so it opens the same way next time, whether the viewer shows
-formats side by side, where Move by Format last moved each format, and the
-folders Move to… and Copy to… last used.
+browser was left: the view, the sort order, the thumbnail size and shape and
+the folder tree's width, so it opens the same way next time, whether the
+viewer shows formats side by side, where Move by Format last moved each
+format, and the folders Move to… and Copy to… last used.
 Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists

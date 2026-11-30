@@ -44,7 +44,7 @@ Explorer, Windows' Properties and Photo Details…, and for the folder New
 Folder… and Delete All Photos…. Copy as JPEG and Delete run as a job, shown
 in the status bar, the viewer's too, with its progress and a Cancel button,
 while the commands that change files or the clipboard wait. The View menu
-sorts.
+sorts, and makes the thumbnails' tiles 3:2, the camera's shape, or square.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -154,7 +154,10 @@ in `crates/app/src/browser/`:
   a list or a grid (`Layout`), and `InView`, which keeps the same entries in
   view when the layout changes. Also UI-free.
 - `thumbnail_grid.rs`: Thumbnails mode, rows of tiles on `uniform_list`,
-  which asks for the thumbnails of the rows in view and around them.
+  which asks for the thumbnails of the rows in view and around them. A tile
+  fits its thumbnail into a space as wide as the thumbnail size, 3:2 or
+  square (`ThumbnailShape`), and its row is as high as that space with the
+  tile's margin, border, padding and name (`row_height`).
 - `details_table.rs`: Details mode, a `DataTable` delegate. It reads the
   dimensions and date taken of the rows it draws in the background.
 - `file_commands.rs`: the file commands, run on the selection or on the
@@ -254,9 +257,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   says as the name is typed why it can't be used.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
-  the browser was left (last folder, view, sort order, thumbnail size, tree
-  width, whether the viewer showed formats side by side, and where Move by
-  Format last moved each format, with its choice for a name that's taken),
+  the browser was left (last folder, view, sort order, thumbnail size and
+  shape, tree width, whether the viewer showed formats side by side, and
+  where Move by Format last moved each format, with its choice for a name
+  that's taken),
   kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
   whenever they change. A missing or damaged file gives the defaults;
   unknown fields are ignored and sizes out of range are clamped. Tests pass
@@ -495,14 +499,14 @@ mean rewriting `crates/app`.
 - Browser: folder tree, path bar, and the folder as a virtualized thumbnail
   grid or a Details table, switched with Ctrl+1 and Ctrl+2, the View menu or
   the toolbar. Thumbnails mode is the default; a toolbar slider sets the
-  thumbnail size. Both modes show the same entries and selection, and
-  switching keeps the same ones in view. The tree's roots are the drives,
-  including removable ones such as the camera's SD card. A click on a folder
-  in the tree opens and expands it, and leaves an expanded one expanded, so a
-  double-click doesn't collapse it; its arrow expands or collapses it without
-  opening it. Sort by name, date, size or type; multi-select with mouse and
-  keyboard. The browser opens with the view, sort order, thumbnail size and
-  tree width it was left with.
+  thumbnail size, and the View menu the tiles' shape. Both modes show the
+  same entries and selection, and switching keeps the same ones in view. The
+  tree's roots are the drives, including removable ones such as the camera's
+  SD card. A click on a folder in the tree opens and expands it, and leaves
+  an expanded one expanded, so a double-click doesn't collapse it; its arrow
+  expands or collapses it without opening it. Sort by name, date, size or
+  type; multi-select with mouse and keyboard. The browser opens with the
+  view, sort order, thumbnail size and shape and tree width it was left with.
 - Drives are checked every 2 seconds, asking only the removable ones, so a
   card put in or taken out shows up in the tree. When it's the open folder's
   drive, the folder is listed again: a card taken out shows the error.
@@ -518,6 +522,14 @@ mean rewriting `crates/app`.
   reason in a tooltip for a file that can't be shown, and a folder icon for
   folders. The status bar counts the thumbnails left to make. F5 retries the
   files that failed.
+- Tile shape: a tile fits its thumbnail into a space as wide as the
+  thumbnail size, shrunk to fit but never enlarged, and at the bottom of the
+  space, so its name is right under it. The space is 3:2 by default (View >
+  3:2 Thumbnails), the camera's shape, which its landscapes fill and its
+  portraits are as high as: two thirds of the size high, to the nearest
+  pixel. View > Square Thumbnails makes it square, as in Explorer: a
+  portrait is as large as a landscape, which has room above it. Switching
+  keeps the same entries in view; Details greys both items out.
 - Sorting keeps folders first in either direction. Names compare naturally
   (`DSC2` before `DSC10`) and ignore case. View > Sort by sorts by the same
   four, either way, as a click on a header's arrow does, in either mode.
