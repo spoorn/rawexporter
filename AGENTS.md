@@ -564,7 +564,11 @@ included, and the app is only built on Windows. In WSL, always pass
 `-p imangoe-core`. Code in `core` behind `cfg(windows)`, such as the drive
 list, only compiles in the Windows commands; the WSL checks never see it, so
 run the Windows ones too when changing it. From a Windows terminal,
-`cargo run -p imangoe` builds and opens the app.
+`cargo run -p imangoe` builds and opens the app. The `justfile` does the same
+from a Windows terminal or WSL: `just dev` runs the debug build and
+`just release` the release build, always on Windows, through `cmd.exe` from
+WSL. They're for the user: they take focus, so an agent's visual check uses
+the launch below instead.
 
 Every dependency is Rust, HEIF included, so nothing needs installing besides
 the toolchains. Debug builds optimize `hpvcd` alone (`[profile.dev.package]`

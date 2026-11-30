@@ -1,0 +1,14 @@
+# Windows has no `sh`, so recipes run through cmd.exe there.
+set windows-shell := ["cmd.exe", "/d", "/c"]
+
+# Windows' cargo: called directly from a Windows shell, and through cmd.exe from WSL,
+# where the Linux cargo would build a Linux app.
+cargo := if os() == "windows" { "cargo" } else { "/mnt/c/Windows/System32/cmd.exe /d /c cargo" }
+
+# Build the debug build and run it on Windows; its logs and panics print here.
+dev:
+    {{cargo}} run -p imangoe
+
+# Build the optimized build and run it on Windows.
+release:
+    {{cargo}} run -p imangoe --release
