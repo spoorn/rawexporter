@@ -1050,8 +1050,10 @@ impl Render for Browser {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1676,6 +1678,58 @@ mod tests {
         act(window, cx, |window, cx| window.press("shift-end", cx));
         let selected = cx.read(|cx| browser.read(cx).state.read(cx).selection().len());
         assert_eq!(selected, 9 - columns);
+    }
+
+    #[gpui_kit::test]
+    fn the_hover_highlight_follows_the_pointer(cx: &mut TestAppContext) {
+        // Folders alone: a thumbnail made would draw the grid again whatever the pointer does.
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let (window, browser) = open(dir.path(), cx);
+        let grid = cx.read(|cx| browser.read(cx).grid.clone());
+        let notified = Rc::new(Cell::new(0));
+        let _counting = cx.update(|cx| {
+            let notified = notified.clone();
+            cx.observe(&grid, move |_, _| notified.set(notified.get() + 1))
+        });
+        let tile_bounds = |index: usize, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("tile", index)).bounds()
+            })
+            .expect("find a tile")
+        };
+        // Moves the pointer as `window.hover` does, but without drawing the window again after:
+        // whether the grid asks to be drawn is what's tested.
+        let grid_redraws_after_moving_to = |position: Point<Pixels>, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("draw the window");
+            let before = notified.get();
+            cx.update_window(window, |_, window, cx| {
+                let moved = MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                };
+                window.dispatch_event(moved.to_platform_input(), cx);
+            })
+            .expect("move the pointer");
+            notified.get() > before
+        };
+        let (first, second) = (tile_bounds(0, cx), tile_bounds(1, cx));
+
+        assert!(
+            grid_redraws_after_moving_to(first.center(), cx),
+            "onto a tile"
+        );
+        assert!(
+            grid_redraws_after_moving_to(second.center(), cx),
+            "onto the next"
+        );
+        let below = point(second.center().x, second.bottom() + px(20.));
+        assert!(grid_redraws_after_moving_to(below, cx), "off the tiles");
     }
 
     #[gpui_kit::test]

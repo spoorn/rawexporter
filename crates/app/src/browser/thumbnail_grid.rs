@@ -413,6 +413,9 @@ impl ThumbnailGrid {
             })
             .child(
                 v_flex()
+                    // With an id, so GPUI draws the tile again as the pointer comes and goes.
+                    // Without one, its hover color stays where the grid was last drawn.
+                    .id("tile-box")
                     .size_full()
                     .p(px(TILE_PADDING))
                     .gap(px(NAME_GAP))

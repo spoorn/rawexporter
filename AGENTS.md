@@ -298,6 +298,13 @@ mean rewriting `crates/app`.
 - A drag follows the pointer outside the element it started on through
   `Window::on_mouse_event`, registered in a `canvas`'s paint closure every
   frame. A div's own `on_mouse_move` only fires while it's hovered.
+- `.hover(..)` only follows the pointer on an element with an `.id(..)`:
+  GPUI redraws for a change of hover from state it keeps for each element
+  with an id. Without one, the hover color stays where the last frame drew
+  it until something else redraws the view. A test's `window.hover` draws
+  the window again after moving the pointer, which hides this, so the
+  thumbnail grid's test sends the `MouseMoveEvent` itself and checks that
+  the grid asked to be drawn.
 - Input events: the mouse wheel arrives as `ScrollEvent` with
   `ScrollDelta::Lines`, a precision touchpad's two-finger scroll with
   `ScrollDelta::Pixels`, and a pinch as `PinchEvent` (`on_pinch`).
