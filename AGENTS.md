@@ -567,8 +567,9 @@ run the Windows ones too when changing it. From a Windows terminal,
 `cargo run -p imangoe` builds and opens the app. The `justfile` does the same
 from a Windows terminal or WSL: `just dev` runs the debug build and
 `just release` the release build, always on Windows, through `cmd.exe` from
-WSL. They're for the user: they take focus, so an agent's visual check uses
-the launch below instead.
+WSL, and `just clean` runs Windows' `cargo clean`, which deletes `target/`
+but not the WSL target dir. `dev` and `release` are for the user: they take
+focus, so an agent's visual check uses the launch below instead.
 
 Every dependency is Rust, HEIF included, so nothing needs installing besides
 the toolchains. Debug builds optimize `hpvcd` alone (`[profile.dev.package]`

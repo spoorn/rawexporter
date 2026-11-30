@@ -12,3 +12,7 @@ dev:
 # Build the optimized build and run it on Windows.
 release:
     {{cargo}} run -p imangoe --release
+
+# Delete the build artifacts in target, as cargo clean does.
+clean:
+    {{cargo}} clean

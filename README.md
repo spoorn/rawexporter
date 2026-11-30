@@ -46,7 +46,8 @@ executable is `target\release\imangoe.exe`.
 With [just](https://just.systems) installed, `just dev` builds and runs the
 debug build and `just release` the optimized one, from a Windows terminal or
 from WSL. Either way the app is built and opens on Windows: from WSL, the
-`justfile` calls Windows' cargo through `cmd.exe`.
+`justfile` calls Windows' cargo through `cmd.exe`. `just clean` deletes the
+build artifacts, as `cargo clean` does.
 
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and the folder
