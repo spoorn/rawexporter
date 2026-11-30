@@ -17,11 +17,9 @@ pub trait Clipboard: Send + Sync {
     /// With `picture`, one of them, a photo, a picture of it is promised too, for Paint and
     /// editors: it's made only when one asks. Returns the clipboard's sequence number after.
     fn copy_files(&self, paths: &[PathBuf], cut: bool, picture: Option<&Path>) -> Result<u32>;
-    /// Makes a JPEG of each photo at `paths` to share, the camera's own for an ARW, one made of
-    /// a HIF, a JPEG or PNG as it is, and puts those made on the clipboard as files. Gives what
-    /// became of each, in order, or why they couldn't be put on the clipboard. Slow for a HIF, so
-    /// call it off the UI thread.
-    fn copy_as_jpeg(&self, paths: &[PathBuf]) -> Result<Vec<Result<PathBuf>>>;
+    /// Starts on a JPEG to share of each photo at `paths`, for Copy as JPEG to put on the
+    /// clipboard as files: it makes room for them first, so call it off the UI thread.
+    fn jpegs(&self, paths: &[PathBuf]) -> Box<dyn Jpegs>;
     /// The files on the clipboard, if it holds any, and whether they were cut.
     fn files(&self) -> Result<Option<ClipboardFiles>>;
     /// Whether the clipboard holds files. Quick: it doesn't open the clipboard.
@@ -30,6 +28,20 @@ pub trait Clipboard: Send + Sync {
     fn sequence(&self) -> u32;
     /// Empties the clipboard if it still holds `files`, as once files cut have been pasted.
     fn clear_files(&self, files: &ClipboardFiles) -> Result<()>;
+}
+
+/// The JPEGs Copy as JPEG makes of a few photos, one at a time.
+pub trait Jpegs: Send {
+    /// The JPEG to share of the photo at `path`, one of those it was started on: the camera's
+    /// own for an ARW, one made of a HIF, a JPEG or PNG as it is. Slow for a HIF, so call it off
+    /// the UI thread.
+    fn make(&mut self, path: &Path) -> Result<PathBuf>;
+}
+
+impl Jpegs for clipboard::JpegBatch {
+    fn make(&mut self, path: &Path) -> Result<PathBuf> {
+        clipboard::JpegBatch::make(self, path)
+    }
 }
 
 /// Opens Windows' own windows for files.
@@ -48,17 +60,8 @@ impl Clipboard for SystemClipboard {
         clipboard::put_files(paths, cut, picture)
     }
 
-    fn copy_as_jpeg(&self, paths: &[PathBuf]) -> Result<Vec<Result<PathBuf>>> {
-        let made = clipboard::jpegs_for(paths, &clipboard::temp_folder());
-        let jpegs: Vec<PathBuf> = made
-            .iter()
-            .filter_map(|made| made.as_ref().ok())
-            .cloned()
-            .collect();
-        if !jpegs.is_empty() {
-            clipboard::put_files(&jpegs, false, None)?;
-        }
-        Ok(made)
+    fn jpegs(&self, paths: &[PathBuf]) -> Box<dyn Jpegs> {
+        Box::new(clipboard::JpegBatch::new(paths, &clipboard::temp_folder()))
     }
 
     fn files(&self) -> Result<Option<ClipboardFiles>> {
@@ -122,9 +125,25 @@ pub mod tests {
     pub struct TestClipboard {
         files: Mutex<Option<ClipboardFiles>>,
         picture: Mutex<Option<PathBuf>>,
-        as_jpeg: Mutex<Vec<PathBuf>>,
+        as_jpeg: Arc<Mutex<Vec<PathBuf>>>,
         sequence: AtomicU32,
         failing: Mutex<Vec<(PathBuf, String)>>,
+    }
+
+    /// The JPEGs a [`TestClipboard`] makes: the photos themselves, but for those it can't make.
+    struct TestJpegs {
+        asked: Arc<Mutex<Vec<PathBuf>>>,
+        failing: Vec<(PathBuf, String)>,
+    }
+
+    impl Jpegs for TestJpegs {
+        fn make(&mut self, path: &Path) -> Result<PathBuf> {
+            self.asked.lock().unwrap().push(path.to_path_buf());
+            match self.failing.iter().find(|(failing, _)| failing == path) {
+                Some((_, reason)) => Err(anyhow::anyhow!("{reason}")),
+                None => Ok(path.to_path_buf()),
+            }
+        }
     }
 
     impl TestClipboard {
@@ -179,30 +198,11 @@ pub mod tests {
             Ok(sequence)
         }
 
-        fn copy_as_jpeg(&self, paths: &[PathBuf]) -> Result<Vec<Result<PathBuf>>> {
-            self.as_jpeg.lock().unwrap().extend(paths.iter().cloned());
-            let failing = self.failing.lock().unwrap().clone();
-            let made: Vec<Result<PathBuf>> = paths
-                .iter()
-                .map(
-                    |path| match failing.iter().find(|(failing, _)| failing == path) {
-                        Some((_, reason)) => Err(anyhow::anyhow!("{reason}")),
-                        None => Ok(path.clone()),
-                    },
-                )
-                .collect();
-            let jpegs: Vec<PathBuf> = made
-                .iter()
-                .filter_map(|made| made.as_ref().ok())
-                .cloned()
-                .collect();
-            if !jpegs.is_empty() {
-                self.hold(Some(ClipboardFiles {
-                    paths: jpegs,
-                    cut: false,
-                }));
-            }
-            Ok(made)
+        fn jpegs(&self, _: &[PathBuf]) -> Box<dyn Jpegs> {
+            Box::new(TestJpegs {
+                asked: self.as_jpeg.clone(),
+                failing: self.failing.lock().unwrap().clone(),
+            })
         }
 
         fn files(&self) -> Result<Option<ClipboardFiles>> {

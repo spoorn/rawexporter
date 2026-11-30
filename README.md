@@ -79,9 +79,9 @@ on the selection in the folder and on the photo shown in the viewer:
 - Copy as JPEG (Ctrl+Shift+C) puts a JPEG of each photo selected on the
   clipboard, for sharing in a chat, where a raw file can't be shown and is
   often too large: the camera's own full-size JPEG of an ARW, and one made of
-  a HIF, which takes a moment each. A JPEG or PNG goes as it is. Copy Path
-  (Alt+Shift+C) copies the paths of what's selected, each in quotes, or the
-  folder's.
+  a HIF, which takes a moment each. A JPEG or PNG goes as it is. Copying an
+  ARW with Copy says so in its notification. Copy Path (Alt+Shift+C) copies
+  the paths of what's selected, each in quotes, or the folder's.
 - Rename… (F2) keeps the extension, and renames the photo's other formats,
   such as the HIF of an ARW, along with it, unless you untick them. A name
   the folder already has, or one Windows doesn't take, says so and renames
@@ -97,6 +97,13 @@ on the selection in the folder and on the photo shown in the viewer:
   Photo Details… (Ctrl+I) the camera, lens and exposure settings, with the
   file's size and dates.
 - New Folder… (Ctrl+Shift+N) makes a folder in the one shown.
+
+Copy as JPEG and Delete show in the status bar while they work, in the viewer
+too, as `Making JPEGs: 3 of 12 · DSC00274.HIF`, with a bar and a Cancel
+button. Cancel stops once the photo being worked on is done: a cancelled Copy
+as JPEG leaves the clipboard as it was, and a cancelled delete leaves the
+photos it hadn't got to. Until it's done, the commands that change files or
+the clipboard are greyed out; browsing and viewing photos go on.
 
 View > Sort by sorts by name, date modified, size or type, either way, in
 either view. In the viewer, right-click a photo for the same file commands,
@@ -117,7 +124,8 @@ cargo run -p imangoe
 ```
 
 For an optimized build, run `cargo build -p imangoe --release`. The
-executable is `target\release\imangoe.exe`.
+executable is `target\release\imangoe.exe`. Debug builds optimize the code
+that decodes and makes pictures too, so photos show nearly as quickly there.
 
 With [just](https://just.systems) installed, `just dev` builds and runs the
 debug build and `just release` the optimized one, from a Windows terminal or

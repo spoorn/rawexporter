@@ -204,7 +204,8 @@ pub struct Availability {
     pub selected: bool,
     /// The clipboard holds files, to paste.
     pub clipboard_files: bool,
-    /// A delete or a rename is under way: the files wait until it's done.
+    /// A delete, a rename or Copy as JPEG is under way: the commands that change files or the
+    /// clipboard wait until it's done.
     pub busy: bool,
     /// The folder shows as thumbnails rather than details.
     pub thumbnails: bool,
@@ -427,7 +428,7 @@ pub fn commands() -> Vec<Command> {
             .keys(&["ctrl-shift-n"])
             .menu(File, 1)
             .in_context_menus(&[(Folder, 3)])
-            .available_when(|available| !available.viewing && available.folder),
+            .available_when(|available| !available.viewing && available.folder && !available.busy),
         Command::new::<Rename>("Rename…")
             .keys(&["f2"])
             .on_files()
@@ -541,18 +542,20 @@ pub fn commands() -> Vec<Command> {
             .available_when(|available| {
                 !available.viewing && available.selected && !available.busy
             }),
-        // One photo goes with its picture, so Ctrl+C pastes into Paint as into Explorer.
+        // One photo goes with its picture, so Ctrl+C pastes into Paint as into Explorer. The
+        // clipboard's commands wait for a job too: Copy as JPEG would replace what they copied.
         Command::new::<CopyFiles>("Copy")
             .keys(&["ctrl-c"])
             .on_files()
             .menu(Edit, 0)
             .in_context_menus(&[(Selection, 1), (Viewer, 0)])
             .available_when(|available| {
-                if available.viewing {
-                    available.viewer_photo
-                } else {
-                    available.selected
-                }
+                !available.busy
+                    && if available.viewing {
+                        available.viewer_photo
+                    } else {
+                        available.selected
+                    }
             }),
         // For chats, under their limits: an ARW's 30 MB raw can't be shown there.
         Command::new::<CopyAsJpeg>("Copy as JPEG")
@@ -561,11 +564,12 @@ pub fn commands() -> Vec<Command> {
             .menu(Edit, 0)
             .in_context_menus(&[(Selection, 1), (Viewer, 0)])
             .available_when(|available| {
-                if available.viewing {
-                    available.viewer_photo
-                } else {
-                    available.selected_photos
-                }
+                !available.busy
+                    && if available.viewing {
+                        available.viewer_photo
+                    } else {
+                        available.selected_photos
+                    }
             }),
         Command::new::<PasteFiles>("Paste")
             .keys(&["ctrl-v"])
@@ -585,11 +589,12 @@ pub fn commands() -> Vec<Command> {
             .menu(Edit, 0)
             .in_context_menus(&[(Selection, 1), (Folder, 5), (Viewer, 0)])
             .available_when(|available| {
-                if available.viewing {
-                    available.viewer_photo
-                } else {
-                    available.folder
-                }
+                !available.busy
+                    && if available.viewing {
+                        available.viewer_photo
+                    } else {
+                        available.folder
+                    }
             }),
         Command::new::<SelectAll>("Select All")
             .keys(&["ctrl-a"])
@@ -1435,16 +1440,27 @@ mod tests {
                 "Move All Photos by Format…"
             ]
         );
-        // A delete under way: nothing else is renamed, moved or deleted meanwhile.
+        // A job under way, or a rename: nothing else is made, renamed, moved or deleted
+        // meanwhile, and nothing goes on the clipboard, which Copy as JPEG would replace.
         let busy = Availability {
             busy: true,
             delete: false,
             ..everything_available()
         };
         assert_eq!(
+            items(&menus(&busy), "Edit")[..5],
+            [
+                "(Cut)",
+                "(Copy)",
+                "(Copy as JPEG)",
+                "(Paste)",
+                "(Copy Path)"
+            ]
+        );
+        assert_eq!(
             items(&menus(&busy), "File")[3..12],
             [
-                "New Folder…",
+                "(New Folder…)",
                 "(Rename…)",
                 "(Move to…)",
                 "(Copy to…)",

@@ -7,6 +7,7 @@
 mod details_table;
 mod file_commands;
 mod folder_tree;
+mod job;
 mod path_bar;
 mod selection;
 mod state;
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{AppMenuBar, PopupMenu};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
@@ -58,10 +60,14 @@ use details_table::{DetailsTable, NO_ROW};
 /// sizes and times as it does too.
 pub(crate) use details_table::{format_modified, format_size, format_taken};
 use folder_tree::{FolderTree, FolderTreeEvent};
+/// The viewer shows the job under way in its status bar, as the browser does.
+pub(crate) use job::Job;
+use job::JobKind;
 use path_bar::{PathBar, PathBarEvent};
 use selection::{InView, Layout, Movement};
 pub use state::ViewMode;
 use state::{BrowserState, Contents, LoadRequest};
+pub(crate) use status_bar::job_status;
 use thumbnail_grid::{MAX_TILE_SIZE, MIN_TILE_SIZE, ThumbnailGrid};
 
 /// Opens the entry at an index in the open folder, for a double-click in either view.
@@ -76,6 +82,39 @@ const TILE_SIZE_STEP: f32 = 8.;
 
 /// How long a folder may take to list before "Loading…" shows, so a quick one doesn't flash it.
 const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(300);
+
+/// How many photos a delete takes out of the folder at a time, as they go. One at a time, the
+/// viewer would show each format of a shot alone as the others went; a shot's few go together.
+const FORGET_EVERY: usize = 8;
+
+/// A job under way, with the task that runs it, which stops when dropped.
+struct Running {
+    job: Job,
+    _task: Task<()>,
+}
+
+/// What became of the photos a delete has got to.
+#[derive(Default)]
+struct Deleted {
+    /// How many it has tried.
+    tried: usize,
+    /// Those gone that the folder still shows.
+    gone: Vec<PathBuf>,
+    /// How many of those gone have left the folder.
+    forgotten: usize,
+    /// Those Windows wouldn't take into the Recycle Bin.
+    refused: Vec<PathBuf>,
+    /// Those that couldn't be deleted, and why.
+    failed: Vec<(PathBuf, String)>,
+}
+
+impl Deleted {
+    /// Those gone that the folder still shows, for them to leave it.
+    fn take_gone(&mut self) -> Vec<PathBuf> {
+        self.forgotten += self.gone.len();
+        std::mem::take(&mut self.gone)
+    }
+}
 
 pub struct Browser {
     state: Entity<BrowserState>,
@@ -114,8 +153,11 @@ pub struct Browser {
     deleting: Option<Task<()>>,
     /// Renames a photo, with the others of its shot, or a folder. One rename at a time.
     renaming: Option<Task<()>>,
-    /// Puts a photo on the clipboard; a newer one takes its place.
+    /// Puts files on the clipboard; a newer copy takes its place.
     copying: Option<Task<()>>,
+    /// Copy as JPEG, or a delete, under way in the background, which the status bar shows. One
+    /// at a time: the commands that change files or the clipboard wait until it's done.
+    job: Option<Running>,
     /// Asks Windows for a window, or reads a photo's details or makes a folder.
     asking: Option<Task<()>>,
     /// Which menu the Details table's last right press opens.
@@ -243,6 +285,7 @@ impl Browser {
             deleting: None,
             renaming: None,
             copying: None,
+            job: None,
             asking: None,
             table_menu,
             cut_on_clipboard: None,
@@ -391,8 +434,12 @@ impl Browser {
                 .map(|browser| browser.read(cx).availability(cx))
                 .unwrap_or_default()
         });
-        let viewer =
-            cx.new(|cx| Viewer::new(photo, preview_cap, cx).with_availability(availability));
+        let job = self.job.as_ref().map(|running| running.job.clone());
+        let viewer = cx.new(|cx| {
+            Viewer::new(photo, preview_cap, cx)
+                .with_availability(availability)
+                .with_job(job)
+        });
         self.viewer_events = vec![
             cx.subscribe_in(&viewer, window, Self::on_viewer_event),
             // The View menu checks Fit to Window or 100%, and greys out zooming past either end.
@@ -445,13 +492,14 @@ impl Browser {
             ViewerEvent::Act(action, paths) => {
                 self.viewer_command(*action, paths.clone(), window, cx);
             }
+            ViewerEvent::CancelJob => self.cancel_job(cx),
             ViewerEvent::Close => self.close_viewer(window, cx),
         }
     }
 
     /// Asks before deleting the photos at `paths`, once it's known whether they'd go to the
     /// Recycle Bin. The dialog says that the `folders` selected with them stay. One delete at a
-    /// time: asked while one is under way, it does nothing.
+    /// time: asked while one is under way, or another job, it does nothing.
     fn ask_to_delete(
         &mut self,
         paths: Vec<PathBuf>,
@@ -462,7 +510,7 @@ impl Browser {
         let Some(folder) = paths.first().and_then(|path| path.parent()) else {
             return;
         };
-        if self.deleting.is_some() || self.renaming.is_some() {
+        if self.deleting.is_some() || self.renaming.is_some() || self.job.is_some() {
             return;
         }
         let (bin, folder) = (self.system.bin.clone(), folder.to_path_buf());
@@ -524,8 +572,9 @@ impl Browser {
         );
     }
 
-    /// Deletes the photos at `paths` in the background: to the Recycle Bin, or with
-    /// `permanently`, for good.
+    /// Deletes the photos at `paths` in the background, to the Recycle Bin, or with
+    /// `permanently`, for good: a job, one photo at a time, which the status bar shows and Cancel
+    /// stops between photos. Those gone leave the folder a few at a time.
     fn delete_photos(
         &mut self,
         paths: Vec<PathBuf>,
@@ -533,58 +582,98 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The dialog is modal, so nothing else can be under way. Were it, its result would be
-        // lost with its task.
-        if self.deleting.is_some() {
+        // The dialog is modal, and the other jobs grey out Delete. Were one under way, its result
+        // would be lost with its task.
+        let Some(first) = paths.first() else {
+            return;
+        };
+        if self.job.is_some() {
             return;
         }
+        let kind = if permanently {
+            JobKind::DeletingPermanently
+        } else {
+            JobKind::Recycling
+        };
+        let mut job = Job::new(kind, paths.len());
+        job.start_on(file_commands::name_of(first));
         let bin = self.system.bin.clone();
-        let work = cx.background_spawn({
-            let paths = paths.clone();
-            async move {
-                if permanently {
-                    bin.delete_permanently(&paths)
-                } else {
-                    bin.recycle(&paths)
+        let task = cx.spawn_in(window, async move |browser, cx| {
+            let mut deleted = Deleted::default();
+            for path in &paths {
+                let goes_on = browser.update(cx, |browser, cx| browser.job_goes_on(path, cx));
+                if !matches!(goes_on, Ok(true)) {
+                    break;
+                }
+                let (bin, one) = (bin.clone(), [path.clone()]);
+                let outcome = cx
+                    .background_spawn(async move {
+                        let outcomes = if permanently {
+                            bin.delete_permanently(&one)
+                        } else {
+                            bin.recycle(&one)
+                        };
+                        outcomes.into_iter().next()
+                    })
+                    .await
+                    .unwrap_or_else(|| Outcome::Failed("Windows didn't answer".to_owned()));
+                deleted.tried += 1;
+                match outcome {
+                    Outcome::Deleted | Outcome::Missing => deleted.gone.push(path.clone()),
+                    Outcome::NoRecycleBin => deleted.refused.push(path.clone()),
+                    Outcome::Failed(reason) => deleted.failed.push((path.clone(), reason)),
+                }
+                let gone = (deleted.gone.len() >= FORGET_EVERY).then(|| deleted.take_gone());
+                let noted = browser.update(cx, |browser, cx| {
+                    browser.job_did_one(cx);
+                    if let Some(gone) = gone {
+                        browser.forget_deleted(&gone, cx);
+                    }
+                });
+                if noted.is_err() {
+                    return;
                 }
             }
-        });
-        self.deleting = Some(cx.spawn_in(window, async move |browser, cx| {
-            let outcomes = work.await;
             let _ = browser.update_in(cx, |browser, window, cx| {
-                browser.deleting = None;
-                browser.finish_delete(paths, outcomes, window, cx);
+                browser.end_job(cx);
+                browser.finish_delete(deleted, paths.len(), window, cx);
             });
-        }));
-        self.update_menus(cx);
+        });
+        self.start_job(job, task, cx);
     }
 
-    /// Takes what became of the photos at `paths`. Those gone leave the folder, and the viewer
-    /// moves on from them. Those Windows wouldn't take into the Recycle Bin are offered for
-    /// deleting for good, and a notification says why the others couldn't be deleted.
+    /// Takes what became of the photos a delete of `total` got to. Those gone leave the folder,
+    /// and the viewer moves on from them, and a notification says why any others couldn't be
+    /// deleted. Unless the delete was cancelled, those Windows wouldn't take into the Recycle Bin
+    /// are offered for deleting for good; cancelled, a notification says how many went.
     fn finish_delete(
         &mut self,
-        paths: Vec<PathBuf>,
-        outcomes: Vec<Outcome>,
+        mut deleted: Deleted,
+        total: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (mut gone, mut refused, mut failed) = (Vec::new(), Vec::new(), Vec::new());
-        for (path, outcome) in paths.into_iter().zip(outcomes) {
-            match outcome {
-                Outcome::Deleted | Outcome::Missing => gone.push(path),
-                Outcome::NoRecycleBin => refused.push(path),
-                Outcome::Failed(reason) => failed.push((path, reason)),
-            }
-        }
+        let gone = deleted.take_gone();
         if !gone.is_empty() {
             self.forget_deleted(&gone, cx);
         }
-        if !failed.is_empty() {
-            delete::report_failures(&failed, window, cx);
+        if !deleted.failed.is_empty() {
+            delete::report_failures(&deleted.failed, window, cx);
         }
-        if !refused.is_empty() {
-            self.offer_to_delete(refused, Way::Refused, 0, window, cx);
+        if deleted.tried < total {
+            let photos = if total == 1 { "photo" } else { "photos" };
+            file_commands::tell(
+                NotificationType::Info,
+                format!(
+                    "Cancelled: {} of {total} {photos} deleted",
+                    deleted.forgotten
+                ),
+                None,
+                window,
+                cx,
+            );
+        } else if !deleted.refused.is_empty() {
+            self.offer_to_delete(deleted.refused, Way::Refused, 0, window, cx);
         }
         self.update_menus(cx);
     }
@@ -611,6 +700,63 @@ impl Browser {
         let entries = state.entries().to_vec();
         self.viewer_contents = state.contents_version();
         viewer.update(cx, |viewer, cx| viewer.deleted(&entries, cx));
+    }
+
+    /// Starts `job`, which `task` runs, telling the browser as it goes.
+    fn start_job(&mut self, job: Job, task: Task<()>, cx: &mut Context<Self>) {
+        self.job = Some(Running { job, _task: task });
+        self.job_changed(cx);
+    }
+
+    /// The job is at the photo at `path` now, unless Cancel was pressed: it's to stop then, and
+    /// this says so with false.
+    fn job_goes_on(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(running) = &mut self.job else {
+            return false;
+        };
+        if running.job.is_cancelling() {
+            return false;
+        }
+        running.job.start_on(file_commands::name_of(path));
+        self.job_changed(cx);
+        true
+    }
+
+    /// The job is done with the photo it was at.
+    fn job_did_one(&mut self, cx: &mut Context<Self>) {
+        if let Some(running) = &mut self.job {
+            running.job.finish_one();
+            self.job_changed(cx);
+        }
+    }
+
+    /// Cancel was pressed: the job stops once it's done with the photo it's at.
+    fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(running) = self
+            .job
+            .as_mut()
+            .filter(|running| !running.job.is_cancelling())
+        {
+            running.job.cancel();
+            self.job_changed(cx);
+        }
+    }
+
+    /// The job has stopped, and the commands it held back can run again. Its task calls this
+    /// last, as it drops the task.
+    fn end_job(&mut self, cx: &mut Context<Self>) {
+        self.job = None;
+        self.job_changed(cx);
+    }
+
+    /// The status bars, the viewer's too, and the menus follow the job.
+    fn job_changed(&mut self, cx: &mut Context<Self>) {
+        let job = self.job.as_ref().map(|running| running.job.clone());
+        if let Some(viewer) = &self.viewer {
+            viewer.update(cx, |viewer, cx| viewer.set_job(job, cx));
+        }
+        self.update_menus(cx);
+        cx.notify();
     }
 
     /// Opens Move by Format on the photos selected, with `selected`, or else on all the folder's.
@@ -782,7 +928,7 @@ impl Browser {
     fn availability(&self, cx: &App) -> Availability {
         let state = self.state.read(cx);
         let thumbnails = state.view() == ViewMode::Thumbnails;
-        let busy = self.deleting.is_some() || self.renaming.is_some();
+        let busy = self.deleting.is_some() || self.renaming.is_some() || self.job.is_some();
         if let Some(viewer) = &self.viewer {
             let viewer = viewer.read(cx);
             return Availability {
@@ -4236,6 +4382,121 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn copy_as_jpeg_shows_in_the_status_bar_and_cancel_keeps_the_clipboard(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = photos();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        let before = vec![dir.path().join("b.png")];
+        doubles.clipboard.put_from_elsewhere(&before, false);
+        select_tiles(&[1, 3, 4], window, cx);
+
+        // Started, before any JPEG is made.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-shift-c", cx))
+            .expect("press in the window");
+
+        // In place of the folder's counts. Meanwhile the commands that change the files or the
+        // clipboard wait, their keys too.
+        assert_eq!(
+            says("status-job", window, cx),
+            "Making JPEGs: 1 of 3 · a.png"
+        );
+        assert_eq!(
+            menu("Edit", cx)[..5],
+            [
+                "(Cut)",
+                "(Copy)",
+                "(Copy as JPEG)",
+                "(Paste)",
+                "(Copy Path)"
+            ]
+        );
+        assert!(menu("File", cx).contains(&"(New Folder…)".to_owned()));
+        cx.update_window(window, |_, window, cx| {
+            window.press("ctrl-c", cx);
+            window.click("job-cancel", cx);
+        })
+        .expect("press in the window");
+        assert_eq!(says("job-cancel", window, cx), "Cancelling…");
+        settle(window, cx);
+
+        assert!(
+            doubles.clipboard.as_jpeg().is_empty(),
+            "it stopped before the first"
+        );
+        let held = doubles.clipboard.held().map(|files| files.paths);
+        assert_eq!(held, Some(before), "the clipboard keeps what it had");
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copy as JPEG cancelled: nothing was copied"
+        );
+        assert_eq!(says("status-summary", window, cx), "1 folder, 4 images");
+        assert_eq!(menu("Edit", cx)[1], "Copy");
+
+        // Left to run, it makes them all.
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(doubles.clipboard.as_jpeg().len(), 3);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied 3 photos to share: ready to paste"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_viewer_shows_the_job_too_and_cancels_it(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 4_usize), cx)
+        });
+
+        cx.update_window(window, |_, window, cx| window.press("ctrl-shift-c", cx))
+            .expect("press in the viewer");
+
+        // In place of the photo's name.
+        assert_eq!(says("status-job", window, cx), "Making a JPEG of c.hif");
+        cx.update_window(window, |_, window, cx| window.click("job-cancel", cx))
+            .expect("click in the viewer");
+        settle(window, cx);
+        assert!(doubles.clipboard.as_jpeg().is_empty());
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copy as JPEG cancelled: nothing was copied"
+        );
+        assert_eq!(says("viewer-name", window, cx), "c.hif");
+    }
+
+    #[gpui_kit::test]
+    fn a_delete_shows_in_the_status_bar_and_cancel_stops_it(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        select_tiles(&[1, 2, 4], window, cx);
+        act(window, cx, |window, cx| window.press("delete", cx));
+
+        // Said yes to, before any photo goes.
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .expect("press in the dialog");
+
+        assert_eq!(says("status-job", window, cx), "Deleting: 1 of 3 · a.png");
+        assert!(menu("File", cx).contains(&"(Delete…)".to_owned()));
+        cx.update_window(window, |_, window, cx| window.click("job-cancel", cx))
+            .expect("click in the status bar");
+        settle(window, cx);
+        assert!(doubles.bin.recycled().is_empty());
+        assert_eq!(names(&browser, cx).len(), 5);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Cancelled: 0 of 3 photos deleted"
+        );
+
+        // Left to run, they all go.
+        act(window, cx, |window, cx| window.press("delete", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(doubles.bin.recycled(), ["a.png", "b.png", "c.hif"]);
+        assert_eq!(says("status-summary", window, cx), "1 folder, 1 image");
+    }
+
+    #[gpui_kit::test]
     fn renames_a_photo_with_the_other_format_of_its_shot(cx: &mut TestAppContext) {
         let dir = shoot();
         let (window, browser) = open(dir.path(), cx);
@@ -4622,11 +4883,20 @@ mod tests {
             [dir.path().join("Selects"), arw.clone(), hif.clone()]
         );
         assert!(!held.cut);
+        // A chat takes an ARW as its raw file, which it can't show.
         assert_eq!(
             says("file-notice", window, cx),
-            "Copied 3 items: ready to paste"
+            "Copied 3 items: ready to paste. To share them in a chat, Copy as JPEG (Ctrl+Shift+C) \
+             copies JPEGs instead"
         );
         assert_eq!(doubles.clipboard.picture(), None, "no picture of three");
+        select_tiles(&[1], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied DSC00001.ARW: ready to paste. To share it in a chat, Copy as JPEG \
+             (Ctrl+Shift+C) copies its JPEG instead"
+        );
 
         select_tiles(&[1, 2], window, cx);
         act(window, cx, |window, cx| window.press("ctrl-x", cx));

@@ -20,7 +20,10 @@ use imangoe_core::format::ImageFormat;
 use imangoe_core::{details, fileops};
 
 use super::Browser;
-use crate::commands::{self, ContextItem, ContextMenu, CutFiles, FileAction, PasteFiles};
+use super::job::{Job, JobKind};
+use crate::commands::{
+    self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
+};
 use crate::move_by_format::{self, Kind, Scope};
 use crate::name_dialog::{self, Named, Request};
 use crate::photo_details;
@@ -242,14 +245,19 @@ impl Browser {
         self.state.read(cx).location().map(Path::to_path_buf)
     }
 
+    /// Whether the command whose action is `A` can run now, as its menu item says: a key does
+    /// nothing when its item is greyed out.
+    fn available<A: 'static>(&self, cx: &App) -> bool {
+        let availability = self.availability(cx);
+        commands::commands()
+            .iter()
+            .find(|command| command.action().as_any().is::<A>())
+            .is_some_and(|command| command.is_available(&availability))
+    }
+
     /// Cuts what's selected to the clipboard: Copy, marked to move.
     pub(super) fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let availability = self.availability(cx);
-        let can_cut = commands::commands()
-            .iter()
-            .find(|command| command.action().as_any().is::<CutFiles>())
-            .is_some_and(|command| command.is_available(&availability));
-        if can_cut {
+        if self.available::<CutFiles>(cx) {
             let paths = self.selected(cx).into_iter().map(|e| e.path).collect();
             self.copy_files(paths, true, None, window, cx);
         }
@@ -300,7 +308,7 @@ impl Browser {
                         tell(
                             NotificationType::Success,
                             format!("{verb} {what}"),
-                            Some(then.to_owned()),
+                            Some(format!("{then}{}", share_hint(&paths, cut))),
                             window,
                             cx,
                         );
@@ -347,11 +355,7 @@ impl Browser {
     /// they were cut. Folders, and files that aren't photos, are left out, and a cut pasted back
     /// into its own folder does nothing.
     pub(super) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let availability = self.availability(cx);
-        let can_paste = commands::commands()
-            .iter()
-            .find(|command| command.action().as_any().is::<PasteFiles>())
-            .is_some_and(|command| command.is_available(&availability));
+        let can_paste = self.available::<PasteFiles>(cx);
         let Some(folder) = self.location(cx).filter(|_| can_paste) else {
             return;
         };
@@ -465,51 +469,98 @@ impl Browser {
         }
     }
 
-    /// Puts a JPEG of each of the photos at `photos` on the clipboard as files, to share, made in
-    /// the background. Those that can't be made are named in the notification; the rest go.
-    /// Asked again meanwhile, the newer photos go there instead.
+    /// Puts a JPEG of each of the photos at `photos` on the clipboard as files, to share: a job,
+    /// which makes them one at a time in the background, as the status bar shows. Cancel stops it
+    /// between photos, and the clipboard keeps what it had. Those that can't be made are named in
+    /// the notification; the rest go.
     fn copy_as_jpeg(&mut self, photos: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if photos.is_empty() {
+        let Some(first) = photos.first() else {
+            return;
+        };
+        if self.job.is_some() {
             return;
         }
-        self.forget_cut(cx);
+        let mut job = Job::new(JobKind::MakingJpegs, photos.len());
+        job.start_on(name_of(first));
         let what = match photos.as_slice() {
             [photo] => name_of(photo),
             _ => format!("{} photos", photos.len()),
         };
-        // A HIF is decoded and made into a JPEG, which takes a moment: say so meanwhile.
-        let heif = photos
-            .iter()
-            .any(|photo| ImageFormat::from_path(photo) == Some(ImageFormat::Heif));
-        if heif {
-            let making = match photos.as_slice() {
-                [photo] => format!("Making a JPEG of {}…", name_of(photo)),
-                _ => format!("Making JPEGs of {what}…"),
-            };
-            tell(NotificationType::Info, making, None, window, cx);
-        }
         let clipboard = self.system.clipboard.clone();
-        let work = cx.background_spawn({
-            let photos = photos.clone();
-            async move { clipboard.copy_as_jpeg(&photos) }
-        });
-        self.copying = Some(cx.spawn_in(window, async move |browser, cx| {
-            let result = work.await;
+        let task = cx.spawn_in(window, async move |browser, cx| {
+            let started = {
+                let (clipboard, photos) = (clipboard.clone(), photos.clone());
+                cx.background_spawn(async move { clipboard.jpegs(&photos) })
+            };
+            let mut batch = started.await;
+            let mut made = Vec::new();
+            for photo in &photos {
+                let goes_on = browser.update(cx, |browser, cx| browser.job_goes_on(photo, cx));
+                if !matches!(goes_on, Ok(true)) {
+                    break;
+                }
+                let photo = photo.clone();
+                let (back, jpeg) = cx
+                    .background_spawn(async move {
+                        let jpeg = batch.make(&photo);
+                        (batch, jpeg)
+                    })
+                    .await;
+                batch = back;
+                made.push(jpeg);
+                if browser
+                    .update(cx, |browser, cx| browser.job_did_one(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            // Cancel pressed while the last photo was made counts too.
+            let cancelling = browser.update(cx, |browser, _| {
+                let running = browser.job.as_ref();
+                running.is_none_or(|running| running.job.is_cancelling())
+            });
+            let cancelled = made.len() < photos.len() || cancelling.unwrap_or(true);
+            let jpegs: Vec<PathBuf> = made
+                .iter()
+                .filter_map(|made| made.as_ref().ok())
+                .cloned()
+                .collect();
+            let put = if cancelled || jpegs.is_empty() {
+                None
+            } else {
+                let work =
+                    cx.background_spawn(async move { clipboard.copy_files(&jpegs, false, None) });
+                Some(work.await)
+            };
             let _ = browser.update_in(cx, |browser, window, cx| {
-                browser.copying = None;
-                match result {
-                    Ok(made) => said_how_jpegs_went(&photos, made, window, cx),
-                    Err(error) => tell(
+                browser.end_job(cx);
+                match put {
+                    _ if cancelled => tell(
+                        NotificationType::Info,
+                        "Copy as JPEG cancelled".to_owned(),
+                        Some("nothing was copied".to_owned()),
+                        window,
+                        cx,
+                    ),
+                    Some(Err(error)) => tell(
                         NotificationType::Error,
                         format!("Couldn't copy {what}"),
                         Some(reason(&error)),
                         window,
                         cx,
                     ),
+                    put => {
+                        if put.is_some() {
+                            // The clipboard holds the JPEGs now, rather than what was cut.
+                            browser.forget_cut(cx);
+                        }
+                        said_how_jpegs_went(&photos, made, window, cx);
+                    }
                 }
-                browser.update_menus(cx);
             });
-        }));
+        });
+        self.start_job(job, task, cx);
     }
 
     /// Puts `paths` on the clipboard as text, each in quotes on a line of its own, as Explorer's
@@ -699,7 +750,7 @@ impl Browser {
             .map(|entry| entry.path.clone())
             .collect();
         let folders = state.entries().len() - photos.len();
-        if !photos.is_empty() && self.deleting.is_none() && self.renaming.is_none() {
+        if !photos.is_empty() {
             self.ask_to_delete(photos, folders, window, cx);
         }
     }
@@ -789,6 +840,9 @@ impl Browser {
 
     /// Asks for a name and makes a folder of it in the open folder, then selects it there.
     pub(super) fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.available::<NewFolder>(cx) {
+            return;
+        }
         let Some(folder) = self.location(cx) else {
             return;
         };
@@ -923,9 +977,21 @@ fn said_how_jpegs_went(
     tell(kind, title, Some(detail), window, cx);
 }
 
+/// What to add when `paths` are copied, unless `cut`, with an ARW among them: a chat takes an ARW
+/// pasted as its raw file, which it can't show and which is mostly over its limit, so Copy as
+/// JPEG is the one for sharing. Empty otherwise.
+fn share_hint(paths: &[PathBuf], cut: bool) -> &'static str {
+    let arw = |path: &PathBuf| ImageFormat::from_path(path) == Some(ImageFormat::Arw);
+    match paths {
+        _ if cut || !paths.iter().any(arw) => "",
+        [_] => ". To share it in a chat, Copy as JPEG (Ctrl+Shift+C) copies its JPEG instead",
+        _ => ". To share them in a chat, Copy as JPEG (Ctrl+Shift+C) copies JPEGs instead",
+    }
+}
+
 /// Says how a file command went, in a notification that takes the place of the last one. A test
 /// reads it as the title, and the detail after a colon.
-fn tell(
+pub(super) fn tell(
     kind: NotificationType,
     title: String,
     detail: Option<String>,
@@ -969,7 +1035,7 @@ fn reason(error: &anyhow::Error) -> String {
     }
 }
 
-fn name_of(path: &Path) -> String {
+pub(super) fn name_of(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())

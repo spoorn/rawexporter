@@ -1,12 +1,17 @@
-//! The line at the bottom: what the open folder holds, how many thumbnails are left to make, and
-//! what's selected.
+//! The line at the bottom: what the open folder holds, or the job under way, how many thumbnails
+//! are left to make, and what's selected.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Role, SharedString, TestSupportExt as _, div, px};
+use gpui_kit::{
+    App, ClickEvent, Context, Role, SharedString, TestSupportExt as _, Window, div, px,
+};
 
 use super::Browser;
 use super::details_table::format_size;
+use super::job::Job;
 use super::state::{BrowserState, Contents, ViewMode};
 
 impl Browser {
@@ -24,10 +29,26 @@ impl Browser {
             ViewMode::Details => String::new(),
         });
         let selection = SharedString::from(selection_summary(state));
+        // A job under way shows in place of what the folder holds.
+        let start = match &self.job {
+            Some(running) => job_status(
+                &running.job,
+                cx.listener(|browser, _: &ClickEvent, _, cx| browser.cancel_job(cx)),
+            )
+            .into_any_element(),
+            None => div()
+                .id("status-summary")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(summary.clone())
+                .child(summary)
+                .into_any_element(),
+        };
         let theme = cx.theme();
         h_flex()
             .flex_none()
             .justify_between()
+            .gap_4()
             .h(px(26.))
             .px_3()
             .border_t_1()
@@ -35,16 +56,10 @@ impl Browser {
             .bg(theme.status_bar)
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child(
-                div()
-                    .id("status-summary")
-                    .role(Role::Status)
-                    .test_support()
-                    .aria_label(summary.clone())
-                    .child(summary),
-            )
+            .child(start)
             .child(
                 h_flex()
+                    .flex_none()
                     .gap_4()
                     .child(
                         div()
@@ -62,6 +77,47 @@ impl Browser {
                     ),
             )
     }
+}
+
+/// The job under way, as the status bars show it: what it's doing, a bar of how far it's got, and
+/// Cancel, whose click goes to `on_cancel`, reading "Cancelling…" once pressed.
+pub(crate) fn job_status(
+    job: &Job,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let text = SharedString::from(job.text());
+    let cancelling = job.is_cancelling();
+    h_flex()
+        .min_w_0()
+        .gap_2()
+        .child(
+            div()
+                .id("status-job")
+                .min_w_0()
+                .truncate()
+                .role(Role::Status)
+                .test_support()
+                .aria_label(text.clone())
+                .child(text),
+        )
+        .child(
+            Progress::new("job-progress")
+                .xsmall()
+                .flex_none()
+                .w(px(96.))
+                .value(job.percent()),
+        )
+        .child(
+            Button::new("job-cancel")
+                .xsmall()
+                .label(if cancelling {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                })
+                .disabled(cancelling)
+                .on_click(on_cancel),
+        )
 }
 
 /// How many thumbnails are left to make, such as `Loading thumbnails: 12 left`; empty when there

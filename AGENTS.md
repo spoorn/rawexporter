@@ -41,7 +41,10 @@ and Edit menus have the file commands for the selection or the photo shown:
 Cut, Copy and Paste of files as in Explorer, Copy as JPEG, Copy Path, Rename…
 (with the other formats of a shot), Move to…, Copy to…, Delete…, Show in
 Explorer, Windows' Properties and Photo Details…, and for the folder New
-Folder… and Delete All Photos…. The View menu sorts.
+Folder… and Delete All Photos…. Copy as JPEG and Delete run as a job, shown
+in the status bar, the viewer's too, with its progress and a Cancel button,
+while the commands that change files or the clipboard wait. The View menu
+sorts.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -99,20 +102,21 @@ For the explorer, `core` also has:
   picture after every copy. A promise that doesn't take leaves the files
   copied. `files` reads files back, with whether they were cut, `has_files`
   says whether there are any without opening the clipboard, and
-  `clear_files` empties it once a cut is pasted. Copy as JPEG's `jpegs_for`
-  makes a JPEG of each photo (`jpeg_for`) in `temp_folder`: an ARW's camera
-  JPEG with its EXIF, or one made of a HIF at quality 90, with its EXIF and
-  Orientation 1; a JPEG or PNG is the photo itself. The same photo copied
-  again gets the JPEG made before, by its name and modified time; an ARW and
-  the HIF of its shot have both the same, so the JFIF segment a JPEG encoded
-  here has, and the camera's lacks, tells theirs apart. The newest
-  `JPEGS_KEPT` stay, and all of the last batch, as a chat app may read a
-  file pasted into it only when the message is sent. `remove_old` clears
-  what's a day old at start, going on Windows by when a file was made, as a
-  JPEG has its photo's modified time. GPUI's own clipboard writes only the
-  registered "PNG" format, which many programs don't paste, and no files. A
-  chat app pasting a 77 MB DIB makes a PNG of it, over Discord's 20 MB: with
-  a file there too, it sends the file instead.
+  `clear_files` empties it once a cut is pasted. Copy as JPEG's `JpegBatch`
+  makes a JPEG of each photo in `temp_folder`, one at a time (`jpegs_for`
+  makes them all, `jpeg_for` one alone): an ARW's camera JPEG with its EXIF,
+  or one made of a HIF at quality 90, with its EXIF and Orientation 1; a
+  JPEG or PNG is the photo itself. The same photo copied again gets the JPEG
+  made before, by its name and modified time; an ARW and the HIF of its shot
+  have both the same, so the JFIF segment a JPEG encoded here has, and the
+  camera's lacks, tells theirs apart. The newest `JPEGS_KEPT` stay, and all
+  of the last batch, as a chat app may read a file pasted into it only when
+  the message is sent. `remove_old` clears what's a day old at start, going
+  on Windows by when a file was made, as a JPEG has its photo's modified
+  time. GPUI's own clipboard writes only the registered "PNG" format, which
+  many programs don't paste, and no files. A chat app pasting a 77 MB DIB
+  makes a PNG of it, over Discord's 20 MB: with a file there too, it sends
+  the file instead.
 - `crates/core/src/shell.rs`: Show in Explorer (`SHOpenFolderAndSelectItems`,
   or the "explore" verb for a folder alone) and Windows' Properties window
   (the "properties" verb, `SHMultiFileProperties` for several). In
@@ -158,11 +162,22 @@ in `crates/app/src/browser/`:
   right-click menus of the folder (`context_menu`), which both views build
   through the browser's `BuildMenu`. What became of a command shows in a
   notification (`tell`).
+- `job.rs`: `Job`, the model of a job, Copy as JPEG or a delete, which works
+  through several photos in the background while the browser stays in use:
+  what it does, which photo of how many it's at, whether Cancel was pressed,
+  and what the status bar says. UI-free and unit-tested. The browser runs one
+  at a time (`Running`), from a task that hands each photo to the background
+  and checks for Cancel in between, as Move by Format's `run` does, and gives
+  the viewer the job to show (`set_job`). While it runs, `Availability.busy`
+  greys out the commands that change files or the clipboard. A delete takes
+  the photos gone out of the folder `FORGET_EVERY` (8) at a time, so the
+  viewer doesn't show each format of a shot alone as the others go.
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
-  other views. The tree's logic is the UI-free `TreeModel`. The tree checks
-  the drives every 2 seconds. It lists a folder's subfolders once, and again
-  only for the folders Move by Format made (`show_made`), keeping what's
-  expanded under them (`relisted`).
+  other views. `job_status` in `status_bar.rs` draws the job, with its bar
+  and Cancel, for both status bars. The tree's logic is the UI-free
+  `TreeModel`. The tree checks the drives every 2 seconds. It lists a
+  folder's subfolders once, and again only for the folders Move by Format
+  made (`show_made`), keeping what's expanded under them (`relisted`).
 
 The viewer is `crates/app/src/viewer.rs`, the `Viewer` view, which the
 browser draws in place of the folder while a photo is open, and its modules
@@ -201,9 +216,10 @@ by the photo it's for (`Load`), so a result goes to a photo shown, to a
 neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 `Showing(path)` after each step, which the browser selects, `Delete(paths)`
 for the photos the user asked to delete, `Act(FileAction, paths)` for the
-other file commands, and `Close`. Its keys name the photo open or the photos
-shown; its right-click menu, the photo under the pointer (`photo_at`). The
-browser gives the viewer the folder's entries again whenever they change
+other file commands, `CancelJob` from the Cancel button of the job its status
+bar shows, and `Close`. Its keys name the photo open or the photos shown;
+its right-click menu, the photo under the pointer (`photo_at`). The browser
+gives the viewer the folder's entries again whenever they change
 (`contents_version`), after a delete or a move through `deleted`, which
 steps on from the photos gone, and after a rename through `renamed`, which
 keeps the photo on screen under its new name.
@@ -228,11 +244,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
   tree or the path bar. `FileAction` names the file commands, for the
   viewer's menu, which runs them on a photo of its choosing.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
-  `Clipboard` for files and pictures and a `Shell` for Explorer's windows.
-  The app's call core; tests have `TestClipboard` and `TestShell`, which
-  remember what they were asked and touch nothing. `TestClipboard` holds
-  files as the system's would, and takes some as if from Explorer
-  (`put_from_elsewhere`).
+  `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
+  JPEG makes, and a `Shell` for Explorer's windows. The app's call core;
+  tests have `TestClipboard` and `TestShell`, which remember what they were
+  asked and touch nothing. `TestClipboard` holds files as the system's
+  would, and takes some as if from Explorer (`put_from_elsewhere`).
 - `name_dialog.rs`: the dialog that asks for a name, for Rename… and New
   Folder…: it keeps a file's extension, offers the shot's other formats, and
   says as the name is typed why it can't be used.
@@ -533,27 +549,42 @@ mean rewriting `crates/app`.
   report stays. A cut pasted back into its own folder does nothing, and
   once a cut is pasted the clipboard is emptied, as Explorer does. One photo
   copied alone goes with its picture, promised and made only once a program
-  such as Paint asks for it; several, or a folder, go as files alone. Copy as
-  JPEG (Ctrl+Shift+C) puts a JPEG of each photo selected on the clipboard as
+  such as Paint asks for it; several, or a folder, go as files alone. Copying
+  an ARW, the notification says that Copy as JPEG is the one for a chat,
+  which takes the 30 MB raw as it is and can't show it. Copy as JPEG
+  (Ctrl+Shift+C) puts a JPEG of each photo selected on the clipboard as
   files, for sharing: an ARW's camera JPEG, one made of a HIF, a JPEG or PNG
-  as it is; a notification says when a HIF's is being made, and names any
-  that couldn't be. Copy Path
-  (Alt+Shift+C) puts each path selected in quotes on a line, or the
-  folder's. Rename… (F2) asks for a name, keeping the extension, and renames
-  the other formats of the shot with it unless they're unticked; a name the
-  folder shows already, or one Windows doesn't take, is refused before
-  anything is renamed. Move to… and Copy to… open the Move by Format dialog
-  with one row for all the photos selected, and the folder they last went
-  to. Delete… (Del) asks before deleting the photos selected; many are
-  summed up, and the folders selected stay. After a delete the entry that
-  took the place of the one focused is selected, so Del, Enter, Del culls.
-  Show in Explorer opens Explorer with the selection selected, or on the
-  folder; Properties (Alt+Enter) opens Windows' own; Photo Details… (Ctrl+I)
-  shows the photo's file, picture and camera details. New Folder…
-  (Ctrl+Shift+N) asks for a name and selects the folder made. Delete All
-  Photos… asks before deleting every photo the folder lists. The keys work
-  in either view of the folder and in the viewer, not in the folder tree or
-  the path bar. What became of a command shows in a notification.
+  as it is. It's a job, and a notification names any that couldn't be made.
+  Copy Path (Alt+Shift+C) puts each path selected in quotes on a line, or
+  the folder's. Rename… (F2) asks for a name, keeping the extension, and
+  renames the other formats of the shot with it unless they're unticked; a
+  name the folder shows already, or one Windows doesn't take, is refused
+  before anything is renamed. Move to… and Copy to… open the Move by Format
+  dialog with one row for all the photos selected, and the folder they last
+  went to. Delete… (Del) asks before deleting the photos selected; many are
+  summed up, and the folders selected stay. The delete is a job. After a
+  delete the entry that took the place of the one focused is selected, so
+  Del, Enter, Del culls. Show in Explorer opens Explorer with the selection
+  selected, or on the folder; Properties (Alt+Enter) opens Windows' own;
+  Photo Details… (Ctrl+I) shows the photo's file, picture and camera
+  details. New Folder… (Ctrl+Shift+N) asks for a name and selects the folder
+  made. Delete All Photos… asks before deleting every photo the folder
+  lists. The keys work in either view of the folder and in the viewer, not
+  in the folder tree or the path bar. What became of a command shows in a
+  notification.
+- Jobs: Copy as JPEG and Delete run in the background, one job at a time and
+  a photo at a time. The status bar shows the job in place of the folder's
+  counts, as `Making JPEGs: 3 of 12 · DSC00274.HIF` or `Deleting: 1 of 150 ·
+  DSC00001.ARW`, with a progress bar and Cancel, and the viewer's in place of
+  the names; full screen has no bars, so a job started there only shows its
+  notification at the end. Cancel stops once the photo being worked on is
+  done, reading "Cancelling…" until then. Cancelled, Copy as JPEG puts
+  nothing on the clipboard, and the JPEGs made stay in the temp folder until
+  they're a day old; a delete says how many went, and offers none Windows
+  wouldn't recycle for deleting for good. Meanwhile Cut, Copy, Copy as JPEG,
+  Paste, Copy Path, Rename…, the moves and copies, Delete… and New Folder…
+  are greyed out, their keys too; browsing, selecting and viewing photos go
+  on.
 - Enter or a double-click opens the focused folder, or photo. Backspace or
   Alt+Up goes up, Alt+Left and Alt+Right go back and forward, and F5
   refreshes. Going up or back to a parent selects the folder the user came
@@ -835,12 +866,11 @@ These are original photos. Every action follows these rules:
   change no file.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
-  reported and the rest of the batch continues. The viewer's Delete has no
-  progress or cancel: a shot's few files take well under a second. Deleting
-  the browser's selection, or all its photos, has none yet either: they go to
-  the Recycle Bin in one batch in the background, the commands that change
-  files greyed out until it's done (`TODO.md`). Move by Format, Move to… and
-  Copy to… have both, in their dialog.
+  reported and the rest of the batch continues. Delete and Copy as JPEG are
+  jobs, with both in the status bar: a photo at a time, Cancel checked
+  between photos, and the commands that change files or the clipboard
+  greyed out until they're done. Move by Format, Move to…, Copy to… and
+  Paste have both in their dialog.
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
@@ -898,9 +928,13 @@ but not the WSL target dir. `dev` and `release` are for the user: they take
 focus, so an agent's visual check uses the launch below instead.
 
 Every dependency is Rust, HEIF included, so nothing needs installing besides
-the toolchains. Debug builds optimize `hpvcd` alone (`[profile.dev.package]`
-in the root `Cargo.toml`): unoptimized, HEVC decoding is too slow for tests and
-thumbnails.
+the toolchains. Debug builds and tests optimize the code that makes pictures
+(`[profile.dev.package]` in the root `Cargo.toml`): `hpvcd`, `jpeg-decoder`,
+`image` and `imangoe-core`. Core is among them because `image`'s resizing and
+encoding are generic, built in the crate that calls them, and it converts the
+pixels itself. Unoptimized, a 24 MP photo's fit or Copy as JPEG took 1 to
+7 s, and optimized 0.1 to 1.2 s; core takes a few seconds more to build
+after a change. The app's own code stays unoptimized.
 
 GPUI needed no extra setup on this machine: the MSVC toolchain and the Windows
 SDK (10.0.22621) were enough. Release builds compile GPUI's shaders with the
@@ -965,7 +999,12 @@ entries stay until trimmed; say so, or clean up only what the check added.
   real_photos -- --ignored --nocapture`. It times the quick preview, fit at
   1920x1080 and 2560x1440, and full resolution. It also compares serial and
   parallel HEIF pixels exactly, and times the exported JPEG and a temporary
-  PNG made from it.
+  PNG made from it, and Copy as JPEG of each ARW and HIF. Without
+  `--release` it times debug builds, as `just dev` runs.
+- Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
+  by starting it in an `update_window` of its own, without `act`: the job's
+  task only runs once the test lets it, and `says` draws a frame without
+  running it, as the move dialog's test presses its Cancel.
 - Still missing from `samples/` for HEIF: a 4:2:0 HIF (the 320x212 thumbnail
   covers 4:2:0 decoding, not a 4:2:0 file), an HLG one and a portrait shot.
 - Deleting: UI tests delete into `TestBin` (`crate::delete::tests`), a temp

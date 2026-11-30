@@ -180,26 +180,44 @@ pub fn jpeg_for(path: &Path, folder: &Path) -> Result<PathBuf> {
 }
 
 /// [`jpeg_for`] for each of `paths`, in order: a photo that fails gives its error, which names it,
-/// and the others go on. Room is made once, before them, keeping the newest [`JPEGS_KEPT`] in
-/// `folder`, unless one of the photos is in it, so every JPEG of these stays, however many there
-/// are. No two of them get one JPEG.
+/// and the others go on, as a [`JpegBatch`] makes them.
 pub fn jpegs_for(paths: &[PathBuf], folder: &Path) -> Vec<Result<PathBuf>> {
-    if !paths.iter().any(|path| is_in(path, folder)) {
-        // What can't be removed now goes another time.
-        let _ = keep_newest(folder, JPEGS_KEPT);
+    let mut batch = JpegBatch::new(paths, folder);
+    paths.iter().map(|path| batch.make(path)).collect()
+}
+
+/// Copy as JPEG's JPEGs of a few photos, made one at a time, so a caller can say how far it's got
+/// and stop between them.
+pub struct JpegBatch {
+    folder: PathBuf,
+    /// The JPEGs given so far, none of which is given again.
+    made: Vec<PathBuf>,
+}
+
+impl JpegBatch {
+    /// Starts on the JPEGs of `paths` in `folder`. Room is made once, now, keeping the newest
+    /// [`JPEGS_KEPT`] there, unless one of the photos is in it, so every JPEG of these stays,
+    /// however many there are. That reads the folder, so call it off the UI thread.
+    pub fn new(paths: &[PathBuf], folder: &Path) -> Self {
+        if !paths.iter().any(|path| is_in(path, folder)) {
+            // What can't be removed now goes another time.
+            let _ = keep_newest(folder, JPEGS_KEPT);
+        }
+        Self {
+            folder: folder.to_path_buf(),
+            made: Vec::new(),
+        }
     }
-    let mut made: Vec<PathBuf> = Vec::new();
-    paths
-        .iter()
-        .map(|path| {
-            let jpeg = jpeg_of(path, folder, &made, false)
-                .with_context(|| format!("unable to make a JPEG of {}", name_of(path)));
-            if let Ok(jpeg) = &jpeg {
-                made.push(jpeg.clone());
-            }
-            jpeg
-        })
-        .collect()
+
+    /// [`jpeg_for`] the photo at `path`, one of those the batch was started on, without making
+    /// room: no two photos of the batch get one JPEG. A photo that fails gives its error, which
+    /// names it. Slow for a HIF, so call it off the UI thread.
+    pub fn make(&mut self, path: &Path) -> Result<PathBuf> {
+        let jpeg = jpeg_of(path, &self.folder, &self.made, false)
+            .with_context(|| format!("unable to make a JPEG of {}", name_of(path)))?;
+        self.made.push(jpeg.clone());
+        Ok(jpeg)
+    }
 }
 
 /// The folder [`jpeg_for`] puts the JPEGs it makes in: `%TEMP%\imangoe\clipboard`.

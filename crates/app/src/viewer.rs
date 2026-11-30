@@ -52,7 +52,7 @@ use gpui_kit::{
 };
 use imangoe_core::browse::Entry;
 
-use crate::browser::notice;
+use crate::browser::{Job, job_status, notice};
 use crate::commands::{
     self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
     CopyPath, CopyTo, DeletePhoto, FileAction, FirstPhoto, FitToWindow, LastPhoto, MoveTo,
@@ -89,6 +89,8 @@ pub enum ViewerEvent {
     /// The user asked for a file command on these photos, which the browser runs: from the keys,
     /// on the photo open or those shown; from the menu, on the photo under the pointer.
     Act(FileAction, Vec<PathBuf>),
+    /// The user pressed Cancel on the job the status bar shows.
+    CancelJob,
     /// It's done, and the browser shows the folder again.
     Close,
 }
@@ -266,6 +268,8 @@ pub struct Viewer {
     menu_photo: Option<PathBuf>,
     /// What the right-click menu can offer, as the browser says.
     availability: Option<AvailabilityOf>,
+    /// The browser's job under way, which the status bar shows.
+    job: Option<Job>,
     /// Every load started, with the photo it was for, for a test.
     #[cfg(test)]
     started: Vec<(PathBuf, Wanted)>,
@@ -299,6 +303,7 @@ impl Viewer {
             drag: None,
             menu_photo: None,
             availability: None,
+            job: None,
             #[cfg(test)]
             started: Vec::new(),
         };
@@ -312,6 +317,20 @@ impl Viewer {
     pub fn with_availability(mut self, availability: AvailabilityOf) -> Self {
         self.availability = Some(availability);
         self
+    }
+
+    /// Shows the browser's job under way, if there's one, in the status bar.
+    pub fn with_job(mut self, job: Option<Job>) -> Self {
+        self.job = job;
+        self
+    }
+
+    /// Shows the browser's job as it is now, or none once it's done.
+    pub fn set_job(&mut self, job: Option<Job>, cx: &mut Context<Self>) {
+        if self.job != job {
+            self.job = job;
+            cx.notify();
+        }
     }
 
     /// Whether `step` goes to another photo.
@@ -1539,6 +1558,18 @@ impl Viewer {
             .map(|(width, height)| format!("{width} × {height}"))
             .unwrap_or_default();
         let zoom = self.state.scale().map(zoom_label).unwrap_or_default();
+        // The browser's job under way shows in place of the names, as in the browser.
+        let start = match &self.job {
+            Some(job) => job_status(
+                job,
+                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ViewerEvent::CancelJob)),
+            )
+            .into_any_element(),
+            None => status_text("viewer-name", name)
+                .min_w_0()
+                .truncate()
+                .into_any_element(),
+        };
         let theme = cx.theme();
         h_flex()
             .flex_none()
@@ -1551,7 +1582,7 @@ impl Viewer {
             .bg(theme.status_bar)
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child(status_text("viewer-name", name).min_w_0().truncate())
+            .child(start)
             .child(
                 h_flex()
                     .flex_none()

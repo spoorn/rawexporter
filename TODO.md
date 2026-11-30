@@ -3,28 +3,21 @@
 Work that's planned but not in a milestone yet. Each entry says what's
 missing, what's known, and the ways to do it.
 
-## Progress and cancel for deleting many photos
+## Deleting a shot's other formats with it
 
-Delete… on the browser's selection, and Delete All Photos…, send the photos
-to the Recycle Bin in one batch in the background, with no progress and no
-way to stop: the commands that change files are greyed out until it's done.
-A shot's few files take well under a second, but hundreds can take long, on
-a card or a network drive especially, and AGENTS.md asks for both on file
-actions.
+Delete… on the browser's selection deletes the photos selected and no
+others: an ARW selected without its HIF leaves the HIF, where side by side
+the viewer offers every format of the name, and Rename… renames them
+together.
 
 What's known:
 
-- `core::delete::recycle` takes each file in an operation of its own, so one
-  Windows won't take doesn't stop the rest.
-- The Delete dialog (`crates/app/src/delete.rs`) sums up more than eight
-  photos as a count and their size.
+- The Delete dialog (`crates/app/src/delete.rs`) lists up to eight photos
+  with a tick each, and sums up more as a count and their size.
 
 Ways to do it:
 
-1. Recycle in batches, reporting progress between them and stopping between
-   them on cancel, in the dialog as Move by Format does, or in the status bar
-   with the moves (below).
-2. Offer the photos of a selected name as one, as side by side does, so
+1. Offer the photos of a selected name as one, as side by side does, so
    deleting `DSC01234.ARW` can take its HIF with it, as Rename… offers.
    Whether that's the default, or a tick in the dialog, is to decide.
 
@@ -89,12 +82,15 @@ What's known:
   folders, so a folder open while photos move into or out of it is out of
   date until then.
 
+- The browser runs Copy as JPEG and Delete as a job (`browser/job.rs`),
+  shown in the status bar with Cancel, the file commands greyed out
+  meanwhile, one job at a time.
+
 Ways to do it:
 
-1. Move the loop into a runner the app keeps, with the progress in the status
-   bar and the report as a notification or a dialog opened from it. The
-   runner lists again the open folder whenever a photo leaves or joins it,
-   and refuses a second move of photos still being moved.
+1. Make the move a job, its report a notification or a dialog opened from
+   it. The job lists again the open folder whenever a photo leaves or joins
+   it. Browsing would go on, but the file commands would wait for the move.
 
 ## Thumbnails of moved and renamed photos
 

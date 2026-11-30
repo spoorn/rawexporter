@@ -31,9 +31,21 @@ windows = "0.62.2"
 windows-core = "0.62.2"
 windows-sys = "0.61.2"
 
-# HEVC decoding unoptimized is too slow for thumbnails, so debug builds and tests optimize the
-# decoder alone.
+# Pictures take seconds unoptimized, so debug builds and tests optimize the code that makes them:
+# the HEVC and JPEG decoders, `image`, which resizes and encodes, and core, which converts the
+# pixels and runs `image`'s generic code, as that's built where it's called. Unoptimized, a 24 MP
+# photo's fit or Copy as JPEG took 1 to 7 s, and optimized 0.1 to 1.2 s, for a few seconds more
+# to build core. The app's own code stays unoptimized.
 [profile.dev.package.hpvcd]
+opt-level = 3
+
+[profile.dev.package.jpeg-decoder]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.imangoe-core]
 opt-level = 3
 
 [profile.release]

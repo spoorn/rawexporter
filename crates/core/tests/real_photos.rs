@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use exif::{In, Reader, Tag};
 use image::imageops::{self, FilterType};
+use imangoe_core::clipboard::jpeg_for;
 use imangoe_core::details::photo_details;
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
@@ -399,6 +400,7 @@ fn viewer_pictures(path: &Path, format: ImageFormat, dimensions: (u32, u32)) -> 
 /// - Time the viewer's preview, 1080p fit, 1440p fit and full picture. Compare HEIF grid pixels
 ///   with one and multiple tile threads. Include the exported JPEG and one PNG made in the temp
 ///   folder from its pixels, so the same shot exercises all four formats.
+/// - Time Copy as JPEG of each ARW and HIF, whose JPEG has to look like the photo.
 #[test]
 #[ignore = "needs full-size photos in samples/"]
 fn handles_the_sample_photos() {
@@ -416,6 +418,14 @@ fn handles_the_sample_photos() {
 
         let made = timed_thumbnail(&path);
         viewer_pictures(&path, format, full_size(&made));
+        if matches!(format, ImageFormat::Arw | ImageFormat::Heif) {
+            // A folder of its own, which Copy as JPEG keeps to its newest few.
+            let shared = dir.path().join("shared");
+            let jpeg = timed(&path, "Copy as JPEG", || jpeg_for(&path, &shared));
+            eprintln!("  {} bytes", fs::metadata(&jpeg).unwrap().len());
+            let db = psnr(&made, &sized_like(thumbnail(&jpeg, 256).unwrap(), &made));
+            assert!(db > SAME_SHOT_PSNR, "{}'s JPEG: {db:.1} dB", path.display());
+        }
         if format == ImageFormat::Heif
             && let Some(arw) = ["ARW", "arw"]
                 .map(|extension| path.with_extension(extension))
