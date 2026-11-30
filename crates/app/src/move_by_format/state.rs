@@ -402,7 +402,7 @@ impl MoveState {
                         size: entry.size.unwrap_or(0),
                     },
                 )),
-                EntryKind::Folder => None,
+                EntryKind::Folder | EntryKind::File => None,
             })
             .collect();
         let rows = match photos.first() {

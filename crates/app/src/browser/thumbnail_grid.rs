@@ -344,7 +344,7 @@ impl ThumbnailGrid {
             let start = (row * columns).min(entries.len());
             let end = (start + columns).min(entries.len());
             for entry in &entries[start..end] {
-                if entry.is_folder() {
+                if !entry.is_image() {
                     continue;
                 }
                 counted += 1;
@@ -453,6 +453,15 @@ impl ThumbnailGrid {
                         .text_color(cx.theme().muted_foreground)
                         .into_any_element(),
                     "Folder".into(),
+                    None,
+                ),
+                // The folder lists no other files, but a file it did would show as one.
+                EntryKind::File => (
+                    Icon::new(Lucide::File)
+                        .size(px(tile * 0.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element(),
+                    "File".into(),
                     None,
                 ),
                 EntryKind::Image(_) => {

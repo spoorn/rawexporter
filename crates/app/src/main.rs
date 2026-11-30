@@ -11,6 +11,7 @@ mod delete;
 mod dialogs;
 mod move_by_format;
 mod name_dialog;
+mod open_file;
 mod photo_details;
 mod settings;
 mod system;

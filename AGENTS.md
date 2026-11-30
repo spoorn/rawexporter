@@ -13,7 +13,8 @@ Scope for now:
 
 - Formats: JPEG (`.jpg`, `.jpeg`), PNG, HEIF (`.hif`, `.heif`, `.heic`) and
   Sony RAW (`.arw`). Extensions match case-insensitively; the camera writes
-  `.ARW` and `.HIF`. The browser shows folders and these files only.
+  `.ARW` and `.HIF`. The thumbnail grid and Details table show folders and
+  these files only; the folder tree shows every file, as a file explorer does.
 - ARW displays the camera's embedded JPEG. No RAW development (demosaicing).
 - Not yet: pixel editing or a catalog database.
 
@@ -26,9 +27,13 @@ Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
-left. Double-click or Enter on a photo opens it in the viewer, fitted to the
-window, which zooms and pans, steps through the folder's photos with the
-ones next to it made ahead, and shows a photo full screen; Esc goes back.
+left. The tree lists each folder's files under its folders, every file, and
+highlights the entry selected in the folder where it shows it; a
+double-click there opens a folder, a photo in the viewer, or another file in
+its app once a dialog has asked. Double-click or Enter on a photo opens it in
+the viewer, fitted to the window, which zooms and pans, steps through the
+folder's photos with the ones next to it made ahead, and shows a photo full
+screen; Esc goes back.
 Formats Side by Side shows the photo with the folder's other photos of the
 same name, such as an ARW with its HIF, in cells that zoom and pan together.
 Delete moves the photo shown, or side by side the formats ticked, to the
@@ -67,7 +72,11 @@ For the explorer, `core` also has:
 - `crates/core/src/browse/`: the drive list and whether it has changed
   (`drives_changed`), what kind of drive a path is on (`drive_kind`), folder
   listings and sort orders, and `shot_key`, which says which files of a
-  folder are one shot: the file name without its extension, in lower case.
+  folder are one shot: the file name without its extension, in lower case. A
+  listing has folders and photos, or with `ListOptions::all_files`, as the
+  folder tree asks, every file, the others as `EntryKind::File`.
+  `Entry::is_image` tells a photo; code that decodes or acts on photos goes by
+  it rather than by "not a folder".
 - `crates/core/src/delete.rs`: deleting photos. `recycle` moves files to the
   Recycle Bin through the shell's `IFileOperation` (`delete/windows.rs`, COM
   on a thread of its own) and stops the shell from deleting any of them
@@ -118,11 +127,21 @@ For the explorer, `core` also has:
   makes a PNG of it, over Discord's 20 MB: with a file there too, it sends
   the file instead.
 - `crates/core/src/shell.rs`: Show in Explorer (`SHOpenFolderAndSelectItems`,
-  or the "explore" verb for a folder alone) and Windows' Properties window
-  (the "properties" verb, `SHMultiFileProperties` for several). In
-  `shell/windows.rs`, every call runs on one thread kept for the app's life,
-  COM as an STA, pumping messages between calls: the Properties window runs
-  on a shell thread and may call back into the one that opened it.
+  or the "explore" verb for a folder alone), Windows' Properties window
+  (the "properties" verb, `SHMultiFileProperties` for several), and opening
+  a file in its app. `opener` says beforehand what opening one does
+  (`Opener`): a program, by the extensions `PATHEXT` lists, the app Windows
+  names (`AssocQueryStringW`, `ASSOCSTR_FRIENDLYAPPNAME`), a kind it knows by
+  a key under `HKEY_CLASSES_ROOT` but names no app for, as a shortcut, or one
+  with no app. The shell's own calls can't tell the last two apart: they
+  answer for any kind. `open` is `ShellExecuteExW` with the default verb, from
+  the file's folder, without `SEE_MASK_FLAG_NO_UI`, so the shell asks which
+  app to use for a kind with none, warns about a program downloaded from the
+  internet, and says itself what went wrong, as for a double-click in
+  Explorer: only a file gone fails. In `shell/windows.rs`, every call runs on
+  one thread kept for the app's life, COM as an STA, pumping messages between
+  calls: the Properties window runs on a shell thread and may call back into
+  the one that opened it.
 - `crates/core/src/details.rs`: `photo_details`, for Photo Details…: the
   file's size, times and read-only attribute, `image_info`, and labelled EXIF
   lines (camera, lens, exposure, flash, time zone, GPS). An ARW's EXIF is
@@ -147,8 +166,10 @@ in `crates/app/src/browser/`:
   contents, their sort order, the view mode and the selection, and takes
   deleted photos out without listing the folder again (`remove_entries`,
   which selects the entry that takes the place of the one focused), or gives
-  renamed ones their new names (`rename_entries`). It has no UI code and is
-  unit-tested.
+  renamed ones their new names (`rename_entries`). A photo double-clicked in
+  the tree before its folder is listed opens once it is
+  (`navigate_to_photo`, `open_when_listed`, then `take_open`). It has no UI
+  code and is unit-tested.
 - `selection.rs`: `Selection`, the selected entries by path, with the rules
   for clicks, right-clicks, Ctrl and Shift clicks and keyboard moves through
   a list or a grid (`Layout`), and `InView`, which keeps the same entries in
@@ -184,9 +205,16 @@ in `crates/app/src/browser/`:
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
   other views. `job_status` in `status_bar.rs` draws the job, with its bar
   and Cancel, for both status bars. The tree's logic is the UI-free
-  `TreeModel`. The tree checks the drives every 2 seconds. It lists a
-  folder's subfolders once, and again only for the folders Move by Format
-  made (`show_made`), keeping what's expanded under them (`relisted`).
+  `TreeModel`: drives, folders, photos and other files (`NodeKind`), each
+  folder's folders first, then its files, by name. The tree checks the
+  drives every 2 seconds. It tells the browser of a click (`Select`) and a
+  double-click (`Open`, `OpenFile`), and highlights the row clicked, or the
+  entry selected in the open folder where it shows it (`follow`), or the
+  open folder (`reveal`). It lists a folder when it's expanded, and again
+  whenever the browser lists it as the open folder (`relist`), after a
+  rename or a move into it (`show_made`), keeping what's expanded under it
+  (`relisted`), at most one listing of a folder at a time. Deleted and moved
+  photos leave it at once (`remove`).
 
 The viewer is `crates/app/src/viewer.rs`, the `Viewer` view, which the
 browser draws in place of the folder while a photo is open, and its modules
@@ -254,10 +282,15 @@ Around the explorer and the viewer, in `crates/app/src/`:
   viewer's menu, which runs them on a photo of its choosing.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
-  JPEG makes, and a `Shell` for Explorer's windows. The app's call core;
-  tests have `TestClipboard` and `TestShell`, which remember what they were
-  asked and touch nothing. `TestClipboard` holds files as the system's
-  would, and takes some as if from Explorer (`put_from_elsewhere`).
+  JPEG makes, and a `Shell` for Explorer's windows and the apps that open
+  files. The app's call core; tests have `TestClipboard` and `TestShell`,
+  which remember what they were asked and touch nothing. `TestClipboard`
+  holds files as the system's would, and takes some as if from Explorer
+  (`put_from_elsewhere`). `TestShell` gives a kind of file no app, unless a
+  test gives it one (`opens_with`).
+- `open_file.rs`: the dialog that asks before opening a file that isn't a
+  photo, double-clicked in the tree, saying what `core::shell::opener` said:
+  the app's name, that a program runs, or that Windows will ask for an app.
 - `name_dialog.rs`: the dialog that asks for a name, for Rename… and New
   Folder…: it keeps a file's extension, offers the shot's other formats, and
   says as the name is typed why it can't be used.
@@ -524,12 +557,39 @@ mean rewriting `crates/app`.
   thumbnail size, as Ctrl and the wheel do, and the View menu the tiles'
   shape. Both modes show the same entries and selection, and switching keeps
   the same ones in view. The tree's roots are the drives, including
-  removable ones such as the camera's SD card. A click on a folder in the
-  tree opens and expands it, and leaves an expanded one expanded, so a
-  double-click doesn't collapse it; its arrow expands or collapses it
-  without opening it. Sort by name, date, size or type; multi-select with
-  mouse and keyboard. The browser opens with the view, sort order, thumbnail
-  size and shape and tree width it was left with.
+  removable ones such as the camera's SD card. Under each folder it lists
+  its folders, then every file, photos with a picture icon, each by name;
+  hidden ones only with the hidden files setting. A folder always has an
+  arrow, which expands or collapses it without opening it; expanded with
+  nothing in it, it shows nothing under it. Sort by name, date, size or
+  type; multi-select with mouse and keyboard. The browser opens with the
+  view, sort order, thumbnail size and shape and tree width it was left
+  with.
+- Tree clicks: a click on a row highlights it, and if the open folder shows
+  its entry, as a photo or folder in it, selects that alone there too and
+  scrolls to it; it opens and expands nothing. The keyboard goes to the
+  folder either way. A double-click opens: a drive or folder opens in the
+  browser and expands, staying expanded if it was; a photo opens in the
+  viewer, its folder first if another is open, a step in the history, and
+  once that's listed if it's being listed; another file opens in the app
+  Windows has for its kind, as a double-click in Explorer does, once a dialog
+  has asked: "Open edit.psd in Adobe Photoshop?", or for a program, "setup.exe
+  is a program. Opening it runs it.", or for a kind with no app, "Windows
+  will ask which app to open notes.xyz with." Enter or Open opens it, Esc or
+  Cancel doesn't. The tree takes no keys.
+- Tree highlight: it follows the entry selected in the open folder, the
+  focused one of several, wherever the tree shows it, scrolling it into view,
+  in either view and as the viewer steps. Where the tree doesn't show it, as
+  in a collapsed folder, or with nothing selected, the open folder is
+  highlighted. A row clicked that the folder doesn't show, such as a
+  `.psd`, keeps the highlight until the folder or what's selected in it
+  changes.
+- Tree listings: a folder is listed when it's first expanded, and listed
+  again whenever the browser lists it as the open folder, as on F5, opening
+  it, or after a paste into it, and after a rename in it or a move or copy
+  into it. Deleted photos, and those moved away, leave it at once. Files
+  added or removed outside the app show once their folder is listed again
+  (`TODO.md`).
 - Drives are checked every 2 seconds, asking only the removable ones, so a
   card put in or taken out shows up in the tree. When it's the open folder's
   drive, the folder is listed again: a card taken out shows the error.
@@ -1081,10 +1141,16 @@ entries stay until trimmed; say so, or clean up only what the check added.
   whose picture is promised (`picture`), Copy as JPEG asks it for JPEGs
   (`as_jpeg`), which it gives as the photos themselves, and Explorer's
   windows open in `TestShell` (`crate::system::tests`), through
-  `open_doubled`; copied text is read back from the test clipboard. A test
+  `open_doubled`, as do files opened in their apps (`Shown::Opened`); copied
+  text is read back from the test clipboard. A test
   puts files on `TestClipboard` as Explorer would
   (`put_from_elsewhere`) for Paste, then has the browser look again
   (`clipboard_may_have_changed`) as when its window gets the keyboard back.
+- The folder tree: `open_with_card` puts the test's folder in the tree as a
+  card in place of the drives, so tests click its rows without listing the
+  real drives. The tree's rows and arrows are `("folder-tree-row", id)` and
+  `("folder-tree-chevron", id)`, the id a row's node, which `row_named`
+  finds by name; `click_row` and `click_arrow` click them.
 - The wheel: `scroll_at` turns it, or scrolls with two fingers, at a point,
   and `scroll_holding` with keys held, such as Ctrl
   (`Modifiers::secondary_key`). Both move the pointer there first, which
@@ -1099,7 +1165,10 @@ entries stay until trimmed; say so, or clean up only what the check added.
   copied and cut and a picture with its file; the others open windows on
   the desktop, which take the focus. Run them only when the user agrees:
   `cargo test -p imangoe-core --lib clipboard -- --ignored` and
-  `cargo test -p imangoe-core --lib shell:: -- --ignored`.
+  `cargo test -p imangoe-core --lib shell:: -- --ignored`. The tests of
+  `opener` aren't ignored: they read the machine's file types, and open
+  nothing. Nothing tests `open` on a file that's there, which would start an
+  app.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders. The card test's folder is the one exception, and it has to
   be empty.

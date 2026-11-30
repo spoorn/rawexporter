@@ -690,7 +690,7 @@ impl ViewerState {
 fn photo_paths(entries: &[Entry]) -> Vec<PathBuf> {
     entries
         .iter()
-        .filter(|entry| !entry.is_folder())
+        .filter(|entry| entry.is_image())
         .map(|entry| entry.path.clone())
         .collect()
 }

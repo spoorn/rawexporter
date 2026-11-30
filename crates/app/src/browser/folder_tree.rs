@@ -1,20 +1,25 @@
-//! The folder tree on the left: the drives, and the folders under them, loaded as they're
-//! expanded. Clicking a folder opens and expands it, while its arrow only expands or collapses
-//! it, and the tree follows the folder that's open. The drives are checked every few seconds, so
-//! a card put in or taken out shows up.
+//! The folder tree on the left: the drives, and the folders and files in them, listed as they're
+//! expanded, folders first. A click on a row highlights it, and the browser selects its entry if
+//! the open folder shows it. A double-click opens it: a drive or folder in the browser, which
+//! expands it too, a photo in the viewer, and another file in its app, once the browser has
+//! asked. A folder's arrow only expands or collapses it. The highlight follows the entry selected
+//! in the open folder, where the tree shows it, or else is on the open folder. The drives are
+//! checked every few seconds, so a card put in or taken out shows up.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, EventEmitter, ScrollStrategy, Task, UniformListScrollHandle,
-    Window, div, px, uniform_list,
+    AnyElement, ClickEvent, Context, EventEmitter, ScrollStrategy, SharedString, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use imangoe_core::browse::{self, ListOptions, Root, RootKind, compare_names};
+use imangoe_core::browse::{self, Entry, EntryKind, ListOptions, Root, RootKind, compare_names};
 
 pub type NodeId = usize;
 
@@ -22,8 +27,13 @@ pub type NodeId = usize;
 const DRIVE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 pub enum FolderTreeEvent {
-    /// Asks the browser to open a folder.
+    /// A click on a row: the browser selects the entry at this path, if the open folder shows it.
+    Select(PathBuf),
+    /// A double-click on a drive or folder: the browser opens it.
     Open(PathBuf),
+    /// A double-click on a file: the browser opens a photo in the viewer, and asks before opening
+    /// another file in its app.
+    OpenFile { path: PathBuf, photo: bool },
     /// Drives came or went, or got or lost their cards: the roots of those drives.
     DrivesChanged(Vec<PathBuf>),
 }
@@ -32,6 +42,20 @@ pub enum FolderTreeEvent {
 pub enum NodeKind {
     Drive(RootKind),
     Folder,
+    /// A photo, which the viewer shows.
+    Photo,
+    /// Any other file.
+    File,
+}
+
+impl NodeKind {
+    fn of(kind: EntryKind) -> Self {
+        match kind {
+            EntryKind::Folder => Self::Folder,
+            EntryKind::Image(_) => Self::Photo,
+            EntryKind::File => Self::File,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,20 +76,21 @@ pub struct Node {
     pub ready: bool,
     pub expanded: bool,
     children: Children,
+    /// The drive or folder it's in; `None` for a drive.
+    parent: Option<NodeId>,
     /// The path's components in lowercase, to match paths the way Windows does.
     key: Vec<String>,
 }
 
 impl Node {
-    /// Whether to show an expand arrow: unless the node is known to have no subfolders.
-    pub fn may_have_children(&self) -> bool {
-        self.ready && !matches!(&self.children, Children::Loaded(children) if children.is_empty())
-    }
-
-    /// Whether to show the node as expanded, as an open folder: not once it's known to have no
-    /// subfolders, though a click expanded it, since nothing shows under it.
-    pub fn shows_expanded(&self) -> bool {
-        self.expanded && self.may_have_children()
+    /// Whether it has an arrow that expands it: a drive that's ready, or a folder, even one found
+    /// to have nothing in it. A file never has.
+    pub fn can_expand(&self) -> bool {
+        match self.kind {
+            NodeKind::Drive(_) => self.ready,
+            NodeKind::Folder => true,
+            NodeKind::Photo | NodeKind::File => false,
+        }
     }
 }
 
@@ -74,9 +99,9 @@ impl Node {
 pub enum Reveal {
     /// The folder is visible and selected.
     Shown(NodeId),
-    /// The subfolders of this node have to be loaded first. They're marked as loading.
+    /// What's in this node has to be listed first. It's marked as loading.
     Load(NodeId),
-    /// A load already under way has to finish first.
+    /// A listing already under way has to finish first.
     Wait,
     /// The folder isn't in the tree: it's on no listed drive, or a folder on the way to it is
     /// hidden or can't be read.
@@ -90,6 +115,7 @@ pub struct TreeModel {
     roots: Vec<NodeId>,
     /// The visible nodes, top to bottom.
     rows: Vec<NodeId>,
+    /// The row highlighted.
     selected: Option<NodeId>,
 }
 
@@ -102,7 +128,7 @@ impl TreeModel {
             .into_iter()
             .map(|root| {
                 let kind = NodeKind::Drive(root.kind);
-                self.add_node(root.path, root.name, kind, 0, root.ready)
+                self.add_node(root.path, root.name, kind, None, root.ready)
             })
             .collect();
         self.rebuild_rows();
@@ -122,7 +148,7 @@ impl TreeModel {
             });
             let id = match unchanged {
                 Some(id) => id,
-                None => self.add_node(root.path, root.name, kind, 0, root.ready),
+                None => self.add_node(root.path, root.name, kind, None, root.ready),
             };
             kept.push(id);
         }
@@ -150,8 +176,8 @@ impl TreeModel {
         self.selected = id;
     }
 
-    /// Expands or collapses a node. Returns the node when its subfolders have to be loaded; they
-    /// are then marked as loading.
+    /// Expands or collapses a drive or folder. Returns it when what's in it has to be listed;
+    /// it's then marked as loading.
     pub fn toggle(&mut self, id: NodeId) -> Option<NodeId> {
         if !self.nodes[id].expanded {
             return self.expand(id);
@@ -161,12 +187,12 @@ impl TreeModel {
         None
     }
 
-    /// Expands a node, unless it's a drive with nothing in it. Returns the node when its
-    /// subfolders have to be loaded: the first time, and again after they couldn't be listed.
-    /// They are then marked as loading.
+    /// Expands a drive or folder, but not a drive with nothing in it, nor a file. Returns it when
+    /// what's in it has to be listed: the first time, and again after it couldn't be. It's then
+    /// marked as loading.
     pub fn expand(&mut self, id: NodeId) -> Option<NodeId> {
         let node = &mut self.nodes[id];
-        if !node.ready {
+        if !node.can_expand() {
             return None;
         }
         node.expanded = true;
@@ -178,16 +204,14 @@ impl TreeModel {
         needs_load.then_some(id)
     }
 
-    /// Adds a node's subfolders, as `(path, name)` pairs, once they're listed; `None` when the
-    /// folder couldn't be read.
-    pub fn finish_loading(&mut self, id: NodeId, folders: Option<Vec<(PathBuf, String)>>) {
-        let depth = self.nodes[id].depth + 1;
-        let children = match folders {
-            Some(mut folders) => {
-                folders.sort_by(|a, b| compare_names(&a.1, &b.1));
-                let ids = folders
+    /// Takes what's in a drive or folder once it's listed: its folders, then its files; `None`
+    /// when it couldn't be read.
+    pub fn finish_loading(&mut self, id: NodeId, entries: Option<Vec<Entry>>) {
+        let children = match entries {
+            Some(entries) => {
+                let ids = in_tree_order(entries)
                     .into_iter()
-                    .map(|(path, name)| self.add_node(path, name, NodeKind::Folder, depth, true))
+                    .map(|entry| self.add_entry(entry, id))
                     .collect();
                 Children::Loaded(ids)
             }
@@ -197,9 +221,43 @@ impl TreeModel {
         self.rebuild_rows();
     }
 
-    /// The deepest node above `path`, if its subfolders are loaded: where a folder made at `path`
-    /// shows, or the first of the folders made on the way to it. `None` when they aren't: they
-    /// show once they are.
+    /// Whether what's in the drive or folder `id` has been listed.
+    pub fn is_listed(&self, id: NodeId) -> bool {
+        matches!(self.nodes[id].children, Children::Loaded(_))
+    }
+
+    /// The node at `path`, wherever the tree has listed it, shown or not.
+    pub fn find(&self, path: &Path) -> Option<NodeId> {
+        self.find_node(path, false)
+    }
+
+    /// The node at `path` if it's a row: the folders it's in are listed and expanded.
+    pub fn find_shown(&self, path: &Path) -> Option<NodeId> {
+        self.find_node(path, true)
+    }
+
+    fn find_node(&self, path: &Path, shown: bool) -> Option<NodeId> {
+        let target = path_key(path);
+        let mut candidates: &[NodeId] = &self.roots;
+        loop {
+            let id = candidates
+                .iter()
+                .copied()
+                .find(|&id| target.starts_with(&self.nodes[id].key))?;
+            let node = &self.nodes[id];
+            if node.key.len() == target.len() {
+                return Some(id);
+            }
+            match &node.children {
+                Children::Loaded(children) if node.expanded || !shown => candidates = children,
+                _ => return None,
+            }
+        }
+    }
+
+    /// The deepest node above `path`, if what's in it is listed: where a folder made at `path`
+    /// shows, or the first of the folders made on the way to it. `None` when it isn't: they show
+    /// once it is.
     pub fn loaded_above(&self, path: &Path) -> Option<NodeId> {
         let target = path_key(path);
         let mut candidates = self.roots.clone();
@@ -220,31 +278,57 @@ impl TreeModel {
         }
     }
 
-    /// Takes the subfolders of a node whose subfolders were loaded, as listed again: those still
-    /// there keep their nodes, and what's expanded under them, new ones join, and those gone
-    /// leave. `None`, when the folder couldn't be read, leaves them as they were.
-    pub fn relisted(&mut self, id: NodeId, folders: Option<Vec<(PathBuf, String)>>) {
-        let (Some(mut folders), Children::Loaded(before)) = (folders, &self.nodes[id].children)
-        else {
+    /// Takes what's in a drive or folder already listed, as listed again: those still there keep
+    /// their nodes, and what's expanded under them, new ones join, and those gone leave. `None`,
+    /// when it couldn't be read, leaves them as they were.
+    pub fn relisted(&mut self, id: NodeId, entries: Option<Vec<Entry>>) {
+        let (Some(entries), Children::Loaded(before)) = (entries, &self.nodes[id].children) else {
             return;
         };
-        let before = before.clone();
-        folders.sort_by(|a, b| compare_names(&a.1, &b.1));
-        let depth = self.nodes[id].depth + 1;
-        let mut children = Vec::with_capacity(folders.len());
-        for (path, name) in folders {
-            let key = path_key(&path);
-            let known = before
-                .iter()
-                .copied()
-                .find(|&child| self.nodes[child].key == key);
-            children.push(match known {
-                Some(child) => child,
-                None => self.add_node(path, name, NodeKind::Folder, depth, true),
-            });
+        let mut known: HashMap<Vec<String>, NodeId> = before
+            .iter()
+            .map(|&child| (self.nodes[child].key.clone(), child))
+            .collect();
+        let mut children = Vec::with_capacity(entries.len());
+        for entry in in_tree_order(entries) {
+            let kind = NodeKind::of(entry.kind);
+            let child = match known.remove(&path_key(&entry.path)) {
+                Some(child) if self.nodes[child].kind == kind => {
+                    // Its name may differ in the case of its letters now.
+                    let node = &mut self.nodes[child];
+                    node.name = entry.name;
+                    node.path = entry.path;
+                    child
+                }
+                _ => self.add_entry(entry, id),
+            };
+            children.push(child);
         }
         self.nodes[id].children = Children::Loaded(children);
         self.rebuild_rows();
+    }
+
+    /// Takes the files and folders at `paths` out of the folders they're in, as once they're
+    /// deleted or moved away, without listing those again. Returns false, changing nothing, when
+    /// the tree has none of them.
+    pub fn remove(&mut self, paths: &[PathBuf]) -> bool {
+        let mut removed = false;
+        for path in paths {
+            let Some(id) = self.find(path) else {
+                continue;
+            };
+            let Some(parent) = self.nodes[id].parent else {
+                continue;
+            };
+            if let Children::Loaded(children) = &mut self.nodes[parent].children {
+                children.retain(|&child| child != id);
+                removed = true;
+            }
+        }
+        if removed {
+            self.rebuild_rows();
+        }
+        removed
     }
 
     /// Takes the next step toward showing `target`: expands the folders above it and selects it
@@ -288,14 +372,20 @@ impl TreeModel {
         step
     }
 
+    fn add_entry(&mut self, entry: Entry, parent: NodeId) -> NodeId {
+        let kind = NodeKind::of(entry.kind);
+        self.add_node(entry.path, entry.name, kind, Some(parent), true)
+    }
+
     fn add_node(
         &mut self,
         path: PathBuf,
         name: String,
         kind: NodeKind,
-        depth: usize,
+        parent: Option<NodeId>,
         ready: bool,
     ) -> NodeId {
+        let depth = parent.map_or(0, |parent| self.nodes[parent].depth + 1);
         self.nodes.push(Node {
             key: path_key(&path),
             path,
@@ -305,6 +395,7 @@ impl TreeModel {
             ready,
             expanded: false,
             children: Children::Unloaded,
+            parent,
         });
         self.nodes.len() - 1
     }
@@ -325,6 +416,16 @@ impl TreeModel {
     }
 }
 
+/// A folder's entries in the order the tree shows them: its folders, then its files, each by name.
+fn in_tree_order(mut entries: Vec<Entry>) -> Vec<Entry> {
+    entries.sort_by(|a, b| {
+        b.is_folder()
+            .cmp(&a.is_folder())
+            .then_with(|| compare_names(&a.name, &b.name))
+    });
+    entries
+}
+
 /// A path's components in lowercase, so that `c:\users` matches `C:\Users` as it does on Windows.
 fn path_key(path: &Path) -> Vec<String> {
     path.components()
@@ -338,6 +439,11 @@ pub fn is_within(path: &Path, folder: &Path) -> bool {
     path_key(path).starts_with(&path_key(folder))
 }
 
+/// Whether `a` and `b` are the same path, ignoring case as Windows does.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
 /// The roots of the drives that came, went or changed from `before` to `after`.
 fn changed_drives(before: &[Root], after: &[Root]) -> Vec<PathBuf> {
     let went = before.iter().filter(|root| !after.contains(root));
@@ -348,16 +454,18 @@ fn changed_drives(before: &[Root], after: &[Root]) -> Vec<PathBuf> {
     changed
 }
 
-/// The subfolders of `folder` as `(path, name)` pairs, or `None` if it can't be read.
-fn subfolders(folder: &Path, options: ListOptions) -> Option<Vec<(PathBuf, String)>> {
+/// `options` with every file listed, as the tree lists folders.
+fn every_file(options: ListOptions) -> ListOptions {
+    ListOptions {
+        all_files: true,
+        ..options
+    }
+}
+
+/// What's in `folder`, or `None` if it can't be read.
+fn entries_of(folder: &Path, options: ListOptions) -> Option<Vec<Entry>> {
     let listing = browse::list_folder(folder, options).ok()?;
-    let folders = listing
-        .entries
-        .into_iter()
-        .filter(|entry| entry.is_folder())
-        .map(|entry| (entry.path, entry.name))
-        .collect();
-    Some(folders)
+    Some(listing.entries)
 }
 
 const ROW_HEIGHT: f32 = 26.;
@@ -367,11 +475,25 @@ pub struct FolderTree {
     model: TreeModel,
     /// The drives, once listed; the tree starts over from them when the options change.
     roots: Option<Vec<Root>>,
+    /// How folders are listed: with every file, and the hidden ones as the settings say.
     options: ListOptions,
-    /// Changes when the tree starts over, so loads begun before are ignored.
+    /// Changes when the tree starts over, so listings begun before are ignored.
     generation: u64,
-    /// The folder to show once the loads it waits on finish.
+    /// The folder open in the browser, which the tree shows, and highlights unless an entry of it
+    /// the tree shows is selected.
+    open_folder: Option<PathBuf>,
+    /// The open folder, until the listings it waits on to show finish.
     pending_reveal: Option<PathBuf>,
+    /// The entry selected in the open folder, which the tree highlights where it shows it.
+    following: Option<PathBuf>,
+    /// The row clicked last, which keeps the highlight until the open folder or what's selected in
+    /// it changes, though the open folder doesn't show it.
+    clicked: Option<NodeId>,
+    /// The row highlighted last, which was scrolled into view.
+    highlighted: Option<NodeId>,
+    /// The folders being listed again, each with whether to list it once more after, as it changed
+    /// again meanwhile.
+    relisting: HashMap<NodeId, bool>,
     scroll: UniformListScrollHandle,
     /// Checks the drives every few seconds, for as long as the tree is there.
     _drive_check: Task<()>,
@@ -388,6 +510,8 @@ impl FolderTree {
                 tree.model.set_roots(roots.clone());
                 tree.roots = Some(roots);
                 tree.continue_reveal(cx);
+                tree.highlight();
+                cx.notify();
             });
         })
         .detach();
@@ -416,9 +540,14 @@ impl FolderTree {
         Self {
             model: TreeModel::default(),
             roots: None,
-            options,
+            options: every_file(options),
             generation: 0,
+            open_folder: None,
             pending_reveal: None,
+            following: None,
+            clicked: None,
+            highlighted: None,
+            relisting: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
             _drive_check: drive_check,
         }
@@ -431,33 +560,38 @@ impl FolderTree {
         self.model.update_roots(roots.clone());
         self.roots = Some(roots);
         self.continue_reveal(cx);
+        self.highlight();
         cx.emit(FolderTreeEvent::DrivesChanged(changed));
         cx.notify();
     }
 
-    /// Changes how folders are listed, such as whether hidden ones show. The tree starts over
-    /// from the drives; reveal the open folder again afterward.
+    /// Changes how folders are listed, such as whether hidden files and folders show. The tree
+    /// starts over from the drives; reveal the open folder again afterward.
     pub fn set_options(&mut self, options: ListOptions, cx: &mut Context<Self>) {
+        let options = every_file(options);
         if options == self.options {
             return;
         }
         self.options = options;
         self.generation += 1;
+        self.relisting.clear();
+        self.clicked = None;
+        self.highlighted = None;
         if let Some(roots) = self.roots.clone() {
             self.model.set_roots(roots);
         }
         cx.notify();
     }
 
-    /// Shows `folder` in the tree, expanding and loading the folders above it as needed.
+    /// Shows `folder`, open in the browser, expanding and listing the folders above it as needed,
+    /// and highlights it, unless an entry of it the tree shows is selected.
     pub fn reveal(&mut self, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.open_folder.clone_from(&folder);
         self.pending_reveal = folder;
-        if self.pending_reveal.is_none() {
-            self.model.select(None);
-            cx.notify();
-            return;
-        }
+        self.clicked = None;
         self.continue_reveal(cx);
+        self.highlight();
+        cx.notify();
     }
 
     fn continue_reveal(&mut self, cx: &mut Context<Self>) {
@@ -468,77 +602,171 @@ impl FolderTree {
             return;
         };
         match self.model.reveal(&target) {
-            Reveal::Shown(id) => {
-                self.pending_reveal = None;
-                if let Some(row) = self.model.row_of(id) {
-                    self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
-                }
-            }
+            Reveal::Shown(_) | Reveal::NotFound => self.pending_reveal = None,
             Reveal::Load(id) => self.load(id, cx),
             Reveal::Wait => {}
-            Reveal::NotFound => self.pending_reveal = None,
         }
+    }
+
+    /// Highlights the entry at `path`, selected in the open folder, where the tree shows it, or
+    /// else the open folder, as when nothing is selected.
+    pub fn follow(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.following == path {
+            return;
+        }
+        self.following = path;
+        self.clicked = None;
+        self.highlight();
         cx.notify();
+    }
+
+    /// Highlights the row it should: the row clicked last, while it's there, or else the entry
+    /// selected in the open folder, where the tree shows it, or else the open folder. A row newly
+    /// highlighted is scrolled into view.
+    fn highlight(&mut self) {
+        self.clicked = self.clicked.filter(|&id| self.model.row_of(id).is_some());
+        let shown =
+            |path: &Option<PathBuf>| path.as_deref().and_then(|path| self.model.find_shown(path));
+        let id = self
+            .clicked
+            .or_else(|| shown(&self.following))
+            .or_else(|| shown(&self.open_folder));
+        self.model.select(id);
+        if id != self.highlighted {
+            self.highlighted = id;
+            if let Some(row) = id.and_then(|id| self.model.row_of(id)) {
+                self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+    }
+
+    /// Lists `folder` again, if the tree has listed it, so it shows what's in it now, as the
+    /// browser does when it lists its open folder.
+    pub fn relist(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .model
+            .find(folder)
+            .filter(|&id| self.model.is_listed(id))
+        {
+            self.relist_node(id, cx);
+        }
+    }
+
+    /// Shows `paths`, files and folders just made or renamed, or moved or copied in, where the
+    /// tree shows the folders they're in: those folders are listed again, and those of `paths`
+    /// that are folders the tree has listed, so what went into them shows too. Nothing changes
+    /// where the tree hasn't listed the folder they're in yet; they show once it does.
+    pub fn show_made(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let above = paths
+            .iter()
+            .filter_map(|path| self.model.loaded_above(path));
+        let listed = paths
+            .iter()
+            .filter_map(|path| self.model.find(path))
+            .filter(|&id| self.model.is_listed(id));
+        let mut folders: Vec<NodeId> = above.chain(listed).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        for id in folders {
+            self.relist_node(id, cx);
+        }
+    }
+
+    /// Takes the files and folders at `paths` out of the tree, as once they're deleted or moved
+    /// away.
+    pub fn remove(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.model.remove(paths) {
+            self.highlight();
+            cx.notify();
+        }
+    }
+
+    /// Lists what's in a drive or folder already listed again, off the UI thread. Asked while it's
+    /// being listed again already, it lists it once more after that.
+    fn relist_node(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(again) = self.relisting.get_mut(&id) {
+            *again = true;
+            return;
+        }
+        self.relisting.insert(id, false);
+        let path = self.model.node(id).path.clone();
+        let (options, generation) = (self.options, self.generation);
+        let listed = cx.background_spawn(async move { entries_of(&path, options) });
+        cx.spawn(async move |tree, cx| {
+            let listed = listed.await;
+            let _ = tree.update(cx, |tree, cx| {
+                // The tree started over meanwhile; `id` is someone else now.
+                if tree.generation != generation {
+                    return;
+                }
+                tree.model.relisted(id, listed);
+                if tree.relisting.remove(&id) == Some(true) {
+                    tree.relist_node(id, cx);
+                }
+                tree.highlight();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
         if let Some(id) = self.model.toggle(id) {
             self.load(id, cx);
         }
+        self.highlight();
         cx.notify();
     }
 
-    /// Opens a folder clicked in the tree, and expands it to show the folders in it. A click
-    /// leaves an expanded folder expanded, so a double-click doesn't expand it and collapse it
-    /// again: its second click is a click too.
+    /// A click on a row: highlights it, and has the browser select its entry if the open folder
+    /// shows it.
+    fn click(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        self.clicked = Some(id);
+        self.highlight();
+        cx.emit(FolderTreeEvent::Select(self.model.node(id).path.clone()));
+        cx.notify();
+    }
+
+    /// A double-click on a row. A drive or folder opens in the browser, and expands to show what's
+    /// in it, staying expanded if it was, so a second double-click doesn't collapse it. A file
+    /// opens as the browser has it: a photo in the viewer, another file in its app.
     fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if let Some(id) = self.model.expand(id) {
-            self.load(id, cx);
-        }
-        let path = self.model.node(id).path.clone();
-        self.model.select(Some(id));
-        cx.emit(FolderTreeEvent::Open(path));
+        let (kind, path) = {
+            let node = self.model.node(id);
+            (node.kind, node.path.clone())
+        };
+        let event = match kind {
+            NodeKind::Drive(_) | NodeKind::Folder => {
+                if let Some(id) = self.model.expand(id) {
+                    self.load(id, cx);
+                }
+                self.highlight();
+                FolderTreeEvent::Open(path)
+            }
+            NodeKind::Photo => FolderTreeEvent::OpenFile { path, photo: true },
+            NodeKind::File => FolderTreeEvent::OpenFile { path, photo: false },
+        };
+        cx.emit(event);
         cx.notify();
     }
 
-    /// Shows `folders`, just made, as Move by Format makes them, where the tree shows the folders
-    /// above them: the folders shown above them are listed again. Nothing changes where the tree
-    /// hasn't listed the folder above them yet; it lists them when it does.
-    pub fn show_made(&mut self, folders: &[PathBuf], cx: &mut Context<Self>) {
-        let mut above: Vec<NodeId> = folders
-            .iter()
-            .filter_map(|folder| self.model.loaded_above(folder))
-            .collect();
-        above.sort_unstable();
-        above.dedup();
-        for id in above {
-            let path = self.model.node(id).path.clone();
-            let (options, generation) = (self.options, self.generation);
-            let listed = cx.background_spawn(async move { subfolders(&path, options) });
-            cx.spawn(async move |tree, cx| {
-                let listed = listed.await;
-                let _ = tree.update(cx, |tree, cx| {
-                    // As for a load: the tree started over meanwhile.
-                    if tree.generation == generation {
-                        tree.model.relisted(id, listed);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
+    /// Puts `roots` in place of the drives the tree found, as when a card is put in a reader.
+    #[cfg(test)]
+    pub fn set_drives(&mut self, roots: Vec<Root>, cx: &mut Context<Self>) {
+        self.drives_changed(roots, cx);
     }
 
-    /// Expands the folder selected, as a click on its arrow does.
+    /// Expands the row highlighted, as a click on its arrow does.
     #[cfg(test)]
     pub fn expand_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.model.selected().and_then(|id| self.model.expand(id)) {
             self.load(id, cx);
         }
+        self.highlight();
         cx.notify();
     }
 
-    /// The names of the drives and folders the tree shows, top to bottom.
+    /// The names of the drives, folders and files the tree shows, top to bottom.
     #[cfg(test)]
     pub fn row_names(&self) -> Vec<String> {
         let model = &self.model;
@@ -546,20 +774,40 @@ impl FolderTree {
         names.collect()
     }
 
-    /// Lists a node's subfolders off the UI thread. The node is already marked as loading.
+    /// The first row called `name`.
+    #[cfg(test)]
+    pub fn row_named(&self, name: &str) -> NodeId {
+        let model = &self.model;
+        model
+            .rows()
+            .iter()
+            .copied()
+            .find(|&id| model.node(id).name == name)
+            .unwrap_or_else(|| panic!("no row called {name} in {:?}", self.row_names()))
+    }
+
+    /// The name of the row highlighted.
+    #[cfg(test)]
+    pub fn highlighted_name(&self) -> Option<String> {
+        let id = self.model.selected()?;
+        Some(self.model.node(id).name.clone())
+    }
+
+    /// Lists what's in a node off the UI thread. The node is already marked as loading.
     fn load(&mut self, id: NodeId, cx: &mut Context<Self>) {
         let path = self.model.node(id).path.clone();
         let (options, generation) = (self.options, self.generation);
-        let folders = cx.background_spawn(async move { subfolders(&path, options) });
+        let entries = cx.background_spawn(async move { entries_of(&path, options) });
         cx.spawn(async move |tree, cx| {
-            let folders = folders.await;
+            let entries = entries.await;
             let _ = tree.update(cx, |tree, cx| {
                 // The tree started over while this was loading; `id` is someone else now.
                 if tree.generation != generation {
                     return;
                 }
-                tree.model.finish_loading(id, folders);
+                tree.model.finish_loading(id, entries);
                 tree.continue_reveal(cx);
+                tree.highlight();
                 cx.notify();
             });
         })
@@ -578,7 +826,7 @@ impl FolderTree {
         let selected = self.model.selected() == Some(id);
         let theme = cx.theme();
 
-        let chevron = if node.may_have_children() {
+        let chevron = if node.can_expand() {
             let icon = if node.expanded {
                 IconName::ChevronDown
             } else {
@@ -591,6 +839,7 @@ impl FolderTree {
                 .flex()
                 .items_center()
                 .justify_center()
+                .test_support()
                 .child(Icon::new(icon).size_3().text_color(theme.muted_foreground))
                 .on_click(cx.listener(move |tree, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -601,12 +850,15 @@ impl FolderTree {
             div().flex_none().size_4().into_any_element()
         };
         let icon = match node.kind {
-            NodeKind::Drive(RootKind::Network) => IconName::Network,
-            NodeKind::Drive(_) => IconName::HardDrive,
-            NodeKind::Folder if node.shows_expanded() => IconName::FolderOpen,
-            NodeKind::Folder => IconName::Folder,
+            NodeKind::Drive(RootKind::Network) => Icon::new(IconName::Network),
+            NodeKind::Drive(_) => Icon::new(IconName::HardDrive),
+            NodeKind::Folder if node.expanded => Icon::new(IconName::FolderOpen),
+            NodeKind::Folder => Icon::new(IconName::Folder),
+            NodeKind::Photo => Icon::new(Lucide::FileImage),
+            NodeKind::File => Icon::new(IconName::File),
         };
 
+        let name = SharedString::from(node.name.clone());
         h_flex()
             .id(("folder-tree-row", id))
             .w_full()
@@ -616,18 +868,22 @@ impl FolderTree {
             .gap_1()
             .rounded(theme.radius)
             .text_sm()
+            .test_support()
+            .aria_label(name.clone())
+            .aria_selected(selected)
             .when(selected, |row| row.bg(theme.list_active))
             .when(!selected, |row| row.hover(|row| row.bg(theme.list_hover)))
             .when(!node.ready, |row| row.text_color(theme.muted_foreground))
             .child(chevron)
-            .child(
-                Icon::new(icon)
-                    .size_4()
-                    .flex_none()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(div().truncate().child(node.name.clone()))
-            .on_click(cx.listener(move |tree, _: &ClickEvent, _, cx| tree.open(id, cx)))
+            .child(icon.size_4().flex_none().text_color(theme.muted_foreground))
+            .child(div().truncate().child(name))
+            // Each click of a double-click is a click too: the first highlights the row.
+            .on_click(cx.listener(move |tree, event: &ClickEvent, _, cx| {
+                tree.click(id, cx);
+                if event.click_count() == 2 {
+                    tree.open(id, cx);
+                }
+            }))
             .into_any_element()
     }
 }
@@ -670,6 +926,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui_kit::TestAppContext;
+    use imangoe_core::format::ImageFormat;
 
     use super::*;
 
@@ -682,13 +939,25 @@ mod tests {
         }
     }
 
-    fn folders(parent: &str, names: &[&str]) -> Option<Vec<(PathBuf, String)>> {
-        Some(
-            names
-                .iter()
-                .map(|name| (Path::new(parent).join(name), (*name).to_owned()))
-                .collect(),
-        )
+    /// A listing of `parent`: a folder for each name without a dot, and a file for each other
+    /// name, a photo if its extension says so.
+    fn listed(parent: &str, names: &[&str]) -> Option<Vec<Entry>> {
+        let entries = names.iter().map(|&name| {
+            let path = Path::new(parent).join(name);
+            let kind = if name.contains('.') {
+                ImageFormat::from_path(&path).map_or(EntryKind::File, EntryKind::Image)
+            } else {
+                EntryKind::Folder
+            };
+            Entry {
+                path,
+                name: name.to_owned(),
+                kind,
+                size: None,
+                modified: None,
+            }
+        });
+        Some(entries.collect())
     }
 
     fn row_names(model: &TreeModel) -> Vec<&str> {
@@ -710,16 +979,24 @@ mod tests {
         let model = model();
 
         assert_eq!(row_names(&model), ["Local Disk (C:)", "Local Disk (E:)"]);
-        assert!(model.node(0).may_have_children());
-        assert!(!model.node(1).may_have_children());
+        assert!(model.node(0).can_expand());
+        assert!(!model.node(1).can_expand());
     }
 
     #[test]
-    fn expanding_loads_subfolders_once_in_name_order() {
+    fn expanding_lists_folders_then_files_once_in_name_order() {
         let mut model = model();
 
         assert_eq!(model.toggle(0), Some(0));
-        model.finish_loading(0, folders(r"C:\", &["Users", "photos10", "photos2"]));
+        let names = [
+            "Users",
+            "photos10",
+            "notes.txt",
+            "photos2",
+            "DSC10.ARW",
+            "DSC2.ARW",
+        ];
+        model.finish_loading(0, listed(r"C:\", &names));
         assert_eq!(
             row_names(&model),
             [
@@ -727,15 +1004,23 @@ mod tests {
                 "photos2",
                 "photos10",
                 "Users",
+                "DSC2.ARW",
+                "DSC10.ARW",
+                "notes.txt",
                 "Local Disk (E:)"
             ]
+        );
+        let kind = |row: usize| model.node(model.rows()[row]).kind;
+        assert_eq!(
+            [kind(1), kind(4), kind(6)],
+            [NodeKind::Folder, NodeKind::Photo, NodeKind::File]
         );
 
         assert_eq!(model.toggle(0), None);
         assert_eq!(row_names(&model), ["Local Disk (C:)", "Local Disk (E:)"]);
-        // Expanding again shows the loaded subfolders without loading them again.
+        // Expanding again shows what was listed without listing it again.
         assert_eq!(model.toggle(0), None);
-        assert_eq!(model.rows().len(), 5);
+        assert_eq!(model.rows().len(), 8);
     }
 
     #[test]
@@ -745,7 +1030,7 @@ mod tests {
         assert_eq!(model.expand(0), Some(0));
         // Nor does it list them twice, as for a double-click while they load.
         assert_eq!(model.expand(0), None);
-        model.finish_loading(0, folders(r"C:\", &["Photos", "Users"]));
+        model.finish_loading(0, listed(r"C:\", &["Photos", "Users"]));
         assert_eq!(model.expand(0), None);
 
         assert_eq!(
@@ -765,7 +1050,7 @@ mod tests {
         assert_eq!(model.rows().len(), 2);
 
         assert_eq!(model.expand(0), Some(0));
-        model.finish_loading(0, folders(r"C:\", &["Users"]));
+        model.finish_loading(0, listed(r"C:\", &["Users"]));
         assert_eq!(
             row_names(&model),
             ["Local Disk (C:)", "Users", "Local Disk (E:)"]
@@ -773,48 +1058,47 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_without_subfolders_looks_closed_once_expanded() {
+    fn a_folder_keeps_its_arrow_with_nothing_in_it_and_a_file_has_none() {
         let mut model = model();
         model.expand(0);
-        model.finish_loading(0, folders(r"C:\", &["Empty", "Photos"]));
-        let (empty, photos) = (model.rows()[1], model.rows()[2]);
+        model.finish_loading(0, listed(r"C:\", &["Empty", "Photos", "notes.txt"]));
+        let (empty, notes) = (model.rows()[1], model.rows()[3]);
 
         model.expand(empty);
-        model.expand(photos);
-        // Until it's listed, it may have some.
-        assert!(model.node(empty).shows_expanded());
-        model.finish_loading(empty, Some(Vec::new()));
-        model.finish_loading(photos, folders(r"C:\Photos", &["2026"]));
-
-        assert!(!model.node(empty).shows_expanded());
-        assert!(model.node(photos).shows_expanded());
-        assert!(model.node(0).shows_expanded());
-    }
-
-    #[test]
-    fn hides_the_expand_arrow_of_a_folder_without_subfolders() {
-        let mut model = model();
-        model.toggle(0);
-        model.finish_loading(0, folders(r"C:\", &["Empty"]));
-        let empty = model.rows()[1];
-
-        model.toggle(empty);
         model.finish_loading(empty, Some(Vec::new()));
 
-        assert!(!model.node(empty).may_have_children());
+        // An empty folder stays open, with nothing under it, as in a file explorer.
+        assert!(model.node(empty).can_expand());
+        assert!(model.node(empty).expanded);
+        assert_eq!(
+            row_names(&model),
+            [
+                "Local Disk (C:)",
+                "Empty",
+                "Photos",
+                "notes.txt",
+                "Local Disk (E:)"
+            ]
+        );
+        assert!(!model.node(notes).can_expand());
+        assert_eq!(model.expand(notes), None);
+        assert_eq!(model.toggle(notes), None);
+        assert!(!model.node(notes).expanded);
     }
 
     #[test]
     fn lists_a_folder_again_keeping_what_is_expanded_under_it() {
         let mut model = model();
         model.expand(0);
-        model.finish_loading(0, folders(r"C:\", &["Photos", "Users"]));
+        model.finish_loading(0, listed(r"C:\", &["Photos", "Users"]));
         let photos = model.rows()[1];
         model.expand(photos);
-        model.finish_loading(photos, folders(r"C:\Photos", &["2026"]));
+        let before = ["2026", "DSC0001.ARW", "notes.txt"];
+        model.finish_loading(photos, listed(r"C:\Photos", &before));
         let year = model.rows()[2];
+        let notes = model.find(Path::new(r"C:\Photos\notes.txt"));
         model.expand(year);
-        model.finish_loading(year, folders(r"C:\Photos\2026", &["Trip"]));
+        model.finish_loading(year, listed(r"C:\Photos\2026", &["Trip"]));
 
         // Folders made in Photos, or in a folder made in it, show under Photos.
         assert_eq!(
@@ -830,7 +1114,8 @@ mod tests {
         assert_eq!(model.loaded_above(trip), None);
         assert_eq!(model.loaded_above(Path::new(r"D:\ARW")), None);
 
-        model.relisted(photos, folders(r"C:\Photos", &["2026", "ARW", "HIF"]));
+        let after = ["2026", "ARW", "HIF", "DSC0002.ARW", "Notes.txt"];
+        model.relisted(photos, listed(r"C:\Photos", &after));
 
         assert_eq!(
             row_names(&model),
@@ -841,13 +1126,63 @@ mod tests {
                 "Trip",
                 "ARW",
                 "HIF",
+                "DSC0002.ARW",
+                "Notes.txt",
                 "Users",
                 "Local Disk (E:)"
             ]
         );
+        // A file renamed in the case of its letters alone is the same file.
+        assert_eq!(model.find(Path::new(r"C:\Photos\Notes.txt")), notes);
         // Not readable again, it keeps what it showed.
         model.relisted(photos, None);
-        assert_eq!(model.rows().len(), 8);
+        assert_eq!(model.rows().len(), 10);
+    }
+
+    #[test]
+    fn takes_out_what_was_deleted_or_moved_away() {
+        let mut model = model();
+        model.expand(0);
+        model.finish_loading(0, listed(r"C:\", &["Photos", "a.jpg", "b.jpg"]));
+        let photos = model.rows()[1];
+        model.expand(photos);
+        model.finish_loading(photos, listed(r"C:\Photos", &["c.jpg"]));
+
+        let gone = [
+            PathBuf::from(r"c:\A.JPG"),
+            PathBuf::from(r"C:\Photos\c.jpg"),
+        ];
+        assert!(model.remove(&gone));
+
+        assert_eq!(
+            row_names(&model),
+            ["Local Disk (C:)", "Photos", "b.jpg", "Local Disk (E:)"]
+        );
+        // What the tree hasn't listed, or no longer has, changes nothing.
+        let elsewhere = [
+            PathBuf::from(r"C:\Photos\c.jpg"),
+            PathBuf::from(r"D:\x.jpg"),
+        ];
+        assert!(!model.remove(&elsewhere));
+    }
+
+    #[test]
+    fn finds_a_row_only_where_the_folders_it_is_in_are_expanded() {
+        let mut model = model();
+        model.expand(0);
+        model.finish_loading(0, listed(r"C:\", &["Photos"]));
+        let photos = model.rows()[1];
+        model.expand(photos);
+        model.finish_loading(photos, listed(r"C:\Photos", &["a.jpg"]));
+        let photo = model.rows()[2];
+
+        assert_eq!(model.find_shown(Path::new(r"c:\photos\A.jpg")), Some(photo));
+        model.toggle(photos);
+        assert_eq!(model.find_shown(Path::new(r"C:\Photos\a.jpg")), None);
+        assert_eq!(model.find(Path::new(r"C:\Photos\a.jpg")), Some(photo));
+        // The folder itself still shows.
+        assert_eq!(model.find_shown(Path::new(r"C:\Photos")), Some(photos));
+        assert_eq!(model.find(Path::new(r"C:\Photos\b.jpg")), None);
     }
 
     #[test]
@@ -867,10 +1202,10 @@ mod tests {
 
         assert_eq!(model.reveal(target), Reveal::Load(0));
         assert_eq!(model.reveal(target), Reveal::Wait);
-        model.finish_loading(0, folders(r"C:\", &["Program Files", "Users"]));
+        model.finish_loading(0, listed(r"C:\", &["Program Files", "Users"]));
         let users = model.rows()[2];
         assert_eq!(model.reveal(target), Reveal::Load(users));
-        model.finish_loading(users, folders(r"C:\Users", &["gluser", "Public"]));
+        model.finish_loading(users, listed(r"C:\Users", &["gluser", "Public"]));
 
         let Reveal::Shown(id) = model.reveal(target) else {
             panic!("expected the folder to be shown");
@@ -895,7 +1230,7 @@ mod tests {
         let mut model = model();
         let c = model.rows()[0];
         model.toggle(c);
-        model.finish_loading(c, folders(r"C:\", &["Photos", "Users"]));
+        model.finish_loading(c, listed(r"C:\", &["Photos", "Users"]));
         assert_eq!(
             row_names(&model),
             ["Local Disk (C:)", "Photos", "Users", "Local Disk (E:)"]
@@ -947,6 +1282,11 @@ mod tests {
         assert!(is_within(Path::new(r"E:\"), Path::new(r"E:\")));
         assert!(!is_within(Path::new(r"F:\DCIM"), Path::new(r"E:\")));
         assert!(!is_within(Path::new(r"E:\DCIM2"), Path::new(r"E:\DCIM")));
+        assert!(same_path(Path::new(r"e:\dcim"), Path::new(r"E:\DCIM")));
+        assert!(!same_path(
+            Path::new(r"E:\DCIM\a.jpg"),
+            Path::new(r"E:\DCIM")
+        ));
     }
 
     #[test]
@@ -965,7 +1305,7 @@ mod tests {
         assert_eq!(model.reveal(Path::new(r"E:\DCIM")), Reveal::NotFound);
 
         model.reveal(Path::new(r"C:\Hidden\Inside"));
-        model.finish_loading(0, folders(r"C:\", &["Users"]));
+        model.finish_loading(0, listed(r"C:\", &["Users"]));
         assert_eq!(
             model.reveal(Path::new(r"C:\Hidden\Inside")),
             Reveal::NotFound
@@ -982,19 +1322,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn opening_a_folder_expands_it(cx: &mut TestAppContext) {
+    fn a_click_highlights_a_row_and_a_double_click_opens_it(cx: &mut TestAppContext) {
         let card = tempfile::tempdir().unwrap();
         let root = card.path().to_path_buf();
         let dcim = root.join("DCIM");
         fs::create_dir_all(dcim.join("100MSDCF")).unwrap();
+        fs::write(dcim.join("DSC00001.ARW"), "a raw").unwrap();
+        fs::write(dcim.join("notes.txt"), "a note").unwrap();
         let tree = cx.new(|cx| FolderTree::new(ListOptions::default(), cx));
-        let opened = Rc::new(RefCell::new(Vec::new()));
+        let events = Rc::new(RefCell::new(Vec::new()));
         cx.update(|cx| {
-            let opened = opened.clone();
+            let (events, root) = (events.clone(), root.clone());
             cx.subscribe(&tree, move |_, event: &FolderTreeEvent, _| {
-                if let FolderTreeEvent::Open(path) = event {
-                    opened.borrow_mut().push(path.clone());
-                }
+                let name = |path: &Path| match path.file_name() {
+                    _ if path == root => "Card".to_owned(),
+                    Some(name) => name.to_string_lossy().into_owned(),
+                    None => path.display().to_string(),
+                };
+                let event = match event {
+                    FolderTreeEvent::Select(path) => format!("select {}", name(path)),
+                    FolderTreeEvent::Open(path) => format!("open {}", name(path)),
+                    FolderTreeEvent::OpenFile { path, photo: true } => {
+                        format!("open photo {}", name(path))
+                    }
+                    FolderTreeEvent::OpenFile { path, photo: false } => {
+                        format!("open file {}", name(path))
+                    }
+                    FolderTreeEvent::DrivesChanged(_) => return,
+                };
+                events.borrow_mut().push(event);
             })
             .detach();
         });
@@ -1007,45 +1363,66 @@ mod tests {
                 kind: RootKind::Removable,
                 ready: true,
             };
-            tree.drives_changed(vec![card], cx);
+            tree.set_drives(vec![card], cx);
         });
-        // Clicks the folder in `row`, and reveals it, as the browser does once it opens it.
-        let click = |row: usize, cx: &mut TestAppContext| {
+        let row =
+            |name: &str, cx: &TestAppContext| tree.read_with(cx, |tree, _| tree.row_named(name));
+        let rows = |cx: &TestAppContext| tree.read_with(cx, |tree, _| tree.row_names());
+        let highlighted =
+            |cx: &TestAppContext| tree.read_with(cx, |tree, _| tree.highlighted_name());
+        // A double-click: its first click is a click too.
+        let double_click = |id: NodeId, cx: &mut TestAppContext| {
             tree.update(cx, |tree, cx| {
-                let id = tree.model.rows()[row];
+                tree.click(id, cx);
                 tree.open(id, cx);
-                let path = tree.model.node(id).path.clone();
-                tree.reveal(Some(path), cx);
             });
         };
-        let rows = |cx: &TestAppContext| {
-            tree.read_with(cx, |tree, _| {
-                let names = row_names(&tree.model);
-                names.into_iter().map(str::to_owned).collect::<Vec<_>>()
-            })
-        };
 
-        click(0, cx);
+        let card_row = row("Card", cx);
+        tree.update(cx, |tree, cx| tree.click(card_row, cx));
+        cx.run_until_parked();
+        assert_eq!(rows(cx), ["Card"]);
+        assert_eq!(highlighted(cx).as_deref(), Some("Card"));
+
+        double_click(card_row, cx);
         cx.run_until_parked();
         assert_eq!(rows(cx), ["Card", "DCIM"]);
-        // A double-click, whose second click comes before the folder is listed.
-        click(1, cx);
-        click(1, cx);
+        let dcim_row = row("DCIM", cx);
+        // A second double-click before the folder is listed.
+        double_click(dcim_row, cx);
+        double_click(dcim_row, cx);
         cx.run_until_parked();
-        assert_eq!(rows(cx), ["Card", "DCIM", "100MSDCF"]);
-        // A click once it's expanded leaves it so.
-        click(1, cx);
+        let shown = ["Card", "DCIM", "100MSDCF", "DSC00001.ARW", "notes.txt"];
+        assert_eq!(rows(cx), shown);
+        assert_eq!(highlighted(cx).as_deref(), Some("DCIM"));
+        // One once it's expanded leaves it so.
+        double_click(dcim_row, cx);
         cx.run_until_parked();
-        assert_eq!(rows(cx), ["Card", "DCIM", "100MSDCF"]);
+        assert_eq!(rows(cx), shown);
+        // Files open as the browser has them, and expand nothing.
+        let (photo, notes) = (row("DSC00001.ARW", cx), row("notes.txt", cx));
+        double_click(photo, cx);
+        double_click(notes, cx);
+        cx.run_until_parked();
+        assert_eq!(rows(cx), shown);
 
         assert_eq!(
-            *opened.borrow(),
-            [root, dcim.clone(), dcim.clone(), dcim.clone()]
+            *events.borrow(),
+            [
+                "select Card",
+                "select Card",
+                "open Card",
+                "select DCIM",
+                "open DCIM",
+                "select DCIM",
+                "open DCIM",
+                "select DCIM",
+                "open DCIM",
+                "select DSC00001.ARW",
+                "open photo DSC00001.ARW",
+                "select notes.txt",
+                "open file notes.txt"
+            ]
         );
-        let selected = tree.read_with(cx, |tree, _| {
-            let id = tree.model.selected()?;
-            Some(tree.model.node(id).path.clone())
-        });
-        assert_eq!(selected, Some(dcim));
     }
 }

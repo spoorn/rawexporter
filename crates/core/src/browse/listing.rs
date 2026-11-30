@@ -1,4 +1,4 @@
-//! A folder's subfolders and the images the browser shows.
+//! A folder's subfolders and the images the browser shows, or for the folder tree, every file.
 
 use std::fs::{self, DirEntry, Metadata};
 use std::io;
@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::format::ImageFormat;
 
-/// A subfolder or image in a listing.
+/// A subfolder, image or other file in a listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The full path, exactly as the file system returned it. Use it to open the entry.
@@ -28,13 +28,21 @@ impl Entry {
     pub fn is_folder(&self) -> bool {
         self.kind == EntryKind::Folder
     }
+
+    /// Whether the entry is a photo in one of the four formats, which the browser shows and
+    /// decodes.
+    pub fn is_image(&self) -> bool {
+        matches!(self.kind, EntryKind::Image(_))
+    }
 }
 
-/// Whether an entry is a folder or an image, and which format.
+/// Whether an entry is a folder, an image and which format, or another file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
     Folder,
     Image(ImageFormat),
+    /// A file of another kind, which only a listing with [`ListOptions::all_files`] has.
+    File,
 }
 
 impl EntryKind {
@@ -43,6 +51,7 @@ impl EntryKind {
         match self {
             Self::Folder => "Folder",
             Self::Image(format) => format.label(),
+            Self::File => "File",
         }
     }
 }
@@ -64,6 +73,9 @@ pub struct ListOptions {
     /// hidden attribute. Entries with the system attribute, which Windows protects, such as
     /// `$RECYCLE.BIN`, stay out either way, as they do in Explorer.
     pub show_hidden: bool,
+    /// Also list the files that aren't images, as [`EntryKind::File`]: the folder tree shows
+    /// every file, as a file explorer does.
+    pub all_files: bool,
 }
 
 /// Whether Windows hides an entry from users.
@@ -76,7 +88,8 @@ pub(super) enum Visibility {
     System,
 }
 
-/// Lists the subfolders and supported images in `folder`.
+/// Lists the subfolders and supported images in `folder`, and with [`ListOptions::all_files`],
+/// its other files too.
 ///
 /// Hidden entries are left out unless `options` asks for them: see [`ListOptions`]. Links and
 /// junctions are listed as what they point to, and broken ones are left out. Fails only when
@@ -108,8 +121,8 @@ fn read_entry(entry: &DirEntry, options: ListOptions) -> io::Result<Option<Entry
     let file_type = entry.file_type()?;
     let format = ImageFormat::from_path(Path::new(&file_name));
     // Leave out unsupported files before reading their metadata, which costs a system call per
-    // file on Linux.
-    if file_type.is_file() && format.is_none() {
+    // file on Linux, unless every file is asked for.
+    if file_type.is_file() && format.is_none() && !options.all_files {
         return Ok(None);
     }
     let mut metadata = entry.metadata()?;
@@ -131,12 +144,13 @@ fn read_entry(entry: &DirEntry, options: ListOptions) -> io::Result<Option<Entry
     } else {
         match format {
             Some(format) if metadata.is_file() => EntryKind::Image(format),
+            None if metadata.is_file() && options.all_files => EntryKind::File,
             _ => return Ok(None),
         }
     };
     let size = match kind {
         EntryKind::Folder => None,
-        EntryKind::Image(_) => Some(metadata.len()),
+        EntryKind::Image(_) | EntryKind::File => Some(metadata.len()),
     };
     Ok(Some(Entry {
         name: file_name.to_string_lossy().into_owned(),
@@ -167,7 +181,11 @@ mod tests {
     }
 
     fn list_with_hidden(folder: &Path) -> Result<Listing> {
-        list_folder(folder, ListOptions { show_hidden: true })
+        let options = ListOptions {
+            show_hidden: true,
+            ..ListOptions::default()
+        };
+        list_folder(folder, options)
     }
 
     /// The names in a listing, in byte order.
@@ -247,6 +265,46 @@ mod tests {
         let folder = entry(&listing, "Selects");
         assert_eq!(folder.kind, EntryKind::Folder);
         assert_eq!(folder.size, None);
+    }
+
+    #[test]
+    fn lists_every_file_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["photo.jpg", "edit.psd", "notes.txt", ".hidden.txt"] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        let every_file = |show_hidden| {
+            let options = ListOptions {
+                show_hidden,
+                all_files: true,
+            };
+            list_folder(dir.path(), options).unwrap()
+        };
+
+        assert_eq!(names(&list(dir.path()).unwrap()), ["Selects", "photo.jpg"]);
+        let listing = every_file(false);
+        assert_eq!(
+            names(&listing),
+            ["Selects", "edit.psd", "notes.txt", "photo.jpg"]
+        );
+        let psd = entry(&listing, "edit.psd");
+        assert_eq!(psd.kind, EntryKind::File);
+        assert_eq!(psd.size, Some("edit.psd".len() as u64));
+        assert!(!psd.is_image() && !psd.is_folder());
+        assert!(entry(&listing, "photo.jpg").is_image());
+        assert_eq!(entry(&listing, "Selects").kind, EntryKind::Folder);
+        // Hidden ones still only with hidden entries asked for.
+        assert_eq!(
+            names(&every_file(true)),
+            [
+                ".hidden.txt",
+                "Selects",
+                "edit.psd",
+                "notes.txt",
+                "photo.jpg"
+            ]
+        );
     }
 
     #[test]

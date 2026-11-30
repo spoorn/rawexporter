@@ -9,7 +9,7 @@ use gpui_kit::{AssetSource, Result, SharedString};
 icon_assets!(
     ExtraIcons,
     [
-        Columns2, Image, ImageOff, LayoutGrid, List, Trash, ZoomIn, ZoomOut
+        Columns2, FileImage, Image, ImageOff, LayoutGrid, List, Trash, ZoomIn, ZoomOut
     ]
 );
 
@@ -41,6 +41,8 @@ mod tests {
     fn has_the_default_icons_and_the_extra_ones() {
         for icon in [
             IconName::Columns2,
+            IconName::File,
+            IconName::FileImage,
             IconName::Folder,
             IconName::Image,
             IconName::ImageOff,

@@ -33,6 +33,24 @@ Ways to do it:
 2. Watch the open folder (`ReadDirectoryChangesW`), which would also catch
    photos added by the camera's software or another program.
 
+## Folders changed outside the app, in the folder tree
+
+The folder tree shows files added, removed or renamed outside the app, by
+Explorer or the camera's software, only once their folder is listed again:
+when the browser lists it as the open folder, on opening it or F5.
+
+What's known:
+
+- The tree lists a folder again whenever the browser lists the open folder
+  (`FolderTree::relist`), and merges what it finds into what it shows
+  (`TreeModel::relisted`), keeping what's expanded under it.
+
+Ways to do it:
+
+1. Watch the folders the tree shows expanded, with `ReadDirectoryChangesW`,
+   and list one again when it changes. With the open folder watched, as in
+   the entry above, the same watcher would serve both.
+
 ## Open the right-click menu from the keyboard
 
 Shift+F10 and the Menu key don't open the menus: GPUI Kit's `ContextMenu`
@@ -55,7 +73,8 @@ Ways to do it:
 
 Not in the menus yet, each a command of its own in `commands.rs`:
 
-- A right-click menu in the folder tree, for the folder under the pointer.
+- A right-click menu in the folder tree, for the folder or file under the
+  pointer.
 - Rename for several photos at once, with a pattern such as a name and a
   number.
 - Recent folders under Move to… and Copy to…, as Explorer's Move to has.

@@ -8,8 +8,18 @@ The app is in early development. It browses folders like a file explorer, with
 a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
 Thumbnails show for all four formats, HIF included, and the Details list shows
 each photo's dimensions and the date it was taken. A camera card shows up in
-the folder tree when it's put in. Clicking a folder in the tree opens it and
-shows the folders inside.
+the folder tree when it's put in.
+
+The folder tree lists each folder's folders and then all its files, as a file
+explorer does, not only photos; the thumbnails and Details list show photos
+only. A folder's arrow expands or collapses it. Click a row to highlight it,
+and, if it's in the folder shown, to select it there too. Double-click a
+folder to open it and expand it, and a photo to open it in the viewer. Any
+other file, such as a `.psd`, opens in the app Windows has for it, the way a
+double-click in Explorer opens it, after a dialog asks first: it names the
+app, or says that a program will run, or that Windows will ask which app to
+use. The tree highlights the photo selected, wherever it shows it, so it
+follows along as you move through the folder.
 
 Double-click a photo, or press Enter, to open it in the viewer, fitted to the
 window. It shows the camera's built-in preview at once, then a sharper picture

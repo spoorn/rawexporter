@@ -35,7 +35,7 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, MouseButton, MouseDownEvent,
     ScrollStrategy, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
-use imangoe_core::browse::{Entry, ListOptions, SortDirection, SortKey, list_folder};
+use imangoe_core::browse::{Entry, EntryKind, ListOptions, SortDirection, SortKey, list_folder};
 use imangoe_core::delete::Outcome;
 use imangoe_core::thumbnail::ThumbnailCache;
 
@@ -167,6 +167,10 @@ pub struct Browser {
     job: Option<Running>,
     /// Asks Windows for a window, or reads a photo's details or makes a folder.
     asking: Option<Task<()>>,
+    /// Asks Windows which app opens a file double-clicked in the folder tree, or has it open it.
+    opening: Option<Task<()>>,
+    /// The entry selected in the folder that the folder tree was last told to highlight.
+    followed: Option<PathBuf>,
     /// Which menu the Details table's last right press opens.
     table_menu: Rc<Cell<ContextMenu>>,
     /// What the browser cut to the clipboard, while it may still be there.
@@ -254,7 +258,8 @@ impl Browser {
                 }
             }),
             cx.observe_global::<AppSettings>(Self::on_settings_changed),
-            cx.observe(&state, Self::on_state_changed),
+            // With the window, to open a photo the tree asked for once its folder is listed.
+            cx.observe_in(&state, window, Self::on_state_changed),
             // The status bar shows how many thumbnails are left to make.
             cx.observe(&grid, |_, _, cx| cx.notify()),
             cx.subscribe_in(&grid, window, Self::on_grid_event),
@@ -299,6 +304,8 @@ impl Browser {
             copying: None,
             job: None,
             asking: None,
+            opening: None,
+            followed: None,
             table_menu,
             cut_on_clipboard: None,
             pasting: None,
@@ -372,8 +379,11 @@ impl Browser {
         }
     }
 
-    /// Lists a folder off the UI thread and shows the result, unless the user has moved on.
+    /// Lists a folder off the UI thread and shows the result, unless the user has moved on. The
+    /// folder tree lists it again too, if it has listed it, so both show it as it is now.
     fn load(&mut self, request: LoadRequest, cx: &mut Context<Self>) {
+        self.tree
+            .update(cx, |tree, cx| tree.relist(&request.path, cx));
         self.show_loading = false;
         self.loading_notice = Some(cx.spawn(async move |browser, cx| {
             cx.background_executor().timer(LOADING_NOTICE_DELAY).await;
@@ -401,19 +411,20 @@ impl Browser {
 
     /// Opens the entry at `index`: a folder in the browser, a photo in the viewer.
     fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, is_folder)) = self
+        let Some((path, kind)) = self
             .state
             .read(cx)
             .entries()
             .get(index)
-            .map(|entry| (entry.path.clone(), entry.is_folder()))
+            .map(|entry| (entry.path.clone(), entry.kind))
         else {
             return;
         };
-        if is_folder {
-            self.navigate(path, cx);
-        } else {
-            self.open_photo(&path, window, cx);
+        match kind {
+            EntryKind::Folder => self.navigate(path, cx),
+            EntryKind::Image(_) => self.open_photo(&path, window, cx),
+            // The folder lists no other files.
+            EntryKind::File => {}
         }
     }
 
@@ -691,8 +702,10 @@ impl Browser {
     }
 
     /// Takes deleted photos out of the folder as shown, without listing it again, and gives the
-    /// viewer what's left.
+    /// viewer what's left. They leave the folder tree too, wherever it shows them, as photos cut
+    /// in another folder and pasted here do.
     fn forget_deleted(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        self.tree.update(cx, |tree, cx| tree.remove(gone, cx));
         let removed = self.state.update(cx, |state, cx| {
             let removed = state.remove_entries(gone);
             if removed {
@@ -784,10 +797,10 @@ impl Browser {
                 .selected_entries(state.entries())
                 .collect();
             let folders = chosen.iter().filter(|entry| entry.is_folder()).count();
-            let photos = chosen.into_iter().filter(|entry| !entry.is_folder());
+            let photos = chosen.into_iter().filter(|entry| entry.is_image());
             (photos.cloned().collect(), Scope::Selection { folders })
         } else {
-            let photos = state.entries().iter().filter(|entry| !entry.is_folder());
+            let photos = state.entries().iter().filter(|entry| entry.is_image());
             (photos.cloned().collect(), Scope::Folder)
         };
         if photos.is_empty() {
@@ -973,7 +986,7 @@ impl Browser {
                 ..Availability::default()
             };
         }
-        let photo = |entry: &Entry| !entry.is_folder();
+        let photo = |entry: &Entry| entry.is_image();
         let selected: Vec<&Entry> = state
             .selection()
             .selected_entries(state.entries())
@@ -1013,7 +1026,12 @@ impl Browser {
         self.menu_bar.update(cx, |menu_bar, cx| menu_bar.reload(cx));
     }
 
-    fn on_state_changed(&mut self, state: Entity<BrowserState>, cx: &mut Context<Self>) {
+    fn on_state_changed(
+        &mut self,
+        state: Entity<BrowserState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let location = state.read(cx).location().map(Path::to_path_buf);
         if location != self.shown_location {
             self.shown_location = location.clone();
@@ -1033,10 +1051,29 @@ impl Browser {
         if let Some(index) = state.update(cx, |state, _| state.take_reveal()) {
             self.reveal(index, cx);
         }
+        // The tree highlights the entry selected, where it shows it, the focused one of several.
+        let followed = {
+            let state = state.read(cx);
+            let selection = state.selection();
+            let focused = state
+                .focus_index()
+                .and_then(|index| state.entries().get(index));
+            focused
+                .filter(|entry| selection.is_selected(&entry.path))
+                .map(|entry| entry.path.clone())
+        };
+        if followed != self.followed {
+            self.followed.clone_from(&followed);
+            self.tree.update(cx, |tree, cx| tree.follow(followed, cx));
+        }
         self.update_viewer_entries(cx);
         self.update_menus(cx);
         self.table.update(cx, |_, cx| cx.notify());
         self.grid.update(cx, |_, cx| cx.notify());
+        // A photo double-clicked in the tree before its folder was listed opens now it is.
+        if let Some(photo) = state.update(cx, |state, _| state.take_open()) {
+            self.open_photo(&photo, window, cx);
+        }
         cx.notify();
     }
 
@@ -1138,9 +1175,21 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         match event {
+            // A click on a row: its entry is selected in the folder too, if the folder shows it,
+            // and the keyboard goes to the folder, as after a click on a folder there.
+            FolderTreeEvent::Select(path) => {
+                self.select_from_tree(path, cx);
+                self.focus_contents(window, cx);
+            }
             FolderTreeEvent::Open(path) => {
                 self.navigate(path.clone(), cx);
                 self.focus_contents(window, cx);
+            }
+            FolderTreeEvent::OpenFile { path, photo: true } => {
+                self.open_from_tree(path, window, cx);
+            }
+            FolderTreeEvent::OpenFile { path, photo: false } => {
+                self.ask_to_open(path.clone(), window, cx);
             }
             // The open folder may be on a card just taken out, or put back in. Then it's listed
             // again, and shown in the tree, whose nodes for that drive started over. Folders on
@@ -1157,6 +1206,70 @@ impl Browser {
                     self.refresh(cx);
                 }
             }
+        }
+    }
+
+    /// Selects the entry at `path`, clicked in the tree, as a click on it in the folder does, if
+    /// the folder shows it.
+    fn select_from_tree(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            let listed = state
+                .entries()
+                .iter()
+                .find(|entry| folder_tree::same_path(&entry.path, path))
+                .map(|entry| entry.path.clone());
+            if let Some(entry) = listed
+                && state.select_path(&entry)
+            {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Opens the photo at `path`, double-clicked in the tree, in the viewer: at once if it's in
+    /// the open folder, or else once its folder is open and listed, a step in the history.
+    fn open_from_tree(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let folder = state
+            .location()
+            .filter(|location| {
+                path.parent()
+                    .is_some_and(|parent| folder_tree::same_path(parent, location))
+            })
+            .map(Path::to_path_buf);
+        let Some(folder) = folder else {
+            let request = self.state.update(cx, |state, cx| {
+                cx.notify();
+                state.navigate_to_photo(path.to_path_buf())
+            });
+            if let Some(request) = request {
+                self.load(request, cx);
+            }
+            return;
+        };
+        let listed = state
+            .entries()
+            .iter()
+            .find(|entry| entry.is_image() && folder_tree::same_path(&entry.path, path))
+            .map(|entry| entry.path.clone());
+        let listing = matches!(state.contents(), Contents::Loading);
+        match (listed, path.file_name()) {
+            (Some(photo), _) => {
+                self.state.update(cx, |state, cx| {
+                    if state.select_path(&photo) {
+                        cx.notify();
+                    }
+                });
+                self.open_photo(&photo, window, cx);
+            }
+            // The folder is still being listed: the photo opens once it is.
+            (None, Some(name)) if listing => {
+                let photo = folder.join(name);
+                self.state
+                    .update(cx, |state, _| state.open_when_listed(photo));
+            }
+            // It's gone since the tree listed it.
+            (None, _) => {}
         }
     }
 
@@ -1268,10 +1381,11 @@ impl Browser {
     }
 }
 
-/// How the settings say folders are listed.
+/// How the settings say folders are listed: the folder tree lists every file besides.
 fn list_options(settings: &Settings) -> ListOptions {
     ListOptions {
         show_hidden: settings.show_hidden,
+        all_files: false,
     }
 }
 
@@ -1490,6 +1604,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use std::slice;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1507,7 +1622,9 @@ mod tests {
     use tempfile::TempDir;
 
     use gpui_kit::component::slider::SliderEvent;
+    use imangoe_core::browse::{Root, RootKind};
     use imangoe_core::info::ImageInfo;
+    use imangoe_core::shell::Opener;
     use imangoe_core::thumbnail::ThumbnailCache;
 
     use super::folder_tree::FolderTreeEvent;
@@ -4231,6 +4348,277 @@ mod tests {
         act(window, cx, |window, cx| window.click("move-start", cx));
 
         assert_eq!(under_folder(cx)[..4], ["ARW", "HIF", "JPG", "Selects"]);
+    }
+
+    /// A folder with a folder holding a photo, two photos, and two files that aren't photos.
+    fn files() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        png(&dir.path().join("Selects").join("pick.png"), 30, 20);
+        png(&dir.path().join("a.png"), 30, 20);
+        png(&dir.path().join("b.png"), 20, 30);
+        fs::write(dir.path().join("edit.psd"), "layers").unwrap();
+        fs::write(dir.path().join("notes.txt"), "a note").unwrap();
+        dir
+    }
+
+    /// Opens a browser on `start` as [`open_doubled`] does, with the folder tree showing `start`
+    /// alone, as a card in a reader, in place of the drives.
+    fn open_with_card(
+        start: &Path,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>, Doubles) {
+        let (window, browser, doubles) = open_doubled(start, cx);
+        let card = Root {
+            path: start.to_path_buf(),
+            name: "Card".to_owned(),
+            kind: RootKind::Removable,
+            ready: true,
+        };
+        act(window, cx, |_, cx| {
+            let tree = browser.read(cx).tree.clone();
+            tree.update(cx, |tree, cx| tree.set_drives(vec![card], cx));
+        });
+        (window, browser, doubles)
+    }
+
+    /// The names the folder tree shows, top to bottom.
+    fn tree_rows(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<String> {
+        cx.read(|cx| browser.read(cx).tree.read(cx).row_names())
+    }
+
+    /// The name of the row the folder tree highlights.
+    fn tree_highlight(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<String> {
+        cx.read(|cx| browser.read(cx).tree.read(cx).highlighted_name())
+    }
+
+    /// Clicks the folder tree's first row called `name`, or with `twice`, double-clicks it.
+    fn click_row(
+        name: &str,
+        twice: bool,
+        window: AnyWindowHandle,
+        browser: &Entity<Browser>,
+        cx: &mut TestAppContext,
+    ) {
+        let id = cx.read(|cx| browser.read(cx).tree.read(cx).row_named(name));
+        act(window, cx, |window, cx| {
+            if twice {
+                window.double_click(("folder-tree-row", id), cx);
+            } else {
+                window.click(("folder-tree-row", id), cx);
+            }
+        });
+    }
+
+    /// Clicks the arrow of the folder tree's first row called `name`, which expands or collapses
+    /// it.
+    fn click_arrow(
+        name: &str,
+        window: AnyWindowHandle,
+        browser: &Entity<Browser>,
+        cx: &mut TestAppContext,
+    ) {
+        let id = cx.read(|cx| browser.read(cx).tree.read(cx).row_named(name));
+        act(window, cx, |window, cx| {
+            window.click(("folder-tree-chevron", id), cx);
+        });
+    }
+
+    fn location(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<PathBuf> {
+        cx.read(|cx| {
+            let state = browser.read(cx).state.read(cx);
+            state.location().map(Path::to_path_buf)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_folder_tree_shows_every_file_and_a_click_selects_what_the_folder_shows(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = files();
+        let (window, browser, _) = open_with_card(dir.path(), cx);
+        assert_eq!(tree_rows(&browser, cx), ["Card"]);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("Card"));
+
+        click_arrow("Card", window, &browser, cx);
+        assert_eq!(
+            tree_rows(&browser, cx),
+            ["Card", "Selects", "a.png", "b.png", "edit.psd", "notes.txt"]
+        );
+
+        // A click on a photo selects it in the folder too, and opens nothing.
+        click_row("a.png", false, window, &browser, cx);
+        assert_eq!(selected(&browser, cx), ["a.png"]);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("a.png"));
+        assert!(!viewing(&browser, cx));
+        // One on a file the folder doesn't show highlights it alone.
+        click_row("notes.txt", false, window, &browser, cx);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("notes.txt"));
+        assert_eq!(selected(&browser, cx), ["a.png"]);
+        // The keyboard is in the folder, and the highlight follows its selection.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("b.png"));
+        // A click on a folder selects it, and neither opens nor expands it.
+        click_row("Selects", false, window, &browser, cx);
+        assert_eq!(selected(&browser, cx), ["Selects"]);
+        assert_eq!(location(&browser, cx).as_deref(), Some(dir.path()));
+        assert!(!tree_rows(&browser, cx).contains(&"pick.png".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_in_the_folder_tree_opens_a_folder_or_a_photo(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, browser, _) = open_with_card(dir.path(), cx);
+        click_arrow("Card", window, &browser, cx);
+
+        // A photo of the open folder opens in the viewer.
+        click_row("b.png", true, window, &browser, cx);
+        assert!(viewing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+
+        // A folder opens, and expands to show what's in it.
+        click_row("Selects", true, window, &browser, cx);
+        assert_eq!(location(&browser, cx), Some(dir.path().join("Selects")));
+        assert_eq!(
+            tree_rows(&browser, cx),
+            [
+                "Card",
+                "Selects",
+                "pick.png",
+                "a.png",
+                "b.png",
+                "edit.psd",
+                "notes.txt"
+            ]
+        );
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("Selects"));
+
+        // A photo of another folder opens that folder, then the photo.
+        click_row("a.png", true, window, &browser, cx);
+        assert_eq!(location(&browser, cx).as_deref(), Some(dir.path()));
+        assert!(viewing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(selected(&browser, cx), ["a.png"]);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("a.png"));
+        // Opening it was a step in the history.
+        act(window, cx, |window, cx| window.press("alt-left", cx));
+        assert_eq!(location(&browser, cx), Some(dir.path().join("Selects")));
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_on_another_file_asks_before_opening_it_in_its_app(cx: &mut TestAppContext) {
+        let dir = files();
+        fs::write(dir.path().join("setup.exe"), "a program").unwrap();
+        let (window, browser, doubles) = open_with_card(dir.path(), cx);
+        doubles
+            .shell
+            .opens_with("psd", Opener::App("Adobe Photoshop".to_owned()));
+        doubles.shell.opens_with("exe", Opener::Program);
+        click_arrow("Card", window, &browser, cx);
+
+        click_row("edit.psd", true, window, &browser, cx);
+        assert!(dialog_open(window, cx), "a double-click asks first");
+        assert_eq!(
+            says("open-question", window, cx),
+            "Open edit.psd in Adobe Photoshop?"
+        );
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(doubles.shell.shown().is_empty());
+
+        click_row("edit.psd", true, window, &browser, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!dialog_open(window, cx));
+        let psd = Shown::Opened(dir.path().join("edit.psd"));
+        assert_eq!(doubles.shell.shown(), slice::from_ref(&psd));
+
+        // A program says that it runs.
+        click_row("setup.exe", true, window, &browser, cx);
+        assert_eq!(
+            says("open-note", window, cx),
+            "setup.exe is a program. Opening it runs it."
+        );
+        act(window, cx, |window, cx| window.click("open-cancel", cx));
+        assert!(!dialog_open(window, cx));
+        // A file of a kind with no app says that Windows will ask for one.
+        click_row("notes.txt", true, window, &browser, cx);
+        assert_eq!(
+            says("open-note", window, cx),
+            "Windows will ask which app to open notes.txt with."
+        );
+        act(window, cx, |window, cx| window.click("open-confirm", cx));
+        let notes = Shown::Opened(dir.path().join("notes.txt"));
+        assert_eq!(doubles.shell.shown(), [psd, notes]);
+        assert!(!viewing(&browser, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_folder_tree_highlights_the_entry_selected_where_it_shows_it(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, browser, _) = open_with_card(dir.path(), cx);
+
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        assert_eq!(selected(&browser, cx), ["a.png"]);
+        // Collapsed, the folder doesn't show it, so it's the folder that's highlighted.
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("Card"));
+
+        click_arrow("Card", window, &browser, cx);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("a.png"));
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("b.png"));
+        click_arrow("Card", window, &browser, cx);
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("Card"));
+    }
+
+    #[gpui_kit::test]
+    fn the_folder_tree_shows_files_added_renamed_and_deleted(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, browser, doubles) = open_with_card(dir.path(), cx);
+        click_arrow("Card", window, &browser, cx);
+
+        // Added outside the app, files show once the folder is listed again.
+        png(&dir.path().join("c.png"), 30, 20);
+        fs::write(dir.path().join("readme.md"), "news").unwrap();
+        act(window, cx, |window, cx| window.press("f5", cx));
+        assert_eq!(
+            tree_rows(&browser, cx),
+            [
+                "Card",
+                "Selects",
+                "a.png",
+                "b.png",
+                "c.png",
+                "edit.psd",
+                "notes.txt",
+                "readme.md"
+            ]
+        );
+
+        act(window, cx, |window, cx| window.click(("tile", 3_usize), cx));
+        act(window, cx, |window, cx| window.press("f2", cx));
+        act(window, cx, |window, cx| window.input("last", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(tree_highlight(&browser, cx).as_deref(), Some("last.png"));
+
+        act(window, cx, |window, cx| window.click(("tile", 2_usize), cx));
+        delete_and_press("enter", window, cx);
+        assert_eq!(doubles.bin.recycled(), ["b.png"]);
+        assert_eq!(
+            tree_rows(&browser, cx),
+            [
+                "Card",
+                "Selects",
+                "a.png",
+                "edit.psd",
+                "last.png",
+                "notes.txt",
+                "readme.md"
+            ]
+        );
     }
 
     #[gpui_kit::test]

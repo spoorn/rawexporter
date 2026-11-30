@@ -1,4 +1,5 @@
-//! Explorer and the Properties window on Windows, through the shell's own functions.
+//! Explorer, the Properties window and opening files in their apps on Windows, through the
+//! shell's own functions.
 //!
 //! The shell wants COM set up on the thread that calls it, as a single-threaded apartment. The
 //! Properties window wants more of that thread: the shell shows the window on a thread it starts
@@ -9,7 +10,8 @@
 //! messages between calls, as the threads Chromium calls the shell from do. One that ended after
 //! the call, as the Recycle Bin's does, could leave the window unable to read its files.
 
-use std::ffi::OsString;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::iter;
@@ -21,13 +23,17 @@ use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize, IDataObject,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
+    ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYAPPNAME, AssocQueryStringW,
     ILFindLastID, ILFree, SEE_MASK_CLASSNAME, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST,
     SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHCreateDataObject, SHELLEXECUTEINFOW,
     SHMultiFileProperties, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
@@ -36,9 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
     SW_SHOWNORMAL, TranslateMessage, WM_NULL, WM_USER,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{PCWSTR, PWSTR, w};
 
+use super::Opener;
 use crate::browse::CriticalErrorDialogsOff;
+
+/// The extensions Windows runs as programs when `PATHEXT` isn't set: its own default.
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
 
 pub(super) fn show_in_explorer(folder: &Path, items: &[PathBuf]) -> Result<()> {
     let (folder, items) = (folder.to_owned(), items.to_vec());
@@ -91,6 +101,158 @@ pub(super) fn show_properties(paths: &[PathBuf]) -> Result<()> {
             )
         })
     })
+}
+
+pub(super) fn opener(path: &Path) -> Result<Opener> {
+    // A file without an extension is of no kind that has an app.
+    let Some(extension) = path.extension() else {
+        return Ok(Opener::NoApp);
+    };
+    if runs_as_program(extension) {
+        return Ok(Opener::Program);
+    }
+    let kind: Vec<u16> = iter::once(u16::from(b'.'))
+        .chain(extension.encode_wide())
+        .chain(iter::once(0))
+        .collect();
+    on_shell_thread(move || Ok(app_for(&kind)))
+}
+
+pub(super) fn open(path: &Path) -> Result<()> {
+    let path = path.to_owned();
+    on_shell_thread(move || {
+        if !look_at(&path)?.is_file() {
+            bail!("{} isn't a file", path.display());
+        }
+        launch(&path);
+        Ok(())
+    })
+}
+
+/// Whether Windows runs a file with `extension` as a program, when it's opened or typed as a
+/// command: whether `PATHEXT` lists it, ignoring case.
+fn runs_as_program(extension: &OsStr) -> bool {
+    let listed = env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(DEFAULT_PATHEXT));
+    let extension = format!(".{}", extension.to_string_lossy()).to_lowercase();
+    listed
+        .to_string_lossy()
+        .split(';')
+        .any(|listed| listed.trim().to_lowercase() == extension)
+}
+
+/// What opens a file of `kind`, an extension with its dot as a NUL-terminated wide string: the
+/// app Windows has for it, by the name Windows gives it, or none.
+fn app_for(kind: &[u16]) -> Opener {
+    match app_name(kind) {
+        Some(app) => Opener::App(app),
+        // A kind Windows has a class for opens without an app it names, as a shortcut does.
+        None if has_class(kind) => Opener::UnnamedApp,
+        None => Opener::NoApp,
+    }
+}
+
+/// Whether Windows has files of `kind`, an extension with its dot as a NUL-terminated wide
+/// string, registered: whether its classes have a key for it, which says how they open. The
+/// shell's own calls can't tell: they answer for any kind, as for an unknown one.
+fn has_class(kind: &[u16]) -> bool {
+    let mut key = HKEY::default();
+    // SAFETY: `kind` is NUL-terminated and outlives the call, and `key` is writable. The key it
+    // opens, if it does, is this call's own.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CLASSES_ROOT,
+            PCWSTR(kind.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        return false;
+    }
+    // SAFETY: the key was opened above for this alone, and isn't used after.
+    let _ = unsafe { RegCloseKey(key) };
+    true
+}
+
+/// The name Windows gives the app that opens files of `kind`, an extension with its dot as a
+/// NUL-terminated wide string. `None` when it gives none, as for a kind with no app.
+fn app_name(kind: &[u16]) -> Option<String> {
+    // Without IGNOREUNKNOWN, a kind with no app would come back with the app that asks which to
+    // use, as if it were its app.
+    let flags = ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE;
+    let mut length = 0_u32;
+    // SAFETY: `kind` is NUL-terminated and outlives the call. Given no buffer, the call only
+    // writes into `length` how long the name is, with its NUL.
+    let asked = unsafe {
+        AssocQueryStringW(
+            flags,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(kind.as_ptr()),
+            PCWSTR::null(),
+            None,
+            &mut length,
+        )
+    };
+    if asked.is_err() || length == 0 {
+        return None;
+    }
+    let mut name = vec![0_u16; length as usize];
+    // SAFETY: as above, with `name` writable for the `length` given.
+    let asked = unsafe {
+        AssocQueryStringW(
+            flags,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(kind.as_ptr()),
+            PCWSTR::null(),
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut length,
+        )
+    };
+    if asked.is_err() {
+        return None;
+    }
+    let end = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..end]).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Opens the file at `path` with the shell's own command for its kind, from its folder, as a
+/// double-click in Explorer does.
+fn launch(path: &Path) {
+    let file = wide(path);
+    let folder = path.parent().map(wide);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // With the shell's own windows: it asks which app to use for a kind of file with none,
+        // warns about a program downloaded from the internet, and says what went wrong, as for a
+        // double-click in Explorer. It returns once the shell has been asked.
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: folder
+            .as_ref()
+            .map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // It fails once the shell has said why, in a window of its own, or once the user has
+    // cancelled one of its questions: there's nothing more to say.
+    // SAFETY: `info` is filled in as the call expects, with its size, and the shell only reads
+    // the file's and folder's names, NUL-terminated, which outlive the call. COM is set up on
+    // this thread, by `serve`.
+    let _ = unsafe { ShellExecuteExW(&mut info) };
+}
+
+/// `path` written the ordinary way, as a NUL-terminated wide string for the shell.
+fn wide(path: &Path) -> Vec<u16> {
+    plain(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect()
 }
 
 /// Opens an Explorer window on `folder` with `items`, which are in it, selected, or with none
@@ -245,11 +407,7 @@ struct Pidl(NonNull<ITEMIDLIST>);
 impl Pidl {
     /// The shell's ID for the file or folder at `path`.
     fn parse(path: &Path) -> Result<Self> {
-        let name: Vec<u16> = plain(path)
-            .as_os_str()
-            .encode_wide()
-            .chain(iter::once(0))
-            .collect();
+        let name = wide(path);
         let mut id = ptr::null_mut();
         // SAFETY: `name` is a NUL-terminated UTF-16 path that outlives the call, and `id` takes
         // the ID, or null when the call fails. COM is set up on this thread, by `serve`.
@@ -312,7 +470,9 @@ impl Shell {
 
 /// Runs `call` on the shell's thread, starting the thread first if need be, and waits for what
 /// it returns.
-fn on_shell_thread(call: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+fn on_shell_thread<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let (answer, answered) = mpsc::channel();
     send(Box::new(move || {
         let _ = answer.send(call());
@@ -518,6 +678,49 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("{} isn't a folder", arw.display())
+        );
+    }
+
+    #[test]
+    fn tells_a_program_by_its_extension() {
+        assert!(runs_as_program(OsStr::new("exe")));
+        assert!(runs_as_program(OsStr::new("Bat")));
+        assert!(!runs_as_program(OsStr::new("psd")));
+        assert!(!runs_as_program(OsStr::new("txt")));
+    }
+
+    // These ask the shell about kinds of file and open nothing.
+    #[test]
+    fn says_what_opening_a_file_would_do() {
+        let opener = |name: &str| shell::opener(&env::temp_dir().join(name)).unwrap();
+
+        assert_eq!(opener("setup.exe"), Opener::Program);
+        assert_eq!(opener("README"), Opener::NoApp);
+        assert_eq!(opener("notes.imangoe-test-kind"), Opener::NoApp);
+        // Windows has an app for text on every machine, and a shortcut opens what it points to.
+        for name in ["notes.txt", "shortcut.lnk"] {
+            let opens = opener(name);
+            assert!(
+                matches!(opens, Opener::App(_) | Opener::UnnamedApp),
+                "{name}: {opens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_missing_file_or_a_folder_fails_and_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("notes.txt");
+
+        let error = shell::open(&missing).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{} is no longer there", missing.display())
+        );
+        let error = shell::open(dir.path()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("{} isn't a file", dir.path().display())
         );
     }
 

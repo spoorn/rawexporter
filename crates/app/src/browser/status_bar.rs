@@ -141,7 +141,7 @@ fn summary(contents: &Contents) -> String {
             unreadable,
         } => {
             let folders = entries.iter().filter(|entry| entry.is_folder()).count();
-            let images = entries.len() - folders;
+            let images = entries.iter().filter(|entry| entry.is_image()).count();
             let mut text = format!(
                 "{}, {}",
                 count(folders, "folder", "folders"),

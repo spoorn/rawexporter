@@ -112,7 +112,7 @@ impl DetailsTable {
     /// once: all those the frame asks for are read together in the background when it's drawn.
     fn details(&mut self, row_ix: usize, cx: &mut Context<TableState<Self>>) -> Option<ImageInfo> {
         let entry = self.state.read(cx).entries().get(row_ix)?;
-        if entry.is_folder() {
+        if !entry.is_image() {
             return None;
         }
         let version = FileVersion {

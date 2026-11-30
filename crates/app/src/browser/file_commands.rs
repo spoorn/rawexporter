@@ -1,6 +1,7 @@
 //! The file commands: Cut, Copy, Paste, Copy as JPEG, Copy Path, Rename…, Move to…, Copy to…,
 //! Delete…, Show in Explorer, Properties, Photo Details… and New Folder…, for what's selected
-//! or, in the viewer, for the photos it says, and the right-click menus that offer them.
+//! or, in the viewer, for the photos it says, and the right-click menus that offer them. Also
+//! opening a file double-clicked in the folder tree in its app, once a dialog has asked.
 //!
 //! Everything that touches a file or asks Windows runs in the background; what became of it
 //! shows in a notification, which takes the place of the last one, in the viewer too.
@@ -26,6 +27,7 @@ use crate::commands::{
 };
 use crate::move_by_format::{self, Kind, Scope};
 use crate::name_dialog::{self, Named, Request};
+use crate::open_file;
 use crate::photo_details;
 use crate::settings::{AppSettings, SavedSort};
 
@@ -139,7 +141,7 @@ impl Browser {
         let paths: Vec<PathBuf> = selected.iter().map(|entry| entry.path.clone()).collect();
         let photos: Vec<PathBuf> = selected
             .iter()
-            .filter(|entry| !entry.is_folder())
+            .filter(|entry| entry.is_image())
             .map(|entry| entry.path.clone())
             .collect();
         match action {
@@ -171,7 +173,7 @@ impl Browser {
                 } else {
                     Kind::MoveTo
                 };
-                let photos: Vec<Entry> = selected.into_iter().filter(|e| !e.is_folder()).collect();
+                let photos: Vec<Entry> = selected.into_iter().filter(Entry::is_image).collect();
                 self.transfer(kind, photos, Scope::Selection { folders }, window, cx);
             }
             FileAction::Delete => self.ask_to_delete(photos, folders, window, cx),
@@ -600,7 +602,7 @@ impl Browser {
             entries
                 .iter()
                 .filter(|other| {
-                    !other.is_folder() && other.path != entry.path && shot_key(&other.path) == key
+                    other.is_image() && other.path != entry.path && shot_key(&other.path) == key
                 })
                 .cloned()
                 .collect()
@@ -672,7 +674,6 @@ impl Browser {
         }
         let olds: Vec<PathBuf> = renames.iter().map(|(path, _)| path.clone()).collect();
         let first = entry.name.clone();
-        let folder = entry.is_folder();
         let work = cx.background_spawn(async move { fileops::rename_all(&renames) });
         self.renaming = Some(cx.spawn_in(window, async move |browser, cx| {
             let result = work.await;
@@ -681,7 +682,7 @@ impl Browser {
                 match result {
                     Ok(news) => {
                         let renamed: Vec<(PathBuf, PathBuf)> = olds.into_iter().zip(news).collect();
-                        browser.renamed(&renamed, folder, cx);
+                        browser.renamed(&renamed, cx);
                     }
                     Err(error) => tell(
                         NotificationType::Error,
@@ -698,8 +699,8 @@ impl Browser {
     }
 
     /// Shows entries under the new names they were given, without listing the folder again. A
-    /// photo the viewer shows stays on screen; a folder renamed shows in the tree under its name.
-    fn renamed(&mut self, renamed: &[(PathBuf, PathBuf)], folder: bool, cx: &mut Context<Self>) {
+    /// photo the viewer shows stays on screen, and the tree shows each under its new name.
+    fn renamed(&mut self, renamed: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
         let changed = self.state.update(cx, |state, cx| {
             let changed = state.rename_entries(renamed);
             if changed {
@@ -707,10 +708,8 @@ impl Browser {
             }
             changed
         });
-        if folder {
-            let news: Vec<PathBuf> = renamed.iter().map(|(_, new)| new.clone()).collect();
-            self.tree.update(cx, |tree, cx| tree.show_made(&news, cx));
-        }
+        let news: Vec<PathBuf> = renamed.iter().map(|(_, new)| new.clone()).collect();
+        self.tree.update(cx, |tree, cx| tree.show_made(&news, cx));
         let Some(viewer) = self.viewer.clone().filter(|_| changed) else {
             return;
         };
@@ -746,10 +745,14 @@ impl Browser {
         let photos: Vec<PathBuf> = state
             .entries()
             .iter()
-            .filter(|entry| !entry.is_folder())
+            .filter(|entry| entry.is_image())
             .map(|entry| entry.path.clone())
             .collect();
-        let folders = state.entries().len() - photos.len();
+        let folders = state
+            .entries()
+            .iter()
+            .filter(|entry| entry.is_folder())
+            .count();
         if !photos.is_empty() {
             self.ask_to_delete(photos, folders, window, cx);
         }
@@ -808,6 +811,74 @@ impl Browser {
                     tell(
                         NotificationType::Error,
                         format!("Couldn't show the properties of {what}"),
+                        Some(reason(&error)),
+                        window,
+                        cx,
+                    );
+                });
+            }
+        }));
+    }
+
+    /// Asks before opening the file at `path`, double-clicked in the folder tree, in the app
+    /// Windows has for it, once Windows has said which app that is, or that it's a program.
+    pub(super) fn ask_to_open(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = self.system.shell.clone();
+        let asked = cx.background_spawn({
+            let path = path.clone();
+            async move { shell.opener(&path) }
+        });
+        self.opening = Some(cx.spawn_in(window, async move |browser, cx| {
+            let opener = asked.await;
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.opening = None;
+                let name = name_of(&path);
+                match opener {
+                    Ok(opener) => {
+                        let browser = cx.weak_entity();
+                        open_file::open_dialog(
+                            &name,
+                            &opener,
+                            move |window, cx| {
+                                let _ = browser.update(cx, |browser, cx| {
+                                    browser.open_in_app(path.clone(), window, cx);
+                                });
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(error) => tell(
+                        NotificationType::Error,
+                        format!("Couldn't open {name}"),
+                        Some(reason(&error)),
+                        window,
+                        cx,
+                    ),
+                }
+            });
+        }));
+    }
+
+    /// Opens the file at `path` in the app Windows has for it, as a double-click in Explorer
+    /// does. Windows says itself what goes wrong once it's asked.
+    fn open_in_app(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.system.shell.clone();
+        let work = cx.background_spawn({
+            let path = path.clone();
+            async move { shell.open(&path) }
+        });
+        self.opening = Some(cx.spawn_in(window, async move |_, cx| {
+            if let Err(error) = work.await {
+                let _ = cx.update(|window, cx| {
+                    tell(
+                        NotificationType::Error,
+                        format!("Couldn't open {}", name_of(&path)),
                         Some(reason(&error)),
                         window,
                         cx,

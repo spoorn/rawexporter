@@ -1,13 +1,14 @@
 //! What the app asks of Windows besides its window: the Recycle Bin, the clipboard's files, with
-//! a picture of one, and Explorer's own windows. The app's are the system's. Tests have their own,
-//! which touch nothing outside the test and remember what they were asked.
+//! a picture of one, Explorer's own windows, and the apps that open files. The app's are the
+//! system's. Tests have their own, which touch nothing outside the test and remember what they
+//! were asked.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use imangoe_core::clipboard::{self, ClipboardFiles};
-use imangoe_core::shell;
+use imangoe_core::shell::{self, Opener};
 
 use crate::delete::{Bin, SystemBin};
 
@@ -44,12 +45,16 @@ impl Jpegs for clipboard::JpegBatch {
     }
 }
 
-/// Opens Windows' own windows for files.
+/// Opens Windows' own windows for files, and files in their apps.
 pub trait Shell: Send + Sync {
     /// Opens Explorer on `folder` with `items` selected, or on the folder alone.
     fn show_in_explorer(&self, folder: &Path, items: &[PathBuf]) -> Result<()>;
     /// Opens the Properties window for `paths`.
     fn show_properties(&self, paths: &[PathBuf]) -> Result<()>;
+    /// What opening the file at `path` would do, for the dialog that asks first.
+    fn opener(&self, path: &Path) -> Result<Opener>;
+    /// Opens the file at `path` in the app Windows has for it, as a double-click in Explorer does.
+    fn open(&self, path: &Path) -> Result<()>;
 }
 
 /// The clipboard and Explorer of the system.
@@ -90,6 +95,14 @@ impl Shell for SystemShell {
 
     fn show_properties(&self, paths: &[PathBuf]) -> Result<()> {
         shell::show_properties(paths)
+    }
+
+    fn opener(&self, path: &Path) -> Result<Opener> {
+        shell::opener(path)
+    }
+
+    fn open(&self, path: &Path) -> Result<()> {
+        shell::open(path)
     }
 }
 
@@ -225,17 +238,21 @@ pub mod tests {
         }
     }
 
-    /// What a test's Explorer was asked to show.
+    /// What a test's Explorer was asked to show, or to open.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Shown {
         Explorer(PathBuf, Vec<PathBuf>),
         Properties(Vec<PathBuf>),
+        /// A file opened in its app.
+        Opened(PathBuf),
     }
 
-    /// Explorer for tests: it opens nothing, and remembers what it was asked.
+    /// Explorer for tests: it opens nothing, and remembers what it was asked. Files have no app,
+    /// but for the kinds a test gives one.
     #[derive(Default)]
     pub struct TestShell {
         shown: Mutex<Vec<Shown>>,
+        openers: Mutex<Vec<(String, Opener)>>,
     }
 
     impl TestShell {
@@ -245,6 +262,12 @@ pub mod tests {
 
         pub fn shown(&self) -> Vec<Shown> {
             self.shown.lock().unwrap().clone()
+        }
+
+        /// From now on, opening a file with `extension`, such as `psd`, does what `opener` says.
+        pub fn opens_with(&self, extension: &str, opener: Opener) {
+            let mut openers = self.openers.lock().unwrap();
+            openers.push((extension.to_lowercase(), opener));
         }
     }
 
@@ -257,6 +280,25 @@ pub mod tests {
 
         fn show_properties(&self, paths: &[PathBuf]) -> Result<()> {
             let shown = Shown::Properties(paths.to_vec());
+            self.shown.lock().unwrap().push(shown);
+            Ok(())
+        }
+
+        fn opener(&self, path: &Path) -> Result<Opener> {
+            let extension = path
+                .extension()
+                .map(|extension| extension.to_string_lossy().to_lowercase());
+            let openers = self.openers.lock().unwrap();
+            let opener = openers
+                .iter()
+                .rev()
+                .find(|(known, _)| Some(known) == extension.as_ref())
+                .map_or(Opener::NoApp, |(_, opener)| opener.clone());
+            Ok(opener)
+        }
+
+        fn open(&self, path: &Path) -> Result<()> {
+            let shown = Shown::Opened(path.to_path_buf());
             self.shown.lock().unwrap().push(shown);
             Ok(())
         }

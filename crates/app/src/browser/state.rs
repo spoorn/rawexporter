@@ -58,6 +58,11 @@ pub struct BrowserState {
     selection: Selection,
     /// The entry to select once the listing arrives: the folder the user just came from.
     select_on_load: Option<PathBuf>,
+    /// The photo to open in the viewer once the listing arrives: one double-clicked in the folder
+    /// tree before its folder was listed.
+    open_on_load: Option<PathBuf>,
+    /// The photo the browser is to open in the viewer, once, now its folder is listed.
+    open: Option<PathBuf>,
     /// A row the view should scroll into view.
     reveal: Option<usize>,
     /// Counts the changes to the contents.
@@ -177,6 +182,29 @@ impl BrowserState {
         Some(request)
     }
 
+    /// Opens the folder of the photo at `photo`, as [`BrowserState::navigate`] does, to select the
+    /// photo once it's listed, and have the browser open it then ([`BrowserState::take_open`]).
+    /// `None` for a path in no folder.
+    pub fn navigate_to_photo(&mut self, photo: PathBuf) -> Option<LoadRequest> {
+        let folder = photo.parent()?.to_path_buf();
+        let request = self.navigate(folder);
+        self.open_when_listed(photo);
+        Some(request)
+    }
+
+    /// Selects the photo at `photo` once the folder being listed is, and has the browser open it
+    /// then ([`BrowserState::take_open`]). Opening another folder first forgets it.
+    pub fn open_when_listed(&mut self, photo: PathBuf) {
+        self.select_on_load = Some(photo.clone());
+        self.open_on_load = Some(photo);
+    }
+
+    /// The photo to open in the viewer, once: one asked for before its folder was listed, now it
+    /// is.
+    pub fn take_open(&mut self) -> Option<PathBuf> {
+        self.open.take()
+    }
+
     /// Shows a finished listing. Returns false, changing nothing, when the request is out of
     /// date because the user has moved on since.
     pub fn finish_load(&mut self, generation: u64, result: Result<Listing, String>) -> bool {
@@ -185,6 +213,7 @@ impl BrowserState {
         }
         self.contents_version += 1;
         let select = self.select_on_load.take();
+        let open = self.open_on_load.take();
         self.contents = match result {
             Ok(listing) => {
                 let mut entries = listing.entries;
@@ -197,6 +226,11 @@ impl BrowserState {
                     self.selection.click(&entries, index, Click::Only);
                     self.reveal = Some(index);
                 }
+                // Gone since, or never a photo the folder shows, it isn't opened.
+                self.open = open.filter(|photo| {
+                    let listed = |entry: &Entry| entry.is_image() && entry.path == *photo;
+                    entries.iter().any(listed)
+                });
                 Contents::Loaded {
                     entries,
                     unreadable: listing.unreadable,
@@ -262,7 +296,7 @@ impl BrowserState {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             match entry.kind {
-                EntryKind::Folder => true,
+                EntryKind::Folder | EntryKind::File => true,
                 EntryKind::Image(_) => match ImageFormat::from_path(new) {
                     Some(format) => {
                         entry.kind = EntryKind::Image(format);
@@ -387,6 +421,8 @@ impl BrowserState {
         self.contents_version += 1;
         self.selection.clear();
         self.select_on_load = came_from;
+        self.open_on_load = None;
+        self.open = None;
         self.reveal = None;
         self.reload(path)
     }
@@ -714,6 +750,63 @@ mod tests {
         assert_eq!(selected(&state), ["2026"]);
         assert_eq!(state.focus_index(), Some(1));
         assert_eq!(state.take_reveal(), Some(1));
+    }
+
+    #[test]
+    fn opens_a_photo_once_its_folder_is_listed() {
+        let mut state = BrowserState::default();
+        state.navigate(path(r"C:\Trips"));
+
+        let request = state.navigate_to_photo(path(r"C:\Photos\b.jpg")).unwrap();
+        assert_eq!(request.path, path(r"C:\Photos"));
+        assert_eq!(state.take_open(), None);
+        state.finish_load(
+            request.generation,
+            listing(vec![image("a.jpg", 1), image("b.jpg", 2)]),
+        );
+
+        assert_eq!(selected(&state), ["b.jpg"]);
+        assert_eq!(state.take_reveal(), Some(1));
+        assert_eq!(state.take_open(), Some(path(r"C:\Photos\b.jpg")));
+        // Once.
+        assert_eq!(state.take_open(), None);
+        assert!(state.can_go_back());
+    }
+
+    #[test]
+    fn a_photo_to_open_is_forgotten_once_gone_or_left_behind() {
+        let mut state = BrowserState::default();
+
+        // Gone from its folder by the time it's listed.
+        let request = state
+            .navigate_to_photo(path(r"C:\Photos\gone.jpg"))
+            .unwrap();
+        state.finish_load(request.generation, listing(vec![image("a.jpg", 1)]));
+        assert_eq!(state.take_open(), None);
+
+        // Another folder opened before it's listed.
+        let request = state.navigate_to_photo(path(r"C:\Photos2\a.jpg")).unwrap();
+        let other = state.navigate(path(r"C:\Photos"));
+        state.finish_load(request.generation, listing(vec![image("a.jpg", 1)]));
+        state.finish_load(other.generation, listing(vec![image("a.jpg", 1)]));
+        assert_eq!(state.take_open(), None);
+
+        // Its folder couldn't be listed.
+        let request = state.navigate_to_photo(path(r"E:\DCIM\a.jpg")).unwrap();
+        state.finish_load(request.generation, Err("no card".to_owned()));
+        assert_eq!(state.take_open(), None);
+    }
+
+    #[test]
+    fn opens_a_photo_of_the_folder_being_listed_once_it_is() {
+        let mut state = BrowserState::default();
+        let request = state.navigate(path(r"C:\Photos"));
+
+        state.open_when_listed(path(r"C:\Photos\a.jpg"));
+        state.finish_load(request.generation, listing(vec![image("a.jpg", 1)]));
+
+        assert_eq!(selected(&state), ["a.jpg"]);
+        assert_eq!(state.take_open(), Some(path(r"C:\Photos\a.jpg")));
     }
 
     #[test]
