@@ -330,7 +330,7 @@ impl TableDelegate for DetailsTable {
 }
 
 /// A file size in binary units, the way Explorer counts them: `820 KB`, `31.4 MB`.
-pub(super) fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.;
     const MB: f64 = KB * 1024.;
     const GB: f64 = MB * 1024.;

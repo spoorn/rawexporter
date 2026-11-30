@@ -43,6 +43,23 @@ Photos protected in the camera are read-only and are never deleted
 permanently. After a delete the next photo shows, and the viewer closes once no
 photo is left.
 
+Move by Format sorts a folder by file type: Move All Photos by Format… in the
+File menu (Ctrl+Shift+M) takes every photo in the folder, and Move Selected
+Photos by Format… (Ctrl+M) the photos selected. It lists the formats it found,
+ARW, HEIF, JPEG and PNG, each with the folder its photos go to: at first a
+folder named after the extension, such as `ARW`, inside the folder shown, and
+after that wherever they went last. Type a folder's name, a path inside the
+folder, or a full path such as `D:\Photos\RAW`, or click Browse…; untick a
+format to leave it where it is. Folders that aren't there yet are made. For a
+photo whose name is taken where it goes, choose to skip it, keep both (the new
+one gets a number, as `DSC00001 (2).ARW`), or replace the file that's there,
+which goes to the Recycle Bin. A card has no Recycle Bin, so on a card nothing
+is replaced and both files stay. Photos moved to another drive are copied,
+checked, and only then removed from where they were; a photo protected in the
+camera is copied but left in place. The move runs with a progress bar and a
+Cancel button, then says what moved where, with a button to open each folder,
+and lists any photo that didn't move, and why.
+
 `AGENTS.md` describes the goal, the layout and the conventions.
 
 ## Build and run
@@ -65,8 +82,9 @@ build artifacts, as `cargo clean` does.
 
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and the folder
-tree's width, so it opens the same way next time, and whether the viewer shows
-formats side by side. Thumbnails are kept in
+tree's width, so it opens the same way next time, whether the viewer shows
+formats side by side, and where Move by Format last moved each format.
+Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys.

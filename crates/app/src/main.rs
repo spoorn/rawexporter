@@ -9,6 +9,7 @@ mod browser;
 mod commands;
 mod delete;
 mod dialogs;
+mod move_by_format;
 mod settings;
 mod thumbnails;
 mod viewer;

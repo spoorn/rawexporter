@@ -197,6 +197,56 @@ impl TreeModel {
         self.rebuild_rows();
     }
 
+    /// The deepest node above `path`, if its subfolders are loaded: where a folder made at `path`
+    /// shows, or the first of the folders made on the way to it. `None` when they aren't: they
+    /// show once they are.
+    pub fn loaded_above(&self, path: &Path) -> Option<NodeId> {
+        let target = path_key(path);
+        let mut candidates = self.roots.clone();
+        let mut found = None;
+        loop {
+            let deeper = candidates.iter().copied().find(|&id| {
+                let key = &self.nodes[id].key;
+                key.len() < target.len() && target.starts_with(key)
+            });
+            let Some(id) = deeper else {
+                return found;
+            };
+            let Children::Loaded(children) = &self.nodes[id].children else {
+                return None;
+            };
+            found = Some(id);
+            candidates = children.clone();
+        }
+    }
+
+    /// Takes the subfolders of a node whose subfolders were loaded, as listed again: those still
+    /// there keep their nodes, and what's expanded under them, new ones join, and those gone
+    /// leave. `None`, when the folder couldn't be read, leaves them as they were.
+    pub fn relisted(&mut self, id: NodeId, folders: Option<Vec<(PathBuf, String)>>) {
+        let (Some(mut folders), Children::Loaded(before)) = (folders, &self.nodes[id].children)
+        else {
+            return;
+        };
+        let before = before.clone();
+        folders.sort_by(|a, b| compare_names(&a.1, &b.1));
+        let depth = self.nodes[id].depth + 1;
+        let mut children = Vec::with_capacity(folders.len());
+        for (path, name) in folders {
+            let key = path_key(&path);
+            let known = before
+                .iter()
+                .copied()
+                .find(|&child| self.nodes[child].key == key);
+            children.push(match known {
+                Some(child) => child,
+                None => self.add_node(path, name, NodeKind::Folder, depth, true),
+            });
+        }
+        self.nodes[id].children = Children::Loaded(children);
+        self.rebuild_rows();
+    }
+
     /// Takes the next step toward showing `target`: expands the folders above it and selects it
     /// once it's visible. Call it again after each load it asks for.
     pub fn reveal(&mut self, target: &Path) -> Reveal {
@@ -449,6 +499,51 @@ impl FolderTree {
         self.model.select(Some(id));
         cx.emit(FolderTreeEvent::Open(path));
         cx.notify();
+    }
+
+    /// Shows `folders`, just made, as Move by Format makes them, where the tree shows the folders
+    /// above them: the folders shown above them are listed again. Nothing changes where the tree
+    /// hasn't listed the folder above them yet; it lists them when it does.
+    pub fn show_made(&mut self, folders: &[PathBuf], cx: &mut Context<Self>) {
+        let mut above: Vec<NodeId> = folders
+            .iter()
+            .filter_map(|folder| self.model.loaded_above(folder))
+            .collect();
+        above.sort_unstable();
+        above.dedup();
+        for id in above {
+            let path = self.model.node(id).path.clone();
+            let (options, generation) = (self.options, self.generation);
+            let listed = cx.background_spawn(async move { subfolders(&path, options) });
+            cx.spawn(async move |tree, cx| {
+                let listed = listed.await;
+                let _ = tree.update(cx, |tree, cx| {
+                    // As for a load: the tree started over meanwhile.
+                    if tree.generation == generation {
+                        tree.model.relisted(id, listed);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Expands the folder selected, as a click on its arrow does.
+    #[cfg(test)]
+    pub fn expand_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.model.selected().and_then(|id| self.model.expand(id)) {
+            self.load(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// The names of the drives and folders the tree shows, top to bottom.
+    #[cfg(test)]
+    pub fn row_names(&self) -> Vec<String> {
+        let model = &self.model;
+        let names = model.rows().iter().map(|&id| model.node(id).name.clone());
+        names.collect()
     }
 
     /// Lists a node's subfolders off the UI thread. The node is already marked as loading.
@@ -707,6 +802,52 @@ mod tests {
         model.finish_loading(empty, Some(Vec::new()));
 
         assert!(!model.node(empty).may_have_children());
+    }
+
+    #[test]
+    fn lists_a_folder_again_keeping_what_is_expanded_under_it() {
+        let mut model = model();
+        model.expand(0);
+        model.finish_loading(0, folders(r"C:\", &["Photos", "Users"]));
+        let photos = model.rows()[1];
+        model.expand(photos);
+        model.finish_loading(photos, folders(r"C:\Photos", &["2026"]));
+        let year = model.rows()[2];
+        model.expand(year);
+        model.finish_loading(year, folders(r"C:\Photos\2026", &["Trip"]));
+
+        // Folders made in Photos, or in a folder made in it, show under Photos.
+        assert_eq!(
+            model.loaded_above(Path::new(r"C:\Photos\ARW")),
+            Some(photos)
+        );
+        assert_eq!(
+            model.loaded_above(Path::new(r"c:\photos\Sorted\RAW")),
+            Some(photos)
+        );
+        // In a folder whose subfolders aren't listed yet, they show once they are.
+        let trip = Path::new(r"C:\Photos\2026\Trip\ARW");
+        assert_eq!(model.loaded_above(trip), None);
+        assert_eq!(model.loaded_above(Path::new(r"D:\ARW")), None);
+
+        model.relisted(photos, folders(r"C:\Photos", &["2026", "ARW", "HIF"]));
+
+        assert_eq!(
+            row_names(&model),
+            [
+                "Local Disk (C:)",
+                "Photos",
+                "2026",
+                "Trip",
+                "ARW",
+                "HIF",
+                "Users",
+                "Local Disk (E:)"
+            ]
+        );
+        // Not readable again, it keeps what it showed.
+        model.relisted(photos, None);
+        assert_eq!(model.rows().len(), 8);
     }
 
     #[test]

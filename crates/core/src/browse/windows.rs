@@ -37,12 +37,12 @@ pub(super) fn visibility(metadata: &Metadata) -> Visibility {
 
 /// While alive, keeps Windows from showing the "There is no disk in the drive" dialog on this
 /// thread, so reading an empty card reader or disc drive fails with an error instead.
-pub(super) struct CriticalErrorDialogsOff {
+pub(crate) struct CriticalErrorDialogsOff {
     previous: u32,
 }
 
 impl CriticalErrorDialogsOff {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // SAFETY: these only read and set this thread's error mode.
         let previous = unsafe { GetThreadErrorMode() };
         unsafe { SetThreadErrorMode(previous | SEM_FAILCRITICALERRORS, ptr::null_mut()) };

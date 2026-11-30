@@ -1,6 +1,7 @@
 //! The explorer: the menu bar, a toolbar with the path, the folder tree, the open folder's
 //! contents as thumbnails or in Details mode, and a status bar. It also deletes the photos the
-//! viewer asks it to, once the user has said yes.
+//! viewer asks it to, once the user has said yes, and opens Move by Format on the folder's
+//! photos or those selected.
 
 mod details_table;
 mod folder_tree;
@@ -29,22 +30,25 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, ScrollStrategy, SharedString,
     Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
-use imangoe_core::browse::{ListOptions, list_folder};
+use imangoe_core::browse::{Entry, ListOptions, list_folder};
 use imangoe_core::delete::Outcome;
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
     self, APP_CONTEXT, Availability, BROWSER_CONTEXT, Exit, ExtendDown, ExtendFirst, ExtendLast,
     ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, GoBack, GoForward, GoUp,
-    OpenSelected, OpenSettings, Refresh, SelectAll, SelectDown, SelectFirst, SelectLast,
-    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails, ShowShortcuts,
-    ShowThumbnails,
+    MoveAllByFormat, MoveSelectedByFormat, OpenSelected, OpenSettings, Refresh, SelectAll,
+    SelectDown, SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrevious,
+    SelectUp, ShowDetails, ShowShortcuts, ShowThumbnails,
 };
 use crate::delete::{self, Bin, Offered, Way};
 use crate::dialogs;
+use crate::move_by_format::{self, MoveByFormat, MoveEvent, Scope};
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::viewer::{Step, Viewer, ViewerEvent, ViewerState};
-use details_table::{DetailsTable, format_size};
+use details_table::DetailsTable;
+/// Move by Format counts its photos' sizes as the Details table does.
+pub(crate) use details_table::format_size;
 use folder_tree::{FolderTree, FolderTreeEvent};
 use path_bar::{PathBar, PathBarEvent};
 use selection::{InView, Layout, Movement};
@@ -96,6 +100,8 @@ pub struct Browser {
     /// Finds out whether photos to delete would go to the Recycle Bin, before the dialog asks, or
     /// deletes them. One at a time.
     deleting: Option<Task<()>>,
+    /// Hears the last Move by Format dialog say photos were moved, or a folder is to be opened.
+    move_events: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -194,6 +200,7 @@ impl Browser {
             viewer_contents: 0,
             bin,
             deleting: None,
+            move_events: None,
             _subscriptions: subscriptions,
         };
         browser.update_menus(cx);
@@ -538,6 +545,54 @@ impl Browser {
         viewer.update(cx, |viewer, cx| viewer.deleted(&entries, cx));
     }
 
+    /// Opens Move by Format on the photos selected, with `selected`, or else on all the folder's.
+    /// Folders selected with photos stay where they are.
+    fn move_by_format(&mut self, selected: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let Some(folder) = state.location().map(Path::to_path_buf) else {
+            return;
+        };
+        let (photos, scope): (Vec<Entry>, Scope) = if selected {
+            let chosen: Vec<&Entry> = state
+                .selection()
+                .selected_entries(state.entries())
+                .collect();
+            let folders = chosen.iter().filter(|entry| entry.is_folder()).count();
+            let photos = chosen.into_iter().filter(|entry| !entry.is_folder());
+            (photos.cloned().collect(), Scope::Selection { folders })
+        } else {
+            let photos = state.entries().iter().filter(|entry| !entry.is_folder());
+            (photos.cloned().collect(), Scope::Folder)
+        };
+        if photos.is_empty() {
+            return;
+        }
+        let dialog =
+            move_by_format::open_dialog(folder, &photos, scope, self.bin.clone(), window, cx);
+        self.move_events = Some(cx.subscribe_in(&dialog, window, Self::on_move_event));
+    }
+
+    fn on_move_event(
+        &mut self,
+        _: &Entity<MoveByFormat>,
+        event: &MoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // The photos moved leave the folder, and the folders made for them join it, in the
+            // tree too. Nothing else lists it again: the browser doesn't watch the folder.
+            MoveEvent::Finished(folders) => {
+                self.refresh(cx);
+                self.tree.update(cx, |tree, cx| tree.show_made(folders, cx));
+            }
+            MoveEvent::Open(folder) => {
+                self.navigate(folder.clone(), cx);
+                self.focus_contents(window, cx);
+            }
+        }
+    }
+
     fn move_selection(&mut self, movement: Movement, extend: bool, cx: &mut Context<Self>) {
         let layout = match self.state.read(cx).view() {
             ViewMode::Thumbnails => self.grid.read(cx).layout(),
@@ -662,6 +717,7 @@ impl Browser {
                 ..Availability::default()
             };
         }
+        let photo = |entry: &Entry| !entry.is_folder();
         Availability {
             open: state.focus_index().is_some(),
             back: state.can_go_back(),
@@ -669,6 +725,11 @@ impl Browser {
             up: state.can_go_up(),
             folder: state.location().is_some(),
             entries: !state.entries().is_empty(),
+            photos: state.entries().iter().any(photo),
+            selected_photos: state
+                .selection()
+                .selected_entries(state.entries())
+                .any(photo),
             thumbnails,
             ..Availability::default()
         }
@@ -997,6 +1058,12 @@ impl Browser {
             .on_action(cx.listener(|this, _: &ShowDetails, window, cx| {
                 this.show_view(ViewMode::Details, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &MoveSelectedByFormat, window, cx| {
+                this.move_by_format(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveAllByFormat, window, cx| {
+                this.move_by_format(false, window, cx);
+            }))
             .flex_1()
             .min_h_0()
             .child(self.render_toolbar(cx))
@@ -1079,7 +1146,7 @@ mod tests {
     use super::state::ViewMode;
     use crate::commands::{self, OpenSettings, ShowDetails, ShowShortcuts};
     use crate::delete::tests::TestBin;
-    use crate::settings::{AppSettings, SavedSort, SortBy};
+    use crate::settings::{AppSettings, SavedConflict, SavedSort, SortBy};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
 
@@ -2120,10 +2187,18 @@ mod tests {
             window.double_click(("tile", 1_usize), cx)
         });
 
-        // On the first photo.
+        // On the first photo. Photos move by format from the folder, not from the viewer.
         assert_eq!(
             menu("File", cx),
-            ["(Open)", "Close Photo", "Delete…", "Settings…", "Exit"]
+            [
+                "(Open)",
+                "Close Photo",
+                "(Move Selected Photos by Format…)",
+                "(Move All Photos by Format…)",
+                "Delete…",
+                "Settings…",
+                "Exit"
+            ]
         );
         assert_eq!(
             menu("View", cx)[..3],
@@ -2153,10 +2228,17 @@ mod tests {
             ]
         );
 
+        // Back in the folder, with the last photo seen selected.
         act(window, cx, |window, cx| window.press("escape", cx));
         assert_eq!(
-            menu("File", cx)[..3],
-            ["Open", "(Close Photo)", "(Delete…)"]
+            menu("File", cx)[..5],
+            [
+                "Open",
+                "(Close Photo)",
+                "Move Selected Photos by Format…",
+                "Move All Photos by Format…",
+                "(Delete…)"
+            ]
         );
     }
 
@@ -3147,5 +3229,444 @@ mod tests {
         assert!(!dialog_open(window, cx));
         assert!(viewing(&browser, cx));
         assert!(full_screen(window, cx));
+    }
+
+    /// A card's folder of photos to move by format: a RAW+HEIF pair, a RAW alone, two JPEGs and a
+    /// subfolder. Each photo holds its own name, as moving doesn't read it.
+    fn shoot() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Selects")).unwrap();
+        for name in [
+            "DSC00001.ARW",
+            "DSC00001.HIF",
+            "DSC00002.ARW",
+            "IMG_0001.JPG",
+            "IMG_0002.JPG",
+        ] {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        dir
+    }
+
+    /// A folder of `shoot` with a folder `ARW` in it, holding a file called `name`, `older`.
+    fn shoot_with_arw(name: &str) -> TempDir {
+        let dir = shoot();
+        let arw = dir.path().join("ARW");
+        fs::create_dir(&arw).unwrap();
+        fs::write(arw.join(name), "older").unwrap();
+        dir
+    }
+
+    /// The names of the files in `folder` on disk, in alphabetical order.
+    fn names_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What an element says, read the way assistive technology reads it, as [`label`] does for
+    /// an id of any kind.
+    fn says(id: impl Into<ElementId>, window: AnyWindowHandle, cx: &mut TestAppContext) -> String {
+        let id = id.into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).label().unwrap_or_default().to_owned()
+        })
+        .expect("read the window")
+    }
+
+    fn disabled(id: &'static str, window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).disabled() == Some(true)
+        })
+        .expect("read the window")
+    }
+
+    /// Opens Move by Format on all the photos of `start`, putting the files they replace in
+    /// `bin`.
+    fn open_moving(
+        start: &Path,
+        bin: &Arc<TestBin>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
+        init(cx);
+        let window_size = size(px(1000.), px(700.));
+        let (window, browser) = open_window_with(start, None, bin.clone(), window_size, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-m", cx));
+        assert!(dialog_open(window, cx), "Ctrl+Shift+M opens Move by Format");
+        (window, browser)
+    }
+
+    #[gpui_kit::test]
+    fn moves_the_folders_photos_into_a_folder_for_each_format(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let folder = |name: &str| dir.path().join(name);
+        let (window, browser) = open_moving(dir.path(), &TestBin::new(), cx);
+
+        assert_eq!(says("move-title", window, cx), "Move All Photos by Format");
+        // A row for each format, each going to a folder in this one named after its extension.
+        for (row, name) in ["ARW", "HIF", "JPG"].into_iter().enumerate() {
+            assert_eq!(
+                says(("move-hint", row), window, cx),
+                format!("{} (a new folder)", folder(name).display())
+            );
+        }
+        // The JPEGs stay.
+        act(window, cx, |window, cx| {
+            window.click(("move-include", 2_usize), cx)
+        });
+        assert_eq!(
+            says(("move-hint", 2_usize), window, cx),
+            "Stay where they are"
+        );
+        assert_eq!(says("move-start", window, cx), "Move 3 photos");
+
+        act(window, cx, |window, cx| window.click("move-start", cx));
+
+        assert_eq!(says("move-summary", window, cx), "Moved all 3 photos.");
+        assert_eq!(
+            says(("move-report", 0_usize), window, cx),
+            format!("{}: 2 moved", folder("ARW").display())
+        );
+        assert_eq!(names_in(&folder("ARW")), ["DSC00001.ARW", "DSC00002.ARW"]);
+        assert_eq!(names_in(&folder("HIF")), ["DSC00001.HIF"]);
+        // Listed again: the folders made are there, with the photos that stayed.
+        assert_eq!(
+            names(&browser, cx),
+            ["ARW", "HIF", "Selects", "IMG_0001.JPG", "IMG_0002.JPG"]
+        );
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        assert!(!dialog_open(window, cx));
+        // Where each format went is kept for next time.
+        let kept = cx.read(|cx| AppSettings::get(cx).move_by_format.destinations.clone());
+        assert_eq!(kept.get("arw").map(String::as_str), Some("ARW"));
+        assert_eq!(kept.get("jpeg"), None);
+    }
+
+    #[gpui_kit::test]
+    fn moves_the_photos_selected_and_those_that_stay_stay_selected(cx: &mut TestAppContext) {
+        let dir = shoot_with_arw("DSC00002.ARW");
+        let arw = dir.path().join("ARW");
+        // Entries: ARW, Selects, DSC00001.ARW, DSC00001.HIF, DSC00002.ARW, IMG_0001.JPG,
+        // IMG_0002.JPG. The folder Selects and the two RAWs are selected.
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        for tile in [2_usize, 4] {
+            act(window, cx, |window, cx| {
+                let control = Modifiers::secondary_key(cx);
+                window.click_with_modifiers(("tile", tile), control, cx);
+            });
+        }
+
+        act(window, cx, |window, cx| window.press("ctrl-m", cx));
+
+        assert_eq!(
+            says("move-title", window, cx),
+            "Move Selected Photos by Format"
+        );
+        let description = says("move-description", window, cx);
+        assert!(
+            description.starts_with("Moves the 2 photos selected in"),
+            "{description}"
+        );
+        assert!(
+            description.contains("The folder selected stays where it is."),
+            "{description}"
+        );
+        // Only the RAWs are offered, going to the folder that's there.
+        assert_eq!(
+            says(("move-hint", 0_usize), window, cx),
+            arw.display().to_string()
+        );
+        assert!(!shows(("move-hint", 1_usize), window, cx));
+        act(window, cx, |window, cx| window.click("move-start", cx));
+
+        assert_eq!(says("move-summary", window, cx), "Moved 1 of 2 photos.");
+        assert_eq!(
+            says(("move-trouble", 0_usize), window, cx),
+            "1 skipped, as a file of the same name is there\nDSC00002.ARW"
+        );
+        assert_eq!(
+            fs::read_to_string(arw.join("DSC00002.ARW")).unwrap(),
+            "older"
+        );
+        assert_eq!(names_in(&arw), ["DSC00001.ARW", "DSC00002.ARW"]);
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        assert_eq!(
+            names(&browser, cx),
+            [
+                "ARW",
+                "Selects",
+                "DSC00001.HIF",
+                "DSC00002.ARW",
+                "IMG_0001.JPG",
+                "IMG_0002.JPG"
+            ]
+        );
+        // The photo that stayed is selected still, with the folder.
+        assert_eq!(
+            label("status-selection", window, cx),
+            "2 selected (12 bytes)"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn replaces_a_file_of_the_same_name_through_the_recycle_bin(cx: &mut TestAppContext) {
+        let dir = shoot_with_arw("DSC00001.ARW");
+        let arw = dir.path().join("ARW");
+        let bin = TestBin::new();
+        let (window, _) = open_moving(dir.path(), &bin, cx);
+        for row in [1_usize, 2] {
+            act(window, cx, |window, cx| {
+                window.click(("move-include", row), cx)
+            });
+        }
+
+        act(window, cx, |window, cx| {
+            window.within("move-conflict").click(2_usize, cx)
+        });
+        act(window, cx, |window, cx| window.click("move-start", cx));
+
+        assert_eq!(says("move-summary", window, cx), "Moved both photos.");
+        assert_eq!(
+            says(("move-report", 0_usize), window, cx),
+            format!("{}: 2 moved, 1 in place of a file there", arw.display())
+        );
+        assert_eq!(bin.recycled(), ["DSC00001.ARW"]);
+        assert_eq!(
+            fs::read_to_string(arw.join("DSC00001.ARW")).unwrap(),
+            "DSC00001.ARW"
+        );
+        let on_conflict = cx.read(|cx| AppSettings::get(cx).move_by_format.on_conflict);
+        assert_eq!(on_conflict, SavedConflict::Replace);
+    }
+
+    #[gpui_kit::test]
+    fn replaces_nothing_where_there_is_no_recycle_bin(cx: &mut TestAppContext) {
+        let dir = shoot_with_arw("DSC00001.ARW");
+        let arw = dir.path().join("ARW");
+        let bin = TestBin::new();
+        bin.without_recycle_bin();
+        let (window, _) = open_moving(dir.path(), &bin, cx);
+        for row in [1_usize, 2] {
+            act(window, cx, |window, cx| {
+                window.click(("move-include", row), cx)
+            });
+        }
+
+        act(window, cx, |window, cx| {
+            window.within("move-conflict").click(2_usize, cx)
+        });
+        // Said before the move starts.
+        assert_eq!(
+            says(("move-hint", 0_usize), window, cx),
+            format!(
+                "{}. No Recycle Bin there, so nothing is replaced",
+                arw.display()
+            )
+        );
+        act(window, cx, |window, cx| window.click("move-start", cx));
+
+        assert_eq!(says("move-summary", window, cx), "Moved 1 of 2 photos.");
+        assert_eq!(
+            says(("move-trouble", 0_usize), window, cx),
+            "1 not moved, as the file of the same name there can't go to a Recycle Bin\n\
+             DSC00001.ARW"
+        );
+        assert_eq!(
+            fs::read_to_string(arw.join("DSC00001.ARW")).unwrap(),
+            "older"
+        );
+        assert!(dir.path().join("DSC00001.ARW").exists());
+        assert!(bin.recycled().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_destination_is_typed_or_picked(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, _) = open_moving(dir.path(), &TestBin::new(), cx);
+
+        // Typed: a path from this folder.
+        act(window, cx, |window, cx| {
+            window.click(("move-destination", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.input(r"Sorted\RAW", cx);
+        });
+        let sorted = dir.path().join("Sorted").join("RAW");
+        assert_eq!(
+            says(("move-hint", 0_usize), window, cx),
+            format!("{} (a new folder)", sorted.display())
+        );
+        // One that can't be stops the move.
+        act(window, cx, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.input("RAW?", cx);
+        });
+        assert!(says(("move-hint", 0_usize), window, cx).starts_with("A folder's name can't"));
+        assert!(disabled("move-start", window, cx));
+        act(window, cx, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.input("RAW", cx);
+        });
+        assert!(!disabled("move-start", window, cx));
+
+        // Picked: a folder elsewhere goes as its whole path, and one in this folder as its name.
+        let elsewhere = tempfile::tempdir().unwrap();
+        act(window, cx, |window, cx| {
+            window.click(("move-browse", 1_usize), cx)
+        });
+        assert!(cx.did_prompt_for_paths());
+        let picked = elsewhere.path().to_path_buf();
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(options.directories && !options.files);
+            Some(vec![picked])
+        });
+        settle(window, cx);
+        assert_eq!(
+            says(("move-hint", 1_usize), window, cx),
+            elsewhere.path().display().to_string()
+        );
+        act(window, cx, |window, cx| {
+            window.click(("move-browse", 2_usize), cx)
+        });
+        let selects = dir.path().join("Selects");
+        cx.simulate_path_prompt_response(move |_| Some(vec![selects]));
+        settle(window, cx);
+
+        act(window, cx, |window, cx| window.click("move-start", cx));
+        assert_eq!(says("move-summary", window, cx), "Moved all 5 photos.");
+        assert_eq!(names_in(elsewhere.path()), ["DSC00001.HIF"]);
+        assert_eq!(
+            names_in(&dir.path().join("Selects")),
+            ["IMG_0001.JPG", "IMG_0002.JPG"]
+        );
+        let kept = cx.read(|cx| AppSettings::get(cx).move_by_format.destinations.clone());
+        assert_eq!(kept.get("arw").map(String::as_str), Some("RAW"));
+        assert_eq!(
+            kept.get("heif").map(String::as_str),
+            Some(elsewhere.path().display().to_string().as_str())
+        );
+        assert_eq!(kept.get("jpeg").map(String::as_str), Some("Selects"));
+    }
+
+    #[gpui_kit::test]
+    fn the_dialog_stays_while_photos_move_and_cancel_stops_them(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open_moving(dir.path(), &TestBin::new(), cx);
+
+        // Started, then Esc and Cancel, all before the move gets to run.
+        cx.update_window(window, |_, window, cx| {
+            window.click("move-start", cx);
+            window.render_frame(cx);
+            window.press("escape", cx);
+            window.click("move-stop", cx);
+        })
+        .expect("press in the dialog");
+        assert!(dialog_open(window, cx), "Esc doesn't close it while moving");
+        assert_eq!(says("move-stop", window, cx), "Cancelling…");
+        settle(window, cx);
+
+        assert_eq!(
+            says("move-summary", window, cx),
+            "Cancelled: 0 of 5 photos moved."
+        );
+        assert!(!dir.path().join("ARW").exists());
+        assert_eq!(names(&browser, cx).len(), 6);
+        // Done: Esc closes it.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn moving_the_selection_needs_a_photo_in_it(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, _) = open(dir.path(), cx);
+        assert_eq!(
+            menu("File", cx)[2..4],
+            [
+                "(Move Selected Photos by Format…)",
+                "Move All Photos by Format…"
+            ]
+        );
+
+        // A folder alone has no photos to move.
+        act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
+        assert_eq!(menu("File", cx)[2], "(Move Selected Photos by Format…)");
+        act(window, cx, |window, cx| window.press("ctrl-m", cx));
+        assert!(!dialog_open(window, cx));
+
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        assert_eq!(menu("File", cx)[2], "Move Selected Photos by Format…");
+    }
+
+    #[gpui_kit::test]
+    fn enter_starts_the_move_and_closes_the_report(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, _) = open_moving(dir.path(), &TestBin::new(), cx);
+
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(says("move-summary", window, cx), "Moved all 5 photos.");
+
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!dialog_open(window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_folder_tree_shows_the_folders_made(cx: &mut TestAppContext) {
+        let dir = shoot();
+        init(cx);
+        // The temp folder is in AppData, which Windows hides, and is named with a dot.
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.show_hidden = true));
+        let window_size = size(px(1000.), px(700.));
+        let (window, browser) = open_window_with(dir.path(), None, TestBin::new(), window_size, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-m", cx));
+        // The folder is expanded in the tree, showing the folder in it.
+        let tree = cx.read(|cx| browser.read(cx).tree.clone());
+        cx.update(|cx| tree.update(cx, |tree, cx| tree.expand_selected(cx)));
+        settle(window, cx);
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let under_folder = |cx: &mut TestAppContext| {
+            let rows = cx.read(|cx| tree.read(cx).row_names());
+            let at = rows
+                .iter()
+                .position(|row| *row == name)
+                .expect("the folder");
+            rows[at + 1..].to_vec()
+        };
+        assert_eq!(under_folder(cx)[0], "Selects");
+
+        act(window, cx, |window, cx| window.click("move-start", cx));
+
+        assert_eq!(under_folder(cx)[..4], ["ARW", "HIF", "JPG", "Selects"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_report_opens_a_folder_photos_went_to(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open_moving(dir.path(), &TestBin::new(), cx);
+        act(window, cx, |window, cx| window.click("move-start", cx));
+
+        act(window, cx, |window, cx| {
+            window.click(("move-open", 1_usize), cx)
+        });
+
+        assert!(!dialog_open(window, cx));
+        let location = cx.read(|cx| {
+            let state = browser.read(cx).state.read(cx);
+            state.location().map(Path::to_path_buf)
+        });
+        assert_eq!(location, Some(dir.path().join("HIF")));
+        assert_eq!(names(&browser, cx), ["DSC00001.HIF"]);
     }
 }

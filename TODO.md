@@ -32,6 +32,52 @@ Ways to do it:
    deleting `DSC01234.ARW` can take its HIF with it. Whether that's the
    default, or a tick in the dialog, is to decide.
 
+## Move by Format in the background
+
+Move by Format shows its progress in its dialog, which stays until the move
+is done: a large move to another drive, such as a card's photos to the PC,
+keeps the browser out of reach for minutes.
+
+What's known:
+
+- The move is `run` in `crates/app/src/move_by_format.rs`, a loop that
+  hands each photo to `core::fileops::move_file` in the background and tells
+  the dialog's model (`MoveState`) what became of it. The model holds the
+  progress and the report, not the view.
+- The browser lists the folder again once the move ends, and nothing watches
+  folders, so a folder open while photos move into or out of it is out of
+  date until then.
+
+Ways to do it:
+
+1. Move the loop into a runner the app keeps, with the progress in the status
+   bar and the report as a notification or a dialog opened from it. The
+   runner lists again the open folder whenever a photo leaves or joins it,
+   and refuses a second move of photos still being moved.
+
+## Thumbnails of moved photos
+
+The disk cache keys thumbnails by path, so photos that moved get their
+thumbnails made again in their new folder, and their old entries stay until
+the cache trims them.
+
+Ways to do it:
+
+1. Have Move by Format move each photo's cache entries along: the cache can
+   rename an entry to the new path's hash, rewriting the path in its header,
+   since the size and modified time stay the same.
+
+## The rename that never replaces, for exports and long paths
+
+- `export_embedded_jpeg` (`crates/core/src/export.rs`) checks whether its
+  output is there, then removes it and renames over it: a file that appears
+  in between is replaced unasked. `core::fileops` has a rename that fails
+  instead (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`); the export
+  can use it when it becomes the ARW → JPEG action.
+- That rename takes paths of up to 260 characters, as Windows takes them
+  without their `\\?\` form. std's own calls add that form; the rename could
+  too, from `std::path::absolute`, for longer paths.
+
 ## Crisp pixels when zoomed in past 100%
 
 Above 100%, the viewer blurs a photo's pixels into each other rather than

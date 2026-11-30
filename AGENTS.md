@@ -33,7 +33,10 @@ Formats Side by Side shows the photo with the folder's other photos of the
 same name, such as an ARW with its HIF, in cells that zoom and pan together.
 Delete moves the photo shown, or side by side the formats ticked, to the
 Recycle Bin after asking, or on a drive without one, such as the camera's
-card, deletes them for good once the dialog has said so.
+card, deletes them for good once the dialog has said so. Move by Format moves
+the folder's photos, or those selected, into a folder for each format, such
+as the ARWs to one and the HIFs to another, making the folders, and says
+how it went.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -64,6 +67,15 @@ For the explorer, `core` also has:
   back as `Outcome::NoRecycleBin`. `delete_permanently` deletes for good,
   never a read-only file, and `has_recycle_bin` says beforehand whether a
   folder's drive has a Recycle Bin: fixed drives only.
+- `crates/core/src/fileops.rs`: moving files. `move_file` moves one into a
+  folder with a rename that never replaces a file (`MoveFileExW` without
+  `MOVEFILE_REPLACE_EXISTING`, in `fileops/windows.rs`; a hard link
+  elsewhere, for the tests). To another drive it copies, reads the copy back
+  to check its CRC-32, and only then removes the original. A file of the same
+  name is skipped, kept beside it with a number, or replaced (`OnConflict`),
+  sent to the Recycle Bin through the recycle step it's given, which in the
+  app is `delete::recycle`. `make_folder` makes a destination, and
+  `what_is_at` says what's at one, for the dialog's hints.
 - `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
   pictures, their properties, thumbnails and grid tiles) and decodes a picture
   to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
@@ -93,7 +105,9 @@ in `crates/app/src/browser/`:
   dimensions and date taken of the rows it draws in the background.
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
   other views. The tree's logic is the UI-free `TreeModel`. The tree checks
-  the drives every 2 seconds.
+  the drives every 2 seconds. It lists a folder's subfolders once, and again
+  only for the folders Move by Format made (`show_made`), keeping what's
+  expanded under them (`relisted`).
 
 The viewer is `crates/app/src/viewer.rs`, the `Viewer` view, which the
 browser draws in place of the folder while a photo is open, and its modules
@@ -151,9 +165,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   by default; `in_viewer` and `in_app` put them in the viewer or everywhere.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size, tree
-  width, and whether the viewer showed formats side by side), kept in
-  `%APPDATA%\imangoe\settings.json` and saved through a temp
-  file whenever they change. A missing or damaged file gives the defaults;
+  width, whether the viewer showed formats side by side, and where Move by
+  Format last moved each format, with its choice for a name that's taken),
+  kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
+  whenever they change. A missing or damaged file gives the defaults;
   unknown fields are ignored and sizes out of range are clamped. Tests pass
   no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
@@ -165,6 +180,15 @@ Around the explorer and the viewer, in `crates/app/src/`:
   and the notification of those that couldn't be deleted
   (`report_failures`). The browser asks the bin, opens the dialog and
   deletes in the background, one delete at a time.
+- `move_by_format.rs`: the Move by Format dialog (`open_dialog`), and the
+  move itself, which makes each format's folder, then moves its photos one at
+  a time in the background through `core::fileops`, files replaced going to
+  the browser's `Bin`. It tells the browser through `MoveEvent`:
+  `Finished(folders)`, so the folder is listed again and the tree shows the
+  folders made, and `Open(folder)` from the report. Its model is
+  `move_by_format/state.rs`, UI-free and unit-tested: the rows, one per
+  format, where each goes (`resolve`, which checks the text typed), the hint
+  under each row, and the run, then the report.
 
 ## Layout
 
@@ -260,6 +284,19 @@ mean rewriting `crates/app`.
   animation ends, which in a test needs the clock advanced, so a second
   dialog would put each id in the window twice. The Delete dialog has
   `DialogEntrance::None`, which comes and goes at once.
+- The dialog layer runs a dialog's builder on every frame, so what the
+  builder sets can follow the dialog's state: Move by Format turns off
+  `keyboard`, which takes Esc and Enter, and `overlay_closable` while photos
+  move, so only its own Cancel stops them.
+- Enter in a single-line `Input` emits `InputEvent::PressEnter` and goes on
+  to the dialog it's in, whose OK handler runs: Enter in a destination
+  starts the move. `InputState::set_value` emits no `InputEvent::Change`, so
+  whoever sets it updates what depends on it too.
+- The folder picker is `cx.prompt_for_paths(PathPromptOptions { directories:
+  true, .. })`. On Windows it can't be told which folder to start in. A test
+  answers it with `cx.simulate_path_prompt_response`.
+- `RadioGroup` gives its radios their place in it as their ids: a test clicks
+  one with `window.within(group_id).click(index)`.
 - A `Button` doesn't keep a press from the elements under it. The delete
   button over a cell of the viewer sits in a div that stops the mouse down,
   or the pane would start a drag, or for a second press, zoom.
@@ -420,6 +457,33 @@ mean rewriting `crates/app`.
   deleted stays, and a notification says why: one another program has open,
   or for good, a read-only one, as photos protected in the camera are.
   Shift+Delete does nothing, and the browser can't delete its selection yet.
+- Move by Format: File > Move Selected Photos by Format… (Ctrl+M) moves the
+  photos selected, and Move All Photos by Format… (Ctrl+Shift+M) every photo
+  the folder lists; folders selected stay. The dialog has a row for each
+  format among them, ARW, HEIF, JPEG and PNG, labelled by their extensions,
+  with a tick to leave a format out, the folder it goes to, and Browse… for
+  Windows' folder picker. A name alone, or a path that starts with one, is a
+  folder in the open one; a full path is that folder. The first time, each
+  goes to a folder named after its extension, such as `ARW`; after that,
+  where it went last. A folder picked inside the open one is kept as its name
+  from there. Under each row is the folder in full, and whether it's new, or
+  why it can't be: an empty or partial path, a character Windows doesn't take
+  in names, the open folder itself, a file of that name, a drive that isn't
+  there; any of these keeps the move from starting. A file of the same name
+  is skipped, by default, kept beside it with a number (`DSC00001 (2).ARW`),
+  or replaced, going to the Recycle Bin; on a drive without one, such as a
+  card, nothing is replaced, and the row says so beforehand. The choice and
+  the folders are kept for next time. Move, or Enter, moves the photos in the
+  background, a folder at a time, with a progress bar by bytes; meanwhile Esc
+  and clicks outside do nothing, and Cancel stops after the photo being
+  moved, or at once during a copy to another drive, the photo staying where
+  it was. The report says how many moved, where each format went, with Open
+  to go there, and what didn't go as asked: skipped, not replaced, copied but
+  with the original left (a read-only one), gone from the folder, or not
+  moved and why. The folder is listed again: the photos moved leave it, the
+  folders made join it and the tree, and those selected that stayed stay
+  selected. An ARW and the HIF of its name are moved as any two photos: each
+  goes with its format.
 - Zoom: from Fit to 1600%. The mouse wheel zooms around the pointer, by a
   quarter a notch, coming to rest on 100% on the way; a touchpad's pinch
   zooms around the pointer too. A double-click switches between Fit and
@@ -581,12 +645,24 @@ These are original photos. Every action follows these rules:
   read-only file.
 - Write to a temp file in the destination folder and rename it into place, as
   `export_embedded_jpeg` in `crates/core/src/export.rs` does. A move across
-  volumes copies, verifies, then removes the source.
+  volumes copies, verifies, then removes the source: `core::fileops` copies
+  to a temp file named with a dot, reads it back against the CRC-32 taken
+  while copying, gives it the source's modified and created times, renames
+  it into place with the rename that never replaces, and then removes the
+  source. A read-only source, as a photo protected in the camera, isn't
+  removed, on any system, so WSL's tests try that too. The read-back may come
+  from Windows' cache rather than the disk.
+- Replacing a file goes through `delete::recycle`, never `trash` or a plain
+  delete: where there's no Recycle Bin, as on a card, the file stays and
+  nothing is replaced. Across volumes, the file being replaced goes only once
+  the copy is in its folder, ready to take the name; on one volume, just
+  before the rename. A folder of the same name is never replaced.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. The viewer's Delete has no
   progress or cancel: a shot's few files take well under a second. Deleting
-  the browser's selection will need them (`TODO.md`).
+  the browser's selection will need them (`TODO.md`). Move by Format has
+  both, in its dialog.
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
@@ -600,8 +676,8 @@ These are original photos. Every action follows these rules:
   offset (see `Tiff::read_at` in `arw.rs`) and return an error.
 - `unsafe` is only for Win32 calls, through `windows-sys`, and COM, through
   `windows` for the shell's file operations, kept in platform modules such
-  as `core/src/browse/windows.rs` and `core/src/delete/windows.rs`, each with
-  a `// SAFETY:` comment.
+  as `core/src/browse/windows.rs`, `core/src/delete/windows.rs` and
+  `core/src/fileops/windows.rs`, each with a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -632,8 +708,9 @@ the repo root:
 Plain `cargo build` or `cargo test` at the root builds every member, the app
 included, and the app is only built on Windows. In WSL, always pass
 `-p imangoe-core`. Code in `core` behind `cfg(windows)`, such as the drive
-list and the Recycle Bin, only compiles in the Windows commands; the WSL
-checks never see it, so run the Windows ones too when changing it. From a Windows terminal,
+list, the Recycle Bin and the rename that never replaces, only compiles in the
+Windows commands; the WSL checks never see it, so run the Windows ones too
+when changing it. From a Windows terminal,
 `cargo run -p imangoe` builds and opens the app. The `justfile` does the same
 from a Windows terminal or WSL: `just dev` runs the debug build and
 `just release` the release build, always on Windows, through `cmd.exe` from
@@ -703,7 +780,8 @@ entries stay until trimmed; say so, or clean up only what the check added.
   temp folder. A HIF with an ARW of the same name has to match it, in
   thumbnails and in the full-size picture decoded from its grid of tiles. A
   file with "portrait" in its name has to come out taller than wide. A bare
-  `-- --ignored` also runs the Recycle Bin's ignored tests, below.
+  `-- --ignored` also runs the ignored tests of the Recycle Bin and of
+  moving, below.
 - To time viewer loading, run `cargo test -p imangoe-core --release --test
   real_photos -- --ignored --nocapture`. It times the quick preview, fit at
   1920x1080 and 2560x1440, and full resolution. It also compares serial and
@@ -721,6 +799,17 @@ entries stay until trimmed; say so, or clean up only what the check added.
   reader, with `IMANGOE_CARD_FOLDER` naming an empty folder of its own on it:
   it writes a small file there, checks that recycling leaves it in place, and
   deletes it. It fails without the variable, or if the folder holds anything.
+- Moving: `core/src/fileops.rs` tests the move to another drive with a rename
+  that says every folder is on a drive of its own (`across_drives`), and
+  replacing with a recycle step that moves into a temp folder. Its
+  `#[ignore]` test needs a card, with `IMANGOE_CARD_FOLDER` set as above: it
+  moves a temp file to the card and back, checks that replacing it there
+  leaves both files, and leaves the folder empty:
+  `cargo test -p imangoe-core --lib fileops -- --ignored`. The dialog's UI
+  tests in `browser.rs` move `shoot()`'s files, which hold their own names,
+  and replace into `TestBin`. A tempfile folder is named with a dot and lies
+  in `AppData`, which Windows hides, so the folder tree only shows it with
+  hidden files on, as `the_folder_tree_shows_the_folders_made` sets.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders. The card test's folder is the one exception, and it has to
   be empty.

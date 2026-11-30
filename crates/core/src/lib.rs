@@ -5,6 +5,7 @@ mod arw;
 pub mod browse;
 pub mod delete;
 pub mod export;
+pub mod fileops;
 pub mod format;
 mod heif;
 pub mod info;

@@ -1,8 +1,10 @@
 //! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
 //! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
-//! the folder tree's width, and whether the viewer showed photos side by side. They live in
-//! `%APPDATA%\imangoe\settings.json` and are saved whenever they change.
+//! the folder tree's width, whether the viewer showed photos side by side, and where Move by
+//! Format last moved each format. They live in `%APPDATA%\imangoe\settings.json` and are saved
+//! whenever they change.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,7 @@ use anyhow::{Context as _, Result};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Window};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
+use imangoe_core::fileops::OnConflict;
 use serde::{Deserialize, Serialize};
 
 use crate::browser::ViewMode;
@@ -130,6 +133,44 @@ impl SavedSort {
     }
 }
 
+/// What Move by Format does with a file of the same name, as stored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedConflict {
+    #[default]
+    Skip,
+    KeepBoth,
+    Replace,
+}
+
+impl SavedConflict {
+    pub fn choice(self) -> OnConflict {
+        match self {
+            Self::Skip => OnConflict::Skip,
+            Self::KeepBoth => OnConflict::KeepBoth,
+            Self::Replace => OnConflict::Replace,
+        }
+    }
+
+    pub fn of(choice: OnConflict) -> Self {
+        match choice {
+            OnConflict::Skip => Self::Skip,
+            OnConflict::KeepBoth => Self::KeepBoth,
+            OnConflict::Replace => Self::Replace,
+        }
+    }
+}
+
+/// What Move by Format was last given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoveSettings {
+    /// Where each format's photos went, as typed, by format: `arw`, `heif`, `jpeg` and `png`.
+    /// A folder's name alone is one in whichever folder the photos are in.
+    pub destinations: BTreeMap<String, String>,
+    pub on_conflict: SavedConflict,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -150,6 +191,7 @@ pub struct Settings {
     /// Whether the viewer shows a photo with the folder's other photos of the same name, as
     /// Formats Side by Side was left.
     pub side_by_side: bool,
+    pub move_by_format: MoveSettings,
 }
 
 impl Default for Settings {
@@ -164,6 +206,7 @@ impl Default for Settings {
             thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
             tree_width: DEFAULT_TREE_WIDTH,
             side_by_side: false,
+            move_by_format: MoveSettings::default(),
         }
     }
 }
@@ -297,6 +340,13 @@ mod tests {
             thumbnail_size: 224,
             tree_width: 320,
             side_by_side: true,
+            move_by_format: MoveSettings {
+                destinations: BTreeMap::from([
+                    ("arw".to_owned(), "RAW".to_owned()),
+                    ("heif".to_owned(), r"D:\Photos\HIF".to_owned()),
+                ]),
+                on_conflict: SavedConflict::KeepBoth,
+            },
         }
     }
 
@@ -347,6 +397,21 @@ mod tests {
         assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
         assert_eq!(settings.tree_width, DEFAULT_TREE_WIDTH);
         assert!(!settings.side_by_side);
+        assert_eq!(settings.move_by_format, MoveSettings::default());
+    }
+
+    #[test]
+    fn stores_where_move_by_format_moved_each_format() {
+        for choice in [OnConflict::Skip, OnConflict::KeepBoth, OnConflict::Replace] {
+            assert_eq!(SavedConflict::of(choice).choice(), choice);
+        }
+        let text = serde_json::to_string(&customized()).unwrap();
+        assert!(
+            text.contains(
+                r#""move_by_format":{"destinations":{"arw":"RAW","heif":"D:\\Photos\\HIF"},"on_conflict":"keep_both"}"#
+            ),
+            "{text}"
+        );
     }
 
     #[test]

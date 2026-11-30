@@ -34,6 +34,10 @@ gpui_kit::actions!(
         Refresh,
         ShowThumbnails,
         ShowDetails,
+        /// Moves the photos selected into a folder for each format.
+        MoveSelectedByFormat,
+        /// Moves every photo of the folder into a folder for each format.
+        MoveAllByFormat,
     ]
 );
 
@@ -127,6 +131,10 @@ pub struct Availability {
     pub folder: bool,
     /// The open folder has entries.
     pub entries: bool,
+    /// The open folder lists a photo, to move by format.
+    pub photos: bool,
+    /// A photo is selected, to move by format.
+    pub selected_photos: bool,
     /// The folder shows as thumbnails rather than details.
     pub thumbnails: bool,
     /// A photo is open in the viewer.
@@ -247,6 +255,16 @@ pub fn commands() -> Vec<Command> {
             .in_viewer()
             .menu(File, 0)
             .available_when(|available| available.viewing),
+        // The selection gets the plain key, as actions go to it; Shift widens it to the folder.
+        // Windows types Ctrl+M as a carriage return, which GPUI drops: it's no Enter.
+        Command::new::<MoveSelectedByFormat>("Move Selected Photos by Format…")
+            .keys(&["ctrl-m"])
+            .menu(File, 1)
+            .available_when(|available| available.selected_photos),
+        Command::new::<MoveAllByFormat>("Move All Photos by Format…")
+            .keys(&["ctrl-shift-m"])
+            .menu(File, 1)
+            .available_when(|available| available.photos),
         // Shift+Delete, which deletes for good in Explorer, stays unbound: photos go to the Recycle
         // Bin wherever there's one.
         Command::new::<DeletePhoto>("Delete…")
@@ -542,6 +560,8 @@ mod tests {
             up: true,
             folder: true,
             entries: true,
+            photos: true,
+            selected_photos: true,
             thumbnails: true,
             ..Availability::default()
         }
@@ -593,6 +613,8 @@ mod tests {
                 "Open",
                 "(Close Photo)",
                 "---",
+                "Move Selected Photos by Format…",
+                "Move All Photos by Format…",
                 "(Delete…)",
                 "---",
                 "Settings…",
@@ -643,6 +665,8 @@ mod tests {
                 "(Open)",
                 "Close Photo",
                 "---",
+                "(Move Selected Photos by Format…)",
+                "(Move All Photos by Format…)",
                 "Delete…",
                 "---",
                 "Settings…",
@@ -753,6 +777,9 @@ mod tests {
         // Deleting too, for now: the browser can't delete its selection yet.
         assert_eq!(contexts_of("delete"), [VIEWER_CONTEXT]);
         assert!(contexts_of("shift-delete").is_empty());
+        // Moving by format is the browser's, with the folder shown.
+        assert_eq!(contexts_of("ctrl-m"), [BROWSER_CONTEXT]);
+        assert_eq!(contexts_of("ctrl-shift-m"), [BROWSER_CONTEXT]);
     }
 
     #[test]
@@ -790,6 +817,25 @@ mod tests {
         assert_eq!(items(&shown, "View")[3], "Refresh");
         assert_eq!(items(&shown, "File")[0], "(Open)");
         assert_eq!(items(&shown, "Edit")[0], "(Select All)");
+        // No photos to move, or none selected.
+        assert_eq!(
+            items(&shown, "File")[3..5],
+            [
+                "(Move Selected Photos by Format…)",
+                "(Move All Photos by Format…)"
+            ]
+        );
+        let unselected = Availability {
+            photos: true,
+            ..availability
+        };
+        assert_eq!(
+            items(&menus(&unselected), "File")[3..5],
+            [
+                "(Move Selected Photos by Format…)",
+                "Move All Photos by Format…"
+            ]
+        );
 
         // Viewing the first photo: nothing comes before it.
         let first = Availability {
