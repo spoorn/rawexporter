@@ -495,7 +495,7 @@ impl Browser {
         let longer = window_size.width.as_f32().max(window_size.height.as_f32());
         let preview_cap = (longer * window.scale_factor()).ceil() as u32;
         if let Some(open) = self.viewer.take() {
-            open.update(cx, |open, _| open.release(window));
+            open.update(cx, |open, cx| open.release(window, cx));
         }
         let browser = cx.weak_entity();
         let availability: AvailabilityOf = Rc::new(move |cx| {
@@ -532,7 +532,7 @@ impl Browser {
             window.toggle_fullscreen();
         }
         self.viewer_events.clear();
-        viewer.update(cx, |viewer, _| viewer.release(window));
+        viewer.update(cx, |viewer, cx| viewer.release(window, cx));
         if let Some(index) = self.state.read(cx).focus_index() {
             self.reveal(index, cx);
         }
@@ -561,6 +561,10 @@ impl Browser {
             ViewerEvent::Delete(paths) => self.ask_to_delete(paths.clone(), 0, window, cx),
             ViewerEvent::Act(action, paths) => {
                 self.viewer_command(*action, paths.clone(), window, cx);
+            }
+            ViewerEvent::SaveEdit(save) => self.save_edit(save.as_ref().clone(), window, cx),
+            ViewerEvent::CopyEdit { photo, edit } => {
+                self.copy_edit(photo.clone(), edit.as_ref().clone(), window, cx);
             }
             ViewerEvent::CancelJob => self.cancel_job(cx),
             ViewerEvent::Undo => self.undo(window, cx),
@@ -1113,6 +1117,12 @@ impl Browser {
         let redo = self.history.label(Direction::Redo);
         if let Some(viewer) = &self.viewer {
             let viewer = viewer.read(cx);
+            // While editing, Undo and Redo are the edit's.
+            let edit = viewer.edit_availability(cx);
+            let (undo, redo) = match edit {
+                Some(edit) => (edit.undo, edit.redo),
+                None => (undo, redo),
+            };
             return Availability {
                 thumbnails,
                 square_thumbnails,
@@ -1129,9 +1139,16 @@ impl Browser {
                 fitted: viewer.is_fitted(),
                 actual_size: viewer.is_actual_size(),
                 side_by_side: viewer.is_side_by_side(),
-                delete: viewer.can_delete() && !busy,
+                delete: viewer.can_delete() && !busy && edit.is_none(),
                 undo,
                 redo,
+                editable: viewer.can_edit(),
+                formats: viewer.has_formats(),
+                editing: edit.is_some(),
+                whole_shot: edit.is_some_and(|edit| edit.whole_shot),
+                original: edit.is_some_and(|edit| edit.original),
+                edit_changes: edit.is_some_and(|edit| edit.changes),
+                edit_resettable: edit.is_some_and(|edit| edit.resettable),
                 ..Availability::default()
             };
         }
@@ -1785,6 +1802,7 @@ mod tests {
 
     use gpui_kit::component::slider::SliderEvent;
     use imangoe_core::browse::{Root, RootKind};
+    use imangoe_core::grade::{GROUPS, looks};
     use imangoe_core::info::ImageInfo;
     use imangoe_core::shell::Opener;
     use imangoe_core::thumbnail::ThumbnailCache;
@@ -1806,6 +1824,7 @@ mod tests {
     use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
+    use crate::viewer::{Adjustments, Control};
 
     /// Sets up what the app sets up before its window opens. The settings are kept in memory, so
     /// the test never touches the real settings file.
@@ -3035,12 +3054,13 @@ mod tests {
         });
 
         // On the first photo. Photos move by format from the folder, not from the viewer, but the
-        // other file commands work on the photo shown.
+        // other file commands work on the photo shown. Only an edit is saved as a JPEG.
         assert_eq!(
             menu("File", cx),
             [
                 "(Open)",
                 "Close Photo",
+                "(Save as JPEG…)",
                 "(New Folder…)",
                 "Rename…",
                 "Move to…",
@@ -3093,10 +3113,11 @@ mod tests {
         // Back in the folder, with the last photo seen selected.
         act(window, cx, |window, cx| window.press("escape", cx));
         assert_eq!(
-            menu("File", cx)[..9],
+            menu("File", cx)[..10],
             [
                 "Open",
                 "(Close Photo)",
+                "(Save as JPEG…)",
                 "New Folder…",
                 "Rename…",
                 "Move to…",
@@ -4454,7 +4475,7 @@ mod tests {
         let dir = shoot();
         let (window, _) = open(dir.path(), cx);
         assert_eq!(
-            menu("File", cx)[6..8],
+            menu("File", cx)[7..9],
             [
                 "(Move Selected Photos by Format…)",
                 "Move All Photos by Format…"
@@ -4463,12 +4484,12 @@ mod tests {
 
         // A folder alone has no photos to move.
         act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
-        assert_eq!(menu("File", cx)[6], "(Move Selected Photos by Format…)");
+        assert_eq!(menu("File", cx)[7], "(Move Selected Photos by Format…)");
         act(window, cx, |window, cx| window.press("ctrl-m", cx));
         assert!(!dialog_open(window, cx));
 
         act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
-        assert_eq!(menu("File", cx)[6], "Move Selected Photos by Format…");
+        assert_eq!(menu("File", cx)[7], "Move Selected Photos by Format…");
     }
 
     #[gpui_kit::test]
@@ -6622,5 +6643,619 @@ mod tests {
             says("file-notice", window, cx),
             format!("Moved 1 folder back: to {}", dir.path().display())
         );
+    }
+
+    /// The place of the built-in look called `name` among the looks, as its tile is numbered.
+    fn look_at(name: &str) -> usize {
+        looks()
+            .iter()
+            .position(|look| look.name == name)
+            .unwrap_or_else(|| panic!("no look called {name}"))
+    }
+
+    /// Picks the built-in look called `name` in the edit panel, showing its group first.
+    fn pick_look(name: &str, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        let look = look_at(name);
+        let group = GROUPS
+            .iter()
+            .position(|group| *group == looks()[look].group)
+            .unwrap();
+        act(window, cx, |window, cx| {
+            window.click(("edit-look-group", group), cx)
+        });
+        act(window, cx, |window, cx| {
+            window.click(("edit-look", look), cx)
+        });
+    }
+
+    /// Whether the viewer's edit panel is open.
+    fn editing(browser: &Entity<Browser>, cx: &TestAppContext) -> bool {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref();
+            viewer.is_some_and(|viewer| viewer.read(cx).is_editing())
+        })
+    }
+
+    /// The edit as the panel has it.
+    fn adjustments(browser: &Entity<Browser>, cx: &TestAppContext) -> Adjustments {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer
+                .read(cx)
+                .adjustments(cx)
+                .expect("the edit panel open")
+        })
+    }
+
+    /// The picture the viewer draws of the photo open: graded as the edit says while editing.
+    fn drawn(browser: &Entity<Browser>, cx: &TestAppContext) -> Arc<RenderImage> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer
+                .read(cx)
+                .drawn_picture()
+                .expect("the photo's picture")
+        })
+    }
+
+    /// The red, green and blue of the pixel in the middle of a picture the viewer draws, whose
+    /// pixels are BGRA.
+    fn middle(image: &RenderImage) -> [u8; 3] {
+        let size = image.size(0);
+        let (width, height) = (size.width.0 as usize, size.height.0 as usize);
+        let bytes = image.as_bytes(0).expect("the picture's pixels");
+        let at = ((height / 2) * width + width / 2) * 4;
+        [bytes[at + 2], bytes[at + 1], bytes[at]]
+    }
+
+    /// Presses the left button at `position`, as the `click_count`-th click in a row, and lets
+    /// it go there.
+    fn click_at(
+        position: Point<Pixels>,
+        click_count: usize,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        act(window, cx, |window, cx| {
+            window.render_frame(cx);
+            let modifiers = Modifiers::default();
+            let moved = MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
+    }
+
+    /// A folder of two PNGs of one color, large enough to edit.
+    fn to_edit() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("a.png"), 300, 200);
+        png(&dir.path().join("b.png"), 300, 200);
+        dir
+    }
+
+    /// Opens the first photo of `to_edit` in the edit panel, in a window tall enough for the
+    /// panel's sections to show without scrolling.
+    fn open_to_edit(cx: &mut TestAppContext) -> (TempDir, AnyWindowHandle, Entity<Browser>) {
+        let dir = to_edit();
+        init(cx);
+        let (window, browser) = open_window_sized(dir.path(), None, size(px(1000.), px(1500.)), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        (dir, window, browser)
+    }
+
+    /// A point near the end of the edit panel's slider of `control`, toward its highest with
+    /// `high`, or else its lowest.
+    fn on_slider(
+        control: Control,
+        high: bool,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        let row = bounds_of(("edit-slider", control as usize), window, cx);
+        let x = if high {
+            row.right() - px(4.)
+        } else {
+            row.left() + px(4.)
+        };
+        // The slider is the row's bottom, under its name.
+        point(x, row.bottom() - px(6.))
+    }
+
+    #[gpui_kit::test]
+    fn edit_mode_grades_the_photo_and_esc_asks_about_an_unsaved_edit(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        let original = viewer_picture(&browser, cx);
+
+        act(window, cx, |window, cx| window.press("e", cx));
+
+        assert!(editing(&browser, cx));
+        assert!(shows("edit-panel", window, cx));
+        // Nothing is changed yet: the photo shows as it is, and there's nothing to save.
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        assert_eq!(
+            menu("File", cx)[..3],
+            ["(Open)", "Close Photo", "(Save as JPEG…)"]
+        );
+        assert!(menu("Edit", cx).contains(&"✓ Edit Photo".to_owned()));
+        // The photo stays as it is where it is: no stepping, renaming or deleting meanwhile.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+        assert!(menu("File", cx).contains(&"(Rename…)".to_owned()));
+        assert!(menu("File", cx).contains(&"(Delete…)".to_owned()));
+
+        pick_look("Mono", window, cx);
+
+        let graded = drawn(&browser, cx);
+        assert_ne!(graded.id, original.id);
+        let grey = middle(&graded);
+        let [r, g, b] = grey;
+        assert!(r.abs_diff(g) <= 2 && g.abs_diff(b) <= 2, "grey: {grey:?}");
+        assert_eq!(
+            says(("edit-look", look_at("Mono")), window, cx),
+            "Mono (picked)"
+        );
+        assert_eq!(says(("edit-slider", 0_usize), window, cx), "Amount 100%");
+        assert_eq!(menu("Edit", cx)[..2], ["Undo Look", "(Redo)"]);
+        assert_eq!(menu("File", cx)[2], "Save as JPEG…");
+
+        // Backslash shows the original, then the edit again.
+        act(window, cx, |window, cx| window.press("\\", cx));
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        assert!(menu("Edit", cx).contains(&"✓ Show Original".to_owned()));
+        act(window, cx, |window, cx| window.press("\\", cx));
+        assert_eq!(middle(&drawn(&browser, cx)), grey);
+
+        // Ctrl+Z takes the look back, and Ctrl+Y puts it back.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "Redo Look"]);
+        act(window, cx, |window, cx| window.press("ctrl-y", cx));
+        assert_eq!(middle(&drawn(&browser, cx)), grey);
+
+        // Esc asks before an edit is lost, and Esc there keeps editing.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(dialog_open(window, cx));
+        assert_eq!(
+            says("unsaved-question", window, cx),
+            "Save your edit of a.png?"
+        );
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(editing(&browser, cx));
+
+        // Discard leaves edit mode, with the photo as it is.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| window.click("unsaved-discard", cx));
+        assert!(!editing(&browser, cx));
+        assert!(viewing(&browser, cx));
+        assert!(!shows("edit-panel", window, cx));
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        assert!(
+            !on_gpu(&graded, window, cx),
+            "the graded picture left the GPU"
+        );
+        // Stepping is back, and Esc closes the photo.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!viewing(&browser, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_looks_show_as_thumbnails_and_previous_applies_the_last_edit(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        let made = cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().unwrap();
+            viewer.read(cx).has_look_thumbnails(cx)
+        });
+        assert!(made, "a thumbnail of the photo for each look");
+        // Nothing was edited before: Previous has nothing to give.
+        act(window, cx, |window, cx| {
+            window.click("edit-look-previous", cx)
+        });
+        assert_eq!(adjustments(&browser, cx), Adjustments::default());
+        pick_look("Warm", window, cx);
+        click_at(
+            on_slider(Control::Exposure, false, window, cx),
+            1,
+            window,
+            cx,
+        );
+        let warm = adjustments(&browser, cx);
+        assert_eq!(warm.look, Some(look_at("Warm")));
+        assert!(warm.grade.exposure < -2.5, "{}", warm.grade.exposure);
+
+        // Left without saving, on to the next photo, where Previous gives it whole.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| window.click("unsaved-discard", cx));
+        act(window, cx, |window, cx| window.press("right", cx));
+        act(window, cx, |window, cx| window.press("e", cx));
+        assert_eq!(adjustments(&browser, cx), Adjustments::default());
+        act(window, cx, |window, cx| {
+            window.click("edit-look-previous", cx)
+        });
+        assert_eq!(adjustments(&browser, cx), warm);
+        assert_eq!(menu("Edit", cx)[0], "Undo Look");
+        // Reset clears it all.
+        act(window, cx, |window, cx| window.click("edit-reset", cx));
+        assert_eq!(adjustments(&browser, cx), Adjustments::default());
+        assert_eq!(menu("Edit", cx)[0], "Undo Reset");
+        assert!(menu("Edit", cx).contains(&"(Reset Edit)".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn a_slider_moves_the_edit_and_a_double_click_puts_it_back(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        let original = viewer_picture(&browser, cx);
+        let contrast = ("edit-slider", Control::Contrast as usize);
+        // Amount has no look to scale: its slider doesn't move.
+        click_at(on_slider(Control::Amount, false, window, cx), 1, window, cx);
+        assert_eq!(adjustments(&browser, cx), Adjustments::default());
+
+        click_at(
+            on_slider(Control::Contrast, true, window, cx),
+            1,
+            window,
+            cx,
+        );
+
+        let value = adjustments(&browser, cx).grade.contrast;
+        assert!(value > 80.0, "contrast {value}");
+        assert_eq!(says(contrast, window, cx), format!("Contrast +{value}"));
+        assert_ne!(drawn(&browser, cx).id, original.id);
+        assert_eq!(menu("Edit", cx)[0], "Undo Contrast");
+
+        // A double-click on its name puts it back, as a step of its own.
+        let row = bounds_of(contrast, window, cx);
+        let name = point(row.left() + px(8.), row.top() + px(6.));
+        click_at(name, 1, window, cx);
+        click_at(name, 2, window, cx);
+        assert_eq!(adjustments(&browser, cx).grade.contrast, 0.0);
+        assert_eq!(says(contrast, window, cx), "Contrast 0");
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(adjustments(&browser, cx).grade.contrast, value);
+
+        // A double-click on the slider itself puts it back too, though its press moved it.
+        click_at(
+            on_slider(Control::Contrast, false, window, cx),
+            1,
+            window,
+            cx,
+        );
+        click_at(
+            on_slider(Control::Contrast, false, window, cx),
+            2,
+            window,
+            cx,
+        );
+        assert_eq!(adjustments(&browser, cx).grade.contrast, 0.0);
+        assert_eq!(says(contrast, window, cx), "Contrast 0");
+    }
+
+    #[gpui_kit::test]
+    fn saves_the_edit_beside_the_photo_and_undo_removes_it(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+
+        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let saved = dir.path().join("a edit.jpg");
+        assert!(saved.exists());
+        let jpeg = image::open(&saved).unwrap().to_rgb8();
+        assert_eq!(jpeg.dimensions(), (300, 200));
+        let [r, g, b] = jpeg.get_pixel(150, 100).0;
+        assert!(
+            r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3,
+            "grey: {r} {g} {b}"
+        );
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Saved a edit.jpg: in {}", dir.path().display())
+        );
+        // It joins the folder, and the photo stays open, still being edited.
+        assert!(names(&browser, cx).contains(&"a edit.jpg".to_owned()));
+        assert!(editing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+
+        // Saved, it's left at once; the next name is free.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(!editing(&browser, cx));
+        assert_eq!(menu("Edit", cx)[0], "Undo Save as JPEG");
+
+        // Ctrl+Z sends the JPEG to the Recycle Bin.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert!(!saved.exists());
+        assert_eq!(doubles.bin.recycled(), ["a edit.jpg"]);
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Removed a edit.jpg: from {}", dir.path().display())
+        );
+        assert_eq!(label("viewer-name", window, cx), "a.png");
+    }
+
+    #[gpui_kit::test]
+    fn leaving_an_unsaved_edit_can_save_it_first(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        fs::write(dir.path().join("a edit.jpg"), "taken").unwrap();
+        let (window, browser) = open(dir.path(), cx);
+        // Entries: a edit.jpg, a.png, b.png.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Sepia", window, cx);
+
+        // Close Photo asks too; Enter there saves, under a name nothing has.
+        act(window, cx, |window, cx| window.click("viewer-close", cx));
+        assert_eq!(
+            says("unsaved-question", window, cx),
+            "Save your edit of a.png?"
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(dir.path().join("a edit (2).jpg").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a edit.jpg")).unwrap(),
+            "taken"
+        );
+        assert!(!viewing(&browser, cx), "then the photo closed");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_while_editing_copies_the_edit_as_a_jpeg(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        let photo = dir.path().join("a.png");
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+
+        // Nothing changed: Ctrl+C copies the photo, as outside edit mode.
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        assert_eq!(doubles.clipboard.picture(), Some(photo.clone()));
+        assert!(doubles.clipboard.edited().is_empty());
+
+        pick_look("Cool", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+
+        let edited = doubles.clipboard.edited();
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].0, photo);
+        assert_eq!(
+            edited[0].1.look,
+            Some(looks()[look_at("Cool")].grade.clone())
+        );
+        let jpeg = dir.path().join("a edit.jpg");
+        assert_eq!(
+            doubles.clipboard.held().unwrap().paths,
+            slice::from_ref(&jpeg)
+        );
+        assert_eq!(doubles.clipboard.picture(), Some(jpeg));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied a edit.jpg: ready to paste"
+        );
+        // Copy as JPEG, and the panel's Copy, do the same.
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        act(window, cx, |window, cx| window.click("edit-copy", cx));
+        assert_eq!(doubles.clipboard.edited().len(), 3);
+    }
+
+    /// A folder with a shot of two formats, a JPEG and a PNG of one name, large enough to edit,
+    /// and a photo of another name.
+    fn two_formats() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        jpeg(&dir.path().join("DSC00001.jpg"), 300, 200);
+        png(&dir.path().join("DSC00001.png"), 300, 200);
+        png(&dir.path().join("DSC00002.png"), 300, 200);
+        dir
+    }
+
+    /// The picture the viewer draws of each photo shown, graded while editing, by file name.
+    fn drawn_shown(
+        browser: &Entity<Browser>,
+        cx: &TestAppContext,
+    ) -> Vec<(String, Arc<RenderImage>)> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer
+                .read(cx)
+                .drawn_pictures()
+                .into_iter()
+                .map(|(name, picture)| (name, picture.expect("a picture of each")))
+                .collect()
+        })
+    }
+
+    /// The photo the viewer has open.
+    fn open_photo(browser: &Entity<Browser>, cx: &TestAppContext) -> PathBuf {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).state().path().to_path_buf()
+        })
+    }
+
+    fn is_grey([r, g, b]: [u8; 3]) -> bool {
+        r.abs_diff(g) <= 3 && g.abs_diff(b) <= 3
+    }
+
+    #[gpui_kit::test]
+    fn edit_photo_on_a_cell_edits_the_format_in_it_alone(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        // Entries: DSC00001.jpg, DSC00001.png, DSC00002.png.
+        let (window, browser) = open_side_by_side(dir.path(), 0, size(px(1000.), px(700.)), cx);
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+
+        let over_png = bounds_of(("viewer-cell", 1_usize), window, cx).center();
+        right_click_at(over_png, window, cx);
+        assert!(popup(window, cx).contains(&"Edit Whole Shot".to_owned()));
+        choose("Edit Photo", window, cx);
+
+        assert!(editing(&browser, cx));
+        assert!(cell_names(window, cx).is_empty(), "alone");
+        assert_eq!(open_photo(&browser, cx), dir.path().join("DSC00001.png"));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
+        assert_eq!(says("edit-subject", window, cx), "DSC00001.png");
+        assert_eq!(selected(&browser, cx), ["DSC00001.png"]);
+
+        // Done, side by side is back, with the PNG open.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!editing(&browser, cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+        assert_eq!(open_photo(&browser, cx), dir.path().join("DSC00001.png"));
+    }
+
+    #[gpui_kit::test]
+    fn the_whole_shot_is_graded_alike_and_saved_as_a_jpeg_of_each_format(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        assert!(cell_names(window, cx).is_empty(), "side by side is off");
+
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+
+        assert!(editing(&browser, cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+        assert_eq!(says("edit-subject", window, cx), "DSC00001 · JPG, PNG");
+        assert!(menu("Edit", cx).contains(&"✓ Edit Whole Shot".to_owned()));
+        let originals = drawn_shown(&browser, cx);
+        pick_look("Mono", window, cx);
+        let graded = drawn_shown(&browser, cx);
+        assert_eq!(graded.len(), 2);
+        for ((name, picture), (_, original)) in graded.iter().zip(&originals) {
+            assert_ne!(picture.id, original.id, "{name} is graded");
+            assert!(is_grey(middle(picture)), "{name}: {:?}", middle(picture));
+        }
+
+        // E edits the photo open alone, keeping the edit; Shift+E the whole shot again.
+        act(window, cx, |window, cx| window.press("e", cx));
+        assert!(cell_names(window, cx).is_empty());
+        assert_eq!(says("edit-subject", window, cx), "DSC00001.jpg");
+        assert_eq!(adjustments(&browser, cx).look, Some(look_at("Mono")));
+        act(window, cx, |window, cx| window.click("edit-whole-shot", cx));
+        assert_eq!(cell_names(window, cx).len(), 2);
+        assert_eq!(menu("Edit", cx)[0], "Undo Look", "the history stays");
+
+        // One name for both, each format after it, both ticked.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        let ticked = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find(("name-other", 0_usize)).checked()
+            })
+            .unwrap();
+        assert_eq!(ticked, Some(true));
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        for name in ["DSC00001 edit JPG.jpg", "DSC00001 edit PNG.jpg"] {
+            let saved = image::open(dir.path().join(name)).unwrap().to_rgb8();
+            assert!(is_grey(saved.get_pixel(150, 100).0), "{name}");
+        }
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Saved 2 JPEGs: in {}", dir.path().display())
+        );
+
+        // Saved, it's left at once, and side by side is off again, as it was.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(!editing(&browser, cx));
+        assert!(cell_names(window, cx).is_empty());
+
+        // One Ctrl+Z takes both back.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(
+            doubles.bin.recycled(),
+            ["DSC00001 edit JPG.jpg", "DSC00001 edit PNG.jpg"]
+        );
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Removed 2 JPEGs: from {}", dir.path().display())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_format_can_be_left_out_of_the_shots_jpegs(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        pick_look("Sepia", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+
+        // The PNG open comes first; the JPEG's tick goes.
+        act(window, cx, |window, cx| {
+            window.click(("name-other", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(dir.path().join("DSC00001 edit PNG.jpg").exists());
+        assert!(!dir.path().join("DSC00001 edit JPG.jpg").exists());
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Saved DSC00001 edit PNG.jpg: in {}", dir.path().display())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_is_edited_alone_and_side_by_side_comes_back(cx: &mut TestAppContext) {
+        let dir = pair();
+        let (window, browser) = open_side_by_side(dir.path(), 1, size(px(1000.), px(700.)), cx);
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+
+        act(window, cx, |window, cx| window.press("e", cx));
+
+        assert!(cell_names(window, cx).is_empty(), "alone");
+        assert!(menu("View", cx).contains(&"(Formats Side by Side)".to_owned()));
+        act(window, cx, |window, cx| window.press("s", cx));
+        assert!(cell_names(window, cx).is_empty());
+        let side_by_side = cx.read(|cx| AppSettings::get(cx).side_by_side);
+        assert!(side_by_side, "the way the viewer was left stays");
+
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!editing(&browser, cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
     }
 }

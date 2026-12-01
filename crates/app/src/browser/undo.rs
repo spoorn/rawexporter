@@ -99,11 +99,15 @@ impl Browser {
         let Some(action) = self.history.next(Direction::Undo) else {
             return;
         };
+        // A JPEG Save as JPEG made goes as a copy does, its photo staying beside it.
         let copies: Vec<Offered> = action
             .changes
             .iter()
             .filter_map(|change| match change {
-                Change::Copied { to, stamp, .. } => Some(Offered {
+                Change::Copied { to, stamp, .. }
+                | Change::MadeFile {
+                    path: to, stamp, ..
+                } => Some(Offered {
                     path: to.clone(),
                     name: name_of(to),
                     size: Some(format_size(stamp.size)),
@@ -113,7 +117,9 @@ impl Browser {
             })
             .collect();
         let originals = action.changes.iter().find_map(|change| match change {
-            Change::Copied { from, .. } => from.parent().map(Path::to_path_buf),
+            Change::Copied { from, .. } | Change::MadeFile { path: from, .. } => {
+                from.parent().map(Path::to_path_buf)
+            }
             _ => None,
         });
         let Some(originals) = originals else {
@@ -312,11 +318,13 @@ impl Browser {
     }
 }
 
-/// The folder the copies that an undo of `action` removes are in, if it made copies. They're
-/// all on one drive: a copy goes to one folder, and the folders in it.
+/// The folder the copies that an undo of `action` removes are in, if it made copies, or the JPEG
+/// Save as JPEG made. They're all on one drive: a copy goes to one folder, and the folders in it.
 fn copies_folder(action: &Action) -> Option<PathBuf> {
     action.changes.iter().find_map(|change| match change {
-        Change::Copied { to, .. } => to.parent().map(Path::to_path_buf),
+        Change::Copied { to, .. } | Change::MadeFile { path: to, .. } => {
+            to.parent().map(Path::to_path_buf)
+        }
         _ => None,
     })
 }

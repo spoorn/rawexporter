@@ -183,6 +183,26 @@ What a drag does now is in `AGENTS.md`. Not done yet:
   than in Explorer. Should it show, the tiles and rows can notice the drag
   themselves, at Windows' distance, in place of `on_drag`.
 
+## Edit mode, further
+
+The edit milestone's plan (in the project's knowledge, "Edit milestone:
+color grading in the viewer") has the rest of the panel: the color mixer,
+palette, color grading, gradient map, curves, My looks, vignette and grain.
+Left out of it, for later:
+
+- Keeping each photo's edit across restarts, or as the photo is left: an
+  edit lasts while edit mode is open. Previous, and My looks once they're
+  made, carry a grade to other photos.
+- Grading several photos at once.
+- 16-bit HIFs: `hpvcd`'s `to_rgba8_with_color` gives 8 bits, and
+  `VideoFrame::to_yuv` has the 10-bit planes.
+- Importing `.cube` LUT files.
+- Asking about an edit not saved when the window closes, as Esc and Close
+  Photo do.
+- A double-click on a slider's track moves it with the first click, a step of
+  the edit's history, before the second puts it back. A double-click on the
+  thumb or the name takes no step on the way.
+
 ## Crisp pixels when zoomed in past 100%
 
 Above 100%, the viewer blurs a photo's pixels into each other rather than

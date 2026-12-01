@@ -1,8 +1,8 @@
-//! A job: work on several photos that runs in the background while the browser stays in use,
-//! Copy as JPEG, a delete, or an undo or redo. The status bars say how far it's got, with a
-//! Cancel button, and the commands that change files or the clipboard wait until it's done. This
-//! is its model, without UI code: what it does, how far it's got, and what the status bar says of
-//! it.
+//! A job: work on photos that runs in the background while the browser stays in use: Copy as
+//! JPEG, a delete, an undo or redo, or edit mode's Save as JPEG and Copy. The status bars say how
+//! far it's got, with a Cancel button, and the commands that change files or the clipboard wait
+//! until it's done. This is its model, without UI code: what it does, how far it's got, and what
+//! the status bar says of it.
 
 use super::undo_stack::ActionKind;
 
@@ -11,6 +11,8 @@ use super::undo_stack::ActionKind;
 pub enum JobKind {
     /// Copy as JPEG: a JPEG of each photo, for the clipboard.
     MakingJpegs,
+    /// Save as JPEG: an edit saved beside its photo, named as the JPEG.
+    SavingJpeg,
     /// Deleting photos to the Recycle Bin.
     Recycling,
     /// Deleting photos for good, where there's no Recycle Bin.
@@ -76,6 +78,8 @@ impl Job {
             return match (self.kind, name) {
                 (JobKind::MakingJpegs, Some(name)) => format!("Making a JPEG of {name}"),
                 (JobKind::MakingJpegs, None) => "Making a JPEG".to_owned(),
+                (JobKind::SavingJpeg, Some(name)) => format!("Saving {name}"),
+                (JobKind::SavingJpeg, None) => "Saving a JPEG".to_owned(),
                 (JobKind::Recycling, Some(name)) => format!("Deleting {name}"),
                 (JobKind::Recycling, None) => "Deleting a photo".to_owned(),
                 (JobKind::DeletingPermanently, Some(name)) => {
@@ -90,6 +94,7 @@ impl Job {
         }
         let doing = match self.kind {
             JobKind::MakingJpegs => "Making JPEGs".to_owned(),
+            JobKind::SavingJpeg => "Saving JPEGs".to_owned(),
             JobKind::Recycling => "Deleting".to_owned(),
             JobKind::DeletingPermanently => "Deleting permanently".to_owned(),
             JobKind::Undoing(kind) => format!("Undoing {}", kind.name()),
@@ -154,6 +159,10 @@ mod tests {
                 "Deleting a photo".to_owned(),
                 "Deleting DSC00273.ARW".to_owned()
             )
+        );
+        assert_eq!(
+            names(JobKind::SavingJpeg),
+            ("Saving a JPEG".to_owned(), "Saving DSC00273.ARW".to_owned())
         );
         assert_eq!(
             names(JobKind::DeletingPermanently),

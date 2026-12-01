@@ -1,5 +1,6 @@
 //! The dialog that asks for a name: Rename… for a photo or a folder, with the other formats of a
-//! photo's shot renamed along with it, and New Folder….
+//! photo's shot renamed along with it, New Folder…, and Save as JPEG… for an edit, of each format
+//! of the shot when the whole shot is edited.
 //!
 //! As the name is typed, it says why the name can't be used: a character Windows doesn't take,
 //! or the name of something the folder already shows. Nothing is renamed or made here: the
@@ -25,14 +26,23 @@ pub struct Request {
     pub title: &'static str,
     /// The name it starts with: a file's name without its extension, or a folder's name.
     pub name: String,
-    /// The extension that stays, shown after the name, as `.ARW`; none for a folder.
+    /// What the file's name has after the name typed, shown after it: the extension that stays,
+    /// as `.ARW`, or for an edit of a shot's ARW, ` ARW.jpg`; none for a folder.
     pub extension: Option<String>,
-    /// The other files of the shot, by name, offered for renaming with it, each ticked.
-    pub others: Vec<String>,
+    /// The other files offered along with it, each ticked.
+    pub others: Vec<Other>,
     /// The names of what else the folder shows, which a new name can't take.
     pub taken: Vec<String>,
     /// The label of the button that does it, as `Rename`.
     pub confirm: &'static str,
+}
+
+/// Another file offered along with the one named, as the other format of a shot is.
+pub struct Other {
+    /// What its tick says, as `Also rename DSC00001.HIF`.
+    pub label: String,
+    /// What its name has after the name typed, as `.HIF`.
+    pub extension: String,
 }
 
 /// The name given, and which of the others offered go with it.
@@ -74,10 +84,7 @@ impl NameDialog {
             .iter()
             .zip(&self.ticked)
             .filter(|(_, ticked)| **ticked)
-            .map(|(other, _)| {
-                let extension = other.rfind('.').map_or("", |at| &other[at..]);
-                format!("{typed}{extension}")
-            });
+            .map(|(other, _)| format!("{typed}{}", other.extension));
         std::iter::once(self.full_name(typed))
             .chain(others)
             .collect()
@@ -133,7 +140,7 @@ impl Render for NameDialog {
         let note = SharedString::from(problem.clone().unwrap_or_default());
         let others = self.request.others.iter().enumerate().map(|(at, other)| {
             Checkbox::new(("name-other", at))
-                .label(SharedString::from(format!("Also rename {other}")))
+                .label(SharedString::from(other.label.clone()))
                 .checked(self.ticked[at])
                 .on_click(cx.listener(move |dialog, ticked: &bool, _, cx| {
                     dialog.ticked[at] = *ticked;

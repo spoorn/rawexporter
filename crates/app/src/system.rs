@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use imangoe_core::clipboard::{self, ClipboardFiles};
 use imangoe_core::dragdrop::{self, DragRequest, Ended};
+use imangoe_core::grade::Edit;
 use imangoe_core::shell::{self, Opener};
 
 use crate::delete::{Bin, SystemBin};
@@ -22,6 +23,10 @@ pub trait Clipboard: Send + Sync {
     /// Starts on a JPEG to share of each photo at `paths`, for Copy as JPEG to put on the
     /// clipboard as files: it makes room for them first, so call it off the UI thread.
     fn jpegs(&self, paths: &[PathBuf]) -> Box<dyn Jpegs>;
+    /// A JPEG to share of the photo at `path` as `edit` grades it, named as `DSC00273 edit.jpg`,
+    /// for edit mode's Copy. It grades the whole photo, a second or more, so call it off the UI
+    /// thread.
+    fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf>;
     /// The files on the clipboard, if it holds any, and whether they were cut.
     fn files(&self) -> Result<Option<ClipboardFiles>>;
     /// Whether the clipboard holds files. Quick: it doesn't open the clipboard.
@@ -76,6 +81,10 @@ impl Clipboard for SystemClipboard {
 
     fn jpegs(&self, paths: &[PathBuf]) -> Box<dyn Jpegs> {
         Box::new(clipboard::JpegBatch::new(paths, &clipboard::temp_folder()))
+    }
+
+    fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf> {
+        clipboard::edited_jpeg_for(path, edit, &clipboard::temp_folder())
     }
 
     fn files(&self) -> Result<Option<ClipboardFiles>> {
@@ -206,6 +215,7 @@ pub mod tests {
         files: Mutex<Option<ClipboardFiles>>,
         picture: Mutex<Option<PathBuf>>,
         as_jpeg: Arc<Mutex<Vec<PathBuf>>>,
+        edited: Mutex<Vec<(PathBuf, Edit)>>,
         sequence: AtomicU32,
         failing: Mutex<Vec<(PathBuf, String)>>,
     }
@@ -246,6 +256,11 @@ pub mod tests {
             self.as_jpeg.lock().unwrap().clone()
         }
 
+        /// The photos asked for as JPEGs of an edit, with the edit, in order.
+        pub fn edited(&self) -> Vec<(PathBuf, Edit)> {
+            self.edited.lock().unwrap().clone()
+        }
+
         /// Puts files on the clipboard as another program would, Explorer's Copy or with `cut`
         /// its Cut.
         pub fn put_from_elsewhere(&self, paths: &[PathBuf], cut: bool) {
@@ -283,6 +298,23 @@ pub mod tests {
                 asked: self.as_jpeg.clone(),
                 failing: self.failing.lock().unwrap().clone(),
             })
+        }
+
+        /// Makes no file: it gives the name the JPEG would have, beside the photo.
+        fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf> {
+            let edited = (path.to_path_buf(), edit.clone());
+            self.edited.lock().unwrap().push(edited);
+            if let Some((_, reason)) = self
+                .failing
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(failing, _)| failing == path)
+            {
+                anyhow::bail!("{reason}");
+            }
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            Ok(path.with_file_name(format!("{stem} edit.jpg")))
         }
 
         fn files(&self) -> Result<Option<ClipboardFiles>> {

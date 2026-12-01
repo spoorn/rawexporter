@@ -16,7 +16,9 @@ Scope for now:
   `.ARW` and `.HIF`. The thumbnail grid and Details table show folders and
   these files only; the folder tree shows every file, as a file explorer does.
 - ARW displays the camera's embedded JPEG. No RAW development (demosaicing).
-- Not yet: pixel editing or a catalog database.
+- Edits are color grading only, in the viewer's edit mode, saved as new
+  JPEGs; the photo never changes. Not yet: retouching, cropping, keeping an
+  edit with its photo, or a catalog database.
 
 ## Current state
 
@@ -57,7 +59,14 @@ tile, row or tree folder it's dropped on, as a paste does. Undo (Ctrl+Z) and
 Redo (Ctrl+Y) go back and forth through what the commands that change files
 did, renames, new folders, deletes, moves, copies, pastes and drops, as a job,
 never over anything, naming what couldn't be undone. The View menu sorts, and
-makes the thumbnails' tiles 3:2, the camera's shape, or square.
+makes the thumbnails' tiles 3:2, the camera's shape, or square. Edit Photo (E)
+opens an edit panel beside the photo in the viewer: 38 built-in looks, shown
+as thumbnails of the photo, with an Amount, and the Light and Color sliders,
+which the photo follows as they move; the edit's own Undo and Redo, Show
+Original and Reset; Save as JPEG… beside the photo, which Undo takes back, and
+Copy of the edit as a JPEG. Esc leaves, asking about an edit not yet saved.
+Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
+side, and saves a JPEG of each; a cell's right-click menu edits that format.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -247,9 +256,10 @@ For the explorer, `core` also has:
   A request names the file with its listed size and modified time, so a
   changed file is a new request. `preview` reads a quick first picture for
   the viewer without using this cache.
-- `crates/core/src/grade/`: color grading, for the viewer's edit mode, which
-  the app doesn't have yet (the plan is the edit milestone's). A `Grade`
-  holds every setting of the edit panel, and its default changes nothing;
+- `crates/core/src/grade/`: color grading, for the viewer's edit mode, whose
+  panel has the looks, Light and Color so far (the edit milestone's plan adds
+  the rest). A `Grade` holds every setting of the edit panel, and its default
+  changes nothing;
   `Grade::scaled` is a look at an amount, each setting moved from neutral as
   far as its slider goes. An `Edit` is a look at its amount, with the panel's
   settings on top. `Pipeline` works out what each color becomes, each grade a
@@ -328,8 +338,12 @@ in `crates/app/src/browser/`:
   right-click menus of the folder (`context_menu`), which both views build
   through the browser's `BuildMenu`. What became of a command shows in a
   notification (`tell`).
-- `job.rs`: `Job`, the model of a job, Copy as JPEG, a delete, or an undo or
-  redo, which works through several photos in the background while the
+- `job.rs`: `Job`, the model of a job, Copy as JPEG, a delete, an undo or
+  redo, or edit mode's Save as JPEG and Copy (`copy_edit` and `save_edit` in
+  `file_commands.rs`: a JPEG of each photo the edit names, after one name
+  with what `edit_endings` gives each, as ` ARW.jpg` for a shot, saved one at
+  a time and recorded as one action, which `finish_saving` reports), which
+  works through photos in the background while the
   browser stays in use: what it does, which photo of how many it's at,
   whether Cancel was pressed, and what the status bar says. UI-free and
   unit-tested. The browser runs one at a time (`Running`), from a task that
@@ -341,7 +355,8 @@ in `crates/app/src/browser/`:
   viewer doesn't show each format of a shot alone as the others go.
 - `undo_stack.rs`: `UndoStack`, the history Undo and Redo go through, the
   last 100 actions (`LIMIT`), each an `Action` of an `ActionKind` (Rename,
-  New Folder, Delete, Move, Move by Format, Copy) with the `Change`s it made;
+  New Folder, Delete, Move, Move by Format, Copy, Save as JPEG) with the
+  `Change`s it made;
   `ActionKind::label` names the Edit menu's items, as `Undo Move`. A new
   action ends what can be redone (`record`), as a delete for good does
   (`clear_redo`). An action is taken off to run (`take`), and `settle` sorts
@@ -350,13 +365,14 @@ in `crates/app/src/browser/`:
   (`put_back`), and what failed is dropped. `notice` says how it went, naming
   what couldn't be undone. UI-free and unit-tested.
 - `undo.rs`: Undo and Redo in the browser. Each command that changes files
-  records what it changed (`record`): Rename… and New Folder… in
-  `file_commands.rs`, a delete as its job ends, and Move by Format, Move to…,
-  Copy to…, a paste and a drop from their dialogs' events. `take_back` first
-  looks, in the background, for a drive the action is on that's gone
-  (`undo::missing_drive`), which keeps it for when the drive's back, and for
-  copies an undo removes, whether their drive has a Recycle Bin; where it
-  hasn't, the Delete dialog asks first (`ask_to_delete_copies`). `run_history`
+  records what it changed (`record`): Rename…, New Folder… and Save as JPEG
+  (`undo::made_file`) in `file_commands.rs`, a delete as its job ends, and
+  Move by Format, Move to…, Copy to…, a paste and a drop from their dialogs'
+  events. `take_back` first looks, in the background, for a drive the action
+  is on that's gone (`undo::missing_drive`), which keeps it for when the
+  drive's back, and for copies an undo removes, or a JPEG Save as JPEG made,
+  whether their drive has a Recycle Bin; where it hasn't, the Delete dialog
+  asks first (`ask_to_delete_copies`). `run_history`
   runs the changes as a job, the last first for an undo, a change at a time
   in the background; a copy Windows won't recycle stops it to ask. Then
   `finish_history` puts back what's left, and `show_effects` shows the
@@ -401,13 +417,48 @@ in `crates/app/src/viewer/`:
   lead; `bounds_of`, `picture_size_of` and `drawn_side_of` place each other
   photo in the lead's rectangle, as large as it fits there. A lead whose size
   can't be read (`set_unreadable`) hands the zoom to the first other photo
-  with a size.
+  with a size. `open_shown` makes another photo shown the lead, keeping it
+  drawn where and as large as it was, and `formats` lists the open photo's
+  formats, side by side or not, by each photo's `shot_key`, kept with the
+  listing (`keys`).
 - `pictures.rs`: making a photo's pictures in the background, `wanted`,
   which decides what to make next for a photo shown, `wanted_ahead`, what to
   make ahead for the photos next to them, and `best`, which picks the one to
   draw. The viewer keeps up to three of each photo shown: the fitted one (the
   quick picture, or one decoded to fit), the full one once zoomed in past
   Fit, and below 50% a copy of the full one shrunk to the zoom (`shrink`).
+  `graded` makes a copy of a picture as an edit grades it, through its table,
+  with its vignette and grain, and `look_grades` works out each built-in look
+  with its table once a session, for the looks' thumbnails.
+- `edit.rs`: `EditState`, edit mode's model, UI-free and unit-tested: the
+  `Adjustments` the panel says (the look picked by its place in `looks()`,
+  its Amount in percent, and the sliders' `Grade`), each slider a `Control`
+  with its range, step and how its value reads, as `+0.40`. A slider moved
+  changes it at once (`set`), on the slider's steps, and `commit` takes a step
+  of the edit's own history once it's let go; picking a look, Previous
+  (`apply`) and `reset` are steps of their own. `undo` and `redo` go through
+  them, `undo_label` names the step, as `Undo Exposure`, and `version` goes
+  up at every change, for the graded pictures. `is_unsaved` says whether
+  leaving would lose an edit that changes the photo and isn't what was last
+  saved (`mark_saved`).
+- `edit_panel.rs`: `EditPanel`, the panel beside the photo in edit mode,
+  `PANEL_WIDTH` wide, which keeps the `EditState`: a header naming what it
+  edits (`Subject`, which the viewer sets: the file's name, or the shot's
+  with its formats), with Whole shot where the photo has other formats, Show
+  Original and Reset, an `Accordion` of Looks (None, Previous, the groups as
+  buttons, the group's looks as tiles of 128 by 85, and Amount), Light and
+  Color, each a `Slider` row with its name and value, and Done, Copy and
+  Save as JPEG… at the bottom. A slider's `SliderEvent::Change` sets the
+  edit, and `Release` commits it. A double-click on a row is caught in the
+  capture phase (`pressed`), before the slider's track hears the press, and
+  puts the slider back; the Change that press makes is undone (`resetting`).
+  The looks' thumbnails are made in the background of the fitted picture
+  shrunk to 288 pixels (`set_source`), each look alone through its table;
+  `take_images` hands them over as edit mode ends, for their copies on the
+  GPU to go. It tells the viewer through `PanelEvent`: `Edited` whenever the
+  edit or its history changed, `Done`, `Copy`, `Save` and `WholeShot`.
+- `unsaved.rs`: the dialog that asks before an edit not saved is left: Save
+  as JPEG… (Enter), Discard, or Keep Editing (Esc), its `Answer`.
 
 `Viewer` holds what it has of each photo as a `Photo`: one for each photo
 shown, in the order of their cells, and the previous and next photos' size
@@ -416,14 +467,50 @@ by the photo it's for (`Load`), so a result goes to a photo shown, to a
 neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 `Showing(path)` after each step, which the browser selects, `Delete(paths)`
 for the photos the user asked to delete, `Act(FileAction, paths)` for the
-other file commands, `CancelJob` from the Cancel button of the job its status
-bar shows, `Undo` and `Redo` from their keys, and `Close`. Its keys name the
-photo open or the photos shown;
+other file commands, `SaveEdit` and `CopyEdit` from edit mode, `CancelJob`
+from the Cancel button of the job its status bar shows, `Undo` and `Redo`
+from their keys, and `Close`. Its keys name the photo open or the photos
+shown;
 its right-click menu, the photo under the pointer (`photo_at`). The browser
 gives the viewer the folder's entries again whenever they change
 (`contents_version`), after a delete or a move through `deleted`, which
 steps on from the photos gone, and after a rename through `renamed`, which
 keeps the photo on screen under its new name.
+
+While editing, the viewer holds an `Editing`: the panel, whether it edits the
+whole shot (`shot`), whether side by side was on (`show_side_by_side` turns it
+on or off for the edit and back after, without the setting), and the shown
+photos' pictures graded (`Graded`, by its photo, the picture it was made of
+and the edit's version). The photo open alone is edited with side by side
+off; the whole shot with it on, every photo shown graded alike. `edit_command`
+runs Edit Photo and Edit Whole Shot: it starts editing (`start_editing`),
+switches between the two keeping the edit and its history
+(`switch_editing`), or leaves when it edits as asked already. From the
+right-click menu it takes the photo under the pointer, which `open_shown`
+makes the open one first, as the browser selects (`Showing`). `subject`
+names what's edited, in the panel's header (`update_subject`).
+`update_grading`, run with `update_loading`, grades one picture at a time,
+the newest edit winning: the fitted pictures at every change, the photo
+open's first, and once the edit has kept still for `EDIT_SETTLE_DELAY`
+(150 ms), the pictures zoomed in past Fit, where they're others. A photo that
+can't be shown isn't graded. The edit's `Pipeline` and table are worked out
+once a version (`worked_out`). `graded_picture` draws each photo's sharpest
+graded for the edit as it is, or else its newest graded, so the last grade
+stays on screen; the original while it shows or the edit changes nothing.
+Graded pictures of photos no longer shown go, and of pictures a photo no
+longer has once one it has is graded (`prune_graded`), and everything graded
+once the edit changes nothing. `done_editing` leaves at once, or asks first
+(`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
+close the photo. `SaveEdit` asks the browser for the name dialog, with the
+photos to save: the one open, then while the whole shot is edited, the other
+formats shown that can be. Once the name is given, the browser saves as a job
+and calls `saving`, which marks the edit saved and goes on as `then` said. The
+edit left is kept for Previous in the `PreviousEdit` global. While editing,
+stepping is off (the keys go on to the slider with the keyboard,
+`step_by_key`), and so are Formats Side by Side, Full Screen, and the file
+commands that move, rename or delete the photo; Copy copies the edit of the
+photo open once it changes the photo (`copy_edit`), and Undo and Redo are the
+edit's.
 
 Around the explorer and the viewer, in `crates/app/src/`:
 
@@ -441,15 +528,21 @@ Around the explorer and the viewer, in `crates/app/src/`:
   toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
   Add new commands, such as file actions, there. Commands bind in `Browser`
   by default; `in_viewer` and `in_app` put them in the viewer or everywhere,
-  and `on_files` in either view of the folder and the viewer, but not the
-  tree or the path bar. `FileAction` names the file commands, for the
+  `on_files` in either view of the folder and the viewer, but not the tree or
+  the path bar, and `in_editing` in edit mode (`EDIT_CONTEXT`), which the
+  viewer's element adds to its own context while editing
+  (`VIEWER_EDITING_CONTEXT`). Its keys are bound after the viewer's, so at
+  the same depth they win where both bind one, as Done Editing takes Esc
+  from Close Photo. `FileAction` names the file commands, for the
   viewer's menu, which runs them on a photo of its choosing. A command whose
   menu items say more than its label, as Undo's `Undo Move`, takes it from
   `Availability` (`label_when`, `label_for`); the tooltips and the Keyboard
   Shortcuts dialog keep its label.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
-  JPEG makes, a `Shell` for Explorer's windows and the apps that open files,
+  JPEG makes and the JPEG of an edit (`edited_jpeg`, which the test's records
+  in `edited` and names without making), a `Shell` for Explorer's windows and
+  the apps that open files,
   and `Drag`, which drags files out of the window. The app's call core; tests
   have `TestClipboard`, `TestShell` and `TestDrag`, which remember what they
   were asked and touch nothing. `TestClipboard` holds files as the system's
@@ -481,9 +574,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `open_file.rs`: the dialog that asks before opening a file that isn't a
   photo, double-clicked in the tree, saying what `core::shell::opener` said:
   the app's name, that a program runs, or that Windows will ask for an app.
-- `name_dialog.rs`: the dialog that asks for a name, for Rename… and New
-  Folder…: it keeps a file's extension, offers the shot's other formats, and
-  says as the name is typed why it can't be used.
+- `name_dialog.rs`: the dialog that asks for a name, for Rename…, New Folder…
+  and Save as JPEG…: it keeps what follows the name, as a file's extension,
+  offers other files along with it, each an `Other` with its tick's words and
+  what follows the name in its own, as the shot's other formats, and says as
+  the name is typed why it can't be used, for any of them.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size and
@@ -607,6 +702,21 @@ mean rewriting `crates/app`.
   the viewer. The menu bar dispatches an item's action from the focus it
   interrupted, and shows the keys bound for that focus: while browsing, the
   greyed-out photo commands show no key, and the other way round.
+- A key context can hold several names: the viewer's element is `Viewer
+  Editing` while editing, and bindings for `Editing` match it as well as
+  those for `Viewer`. At the same depth the binding added last wins
+  (`Keymap::bindings_for_input` sorts by depth, then by place), and the menu
+  shows a key only where it isn't shadowed, so Close Photo shows no Esc while
+  editing.
+- An action handler that calls `cx.propagate()` lets the key go on: to the
+  next binding, then to the `on_key_down` listeners, as a focused `Slider`'s,
+  which moves it a step. The viewer's stepping does that while editing.
+- A `Slider` (GPUI Kit's, over `gpui_base::slider`) takes the keyboard on a
+  press. Its thumb stops the press's propagation, so a listener around it
+  hears a double-click only in the capture phase (`capture_any_mouse_down`).
+  A press on its track sets the value at once and emits `Change`, which is
+  delivered after the listeners have run; `Release` comes with the button's
+  release, with the value then. `SliderState::set_value` emits nothing.
 - Dialogs open with `window.open_dialog`. Their builder can run again, so
   create any entities before opening. A dialog binds Enter to its OK handler
   and Esc to Cancel; a checkbox in it toggles on Space, and Enter still runs
@@ -944,8 +1054,9 @@ mean rewriting `crates/app`.
   A drag within 28 pixels of the top or bottom of the grid, the table or the
   tree scrolls it, faster nearer the edge, and one that stays a second over a
   collapsed folder in the tree expands it. A drop runs as a paste does.
-- Jobs: Copy as JPEG and Delete run in the background, one job at a time and
-  a photo at a time. The status bar shows the job in place of the folder's
+- Jobs: Copy as JPEG, Delete, and edit mode's Save as JPEG and Copy run in
+  the background, one job at a time and a photo at a time, as `Saving DSC00273
+  edit.jpg`. The status bar shows the job in place of the folder's
   counts, as `Making JPEGs: 3 of 12 · DSC00274.HIF` or `Deleting: 1 of 150 ·
   DSC00001.ARW`, with a progress bar and Cancel, and the viewer's in place of
   the names; full screen has no bars, so a job started there only shows its
@@ -960,14 +1071,16 @@ mean rewriting `crates/app`.
 - Undo and Redo: Undo (Ctrl+Z) takes back the last action of the commands
   that change files, and Redo (Ctrl+Y or Ctrl+Shift+Z) does it again: Rename…,
   New Folder…, Delete… to the Recycle Bin, Move by Format, Move to…, Copy
-  to…, a paste and a drop, the last 100, in whichever folder they were done.
+  to…, a paste, a drop and Save as JPEG, the last 100, in whichever folder
+  they were done; while editing, they're the edit's own instead.
   The Edit menu names it, as `Undo Move`, and the folder's right-click menu
   has both, after Paste; the keys work in either view of the folder and in
   the viewer, not in the tree or the path bar. A photo deleted comes back
   from the Recycle Bin, one moved goes back under its old name, a folder the
   action made goes once it's empty again, one a move emptied and removed
-  comes back, a folder moved whole moves back whole, and a copy goes to the
-  Recycle Bin. It runs as a job, `Undoing Move: 3 of 12 · DSC00274.HIF`, the
+  comes back, a folder moved whole moves back whole, and a copy, or a JPEG
+  Save as JPEG made, goes to the Recycle Bin, as `Removed DSC00273 edit.jpg`.
+  It runs as a job, `Undoing Move: 3 of 12 · DSC00274.HIF`, the
   last change first; Cancel leaves what it hadn't got to for the next Ctrl+Z.
   Nothing is undone over anything: a name taken now, a copy changed since
   (by its size and modified time), a folder with something in it, or a photo
@@ -1000,8 +1113,9 @@ mean rewriting `crates/app`.
   selection are only described there, in the Edit menu and the Keyboard
   Shortcuts dialog, rather than listed one by one.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
-  with a toolbar (Close, Previous, Next, Delete; Zoom Out, the zoom, Zoom In,
-  Fit, 100%, Formats Side by Side, Full Screen) and a status bar (name,
+  with a toolbar (Close, Previous, Next, Delete, Edit Photo; Zoom Out, the
+  zoom, Zoom In, Fit, 100%, Formats Side by Side, Full Screen) and a status
+  bar (name,
   dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never
   enlarged past its own size. Left or Page Up and Right or Page Down, and
   the mouse's back and forward buttons, step through the folder's photos in
@@ -1032,6 +1146,54 @@ mean rewriting `crates/app`.
   and if the open photo goes, the next of its name takes its place. Switching
   keeps the photo, its zoom and the part in view, and the viewer opens the
   way it was left.
+- Edit mode: E, Edit > Edit Photo, the toolbar or the right-click menu opens
+  the edit panel to the right of the photo, which shows alone and in the
+  window: Edit leaves full screen, and side by side comes back once editing
+  ends, though the setting stays as it was. Looks first: None, Previous (the
+  last edit left this session, whole) and the 38 built-in looks, by group as
+  buttons, each a thumbnail of the photo with that look alone and its words
+  in a tooltip; picking one sets Amount to 100%, from 0 to 150%. Then Light
+  (Exposure −3 to +3, Contrast, Highlights, Shadows, Fade) and Color
+  (Temperature, Tint, Vibrance, Saturation), which apply on top of the look,
+  so switching looks keeps them. The photo follows a slider as it moves, at
+  Fit through the edit's table, and zoomed in past Fit, the sharper picture
+  is graded once the edit has kept still for 150 ms; the last graded picture
+  stays on screen meanwhile. A double-click on a slider or its name puts it
+  back. Backslash, or the eye in the panel's header, shows the original, and
+  Reset Edit (the arrow beside it) clears everything. Ctrl+Z and Ctrl+Y, and
+  the Edit menu's items, as `Undo Exposure`, go through the edit's own steps:
+  one per slider let go, per look picked, Previous or Reset. While editing,
+  stepping is off, the arrow keys move the slider that has the keyboard, and
+  Formats Side by Side, Full Screen, Rename…, Move to…, Copy to… and Delete…
+  are greyed out. Save as JPEG… (Ctrl+S, the panel or the File menu) asks for
+  a name, `DSC01234 edit` first, numbered while the folder shows the name
+  taken, and saves the full-size photo graded, each pixel exactly, as a JPEG
+  of quality 95 beside it, with its EXIF, Orientation 1 and the photo's
+  modified time, never over anything: a job, which Undo takes back after
+  editing. The JPEG joins the folder. Copy (Ctrl+C, Ctrl+Shift+C or the
+  panel's Copy) puts a JPEG of the edit on the clipboard, as Copy as JPEG
+  does, `DSC01234 edit.jpg` with its picture promised; with nothing changed,
+  they copy the photo as outside edit mode. Esc, E or Done leaves; with an
+  edit that changes the photo and isn't saved as it is, a dialog asks first:
+  Save as JPEG… (Enter), Discard, or Keep Editing (Esc). Close Photo asks the
+  same, then closes. An edit isn't kept with its photo: it lasts while edit
+  mode is open, and Previous carries the last one to the next photo.
+- The formats of a shot in edit mode: Edit Photo edits one photo alone, the
+  one open, or from a cell's right-click menu, side by side, the one in that
+  cell, which becomes the photo open and is selected in the folder; the
+  panel's header names it, as `Edit DSC00001.HIF`. Edit Whole Shot
+  (Shift+E, Edit menu, right-click menu, or the panel's Whole shot button),
+  offered where the folder has other photos of the name, edits every format
+  side by side with one edit, side by side on for it even where it was off,
+  each cell graded alike; the header says `DSC00001 · ARW, HIF`. The checked
+  one of the two leaves edit mode, and the other switches, keeping the edit
+  and its history. Save as JPEG… then asks for one name, `DSC00001 edit`, and
+  saves a JPEG of each format, named with it, as `DSC00001 edit ARW.jpg` and
+  `DSC00001 edit HIF.jpg`, numbered while the folder shows either taken; the
+  other formats are ticked, as in Rename…, and a format that can't be shown
+  isn't offered. They're saved one at a time as one job, `Saving JPEGs: 1 of
+  2 · DSC00001 edit ARW.jpg`, and one Ctrl+Z takes them all back. Copy copies
+  the photo open's edit alone. Side by side is as it was once editing ends.
 - Delete: Del, File > Delete… or the toolbar's trash button asks before
   deleting the photo shown, or side by side, the photos of its name, listed
   with a tick each, all ticked; the trash button by a cell's name asks about
@@ -1443,6 +1605,18 @@ entries stay until trimmed; say so, or clean up only what the check added.
   each color exactly: random colors are far more saturated than a photo's,
   and where a palette pull splits between two colors a few of them come out
   up to 40 levels off through it, at any size of table worth making.
+- Edit mode: `viewer/edit.rs` tests the edit's model, its history and labels
+  included. The browser's UI tests open a PNG of one color (`to_edit`) and
+  press E; `open_to_edit` opens it in a window 1500 high, so the panel's
+  Light and Color show without scrolling. `pick_look` clicks a look's group
+  and tile, `click_at` presses and lets go at a point with a click count, as
+  a double-click's second press has, and `on_slider` gives a point near
+  either end of a slider. `drawn` is the picture the viewer draws, graded
+  while editing, `middle` its middle pixel, and `adjustments` the edit the
+  panel has. Save as JPEG writes a real JPEG into the test's folder; the
+  edit's Copy goes to `TestClipboard`, which records it (`edited`). A shot of
+  two formats is a JPEG and a PNG of one name (`two_formats`), so nothing
+  decodes a full-size photo; `drawn_shown` gives each photo shown's picture.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

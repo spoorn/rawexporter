@@ -1,7 +1,8 @@
 //! The file commands: Cut, Copy, Paste, Copy as JPEG, Copy Path, Rename…, Move to…, Copy to…,
 //! Delete…, Show in Explorer, Properties, Photo Details… and New Folder…, for what's selected
 //! or, in the viewer, for the photos it says, and the right-click menus that offer them. Also
-//! opening a file double-clicked in the folder tree in its app, once a dialog has asked.
+//! edit mode's Save as JPEG… and Copy of the edit, and opening a file double-clicked in the
+//! folder tree in its app, once a dialog has asked.
 //!
 //! Everything that touches a file or asks Windows runs in the background; what became of it
 //! shows in a notification, which takes the place of the last one, in the viewer too.
@@ -17,7 +18,8 @@ use gpui_kit::{App, ClipboardItem, Context, SharedString, TestSupportExt as _, W
 use imangoe_core::browse::{Entry, SortDirection, SortKey, SortOrder, shot_key};
 use imangoe_core::clipboard::ClipboardFiles;
 use imangoe_core::format::ImageFormat;
-use imangoe_core::undo::Change;
+use imangoe_core::grade::{self, Edit};
+use imangoe_core::undo::{self, Change};
 use imangoe_core::{details, fileops};
 
 use super::Browser;
@@ -27,11 +29,15 @@ use crate::commands::{
     self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
 };
 use crate::move_by_format::{self, Kind, Scope};
-use crate::name_dialog::{self, Named, Request};
+use crate::name_dialog::{self, Named, Other, Request};
 use crate::open_file;
 use crate::photo_details;
 use crate::settings::{AppSettings, SavedSort};
 use crate::transfer::{self, Origin};
+use crate::viewer::SaveEdit;
+
+/// The extension Save as JPEG gives its JPEGs.
+const JPEG_EXTENSION: &str = ".jpg";
 
 /// Names the notification that says how a file command went.
 struct FileNotice;
@@ -509,6 +515,287 @@ impl Browser {
         self.start_job(job, task, cx);
     }
 
+    /// Puts a JPEG of the photo at `photo` as `edit` grades it on the clipboard, with its picture
+    /// promised, for edit mode's Copy: a job, which grades the whole photo in the background.
+    /// Cancel keeps the clipboard as it was.
+    pub(super) fn copy_edit(
+        &mut self,
+        photo: PathBuf,
+        edit: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let mut job = Job::new(JobKind::MakingJpegs, 1);
+        job.start_on(name_of(&photo));
+        let clipboard = self.system.clipboard.clone();
+        let task = cx.spawn_in(window, async move |browser, cx| {
+            let made = {
+                let (clipboard, photo) = (clipboard.clone(), photo.clone());
+                cx.background_spawn(async move { clipboard.edited_jpeg(&photo, &edit) })
+                    .await
+            };
+            let cancelled = browser.update(cx, |browser, cx| {
+                browser.job_did_one(cx);
+                let running = browser.job.as_ref();
+                running.is_none_or(|running| running.job.is_cancelling())
+            });
+            let cancelled = cancelled.unwrap_or(true);
+            let put = match &made {
+                Ok(jpeg) if !cancelled => {
+                    let jpeg = jpeg.clone();
+                    let work = cx.background_spawn(async move {
+                        let paths = std::slice::from_ref(&jpeg);
+                        clipboard.copy_files(paths, false, Some(jpeg.as_path()))
+                    });
+                    Some(work.await)
+                }
+                _ => None,
+            };
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.end_job(cx);
+                match (made, put) {
+                    _ if cancelled => tell(
+                        NotificationType::Info,
+                        "Copy cancelled".to_owned(),
+                        Some("nothing was copied".to_owned()),
+                        window,
+                        cx,
+                    ),
+                    (Ok(jpeg), Some(Ok(_))) => {
+                        // The clipboard holds the JPEG now, rather than what was cut.
+                        browser.forget_cut(cx);
+                        tell(
+                            NotificationType::Success,
+                            format!("Copied {}", name_of(&jpeg)),
+                            Some("ready to paste".to_owned()),
+                            window,
+                            cx,
+                        );
+                    }
+                    (Err(error), _) | (Ok(_), Some(Err(error))) => tell(
+                        NotificationType::Error,
+                        format!("Couldn't copy the edit of {}", name_of(&photo)),
+                        Some(reason(&error)),
+                        window,
+                        cx,
+                    ),
+                    (Ok(_), None) => {}
+                }
+            });
+        });
+        self.start_job(job, task, cx);
+    }
+
+    /// Asks for a name for the edit `save` asks to save, beside its photos, then saves it as a
+    /// JPEG of each, as the dialog ticks them: a job, which grades each whole photo in the
+    /// background, and one action Undo can take back. The viewer goes on as `save` says once the
+    /// name is given.
+    pub(super) fn save_edit(
+        &mut self,
+        save: SaveEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            tell(
+                NotificationType::Info,
+                "Saving waits for the job under way".to_owned(),
+                Some("try again once it's done".to_owned()),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(stem) = save
+            .photos
+            .first()
+            .and_then(|photo| photo.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        // The names the folder shows, which the JPEGs can't take: they never go over anything.
+        let taken: Vec<String> = self
+            .state
+            .read(cx)
+            .entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let endings = edit_endings(&save.photos);
+        let others = save
+            .photos
+            .iter()
+            .zip(&endings)
+            .skip(1)
+            .map(|(photo, ending)| Other {
+                label: format!("Also save from {}", name_of(photo)),
+                extension: ending.clone(),
+            })
+            .collect();
+        let request = Request {
+            title: "Save as JPEG",
+            name: free_file_name(&format!("{stem} edit"), &endings, &taken),
+            extension: endings.first().cloned(),
+            others,
+            taken,
+            confirm: "Save",
+        };
+        let browser = cx.weak_entity();
+        name_dialog::open_dialog(
+            request,
+            move |named, window, cx| {
+                let _ = browser.update(cx, |browser, cx| {
+                    browser.start_saving(&save, &named, window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Saves the edit `save` asked to save, as `named` names it and ticks the photos, as a JPEG
+    /// of each beside it, one at a time, and has the viewer go on as it said.
+    fn start_saving(
+        &mut self,
+        save: &SaveEdit,
+        named: &Named,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = save.photos.first().and_then(|photo| photo.parent()) else {
+            return;
+        };
+        if self.busy() {
+            return;
+        }
+        let endings = edit_endings(&save.photos);
+        let ticked = std::iter::once(true).chain(named.others.iter().copied());
+        let saves: Vec<(PathBuf, PathBuf)> = save
+            .photos
+            .iter()
+            .zip(&endings)
+            .zip(ticked)
+            .filter(|(_, ticked)| *ticked)
+            .map(|((photo, ending), _)| {
+                let output = folder.join(format!("{}{ending}", named.name));
+                (photo.clone(), output)
+            })
+            .collect();
+        let Some((_, first)) = saves.first() else {
+            return;
+        };
+        let mut job = Job::new(JobKind::SavingJpeg, saves.len());
+        job.start_on(name_of(first));
+        let edit = save.edit();
+        let task = cx.spawn_in(window, async move |browser, cx| {
+            let mut saved = Vec::new();
+            for (photo, output) in &saves {
+                let goes_on = browser.update(cx, |browser, cx| browser.job_goes_on(output, cx));
+                if !matches!(goes_on, Ok(true)) {
+                    break;
+                }
+                let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
+                let made = cx
+                    .background_spawn(async move {
+                        grade::save_jpeg(&photo, &edit, &output, grade::SAVE_QUALITY)?;
+                        Ok::<_, anyhow::Error>((undo::made_file(&output), output))
+                    })
+                    .await;
+                saved.push(made);
+                if browser
+                    .update(cx, |browser, cx| browser.job_did_one(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let outputs: Vec<PathBuf> = saves.into_iter().map(|(_, output)| output).collect();
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.end_job(cx);
+                browser.finish_saving(&outputs, saved, window, cx);
+            });
+        });
+        self.start_job(job, task, cx);
+        if let Some(viewer) = self.viewer.clone() {
+            viewer.update(cx, |viewer, cx| viewer.saving(save, window, cx));
+        }
+    }
+
+    /// Takes what became of the JPEGs at `outputs`, as saving got to them: those made join the
+    /// folder and the history, as one action, and a notification says how it went.
+    fn finish_saving(
+        &mut self,
+        outputs: &[PathBuf],
+        saved: Vec<anyhow::Result<(Option<Change>, PathBuf)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut made = Vec::new();
+        let mut changes = Vec::new();
+        let mut failed = Vec::new();
+        for (output, saved) in outputs.iter().zip(&saved) {
+            match saved {
+                Ok((change, output)) => {
+                    changes.extend(change.clone());
+                    made.push(output.clone());
+                }
+                Err(error) => failed.push(format!("{}: {}", name_of(output), reason(error))),
+            }
+        }
+        if !changes.is_empty() {
+            self.record(ActionKind::SaveAsJpeg, changes, cx);
+        }
+        if !made.is_empty() {
+            self.tree.update(cx, |tree, cx| tree.show_made(&made, cx));
+            // The JPEGs join the folder.
+            self.refresh(cx);
+        }
+        let folder = outputs
+            .first()
+            .and_then(|output| output.parent())
+            .map(|folder| format!("in {}", folder.display()));
+        let jpegs = |count: usize| match count {
+            1 => "1 JPEG".to_owned(),
+            count => format!("{count} JPEGs"),
+        };
+        let (kind, title, detail) = if saved.len() < outputs.len() {
+            (
+                NotificationType::Info,
+                "Saving cancelled".to_owned(),
+                Some(format!("{} of {} saved", made.len(), jpegs(outputs.len()))),
+            )
+        } else if failed.is_empty() {
+            let title = match made.as_slice() {
+                [jpeg] => format!("Saved {}", name_of(jpeg)),
+                made => format!("Saved {}", jpegs(made.len())),
+            };
+            (NotificationType::Success, title, folder)
+        } else if let ([], [only]) = (made.as_slice(), outputs) {
+            let why = failed
+                .first()
+                .and_then(|failure| failure.split_once(": "))
+                .map(|(_, why)| why.to_owned());
+            (
+                NotificationType::Error,
+                format!("Couldn't save {}", name_of(only)),
+                why,
+            )
+        } else {
+            let title = if made.is_empty() {
+                format!("Couldn't save {}", jpegs(outputs.len()))
+            } else {
+                format!("Saved {} of {}", made.len(), jpegs(outputs.len()))
+            };
+            (NotificationType::Warning, title, Some(failed.join("; ")))
+        };
+        tell(kind, title, detail, window, cx);
+        self.update_menus(cx);
+    }
+
     /// Puts `paths` on the clipboard as text, each in quotes on a line of its own, as Explorer's
     /// Copy as Path does.
     fn copy_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
@@ -565,7 +852,13 @@ impl Browser {
             title: "Rename",
             name,
             extension,
-            others: others.iter().map(|other| other.name.clone()).collect(),
+            others: others
+                .iter()
+                .map(|other| Other {
+                    label: format!("Also rename {}", other.name),
+                    extension: split_extension(&other.name).1.unwrap_or_default(),
+                })
+                .collect(),
             taken,
             confirm: "Rename",
         };
@@ -1060,6 +1353,25 @@ pub(super) fn name_of(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// What comes after the name typed in the names of the JPEGs of an edit of `photos`: `.jpg` for
+/// one photo, and for each format of a shot, its format first, as ` ARW.jpg`, so each has a name
+/// of its own.
+fn edit_endings(photos: &[PathBuf]) -> Vec<String> {
+    if photos.len() < 2 {
+        return vec![JPEG_EXTENSION.to_owned()];
+    }
+    photos
+        .iter()
+        .map(|photo| {
+            let format = photo
+                .extension()
+                .map(|extension| extension.to_string_lossy().to_uppercase())
+                .unwrap_or_default();
+            format!(" {format}{JPEG_EXTENSION}")
+        })
+        .collect()
+}
+
 /// A file's name as the part to edit and its extension, with the dot: `DSC01234` and `.ARW`.
 fn split_extension(name: &str) -> (String, Option<String>) {
     match name.rfind('.') {
@@ -1070,9 +1382,17 @@ fn split_extension(name: &str) -> (String, Option<String>) {
 
 /// `name`, or with a number added as `name (2)`, whichever is the first not in `taken`.
 fn free_name(name: &str, taken: &[String]) -> String {
+    free_file_name(name, &[String::new()], taken)
+}
+
+/// `name`, or with a number added as `name (2)`, whichever is the first that, with any of
+/// `endings` after it, isn't in `taken`, whatever the case of its letters.
+fn free_file_name(name: &str, endings: &[String], taken: &[String]) -> String {
     let is_taken = |candidate: &str| {
-        let lower = candidate.to_lowercase();
-        taken.iter().any(|taken| taken.to_lowercase() == lower)
+        endings.iter().any(|ending| {
+            let lower = format!("{candidate}{ending}").to_lowercase();
+            taken.iter().any(|taken| taken.to_lowercase() == lower)
+        })
     };
     (1..)
         .map(|number| match number {
@@ -1106,6 +1426,40 @@ mod tests {
         let taken = ["new folder".to_owned(), "New folder (2)".to_owned()];
         assert_eq!(free_name("New folder", &[]), "New folder");
         assert_eq!(free_name("New folder", &taken), "New folder (3)");
+    }
+
+    #[test]
+    fn an_edit_takes_the_first_name_free_with_its_extension() {
+        let taken = [
+            "DSC00273.ARW".to_owned(),
+            "DSC00273 EDIT.JPG".to_owned(),
+            "DSC00273 edit (2)".to_owned(),
+        ];
+        let jpeg = [".jpg".to_owned()];
+        // A folder called `DSC00273 edit (2)` doesn't take `DSC00273 edit (2).jpg`.
+        assert_eq!(
+            free_file_name("DSC00273 edit", &jpeg, &taken),
+            "DSC00273 edit (2)"
+        );
+        assert_eq!(
+            free_file_name("DSC00274 edit", &jpeg, &taken),
+            "DSC00274 edit"
+        );
+    }
+
+    #[test]
+    fn a_shot_saves_a_jpeg_of_each_format_under_one_free_name() {
+        let photo = |name: &str| PathBuf::from(format!("/DCIM/{name}"));
+        assert_eq!(edit_endings(&[photo("DSC00001.ARW")]), [".jpg"]);
+        let endings = edit_endings(&[photo("DSC00001.ARW"), photo("DSC00001.hif")]);
+        assert_eq!(endings, [" ARW.jpg", " HIF.jpg"]);
+
+        // Free for one format only isn't free: each JPEG takes the name with its own.
+        let taken = ["DSC00001 edit HIF.jpg".to_owned()];
+        assert_eq!(
+            free_file_name("DSC00001 edit", &endings, &taken),
+            "DSC00001 edit (2)"
+        );
     }
 
     #[test]

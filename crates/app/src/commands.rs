@@ -115,6 +115,20 @@ gpui_kit::actions!(
         /// Asks before deleting the photos selected, or in the viewer, the photo shown, or side
         /// by side, the photos of its name.
         DeletePhoto,
+        /// Opens the edit panel beside the photo, to edit it alone, or closes it, as Done Editing
+        /// does; while the whole shot is edited, edits the photo alone.
+        EditPhoto,
+        /// Opens the edit panel to edit every format of the photo's name with one edit, side by
+        /// side, or closes it; while the photo is edited alone, edits the whole shot.
+        EditWholeShot,
+        /// Closes the edit panel, asking first about an edit that hasn't been saved.
+        DoneEditing,
+        /// Shows the photo as it is in place of the edit, or the edit again.
+        ShowOriginal,
+        /// Puts every setting of the edit back where it changes nothing.
+        ResetEdit,
+        /// Saves the edit as a new JPEG beside the photo, under a name asked for.
+        SaveAsJpeg,
     ]
 );
 
@@ -138,6 +152,11 @@ pub const APP_CONTEXT: &str = "Imangoe";
 pub const BROWSER_CONTEXT: &str = "Browser";
 /// The viewer's key context.
 pub const VIEWER_CONTEXT: &str = "Viewer";
+/// The key context of edit mode, which the viewer adds to its own while the edit panel is open.
+/// Its keys are bound after the viewer's, so where both bind a key, as Esc, edit mode's wins.
+pub const EDIT_CONTEXT: &str = "Editing";
+/// The viewer's key context while editing: both the viewer's and edit mode's.
+pub const VIEWER_EDITING_CONTEXT: &str = "Viewer Editing";
 /// The key context of the table inside the browser. The table binds the arrow, Home, End and
 /// page keys to its own selection, which is off; bindings here are added after it, so they win.
 pub const TABLE_CONTEXT: &str = "Browser > DataTable";
@@ -247,6 +266,22 @@ pub struct Availability {
     pub undo: Option<&'static str>,
     /// What Redo would do again, as `Redo Move`; `None` with nothing to redo.
     pub redo: Option<&'static str>,
+    /// The photo open can be edited: it's in the folder and can be shown.
+    pub editable: bool,
+    /// The folder has other photos of the photo open's name: other formats of its shot.
+    pub formats: bool,
+    /// The edit panel is open. Undo and Redo, and `undo` and `redo`, are the edit's then.
+    pub editing: bool,
+    /// The edit panel edits the whole shot, every format of the name, rather than the photo
+    /// alone.
+    pub whole_shot: bool,
+    /// The original shows in place of the edit.
+    pub original: bool,
+    /// The edit changes the photo, so there's something to save or copy.
+    pub edit_changes: bool,
+    /// Some setting of the edit isn't where it changes nothing, so Reset Edit has something to
+    /// do.
+    pub edit_resettable: bool,
 }
 
 /// The commands that act on files, for a view that chooses the files itself: the viewer's menu
@@ -358,6 +393,12 @@ impl Command {
         self
     }
 
+    /// The keys work while the edit panel is open, in place of the viewer's.
+    fn in_editing(mut self) -> Self {
+        self.contexts = &[EDIT_CONTEXT];
+        self
+    }
+
     /// The keys work everywhere in the window.
     fn in_app(mut self) -> Self {
         self.contexts = &[APP_CONTEXT];
@@ -455,6 +496,20 @@ pub fn commands() -> Vec<Command> {
             .menu(File, 0)
             .in_context_menus(&[(Viewer, 6)])
             .available_when(|available| available.viewing),
+        // Windows' key for Save As in most apps that edit: the photo itself is never saved over.
+        Command::new::<SaveAsJpeg>("Save as JPEG…")
+            .keys(&["ctrl-s"])
+            .in_editing()
+            .menu(File, 0)
+            .available_when(|available| {
+                available.editing && available.edit_changes && !available.busy
+            }),
+        // Esc leaves edit mode rather than the photo: bound after Close Photo, it takes Esc from
+        // it while editing.
+        Command::new::<DoneEditing>("Done Editing")
+            .keys(&["escape"])
+            .in_editing()
+            .available_when(|available| available.editing),
         // Not Explorer's Ctrl+Shift+N alone: it works from the folder tree too, for the folder
         // that's open, as nothing else is affected.
         Command::new::<NewFolder>("New Folder…")
@@ -462,6 +517,7 @@ pub fn commands() -> Vec<Command> {
             .menu(File, 1)
             .in_context_menus(&[(Folder, 4)])
             .available_when(|available| !available.viewing && available.folder && !available.busy),
+        // The photo being edited stays where it is, under its name, until editing is done.
         Command::new::<Rename>("Rename…")
             .keys(&["f2"])
             .on_files()
@@ -469,6 +525,7 @@ pub fn commands() -> Vec<Command> {
             .in_context_menus(&[(Selection, 2), (Viewer, 1)])
             .available_when(|available| {
                 !available.busy
+                    && !available.editing
                     && if available.viewing {
                         available.viewer_photo
                     } else {
@@ -480,6 +537,7 @@ pub fn commands() -> Vec<Command> {
             .in_context_menus(&[(Selection, 2), (Viewer, 1)])
             .available_when(|available| {
                 !available.busy
+                    && !available.editing
                     && if available.viewing {
                         available.viewer_photo
                     } else {
@@ -491,6 +549,7 @@ pub fn commands() -> Vec<Command> {
             .in_context_menus(&[(Selection, 2), (Viewer, 1)])
             .available_when(|available| {
                 !available.busy
+                    && !available.editing
                     && if available.viewing {
                         available.viewer_photo
                     } else {
@@ -568,20 +627,26 @@ pub fn commands() -> Vec<Command> {
             .menu(File, 5),
         // Explorer's keys, and Ctrl+Shift+Z as other programs have it, in either view of the
         // folder and the viewer. The path bar's text has its own, as the dialogs' fields do.
+        // While editing, they go through the edit's own history, which changes no files, so they
+        // don't wait for a job.
         Command::new::<Undo>("Undo")
             .keys(&["ctrl-z"])
             .on_files()
             .menu(Edit, 0)
             .in_context_menus(&[(Folder, 3)])
             .label_when(|available| available.undo)
-            .available_when(|available| available.undo.is_some() && !available.busy),
+            .available_when(|available| {
+                available.undo.is_some() && (available.editing || !available.busy)
+            }),
         Command::new::<Redo>("Redo")
             .keys(&["ctrl-y", "ctrl-shift-z"])
             .on_files()
             .menu(Edit, 0)
             .in_context_menus(&[(Folder, 3)])
             .label_when(|available| available.redo)
-            .available_when(|available| available.redo.is_some() && !available.busy),
+            .available_when(|available| {
+                available.redo.is_some() && (available.editing || !available.busy)
+            }),
         // The keys Explorer has, on the files selected; folders go too, for Explorer to paste.
         Command::new::<CutFiles>("Cut")
             .keys(&["ctrl-x"])
@@ -651,6 +716,35 @@ pub fn commands() -> Vec<Command> {
             .menu(Edit, 2)
             .in_context_menus(&[(Folder, 1)])
             .available_when(|available| available.entries),
+        // Lightroom's E is its loupe; here E is the edit panel, as in many photo viewers. From
+        // the right-click menu, they edit the photo under the pointer.
+        Command::new::<EditPhoto>("Edit Photo")
+            .keys(&["e"])
+            .in_viewer()
+            .menu(Edit, 3)
+            .in_context_menus(&[(Viewer, 5)])
+            .available_when(|available| available.editable || available.editing)
+            .checked_when(|available| available.editing && !available.whole_shot),
+        // GPUI reads Shift with a letter as Shift and the letter, whatever the keyboard's layout.
+        Command::new::<EditWholeShot>("Edit Whole Shot")
+            .keys(&["shift-e"])
+            .in_viewer()
+            .menu(Edit, 3)
+            .in_context_menus(&[(Viewer, 5)])
+            .available_when(|available| {
+                (available.editable || available.editing) && available.formats
+            })
+            .checked_when(|available| available.whole_shot),
+        // Lightroom's key for before and after.
+        Command::new::<ShowOriginal>("Show Original")
+            .keys(&["\\"])
+            .in_editing()
+            .menu(Edit, 3)
+            .available_when(|available| available.editing)
+            .checked_when(|available| available.original),
+        Command::new::<ResetEdit>("Reset Edit")
+            .menu(Edit, 3)
+            .available_when(|available| available.editing && available.edit_resettable),
         // Not Explorer's Ctrl+Shift+2 and Ctrl+Shift+6: GPUI on Windows reads Shift with a digit as
         // the character it types, such as `@`, which depends on the keyboard layout.
         Command::new::<ShowThumbnails>("Thumbnails")
@@ -737,12 +831,13 @@ pub fn commands() -> Vec<Command> {
             .in_context_menus(&[(Viewer, 4)])
             .available_when(|available| available.viewing)
             .checked_when(|available| available.actual_size),
+        // The photo is edited alone, in the window, with the panel beside it.
         Command::new::<ToggleSideBySide>("Formats Side by Side")
             .keys(&["s"])
             .in_viewer()
             .menu(View, 4)
             .in_context_menus(&[(Viewer, 5)])
-            .available_when(|available| available.viewing)
+            .available_when(|available| available.viewing && !available.editing)
             .checked_when(|available| available.side_by_side),
         // The menu bar hides in full screen, so the item never needs a check mark.
         Command::new::<ToggleFullScreen>("Full Screen")
@@ -750,7 +845,7 @@ pub fn commands() -> Vec<Command> {
             .in_viewer()
             .menu(View, 4)
             .in_context_menus(&[(Viewer, 5)])
-            .available_when(|available| available.viewing),
+            .available_when(|available| available.viewing && !available.editing),
         Command::new::<GoBack>("Back")
             .keys(&["alt-left"])
             .menu(Go, 0)
@@ -1116,7 +1211,25 @@ mod tests {
             fitted: true,
             delete: true,
             undo: Some("Undo Delete"),
+            editable: true,
             ..Availability::default()
+        }
+    }
+
+    /// Editing that photo, with a look picked, as the browser describes it then.
+    fn editing() -> Availability {
+        Availability {
+            previous_photo: false,
+            next_photo: false,
+            first_photo: false,
+            last_photo: false,
+            delete: false,
+            undo: Some("Undo Look"),
+            redo: None,
+            editing: true,
+            edit_changes: true,
+            edit_resettable: true,
+            ..viewing()
         }
     }
 
@@ -1149,6 +1262,7 @@ mod tests {
             [
                 "Open",
                 "(Close Photo)",
+                "(Save as JPEG…)",
                 "---",
                 "New Folder…",
                 "Rename…",
@@ -1215,6 +1329,7 @@ mod tests {
             [
                 "(Open)",
                 "Close Photo",
+                "(Save as JPEG…)",
                 "---",
                 "(New Folder…)",
                 "Rename…",
@@ -1391,7 +1506,8 @@ mod tests {
 
     #[test]
     fn the_viewer_gets_its_own_keys_and_the_app_wide_ones_only() {
-        assert_eq!(contexts_of("escape"), [VIEWER_CONTEXT]);
+        // While editing, Esc leaves edit mode rather than the photo.
+        assert_eq!(contexts_of("escape"), [EDIT_CONTEXT, VIEWER_CONTEXT]);
         assert_eq!(
             contexts_of("pagedown"),
             [TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT]
@@ -1469,7 +1585,7 @@ mod tests {
         let edit = items(&menus(&everything_available()), "Edit");
 
         assert_eq!(
-            edit[..11],
+            edit[..16],
             [
                 "Undo Rename",
                 "Redo Move",
@@ -1481,14 +1597,136 @@ mod tests {
                 "Copy Path",
                 "---",
                 "Select All",
+                "---",
+                "(Edit Photo)",
+                "(Edit Whole Shot)",
+                "(Show Original)",
+                "(Reset Edit)",
                 "---"
             ]
         );
         assert_eq!(
-            edit[11],
+            edit[16],
             "(Move the selection: Arrow keys, Page Up, Page Down, Home, End)"
         );
-        assert_eq!(edit.len(), 11 + SELECTION_HINTS.len());
+        assert_eq!(edit.len(), 16 + SELECTION_HINTS.len());
+    }
+
+    #[test]
+    fn the_whole_shot_is_edited_where_the_photo_has_other_formats() {
+        // Alone in its name, a photo is edited alone.
+        assert_eq!(
+            items(&menus(&viewing()), "Edit")[11..13],
+            ["Edit Photo", "(Edit Whole Shot)"]
+        );
+        let formats = Availability {
+            formats: true,
+            ..viewing()
+        };
+        assert_eq!(
+            items(&menus(&formats), "Edit")[11..13],
+            ["Edit Photo", "Edit Whole Shot"]
+        );
+        // Editing the whole shot, Edit Photo goes to the photo alone; Edit Whole Shot leaves.
+        let whole_shot = Availability {
+            formats: true,
+            whole_shot: true,
+            ..editing()
+        };
+        assert_eq!(
+            items(&menus(&whole_shot), "Edit")[11..13],
+            ["Edit Photo", "✓ Edit Whole Shot"]
+        );
+        assert_eq!(
+            context_items(ContextMenu::Viewer, &whole_shot)[17..19],
+            ["Edit Photo", "✓ Edit Whole Shot"]
+        );
+        assert_eq!(
+            command_of("shift-e", VIEWER_CONTEXT),
+            Some("Edit Whole Shot")
+        );
+        assert_eq!(tooltip("Edit Whole Shot"), "Edit Whole Shot (Shift+E)");
+    }
+
+    #[test]
+    fn while_editing_the_edit_has_the_keys_and_the_photo_stays_as_it_is() {
+        let menus = menus(&editing());
+
+        // Undo and Redo are the edit's, and go on during a job, which changes no edit.
+        assert_eq!(
+            items(&menus, "Edit")[..2],
+            ["Undo Look", "(Redo)"],
+            "the browser names the edit's step"
+        );
+        let busy = Availability {
+            busy: true,
+            ..editing()
+        };
+        assert_eq!(items(&super::menus(&busy), "Edit")[0], "Undo Look");
+        assert_eq!(
+            items(&menus, "Edit")[11..15],
+            [
+                "✓ Edit Photo",
+                "(Edit Whole Shot)",
+                "Show Original",
+                "Reset Edit"
+            ]
+        );
+        let original = Availability {
+            original: true,
+            ..editing()
+        };
+        assert_eq!(
+            items(&super::menus(&original), "Edit")[13],
+            "✓ Show Original"
+        );
+        // The edit is saved as a JPEG; the photo isn't renamed, moved or deleted meanwhile.
+        assert_eq!(
+            items(&menus, "File")[..8],
+            [
+                "(Open)",
+                "Close Photo",
+                "Save as JPEG…",
+                "---",
+                "(New Folder…)",
+                "(Rename…)",
+                "(Move to…)",
+                "(Copy to…)"
+            ]
+        );
+        assert!(items(&menus, "File").contains(&"(Delete…)".to_owned()));
+        assert_eq!(
+            items(&super::menus(&busy), "File")[2],
+            "(Save as JPEG…)",
+            "saving waits for a job"
+        );
+        // It shows alone, in the window, and doesn't step.
+        assert_eq!(
+            items(&menus, "View")[14..],
+            ["(Formats Side by Side)", "(Full Screen)"]
+        );
+        assert_eq!(items(&menus, "Go")[4], "(Previous Photo)");
+        assert_eq!(
+            context_items(ContextMenu::Viewer, &editing())[17],
+            "✓ Edit Photo"
+        );
+
+        // Its keys work while editing, Esc among them, in place of Close Photo.
+        assert_eq!(command_of("escape", EDIT_CONTEXT), Some("Done Editing"));
+        assert_eq!(command_of("ctrl-s", EDIT_CONTEXT), Some("Save as JPEG…"));
+        assert_eq!(command_of("\\", EDIT_CONTEXT), Some("Show Original"));
+        assert_eq!(command_of("e", VIEWER_CONTEXT), Some("Edit Photo"));
+        assert_eq!(tooltip("Show Original"), "Show Original (\\)");
+        let position = |label: &str| {
+            commands()
+                .iter()
+                .position(|command| command.label == label)
+                .unwrap()
+        };
+        assert!(
+            position("Done Editing") > position("Close Photo"),
+            "bound later, Done Editing takes Esc at the same depth"
+        );
     }
 
     #[test]
@@ -1544,7 +1782,7 @@ mod tests {
         );
         // No photos to move, or none selected.
         assert_eq!(
-            items(&shown, "File")[3..9],
+            items(&shown, "File")[4..10],
             [
                 "New Folder…",
                 "(Rename…)",
@@ -1559,7 +1797,7 @@ mod tests {
             ..availability
         };
         assert_eq!(
-            items(&menus(&unselected), "File")[7..9],
+            items(&menus(&unselected), "File")[8..10],
             [
                 "(Move Selected Photos by Format…)",
                 "Move All Photos by Format…"
@@ -1586,7 +1824,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            items(&menus(&busy), "File")[3..12],
+            items(&menus(&busy), "File")[4..13],
             [
                 "(New Folder…)",
                 "(Rename…)",
@@ -1725,6 +1963,8 @@ mod tests {
                 "✓ Fit to Window",
                 "100%",
                 "---",
+                "Edit Photo",
+                "(Edit Whole Shot)",
                 "Formats Side by Side",
                 "Full Screen",
                 "---",

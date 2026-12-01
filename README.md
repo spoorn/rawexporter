@@ -53,6 +53,39 @@ Photos protected in the camera are read-only and are never deleted
 permanently. After a delete the next photo shows, and the viewer closes once no
 photo is left.
 
+E, or the sliders button on the viewer's toolbar, opens the edit panel beside
+the photo, to change its colors: darker, warmer, greener, or another mood
+altogether. Pick a look from 38, in groups such as Everyday, Cinematic, Moody,
+Film, Black & white and Duotone, each shown as a thumbnail of your photo, and
+set how strong it is with Amount, up to 150%. Previous gives the last edit you
+made again, whole. The Light sliders (Exposure, Contrast, Highlights, Shadows,
+Fade) and the Color sliders (Temperature, Tint, Vibrance, Saturation) work on
+top of the look, so trying another look keeps them. The photo follows each
+slider as it moves. Double-click a slider, or its name, to put it back;
+Backslash shows the original until pressed again, and Reset Edit clears
+everything. While editing, Ctrl+Z and Ctrl+Y step back and forth through the
+edit's own changes.
+
+The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
+JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the
+whole photo at full size, with its camera details, and never over a file
+that's there. Ctrl+Z after editing sends that JPEG to the Recycle Bin. Copy, or
+Ctrl+C while editing, puts a JPEG of the edit on the clipboard instead of the
+photo, ready to paste into a chat or an editor. Esc, or Done, leaves the panel;
+if the edit hasn't been saved, it asks first whether to save it, discard it, or
+keep editing. The photo is edited on its own and in the window, so stepping,
+side by side and full screen wait until you're done. An edit isn't kept with
+the photo once you leave: save it, or use Previous to give it to the next one.
+
+With an ARW and a HIF of one shot, E edits the photo that's open. To edit the
+other, right-click its cell side by side and choose Edit Photo: the panel's
+header names the file being edited. Edit Whole Shot (Shift+E, the right-click
+menu, or the Whole shot button in the panel) edits every format of the name at
+once, side by side, each graded alike; Save as JPEG… then asks for one name and
+saves a JPEG of each, as `DSC01234 edit ARW.jpg` and `DSC01234 edit HIF.jpg`,
+with a tick to leave one out, and one Ctrl+Z takes them back. E and Shift+E
+switch between the two without losing the edit.
+
 Move by Format sorts a folder by file type: Move All Photos by Format… in the
 File menu (Ctrl+Shift+M) takes every photo in the folder, and Move Selected
 Photos by Format… (Ctrl+M) the photos selected. It lists the formats it found,
@@ -142,9 +175,9 @@ drag near the top or bottom of the thumbnails, the list or the folder tree to
 scroll it, or over a folder in the tree for a second to expand it. A drop runs
 as a paste does.
 
-Copy as JPEG and Delete show in the status bar while they work, in the viewer
-too, as `Making JPEGs: 3 of 12 · DSC00274.HIF`, with a bar and a Cancel
-button. Cancel stops once the photo being worked on is done: a cancelled Copy
+Copy as JPEG, Delete and Save as JPEG show in the status bar while they work,
+in the viewer too, as `Making JPEGs: 3 of 12 · DSC00274.HIF`, with a bar and a
+Cancel button. Cancel stops once the photo being worked on is done: a cancelled Copy
 as JPEG leaves the clipboard as it was, and a cancelled delete leaves the
 photos it hadn't got to. Until it's done, the commands that change files or
 the clipboard are greyed out; browsing and viewing photos go on.
@@ -153,10 +186,11 @@ Undo (Ctrl+Z) takes back the last thing a file command did, and Redo (Ctrl+Y,
 or Ctrl+Shift+Z) does it again. The Edit menu says what that is, as Undo Move,
 and the folder's right-click menu has both. They go back through the last
 hundred actions, in whichever folder they were done: renames, new folders,
-deletes to the Recycle Bin, Move by Format, Move to…, Copy to…, pastes and
-drops. Photos deleted come back from the Recycle Bin, photos moved go back
-where they were under their old names, the folders a move made go once they're
-empty again, and copies go to the Recycle Bin. What comes back into the folder
+deletes to the Recycle Bin, Move by Format, Move to…, Copy to…, pastes, drops
+and edits saved as JPEGs. Photos deleted come back from the Recycle Bin,
+photos moved go back where they were under their old names, the folders a
+move made go once they're empty again, and copies and saved JPEGs go to the
+Recycle Bin. What comes back into the folder
 shown is selected; in the viewer, Del then Ctrl+Z shows the photo just deleted
 again. Nothing is undone over anything: a file of the same name there now, a
 copy changed since it was made, a folder with something new in it, or a photo
@@ -178,8 +212,8 @@ goes back. The slider on the toolbar makes the thumbnails larger or smaller,
 and so does the mouse wheel over them with Ctrl held, as in Explorer, or two
 fingers on a touchpad. In the viewer, right-click a photo for the same file
 commands, which then act on the photo under the pointer, side by side too,
-along with Fit to Window, 100%, Formats Side by Side, Full Screen and Close
-Photo; Cut and Paste are the folder's. Ctrl+C there copies the photo shown,
+along with Fit to Window, 100%, Edit Photo, Formats Side by Side, Full Screen
+and Close Photo; Cut and Paste are the folder's. Ctrl+C there copies the photo shown,
 with its picture.
 
 `AGENTS.md` describes the goal, the layout and the conventions.

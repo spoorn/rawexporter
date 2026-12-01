@@ -9,7 +9,17 @@ use gpui_kit::{AssetSource, Result, SharedString};
 icon_assets!(
     ExtraIcons,
     [
-        Columns2, FileImage, Image, ImageOff, LayoutGrid, List, Trash, ZoomIn, ZoomOut
+        Columns2,
+        FileImage,
+        Image,
+        ImageOff,
+        LayoutGrid,
+        List,
+        RotateCcw,
+        SlidersHorizontal,
+        Trash,
+        ZoomIn,
+        ZoomOut
     ]
 );
 
@@ -48,6 +58,9 @@ mod tests {
             IconName::ImageOff,
             IconName::LayoutGrid,
             IconName::List,
+            IconName::RotateCcw,
+            IconName::SlidersHorizontal,
+            IconName::Eye,
             IconName::Trash,
             IconName::ZoomIn,
             IconName::ZoomOut,

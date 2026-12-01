@@ -18,6 +18,13 @@
 //! pinch does, and a double-click switches between Fit and 100% at that point. Dragging pans, as
 //! two fingers on a touchpad do. Zoom In, Zoom Out, Fit to Window and 100% are commands too.
 //!
+//! Edit Photo opens the edit panel beside the photo, which is shown alone and in the window while
+//! editing, and doesn't step. The photo follows the panel: its picture is graded again, in the
+//! background, whenever the edit changes, through the edit's table, which is quick. Zoomed in, the
+//! sharper picture is graded once the edit keeps still. The last graded picture stays on screen
+//! meanwhile. Ctrl+Z and Ctrl+Y go through the edit's own history, and Copy copies the edit as a
+//! JPEG. Esc leaves edit mode, asking first about an edit that hasn't been saved.
+//!
 //! A photo shows first as the quick picture built into it, if it has one, then as a picture the
 //! size it's fitted at. Zoomed in, it's drawn from its full picture, or below 50% from a copy of
 //! that shrunk to the zoom. All are made in the background. Meanwhile the photos before and after
@@ -26,8 +33,11 @@
 //! between, and a held key decodes only the photos it stops on. Only the pictures the last frame
 //! drew have copies on the GPU.
 
+mod edit;
+mod edit_panel;
 mod pictures;
 mod state;
+mod unsaved;
 
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -45,25 +55,32 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, Task, TestSupportExt as _, Window, black, canvas, div, point, px,
-    size, white,
+    Entity, EventEmitter, FocusHandle, Focusable, Global, ImageId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point, RenderImage,
+    ScrollDelta, ScrollEvent, SharedString, Subscription, Task, TestSupportExt as _, Window, black,
+    canvas, div, point, px, size, white,
 };
 use imangoe_core::browse::Entry;
+use imangoe_core::grade::{Edit, Lut, Pipeline};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
     self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
-    CopyPath, CopyTo, DeletePhoto, FileAction, FirstPhoto, FitToWindow, LastPhoto, MoveTo,
-    NextPhoto, PreviousPhoto, Redo, Rename, ShowInExplorer, ShowPhotoDetails, ShowProperties,
-    ToggleFullScreen, ToggleSideBySide, Undo, VIEWER_CONTEXT, ZoomIn, ZoomOut,
+    CopyPath, CopyTo, DeletePhoto, DoneEditing, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
+    FitToWindow, LastPhoto, MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetEdit, SaveAsJpeg,
+    ShowInExplorer, ShowOriginal, ShowPhotoDetails, ShowProperties, ToggleFullScreen,
+    ToggleSideBySide, Undo, VIEWER_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
+pub use edit::Adjustments;
+#[cfg(test)]
+pub use edit::Control;
+use edit_panel::{EditPanel, PanelEvent, Subject};
 use pictures::{First, Have, Picture, Wanted};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
+use unsaved::Answer;
 
 /// How long a photo may take to show before "Loading…" does, as in the browser.
 const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(300);
@@ -79,9 +96,12 @@ const ZOOM_SETTLE_DELAY: Duration = Duration::from_millis(150);
 /// decode in 25 to 55 ms, so going by whether the photo left had shown keeps up with a held key,
 /// decoding nearly every photo it passes.
 const STEP_SETTLE_DELAY: Duration = Duration::from_millis(100);
+/// How long the edit has to keep still before the picture zoomed in past Fit is graded, so a
+/// slider dragged grades only the fitted picture at every step, as it's quick.
+const EDIT_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 /// What the viewer tells the browser.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ViewerEvent {
     /// It moved on to the photo at this path.
     Showing(PathBuf),
@@ -90,6 +110,14 @@ pub enum ViewerEvent {
     /// The user asked for a file command on these photos, which the browser runs: from the keys,
     /// on the photo open or those shown; from the menu, on the photo under the pointer.
     Act(FileAction, Vec<PathBuf>),
+    /// The user asked to save the edit as a JPEG, which the browser asks a name for, then saves,
+    /// telling the viewer through [`Viewer::saving`].
+    SaveEdit(Box<SaveEdit>),
+    /// The user asked to put a JPEG of the photo at `photo` as `edit` grades it on the clipboard.
+    CopyEdit {
+        photo: PathBuf,
+        edit: Box<Edit>,
+    },
     /// The user pressed Cancel on the job the status bar shows.
     CancelJob,
     /// The user asked to undo the last change a file command made, or to redo it.
@@ -97,6 +125,106 @@ pub enum ViewerEvent {
     Redo,
     /// It's done, and the browser shows the folder again.
     Close,
+}
+
+/// An edit to save as a JPEG.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveEdit {
+    /// The photos edited, each saved as a JPEG of its own: the photo open, and while the whole
+    /// shot is edited, after it the other formats of its name that can be shown.
+    pub photos: Vec<PathBuf>,
+    pub adjustments: Adjustments,
+    /// What the viewer does once the name is given.
+    pub then: Then,
+}
+
+impl SaveEdit {
+    pub fn edit(&self) -> Edit {
+        self.adjustments.edit()
+    }
+}
+
+/// What the edit panel says about the commands, for the menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditAvailability {
+    /// What the edit's Undo would take back, as `Undo Exposure`.
+    pub undo: Option<&'static str>,
+    pub redo: Option<&'static str>,
+    /// The original shows in place of the edit.
+    pub original: bool,
+    /// The edit changes the photo.
+    pub changes: bool,
+    /// Some setting isn't where it changes nothing.
+    pub resettable: bool,
+    /// The whole shot is edited, rather than the photo open alone.
+    pub whole_shot: bool,
+}
+
+/// What the viewer does once an edit is saved, or left without saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Then {
+    /// Goes on editing.
+    KeepEditing,
+    /// Leaves edit mode.
+    StopEditing,
+    /// Leaves edit mode, and closes the photo.
+    Close,
+}
+
+/// The last edit left this session, which the edit panel's Previous applies again.
+#[derive(Default)]
+struct PreviousEdit(Option<Adjustments>);
+
+impl Global for PreviousEdit {}
+
+/// A picture of a photo shown, graded as the edit says.
+struct Graded {
+    /// The photo it's of.
+    photo: PathBuf,
+    /// The picture it was made of, by its image's id.
+    source: ImageId,
+    /// The version of the edit it shows.
+    version: u64,
+    picture: Picture,
+}
+
+/// Which picture a grade is of: the photo, the picture's image, and the edit's version.
+struct GradeOf {
+    photo: PathBuf,
+    source: ImageId,
+    version: u64,
+}
+
+/// Edit mode, while it's on.
+struct Editing {
+    panel: Entity<EditPanel>,
+    /// The whole shot is edited, every format of the name side by side, rather than the photo
+    /// open alone.
+    shot: bool,
+    /// Whether side by side was on as editing began: it's so again once editing ends.
+    side_by_side: bool,
+    /// The pictures of the photos shown graded, the newest of each.
+    graded: Vec<Graded>,
+    /// The grade being made: of which picture, for which version of the edit.
+    grading: Option<(ImageId, u64, Task<()>)>,
+    /// The edit as last worked out, for its version, to grade more pictures with.
+    worked_out: Option<(u64, Arc<Pipeline>, Arc<Lut>)>,
+    /// Waits for the edit to keep still before the picture zoomed in past Fit is graded.
+    settle: Option<Task<()>>,
+    settled: bool,
+    /// What the panel last said of the edit.
+    seen: Seen,
+    _subscription: Subscription,
+}
+
+/// What the edit panel last said of the edit, for drawing the photo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Seen {
+    version: u64,
+    /// The original shows in place of the edit.
+    original: bool,
+    /// The edit changes the photo.
+    changes: bool,
 }
 
 /// What the commands can do right now, which the browser knows, for the right-click menu.
@@ -240,6 +368,9 @@ pub struct Viewer {
     stale: Option<Stale>,
     /// The pictures the last frame drew, the only ones with copies on the GPU.
     drawn: Vec<Arc<RenderImage>>,
+    /// Pictures let go of that may have copies on the GPU, as the edit panel's thumbnails, which
+    /// go as the next frame is drawn.
+    retired: Vec<Arc<RenderImage>>,
     /// The photos before and after those shown, with what's been made of them.
     neighbors: Vec<Photo>,
     /// The pictures being made, for the photos shown and their neighbors. A load for a photo
@@ -274,6 +405,8 @@ pub struct Viewer {
     availability: Option<AvailabilityOf>,
     /// The browser's job under way, which the status bar shows.
     job: Option<Job>,
+    /// Edit mode, while it's on.
+    editing: Option<Editing>,
     /// Every load started, with the photo it was for, for a test.
     #[cfg(test)]
     started: Vec<(PathBuf, Wanted)>,
@@ -292,6 +425,7 @@ impl Viewer {
             shown: Vec::new(),
             stale: None,
             drawn: Vec::new(),
+            retired: Vec::new(),
             neighbors: Vec::new(),
             loads: Vec::new(),
             loading_notice: None,
@@ -308,6 +442,7 @@ impl Viewer {
             menu_photo: None,
             availability: None,
             job: None,
+            editing: None,
             #[cfg(test)]
             started: Vec::new(),
         };
@@ -332,14 +467,20 @@ impl Viewer {
     /// Shows the browser's job as it is now, or none once it's done.
     pub fn set_job(&mut self, job: Option<Job>, cx: &mut Context<Self>) {
         if self.job != job {
+            let busy = job.is_some();
             self.job = job;
+            if let Some(editing) = &self.editing {
+                editing
+                    .panel
+                    .update(cx, |panel, cx| panel.set_busy(busy, cx));
+            }
             cx.notify();
         }
     }
 
-    /// Whether `step` goes to another photo.
+    /// Whether `step` goes to another photo. Stepping waits while editing.
     pub fn can_step(&self, step: Step) -> bool {
-        self.state.destination(step).is_some()
+        !self.is_editing() && self.state.destination(step).is_some()
     }
 
     pub fn can_zoom_in(&self) -> bool {
@@ -364,9 +505,40 @@ impl Viewer {
         self.state.is_side_by_side()
     }
 
-    /// Whether the photos shown can be deleted: they're still in the folder.
+    /// Whether the photos shown are still in the folder, for the file commands. Those that change
+    /// them wait while editing: see [`Availability::editing`].
     pub fn can_delete(&self) -> bool {
         self.state.position().is_some()
+    }
+
+    /// Whether the photo open can be edited: it's still in the folder, and it can be shown.
+    pub fn can_edit(&self) -> bool {
+        self.can_delete()
+            && self
+                .shown
+                .iter()
+                .find(|photo| photo.path == self.state.path())
+                .is_some_and(|photo| photo.error.is_none())
+    }
+
+    /// Whether the edit panel is open.
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// What the edit panel says about the commands, while it's open: the edit's Undo and Redo,
+    /// whether the original shows, and whether the edit changes anything or can be reset.
+    pub fn edit_availability(&self, cx: &App) -> Option<EditAvailability> {
+        let editing = self.editing.as_ref()?;
+        let state = editing.panel.read(cx).state();
+        Some(EditAvailability {
+            undo: state.undo_label(),
+            redo: state.redo_label(),
+            original: state.shows_original(),
+            changes: state.changes_anything(),
+            resettable: *state.adjustments() != Adjustments::default(),
+            whole_shot: editing.shot,
+        })
     }
 
     /// Asks to delete the photos shown: the one open, or side by side, those of its name.
@@ -380,6 +552,17 @@ impl Viewer {
     fn act(&mut self, action: FileAction, target: Option<PathBuf>, cx: &mut Context<Self>) {
         if !self.can_delete() {
             return;
+        }
+        match action {
+            // While editing, a copy is of the edit, as a JPEG, once it changes the photo.
+            FileAction::Copy | FileAction::CopyAsJpeg if self.copy_edit(cx) => return,
+            // The photo being edited stays where it is, under its name.
+            FileAction::Rename | FileAction::MoveTo | FileAction::CopyTo | FileAction::Delete
+                if self.editing.is_some() =>
+            {
+                return;
+            }
+            _ => {}
         }
         let shown: Vec<PathBuf> = self
             .state
@@ -418,7 +601,8 @@ impl Viewer {
     }
 
     /// The right-click menu, with `availability` as the browser gives it: the file commands, for
-    /// the photo under the pointer, then the view.
+    /// the photo under the pointer, then the view, and Edit Photo and Edit Whole Shot for the
+    /// photo under the pointer too.
     fn context_menu(
         &mut self,
         menu: PopupMenu,
@@ -436,26 +620,45 @@ impl Viewer {
                     action,
                     disabled,
                     checked,
-                } => match (FileAction::of(action.as_ref()), checked) {
-                    // The action stays with the item for its key; the click does the rest.
-                    (Some(file_action), _) => {
-                        let (viewer, target) = (viewer.clone(), target.clone());
-                        menu.item(
-                            PopupMenuItem::new(label)
-                                .action(action)
-                                .disabled(disabled)
-                                .on_click(move |_, _, cx| {
-                                    let _ = viewer.update(cx, |viewer, cx| {
-                                        viewer.act(file_action, target.clone(), cx);
-                                    });
-                                }),
-                        )
+                } => {
+                    let any = action.as_any();
+                    let edit = (any.is::<EditPhoto>() || any.is::<EditWholeShot>())
+                        .then(|| any.is::<EditWholeShot>());
+                    match (FileAction::of(action.as_ref()), edit, checked) {
+                        // The action stays with the item for its key; the click does the rest.
+                        (Some(file_action), _, _) => {
+                            let (viewer, target) = (viewer.clone(), target.clone());
+                            menu.item(
+                                PopupMenuItem::new(label)
+                                    .action(action)
+                                    .disabled(disabled)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = viewer.update(cx, |viewer, cx| {
+                                            viewer.act(file_action, target.clone(), cx);
+                                        });
+                                    }),
+                            )
+                        }
+                        (None, Some(shot), checked) => {
+                            let (viewer, target) = (viewer.clone(), target.clone());
+                            menu.item(
+                                PopupMenuItem::new(label)
+                                    .action(action)
+                                    .checked(checked.unwrap_or(false))
+                                    .disabled(disabled)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = viewer.update(cx, |viewer, cx| {
+                                            viewer.edit_command(shot, target.clone(), window, cx);
+                                        });
+                                    }),
+                            )
+                        }
+                        (None, None, Some(checked)) => {
+                            menu.menu_with_check_and_disabled(label, checked, action, disabled)
+                        }
+                        (None, None, None) => menu.menu_with_disabled(label, action, disabled),
                     }
-                    (None, Some(checked)) => {
-                        menu.menu_with_check_and_disabled(label, checked, action, disabled)
-                    }
-                    (None, None) => menu.menu_with_disabled(label, action, disabled),
-                },
+                }
             })
     }
 
@@ -528,6 +731,8 @@ impl Viewer {
         if !was_listed || self.state.position().is_some() {
             return;
         }
+        // There's nothing left to edit.
+        self.drop_editing(cx);
         // A step of its own, not one that passes photos by, however soon after the last.
         self.last_step = None;
         if self.can_step(Step::Next) {
@@ -539,8 +744,10 @@ impl Viewer {
         }
     }
 
-    /// Frees the copies of the pictures on the GPU, as the viewer closes.
-    pub fn release(&mut self, window: &mut Window) {
+    /// Frees the copies of the pictures on the GPU, as the viewer closes. An edit still open is
+    /// kept for Previous.
+    pub fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_editing(cx);
         self.loads.clear();
         self.shown.clear();
         self.neighbors.clear();
@@ -549,15 +756,28 @@ impl Viewer {
         self.zoom_settle = None;
         self.step_settle = None;
         self.loading_notice = None;
-        for image in self.drawn.drain(..) {
+        for image in self.drawn.drain(..).chain(self.retired.drain(..)) {
             let _ = window.drop_image(image);
         }
     }
 
-    /// Moves on to another photo, unless `step` leads nowhere. What's on screen stays until the
-    /// next photos have pictures, which they have at once if they were made ahead. The photos
-    /// left are kept as neighbors, for a step back.
+    /// Steps as a key asks. While editing, the key goes on to the edit panel, where an arrow
+    /// moves the slider that has the keyboard.
+    fn step_by_key(&mut self, step: Step, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            cx.propagate();
+        } else {
+            self.go(step, cx);
+        }
+    }
+
+    /// Moves on to another photo, unless `step` leads nowhere, or the photo is being edited.
+    /// What's on screen stays until the next photos have pictures, which they have at once if
+    /// they were made ahead. The photos left are kept as neighbors, for a step back.
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
         let on_screen = self.on_screen();
         if !self.state.step(step) {
             return;
@@ -692,9 +912,17 @@ impl Viewer {
     /// Shows the photo with the others of its name, or alone, as Formats Side by Side does. It
     /// stays at the same zoom, and photos opened later are shown the same way.
     fn toggle_side_by_side(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
         let on = !self.state.is_side_by_side();
-        self.state.set_side_by_side(on);
         AppSettings::update(cx, |settings| settings.side_by_side = on);
+        self.show_side_by_side(on, cx);
+    }
+
+    /// Shows the photo with the others of its name, with `on`, or alone, at the same zoom.
+    fn show_side_by_side(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.set_side_by_side(on);
         self.sync_shown();
         // The photos next to it are others now, from name to name or from photo to photo.
         self.keep_neighbors();
@@ -709,6 +937,583 @@ impl Viewer {
     fn toggle_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_side_by_side(cx);
         window.focus(&self.focus_handle, cx);
+    }
+
+    /// Opens the edit panel on the photo open alone, or closes it as Done Editing does, as the
+    /// toolbar's button does.
+    fn toggle_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.done_editing(Then::StopEditing, window, cx);
+        } else {
+            self.start_editing(false, None, window, cx);
+        }
+    }
+
+    /// Edit Photo, or with `shot` Edit Whole Shot, for the photo `target` names, one of those
+    /// shown, or else the photo open: opens the edit panel, or switches it between editing the
+    /// photo alone and the whole shot, or, when it edits as asked already, closes it as Done
+    /// Editing does.
+    fn edit_command(
+        &mut self,
+        shot: bool,
+        target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.editing.as_ref().map(|editing| editing.shot) {
+            None => self.start_editing(shot, target, window, cx),
+            Some(editing_shot) if editing_shot == shot => {
+                self.done_editing(Then::StopEditing, window, cx);
+            }
+            Some(_) => self.switch_editing(shot, target, cx),
+        }
+    }
+
+    /// Opens the edit panel beside the photo `target` names, one of those shown, or else the
+    /// photo open: alone, or with `shot`, side by side with the other formats of its name, all
+    /// graded alike. Either way it's in the window, and side by side is as it was once editing
+    /// ends.
+    fn start_editing(
+        &mut self,
+        shot: bool,
+        target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = target.filter(|target| target.as_path() != self.state.path());
+        if self.editing.is_some()
+            || (shot && !self.has_formats())
+            || target.as_ref().is_some_and(|target| !self.can_show(target))
+        {
+            return;
+        }
+        let side_by_side = self.state.is_side_by_side();
+        let opened = target.is_some_and(|target| self.state.open_shown(&target));
+        if opened {
+            cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
+        }
+        if !self.can_edit() {
+            return;
+        }
+        if window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        let previous = cx
+            .try_global::<PreviousEdit>()
+            .and_then(|previous| previous.0.clone());
+        let busy = self.job.is_some();
+        let panel = cx.new(|cx| EditPanel::new(previous, busy, window, cx));
+        let subscription = cx.subscribe_in(&panel, window, Self::on_panel_event);
+        self.editing = Some(Editing {
+            panel,
+            shot,
+            side_by_side,
+            graded: Vec::new(),
+            grading: None,
+            worked_out: None,
+            settle: None,
+            settled: true,
+            seen: Seen::default(),
+            _subscription: subscription,
+        });
+        if side_by_side != shot {
+            self.show_side_by_side(shot, cx);
+        }
+        self.update_grading(cx);
+        cx.notify();
+    }
+
+    /// Goes from editing the photo alone to editing the whole shot, with `shot`, or back to the
+    /// photo `target` names alone, one of those shown, or else the photo open. The edit and its
+    /// history stay.
+    fn switch_editing(&mut self, shot: bool, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        let target = target.filter(|target| target.as_path() != self.state.path());
+        if self.editing.is_none()
+            || (shot && !self.has_formats())
+            || target.as_ref().is_some_and(|target| !self.can_show(target))
+        {
+            return;
+        }
+        if target.is_some_and(|target| self.state.open_shown(&target)) {
+            cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
+        }
+        if let Some(editing) = &mut self.editing {
+            editing.shot = shot;
+        }
+        self.show_side_by_side(shot, cx);
+        // What was graded of the photos no longer shown goes.
+        self.prune_graded();
+        self.update_grading(cx);
+        cx.notify();
+    }
+
+    /// Whether the photo at `path` is shown and can be: it has no reason not to be.
+    fn can_show(&self, path: &Path) -> bool {
+        self.shown
+            .iter()
+            .any(|photo| photo.path == path && photo.error.is_none())
+    }
+
+    /// Whether the folder has other photos of the open photo's name, its other formats.
+    pub fn has_formats(&self) -> bool {
+        self.state.formats().len() > 1
+    }
+
+    /// What the edit panel edits, for its header: the photo open's file name, or while the whole
+    /// shot is edited, its name and the formats shown, as `DSC00001 · ARW, HIF`.
+    fn subject(&self) -> Subject {
+        let shot = self.editing.as_ref().is_some_and(|editing| editing.shot);
+        let open = self.state.path();
+        let title = if shot {
+            let name = open
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let formats: Vec<String> = self
+                .state
+                .shot()
+                .into_iter()
+                .map(|photo| {
+                    photo
+                        .extension()
+                        .map(|extension| extension.to_string_lossy().to_uppercase())
+                        .unwrap_or_default()
+                })
+                .collect();
+            format!("{name} · {}", formats.join(", "))
+        } else {
+            file_name(open)
+        };
+        Subject {
+            title: title.into(),
+            whole_shot: self.has_formats().then_some(shot),
+        }
+    }
+
+    /// Leaves edit mode, as Done Editing, Edit Photo or Close Photo asks, then does as `then`
+    /// says: at once if the edit has nothing unsaved to lose, else once the user has said what to
+    /// do with it. Not editing, Close Photo closes the photo.
+    fn done_editing(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+        let unsaved = match &self.editing {
+            Some(editing) => editing.panel.read(cx).state().is_unsaved(),
+            None => false,
+        };
+        if !unsaved {
+            self.finish(then, window, cx);
+            return;
+        }
+        let viewer = cx.weak_entity();
+        unsaved::ask(
+            &file_name(self.state.path()),
+            move |answer, window, cx| {
+                let _ = viewer.update(cx, |viewer, cx| match answer {
+                    Answer::Save => viewer.save_edit(then, cx),
+                    Answer::Discard => viewer.finish(then, window, cx),
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Does as `then` says, once the edit is saved or left.
+    fn finish(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+        match then {
+            Then::KeepEditing => {}
+            Then::StopEditing => self.end_editing(window, cx),
+            Then::Close => {
+                self.end_editing(window, cx);
+                cx.emit(ViewerEvent::Close);
+            }
+        }
+    }
+
+    /// Ends edit mode: the photo shows as it is, side by side again if it was, and the edit is
+    /// kept for Previous, if it changed anything.
+    fn end_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_editing(cx);
+        // The panel, which a slider of may have had the keyboard, is gone.
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Ends edit mode, as [`Viewer::end_editing`] does, leaving the keyboard where it is.
+    fn drop_editing(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let adjustments = editing.panel.update(cx, |panel, _| {
+            self.retired.extend(panel.take_images());
+            panel.state().adjustments().clone()
+        });
+        if adjustments.changes_anything() {
+            cx.set_global(PreviousEdit(Some(adjustments)));
+        }
+        if self.state.is_side_by_side() != editing.side_by_side {
+            self.show_side_by_side(editing.side_by_side, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks the browser to save the edit as a JPEG, which asks for a name first, then to do as
+    /// `then` says: of the photo open, or while the whole shot is edited, of each format shown
+    /// that can be.
+    fn save_edit(&mut self, then: Then, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        let state = editing.panel.read(cx).state();
+        if !state.changes_anything() {
+            return;
+        }
+        let open = self.state.path().to_path_buf();
+        let others = self
+            .shown
+            .iter()
+            .filter(|photo| editing.shot && photo.path != open && photo.error.is_none())
+            .map(|photo| photo.path.clone());
+        let photos = std::iter::once(open.clone()).chain(others).collect();
+        cx.emit(ViewerEvent::SaveEdit(Box::new(SaveEdit {
+            photos,
+            adjustments: state.adjustments().clone(),
+            then,
+        })));
+    }
+
+    /// The browser is saving the edit `save` asked to, under the name the user gave: it counts as
+    /// saved, and the viewer does as it said.
+    pub fn saving(&mut self, save: &SaveEdit, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editing) = &self.editing {
+            editing
+                .panel
+                .update(cx, |panel, cx| panel.mark_saved(&save.adjustments, cx));
+        }
+        self.finish(save.then, window, cx);
+    }
+
+    /// Asks the browser to put a JPEG of the edit on the clipboard, while editing, if the edit
+    /// changes the photo. Says whether it asked.
+    fn copy_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editing) = &self.editing else {
+            return false;
+        };
+        let state = editing.panel.read(cx).state();
+        if !state.changes_anything() {
+            return false;
+        }
+        cx.emit(ViewerEvent::CopyEdit {
+            photo: self.state.path().to_path_buf(),
+            edit: Box::new(state.edit()),
+        });
+        true
+    }
+
+    /// Undo, as its key or menu item asks: the edit's while editing, else the file commands'.
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.editing {
+            Some(editing) => editing.panel.update(cx, |panel, cx| panel.undo(window, cx)),
+            None => cx.emit(ViewerEvent::Undo),
+        }
+    }
+
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.editing {
+            Some(editing) => editing.panel.update(cx, |panel, cx| panel.redo(window, cx)),
+            None => cx.emit(ViewerEvent::Redo),
+        }
+    }
+
+    /// Runs `change` on the edit panel, while it's open.
+    fn with_panel(
+        &mut self,
+        change: impl FnOnce(&mut EditPanel, &mut Window, &mut Context<EditPanel>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editing) = &self.editing {
+            editing
+                .panel
+                .update(cx, |panel, cx| change(panel, window, cx));
+        }
+    }
+
+    fn on_panel_event(
+        &mut self,
+        _: &Entity<EditPanel>,
+        event: &PanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PanelEvent::Edited => self.edited(cx),
+            PanelEvent::Done => self.done_editing(Then::StopEditing, window, cx),
+            PanelEvent::Copy => {
+                self.copy_edit(cx);
+            }
+            PanelEvent::Save => self.save_edit(Then::KeepEditing, cx),
+            PanelEvent::WholeShot => {
+                let shot = self.editing.as_ref().is_some_and(|editing| editing.shot);
+                self.switch_editing(!shot, None, cx);
+            }
+        }
+    }
+
+    /// The edit, or its history, changed: the photo's fitted picture is graded again at once,
+    /// and the one zoomed in past Fit once the edit keeps still. The menus follow.
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let state = editing.panel.read(cx).state();
+        let seen = Seen {
+            version: state.version(),
+            original: state.shows_original(),
+            changes: state.changes_anything(),
+        };
+        if !seen.changes {
+            // The photo shows as it is. What was graded, or is being graded, goes, so it never
+            // stands in for the next edit.
+            editing.graded.clear();
+            editing.grading = None;
+        }
+        if seen.version != editing.seen.version {
+            editing.settled = false;
+            editing.settle = Some(cx.spawn(async move |viewer, cx| {
+                cx.background_executor().timer(EDIT_SETTLE_DELAY).await;
+                let _ = viewer.update(cx, |viewer, cx| {
+                    if let Some(editing) = &mut viewer.editing {
+                        editing.settled = true;
+                        editing.settle = None;
+                    }
+                    viewer.update_grading(cx);
+                });
+            }));
+        }
+        editing.seen = seen;
+        self.update_grading(cx);
+        cx.notify();
+    }
+
+    /// Names what the edit panel edits, in its header, as it is now.
+    fn update_subject(&self, cx: &mut Context<Self>) {
+        if let Some(editing) = &self.editing {
+            let subject = self.subject();
+            editing
+                .panel
+                .update(cx, |panel, cx| panel.set_subject(subject, cx));
+        }
+    }
+
+    /// Grades what the photos shown need next while editing, unless a grade is under way: the
+    /// fitted pictures as the edit is now, the photo open's first, then, once the edit keeps
+    /// still, the pictures zoomed in past Fit, where those are others. The looks' thumbnails are
+    /// made of the photo open's fitted picture.
+    fn update_grading(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        self.update_subject(cx);
+        let open = self.state.path();
+        // The photo open first, then the others, in the order of their cells.
+        let mut photos: Vec<&Photo> = self
+            .shown
+            .iter()
+            .filter(|photo| photo.error.is_none())
+            .collect();
+        photos.sort_by_key(|photo| photo.path != open);
+        let full_side = |photo: &Photo| photo.dimensions.map(|(width, height)| width.max(height));
+        if let Some(photo) = photos.first().filter(|photo| photo.path == open)
+            && let (Some(fitted), Some(full)) = (&photo.fitted, full_side(photo))
+        {
+            editing
+                .panel
+                .update(cx, |panel, cx| panel.set_source(fitted, full, cx));
+        }
+        let seen = editing.seen;
+        if editing.grading.is_some() || !seen.changes {
+            return;
+        }
+        let graded = |picture: &Picture| {
+            editing
+                .graded
+                .iter()
+                .any(|graded| graded.source == picture.image.id && graded.version == seen.version)
+        };
+        let fitted = photos
+            .iter()
+            .filter_map(|&photo| photo.fitted.as_ref().map(|picture| (photo, picture)));
+        let drawn = photos
+            .iter()
+            .filter(|_| editing.settled)
+            .filter_map(|&photo| self.current(photo).map(|(picture, _)| (photo, picture)));
+        let Some((photo, source)) = fitted
+            .chain(drawn)
+            .find(|(_, picture)| !graded(picture))
+            .map(|(photo, picture)| (photo, picture.clone()))
+        else {
+            return;
+        };
+        let path = photo.path.clone();
+        let scale =
+            full_side(photo).map_or(1.0, |full| f64::from(source.side) / f64::from(full.max(1)));
+        let edit = editing.panel.read(cx).state().edit();
+        let worked_out = editing
+            .worked_out
+            .clone()
+            .filter(|(version, ..)| *version == seen.version);
+        let id = source.image.id;
+        let version = seen.version;
+        let make = cx.background_spawn(async move {
+            let (pipeline, table) = match worked_out {
+                Some((_, pipeline, table)) => (pipeline, table),
+                None => {
+                    let pipeline = Pipeline::new(&edit);
+                    let table = pipeline.lut();
+                    (Arc::new(pipeline), Arc::new(table))
+                }
+            };
+            let picture = pictures::graded(&source, &pipeline, &table, scale);
+            (pipeline, table, picture)
+        });
+        let task = cx.spawn(async move |viewer, cx| {
+            let (pipeline, table, picture) = make.await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                let made = GradeOf {
+                    photo: path,
+                    source: id,
+                    version,
+                };
+                viewer.graded(made, (pipeline, table), picture, cx);
+            });
+        });
+        if let Some(editing) = &mut self.editing {
+            editing.grading = Some((id, version, task));
+        }
+    }
+
+    /// Takes the picture graded of a photo's picture, `made` says which and for which version of
+    /// the edit, which was worked out as `worked_out`.
+    fn graded(
+        &mut self,
+        made: GradeOf,
+        worked_out: (Arc<Pipeline>, Arc<Lut>),
+        picture: Option<Picture>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing.grading = None;
+        let GradeOf {
+            photo,
+            source,
+            version,
+        } = made;
+        if editing
+            .worked_out
+            .as_ref()
+            .is_none_or(|(kept, ..)| *kept < version)
+        {
+            let (pipeline, table) = worked_out;
+            editing.worked_out = Some((version, pipeline, table));
+        }
+        // Only the newest grade of each picture is kept.
+        if let Some(picture) = picture
+            && !editing
+                .graded
+                .iter()
+                .any(|graded| graded.source == source && graded.version > version)
+        {
+            editing.graded.retain(|graded| graded.source != source);
+            editing.graded.push(Graded {
+                photo,
+                source,
+                version,
+                picture,
+            });
+        }
+        self.prune_graded();
+        self.update_grading(cx);
+        cx.notify();
+    }
+
+    /// Lets go of what was graded of the photos no longer shown, and of the pictures a photo no
+    /// longer has, as its full picture back at Fit, once one of a picture it has is graded to
+    /// stand in.
+    fn prune_graded(&mut self) {
+        let pictures: Vec<(PathBuf, Vec<ImageId>)> = self
+            .shown
+            .iter()
+            .map(|photo| {
+                let ids = [&photo.fitted, &photo.full, &photo.scaled]
+                    .into_iter()
+                    .flatten()
+                    .map(|picture| picture.image.id)
+                    .collect();
+                (photo.path.clone(), ids)
+            })
+            .collect();
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        // Whether it was graded of a picture its photo has now.
+        let current = |graded: &Graded| {
+            pictures
+                .iter()
+                .any(|(path, ids)| *path == graded.photo && ids.contains(&graded.source))
+        };
+        let stood_in_for: Vec<PathBuf> = editing
+            .graded
+            .iter()
+            .filter(|graded| current(graded))
+            .map(|graded| graded.photo.clone())
+            .collect();
+        editing.graded.retain(|graded| {
+            let shown = pictures.iter().any(|(path, _)| *path == graded.photo);
+            shown && (current(graded) || !stood_in_for.contains(&graded.photo))
+        });
+    }
+
+    /// The graded picture to draw of `photo` in place of its own, while editing: the sharpest of
+    /// those graded for the edit as it is now, or else the newest of the photo's. `None` while
+    /// the original shows, when the edit changes nothing, or before the photo is graded.
+    fn graded_picture(&self, photo: &Photo) -> Option<&Picture> {
+        let editing = self.editing.as_ref()?;
+        let seen = editing.seen;
+        if seen.original || !seen.changes {
+            return None;
+        }
+        let drawn = self.state.drawn_side_of(&photo.path)?;
+        let has: Vec<ImageId> = [&photo.scaled, &photo.full, &photo.fitted]
+            .into_iter()
+            .flatten()
+            .map(|picture| picture.image.id)
+            .collect();
+        /// The sharpest of `graded` to draw `drawn` pixels long.
+        fn sharpest(graded: Vec<&Graded>, drawn: u32) -> Option<&Picture> {
+            let sides: Vec<Option<u32>> = graded
+                .iter()
+                .map(|graded| Some(graded.picture.side))
+                .collect();
+            let at = pictures::best(drawn, &sides)?;
+            graded.get(at).copied().map(|graded| &graded.picture)
+        }
+        let of_photo = || {
+            editing
+                .graded
+                .iter()
+                .filter(|graded| graded.photo == photo.path)
+        };
+        let now: Vec<&Graded> = of_photo()
+            .filter(|graded| graded.version == seen.version && has.contains(&graded.source))
+            .collect();
+        if !now.is_empty() {
+            return sharpest(now, drawn);
+        }
+        let newest = of_photo().map(|graded| graded.version).max()?;
+        let newest = of_photo()
+            .filter(|graded| graded.version == newest)
+            .collect();
+        sharpest(newest, drawn)
     }
 
     fn has_picture(&self) -> bool {
@@ -830,6 +1635,8 @@ impl Viewer {
     /// neighbors are made, those stepping heads for first, one at a time and only while nothing
     /// else is being made. Nothing starts while stepping passes photos by.
     fn update_loading(&mut self, cx: &mut Context<Self>) {
+        // What's made may need grading, while editing.
+        self.update_grading(cx);
         let wanted: Vec<Option<Wanted>> = self
             .shown
             .iter()
@@ -1032,6 +1839,7 @@ impl Viewer {
                 photo.loaded = None;
             }
         }
+        self.prune_graded();
     }
 
     /// Shows "Loading…" once the photos have gone without pictures for a while, in place of the
@@ -1083,13 +1891,15 @@ impl Viewer {
         }
     }
 
-    /// The picture of each photo shown to draw at the zoom, in its cell.
+    /// The picture of each photo shown to draw at the zoom, in its cell: graded as the edit
+    /// says, while editing.
     fn placed_pictures(&self) -> Vec<PlacedPicture> {
         self.shown
             .iter()
             .zip(self.state.cells())
             .filter_map(|(photo, cell)| {
                 let (picture, at) = self.current(photo)?;
+                let picture = self.graded_picture(photo).unwrap_or(picture);
                 Some(PlacedPicture {
                     image: picture.image.clone(),
                     bounds: ImageBounds {
@@ -1164,6 +1974,43 @@ impl Viewer {
             .map(|(picture, _)| picture.image.clone())
     }
 
+    /// The picture the photo open is drawn with, graded while editing, for a test.
+    #[cfg(test)]
+    pub fn drawn_picture(&self) -> Option<Arc<RenderImage>> {
+        let photo = self.open_photo()?;
+        let (picture, _) = self.current(photo)?;
+        Some(self.graded_picture(photo).unwrap_or(picture).image.clone())
+    }
+
+    /// The picture each photo shown is drawn with, graded while editing, by file name, for a test.
+    #[cfg(test)]
+    pub fn drawn_pictures(&self) -> Vec<(String, Option<Arc<RenderImage>>)> {
+        self.shown
+            .iter()
+            .map(|photo| {
+                let picture = self.current(photo).map(|(picture, _)| {
+                    self.graded_picture(photo).unwrap_or(picture).image.clone()
+                });
+                (file_name(&photo.path), picture)
+            })
+            .collect()
+    }
+
+    /// The edit as the panel has it, while editing, for a test.
+    #[cfg(test)]
+    pub fn adjustments(&self, cx: &App) -> Option<Adjustments> {
+        let editing = self.editing.as_ref()?;
+        Some(editing.panel.read(cx).state().adjustments().clone())
+    }
+
+    /// Whether the edit panel has made the looks' thumbnails, for a test.
+    #[cfg(test)]
+    pub fn has_look_thumbnails(&self, cx: &App) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.panel.read(cx).has_thumbnails())
+    }
+
     /// The longer sides of the pictures the viewer has of the photo open, for a test.
     #[cfg(test)]
     pub fn pictures(&self) -> Have {
@@ -1231,6 +2078,7 @@ impl Viewer {
     fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let zoom = SharedString::from(self.state.scale().map(zoom_label).unwrap_or_default());
+        let editing = self.editing.is_some();
         h_flex()
             .flex_none()
             .justify_between()
@@ -1247,7 +2095,9 @@ impl Viewer {
                         IconName::Close,
                         "Close Photo",
                         true,
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ViewerEvent::Close)),
+                        cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                            viewer.done_editing(Then::Close, window, cx);
+                        }),
                     ))
                     .child(tool_button(
                         "viewer-previous",
@@ -1272,12 +2122,25 @@ impl Viewer {
                         "viewer-delete",
                         Lucide::Trash,
                         "Delete…",
-                        self.can_delete(),
+                        self.can_delete() && !editing,
                         cx.listener(|viewer, _: &ClickEvent, window, cx| {
                             viewer.delete_shown(cx);
                             window.focus(&viewer.focus_handle, cx);
                         }),
-                    ))),
+                    )))
+                    .child(
+                        tool_button(
+                            "viewer-edit",
+                            Lucide::SlidersHorizontal,
+                            "Edit Photo",
+                            editing || self.can_edit(),
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.toggle_editing(window, cx);
+                                window.focus(&viewer.focus_handle, cx);
+                            }),
+                        )
+                        .selected(editing),
+                    ),
             )
             .child(
                 h_flex()
@@ -1335,7 +2198,7 @@ impl Viewer {
                             "viewer-side-by-side",
                             Lucide::Columns2,
                             "Formats Side by Side",
-                            true,
+                            !editing,
                             cx.listener(|viewer, _: &ClickEvent, window, cx| {
                                 viewer.toggle_from_toolbar(window, cx);
                             }),
@@ -1346,7 +2209,7 @@ impl Viewer {
                         "viewer-full-screen",
                         Lucide::Maximize,
                         "Full Screen",
-                        true,
+                        !editing,
                         cx.listener(|viewer, _: &ClickEvent, window, cx| {
                             window.toggle_fullscreen();
                             window.focus(&viewer.focus_handle, cx);
@@ -1368,7 +2231,8 @@ impl Viewer {
                 let (drawing, dropped) = viewer.update(cx, |viewer, cx| {
                     viewer.measure(bounds, scale, cx);
                     let drawing = viewer.drawing();
-                    let dropped = viewer.swap_drawn(&drawing);
+                    let mut dropped = viewer.swap_drawn(&drawing);
+                    dropped.append(&mut viewer.retired);
                     (drawing, dropped)
                 });
                 for image in dropped {
@@ -1424,6 +2288,7 @@ impl Viewer {
             .test_support()
             .relative()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .when(full_screen, |pane| pane.bg(black()))
@@ -1609,18 +2474,48 @@ impl Render for Viewer {
         // Full screen, the photo is alone: no toolbar or status bar, and the browser hides the
         // menu bar.
         let full_screen = window.is_fullscreen();
+        let panel = self.editing.as_ref().map(|editing| editing.panel.clone());
+        // While editing, edit mode's keys take over from the viewer's where both have one.
+        let context = if panel.is_some() {
+            VIEWER_EDITING_CONTEXT
+        } else {
+            VIEWER_CONTEXT
+        };
         v_flex()
             .id("viewer")
-            .key_context(VIEWER_CONTEXT)
+            .key_context(context)
             .track_focus(&self.focus_handle)
-            // Esc leaves full screen too: the browser does that as the viewer closes.
-            .on_action(cx.listener(|_, _: &ClosePhoto, _, cx| cx.emit(ViewerEvent::Close)))
-            .on_action(cx.listener(|_, _: &ToggleFullScreen, window, cx| {
-                window.toggle_fullscreen();
-                cx.notify();
+            // Esc leaves full screen too: the browser does that as the viewer closes. While
+            // editing, the edit is left first.
+            .on_action(cx.listener(|viewer, _: &ClosePhoto, window, cx| {
+                viewer.done_editing(Then::Close, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ToggleFullScreen, window, cx| {
+                if viewer.editing.is_none() {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|viewer, _: &ToggleSideBySide, _, cx| {
                 viewer.toggle_side_by_side(cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &EditPhoto, window, cx| {
+                viewer.edit_command(false, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &EditWholeShot, window, cx| {
+                viewer.edit_command(true, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &DoneEditing, window, cx| {
+                viewer.done_editing(Then::StopEditing, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowOriginal, window, cx| {
+                viewer.with_panel(|panel, _, cx| panel.toggle_original(cx), window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ResetEdit, window, cx| {
+                viewer.with_panel(|panel, window, cx| panel.reset(window, cx), window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &SaveAsJpeg, _, cx| {
+                viewer.save_edit(Then::KeepEditing, cx);
             }))
             .on_action(cx.listener(|viewer, _: &DeletePhoto, _, cx| viewer.delete_shown(cx)))
             .on_action(cx.listener(|viewer, _: &CopyFiles, _, cx| {
@@ -1651,8 +2546,9 @@ impl Render for Viewer {
                 viewer.act(FileAction::ShowPhotoDetails, None, cx);
             }))
             // Whatever the last change was, as in the folder: the browser keeps the history.
-            .on_action(cx.listener(|_, _: &Undo, _, cx| cx.emit(ViewerEvent::Undo)))
-            .on_action(cx.listener(|_, _: &Redo, _, cx| cx.emit(ViewerEvent::Redo)))
+            // While editing, the edit's own.
+            .on_action(cx.listener(|viewer, _: &Undo, window, cx| viewer.undo(window, cx)))
+            .on_action(cx.listener(|viewer, _: &Redo, window, cx| viewer.redo(window, cx)))
             // The mouse's back and forward buttons step, as they go back and forward in a browser.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -1663,11 +2559,17 @@ impl Render for Viewer {
                 cx.listener(|viewer, _: &MouseDownEvent, _, cx| viewer.go(Step::Next, cx)),
             )
             .on_action(cx.listener(|viewer, _: &PreviousPhoto, _, cx| {
-                viewer.go(Step::Previous, cx);
+                viewer.step_by_key(Step::Previous, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &NextPhoto, _, cx| viewer.go(Step::Next, cx)))
-            .on_action(cx.listener(|viewer, _: &FirstPhoto, _, cx| viewer.go(Step::First, cx)))
-            .on_action(cx.listener(|viewer, _: &LastPhoto, _, cx| viewer.go(Step::Last, cx)))
+            .on_action(cx.listener(|viewer, _: &NextPhoto, _, cx| {
+                viewer.step_by_key(Step::Next, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &FirstPhoto, _, cx| {
+                viewer.step_by_key(Step::First, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &LastPhoto, _, cx| {
+                viewer.step_by_key(Step::Last, cx);
+            }))
             // The keys zoom around the middle of the pane.
             .on_action(cx.listener(|viewer, _: &ZoomIn, _, cx| {
                 viewer.zoom(|state| state.zoom_in(None), cx);
@@ -1683,7 +2585,16 @@ impl Render for Viewer {
             }))
             .size_full()
             .when(!full_screen, |viewer| viewer.child(self.render_toolbar(cx)))
-            .child(self.render_picture(full_screen, cx))
+            // The edit panel, while editing, beside the photo.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_picture(full_screen, cx))
+                    .children(panel),
+            )
             .when(!full_screen, |viewer| {
                 viewer.child(self.render_status_bar(cx))
             })

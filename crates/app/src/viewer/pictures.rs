@@ -7,10 +7,12 @@
 
 use std::cmp::Reverse;
 use std::path::Path;
-use std::sync::Arc;
+use std::slice;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{RenderImage, SharedString};
 use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
+use imangoe_core::grade::{ChannelOrder, Lut, Pipeline, looks};
 use imangoe_core::info::image_info;
 use imangoe_core::thumbnail::{preview, thumbnail};
 
@@ -189,6 +191,46 @@ pub fn shrink(source: &Picture, side: u32) -> Option<Picture> {
     Some(Picture {
         side: target_width.max(target_height),
         image: Arc::new(RenderImage::new([Frame::new(shrunk)])),
+    })
+}
+
+/// A copy of `source` as `pipeline` grades it, through its `table`, for the screen: its vignette
+/// and grain as they look on a picture `scale` of the photo's full size. Its pixels are BGRA, as
+/// the source's are. About 10 ms for a picture fitted to a 1440p screen, on a few threads.
+pub fn graded(source: &Picture, pipeline: &Pipeline, table: &Lut, scale: f64) -> Option<Picture> {
+    let size = source.image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let mut pixels = source.image.as_bytes(0)?.to_vec();
+    table.apply(&mut pixels, ChannelOrder::Bgra);
+    pipeline.add_effects(
+        &mut pixels,
+        width as usize,
+        height as usize,
+        ChannelOrder::Bgra,
+        scale,
+    );
+    let graded = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
+    Some(Picture {
+        side: width.max(height),
+        image: Arc::new(RenderImage::new([Frame::new(graded)])),
+    })
+}
+
+/// Each built-in look worked out, with its table, in the order of [`looks`]. They're the same for
+/// every photo, so they're made once, the first time they're asked for: a few milliseconds each,
+/// so ask off the UI thread.
+pub fn look_grades() -> &'static [(Pipeline, Lut)] {
+    static GRADES: OnceLock<Vec<(Pipeline, Lut)>> = OnceLock::new();
+    GRADES.get_or_init(|| {
+        looks()
+            .iter()
+            .map(|look| {
+                let pipeline = Pipeline::of(slice::from_ref(&look.grade));
+                let table = pipeline.lut();
+                (pipeline, table)
+            })
+            .collect()
     })
 }
 

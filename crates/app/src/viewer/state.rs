@@ -127,6 +127,8 @@ pub struct ViewerState {
     /// Only the photos, in the order supplied by the browser. Rebuilt on a listing change,
     /// not on every keystroke or frame.
     photos: Vec<PathBuf>,
+    /// The `shot_key` of each photo, in the same order: which shot it's of.
+    keys: Vec<String>,
     /// What the viewer steps through, in the order of their first photos: each photo's index in
     /// `photos`. Side by side, these are the shots, the photos of one name; otherwise each photo
     /// is one on its own.
@@ -154,9 +156,11 @@ impl ViewerState {
     /// name if `side_by_side`. The photos' sizes and the viewport can arrive in either order.
     pub fn open(entries: &[Entry], path: &Path, side_by_side: bool) -> Option<Self> {
         let photos = photo_paths(entries);
+        let keys: Vec<String> = photos.iter().map(|photo| shot_key(photo)).collect();
         let mut state = Self {
-            shots: shots(&photos, side_by_side),
+            shots: shots(&keys, side_by_side),
             photos,
+            keys,
             side_by_side,
             path: path.to_owned(),
             index: 0,
@@ -185,7 +189,7 @@ impl ViewerState {
             return;
         }
         self.side_by_side = on;
-        self.shots = shots(&self.photos, on);
+        self.shots = shots(&self.keys, on);
         if let Some(index) = self.shot_of(&self.path) {
             self.index = index;
         }
@@ -201,6 +205,45 @@ impl ViewerState {
             .iter()
             .map(|&photo| self.photos[photo].as_path())
             .collect()
+    }
+
+    /// The open photo's formats: the folder's photos of its name, itself included, in the
+    /// browser's order, side by side or not. None once it's no longer listed.
+    pub fn formats(&self) -> Vec<&Path> {
+        let Some(open) = self.photos.iter().position(|photo| *photo == self.path) else {
+            return Vec::new();
+        };
+        let key = &self.keys[open];
+        self.photos
+            .iter()
+            .zip(&self.keys)
+            .filter(|(_, each)| *each == key)
+            .map(|(photo, _)| photo.as_path())
+            .collect()
+    }
+
+    /// Makes `path`, another of the photos shown, the one open, which the zoom follows. The same
+    /// part of the shot stays in view: at Fit it stays fitted, and zoomed in, the photo stays
+    /// drawn as large as it was, with the same point in the middle. Says whether it did.
+    pub fn open_shown(&mut self, path: &Path) -> bool {
+        if self.path == path || !self.is_shown(path) {
+            return false;
+        }
+        // Worked out with the photo open before, which the new one is drawn in.
+        let before = self.logical_scale();
+        let scale = self.size_of(path).and_then(|size| self.scale_for(size));
+        self.path = path.to_owned();
+        if let (Zoom::Scale(_), Some(scale)) = (self.zoom, scale) {
+            self.zoom = Zoom::Scale(scale as f32);
+        }
+        // The pan is in the photo's own pixels, from the middle, which both photos share.
+        if let (Some(before), Some(after)) = (before, self.logical_scale())
+            && after > 0.0
+        {
+            self.pan = (self.pan.0 * before / after, self.pan.1 * before / after);
+        }
+        self.clamp_pan();
+        true
     }
 
     /// The photos shown, as indexes into `photos`.
@@ -223,9 +266,7 @@ impl ViewerState {
 
     /// The shot of the photos named like `key`.
     fn shot_named(&self, key: &str) -> Option<usize> {
-        self.shots
-            .iter()
-            .position(|shot| shot_key(&self.photos[shot[0]]) == key)
+        self.shots.iter().position(|shot| self.keys[shot[0]] == key)
     }
 
     /// The upright size of the photo the zoom follows: the one open, or if its size can't be
@@ -256,7 +297,8 @@ impl ViewerState {
     /// moved into that slot, Previous the one before it.
     pub fn update_entries(&mut self, entries: &[Entry]) {
         self.photos = photo_paths(entries);
-        self.shots = shots(&self.photos, self.side_by_side);
+        self.keys = self.photos.iter().map(|photo| shot_key(photo)).collect();
+        self.shots = shots(&self.keys, self.side_by_side);
         if let Some(index) = self.shot_of(&self.path) {
             self.index = index;
         } else if self.side_by_side
@@ -695,16 +737,17 @@ fn photo_paths(entries: &[Entry]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What the viewer steps through in `photos`, as indexes into it, in the order of their first
-/// photos: side by side, the photos of each name; otherwise each photo alone.
-fn shots(photos: &[PathBuf], side_by_side: bool) -> Vec<Vec<usize>> {
+/// What the viewer steps through among the photos whose `shot_key`s are `keys`, as indexes, in
+/// the order of their first photos: side by side, the photos of each name; otherwise each photo
+/// alone.
+fn shots(keys: &[String], side_by_side: bool) -> Vec<Vec<usize>> {
     if !side_by_side {
-        return (0..photos.len()).map(|photo| vec![photo]).collect();
+        return (0..keys.len()).map(|photo| vec![photo]).collect();
     }
     let mut shots: Vec<Vec<usize>> = Vec::new();
-    let mut named: HashMap<String, usize> = HashMap::new();
-    for (photo, path) in photos.iter().enumerate() {
-        match named.entry(shot_key(path)) {
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for (photo, key) in keys.iter().enumerate() {
+        match named.entry(key.as_str()) {
             Slot::Occupied(shot) => shots[*shot.get()].push(photo),
             Slot::Vacant(slot) => {
                 slot.insert(shots.len());
@@ -1264,6 +1307,43 @@ mod tests {
         let back = pixel_at(&state, 500.0, 300.0);
         close(back.0, middle.0);
         close(back.1, middle.1);
+    }
+
+    #[test]
+    fn another_photo_shown_can_be_the_one_open_keeping_the_same_part_in_view() {
+        let listing = entries(&["DSC1.ARW", "DSC1.JPG", "DSC2.ARW"]);
+        let (arw, jpg) = (Path::new("DSC1.ARW"), Path::new("DSC1.JPG"));
+        let mut state = ViewerState::open(&listing, arw, true).unwrap();
+        state.set_dimensions(arw, 6000, 4000);
+        state.set_dimensions(jpg, 3000, 2000);
+        state.resize(1000.0, 600.0, 1.0);
+        assert_eq!(state.formats(), paths(&["DSC1.ARW", "DSC1.JPG"]));
+        state.set_zoom(Zoom::Scale(1.0), None);
+        state.pan_by(120.0, -65.0);
+        let drawn = state.bounds_of(jpg).unwrap();
+
+        assert!(state.open_shown(jpg));
+
+        // The JPEG, half the pixels, was drawn at 200% in the ARW's place, and stays so.
+        assert_eq!(state.path(), jpg);
+        assert_eq!(state.zoom(), Zoom::Scale(2.0));
+        let now = state.bounds().unwrap();
+        for (now, drawn) in [
+            (now.left, drawn.left),
+            (now.top, drawn.top),
+            (now.width, drawn.width),
+            (now.height, drawn.height),
+        ] {
+            close(now, drawn);
+        }
+        assert!(!state.open_shown(jpg), "open already");
+        assert!(!state.open_shown(Path::new("DSC2.ARW")), "not shown");
+
+        // Alone, it's the photo shown, and its formats are still its name's.
+        state.set_side_by_side(false);
+        assert_eq!(state.shot(), paths(&["DSC1.JPG"]));
+        assert_eq!(state.formats(), paths(&["DSC1.ARW", "DSC1.JPG"]));
+        assert_eq!(state.position(), Some((2, 3)));
     }
 
     /// Splits a pane for `count` photos.

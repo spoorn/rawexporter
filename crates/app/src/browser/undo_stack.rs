@@ -35,6 +35,8 @@ pub enum ActionKind {
     MoveByFormat,
     /// Copy to…, a paste of what was copied, or a drop that copied.
     Copy,
+    /// Save as JPEG, from edit mode.
+    SaveAsJpeg,
 }
 
 impl ActionKind {
@@ -46,6 +48,7 @@ impl ActionKind {
             Self::Move => "Move",
             Self::MoveByFormat => "Move by Format",
             Self::Copy => "Copy",
+            Self::SaveAsJpeg => "Save as JPEG",
         }
     }
 
@@ -58,12 +61,14 @@ impl ActionKind {
             (Direction::Undo, Self::Move) => "Undo Move",
             (Direction::Undo, Self::MoveByFormat) => "Undo Move by Format",
             (Direction::Undo, Self::Copy) => "Undo Copy",
+            (Direction::Undo, Self::SaveAsJpeg) => "Undo Save as JPEG",
             (Direction::Redo, Self::Rename) => "Redo Rename",
             (Direction::Redo, Self::NewFolder) => "Redo New Folder",
             (Direction::Redo, Self::Delete) => "Redo Delete",
             (Direction::Redo, Self::Move) => "Redo Move",
             (Direction::Redo, Self::MoveByFormat) => "Redo Move by Format",
             (Direction::Redo, Self::Copy) => "Redo Copy",
+            (Direction::Redo, Self::SaveAsJpeg) => "Redo Save as JPEG",
         }
     }
 }
@@ -332,6 +337,26 @@ fn title(direction: Direction, kind: ActionKind, went: &[Change]) -> Option<Stri
                 format!("Made the folder {folder} again")
             })
         }
+        // An undo sends the JPEGs to the Recycle Bin, and a redo brings them back from there.
+        ActionKind::SaveAsJpeg => {
+            let jpegs: Vec<&Path> = went
+                .iter()
+                .filter_map(|change| match change {
+                    Change::MadeFile { path, .. } => Some(path.as_path()),
+                    _ => None,
+                })
+                .collect();
+            let what = match jpegs.as_slice() {
+                [] => return None,
+                [jpeg] => name_of(jpeg),
+                jpegs => format!("{} JPEGs", jpegs.len()),
+            };
+            Some(if undone {
+                format!("Removed {what}")
+            } else {
+                format!("Put {what} back")
+            })
+        }
         ActionKind::Copy if undone => {
             let copies: Vec<&Path> = went
                 .iter()
@@ -370,6 +395,7 @@ fn place(direction: Direction, kind: ActionKind, went: &[Change]) -> Option<Stri
             Some(if undone { ("to", from) } else { ("to", to) })
         }
         Change::Copied { to, .. } => Some((if undone { "from" } else { "to" }, to)),
+        Change::MadeFile { path, .. } => Some((if undone { "from" } else { "in" }, path)),
         _ => None,
     })?;
     let folder = path.parent()?;
@@ -607,6 +633,69 @@ mod tests {
         assert_eq!(
             notice(Direction::Undo, &deleted, &settled).unwrap().1,
             "Restored a.ARW"
+        );
+    }
+
+    #[test]
+    fn says_where_a_saved_jpeg_went_and_came_back() {
+        let saved = action(
+            ActionKind::SaveAsJpeg,
+            vec![Change::MadeFile {
+                path: path("/DCIM/DSC00273 edit.jpg"),
+                stamp: Stamp {
+                    size: 9,
+                    modified: None,
+                },
+                bin: None,
+            }],
+        );
+        let settled = Settled {
+            went: saved.changes.clone(),
+            ..Settled::default()
+        };
+        let folder = Path::new("/DCIM").display();
+
+        assert_eq!(
+            notice(Direction::Undo, &saved, &settled),
+            Some((
+                Tone::Success,
+                "Removed DSC00273 edit.jpg".to_owned(),
+                Some(format!("from {folder}"))
+            ))
+        );
+        assert_eq!(
+            notice(Direction::Redo, &saved, &settled),
+            Some((
+                Tone::Success,
+                "Put DSC00273 edit.jpg back".to_owned(),
+                Some(format!("in {folder}"))
+            ))
+        );
+        assert_eq!(
+            ActionKind::SaveAsJpeg.label(Direction::Undo),
+            "Undo Save as JPEG"
+        );
+
+        // A shot's JPEGs, one of each format, are counted.
+        let made = |name: &str| Change::MadeFile {
+            path: path(&format!("/DCIM/{name}")),
+            stamp: Stamp {
+                size: 9,
+                modified: None,
+            },
+            bin: None,
+        };
+        let shot = action(
+            ActionKind::SaveAsJpeg,
+            vec![made("DSC00001 edit ARW.jpg"), made("DSC00001 edit HIF.jpg")],
+        );
+        let settled = Settled {
+            went: shot.changes.clone(),
+            ..Settled::default()
+        };
+        assert_eq!(
+            notice(Direction::Undo, &shot, &settled).unwrap().1,
+            "Removed 2 JPEGs"
         );
     }
 
