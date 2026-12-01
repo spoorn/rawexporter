@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use super::{Band, Curves, Grade, GradientMap, Grading, Mix, Palette, Stop, Tint};
+use super::{Band, Curves, Grade, GradientMap, Grading, Grain, Mix, Palette, Stop, Tint, Vignette};
 
 /// The groups of looks, in the order the panel shows them.
 pub const GROUPS: [&str; 8] = [
@@ -44,6 +44,22 @@ fn look(group: &'static str, name: &'static str, does: &'static str, grade: Grad
 
 fn tint(hue: f32, strength: f32) -> Tint {
     Tint { hue, strength }
+}
+
+/// A vignette of `amount`, of the size and feather a vignette starts with.
+fn vignette(amount: f32) -> Vignette {
+    Vignette {
+        amount,
+        ..Vignette::default()
+    }
+}
+
+/// Grain of `amount`, of the size grain starts with.
+fn grain(amount: f32) -> Grain {
+    Grain {
+        amount,
+        ..Grain::default()
+    }
 }
 
 /// A color mixer with these bands set: each band's hue, saturation and luminance.
@@ -188,7 +204,7 @@ fn built_in() -> Vec<Look> {
                 contrast: 20.0,
                 saturation: -20.0,
                 fade: 8.0,
-                vignette: -20.0,
+                vignette: vignette(-20.0),
                 grading: Grading {
                     shadows: tint(190.0, 25.0),
                     highlights: tint(40.0, 15.0),
@@ -240,7 +256,7 @@ fn built_in() -> Vec<Look> {
                 highlights: -25.0,
                 saturation: -25.0,
                 fade: 8.0,
-                vignette: -25.0,
+                vignette: vignette(-25.0),
                 grading: Grading {
                     shadows: tint(185.0, 25.0),
                     ..Grading::default()
@@ -257,7 +273,7 @@ fn built_in() -> Vec<Look> {
                 contrast: 35.0,
                 highlights: -30.0,
                 saturation: -15.0,
-                vignette: -35.0,
+                vignette: vignette(-35.0),
                 curves: Curves {
                     rgb: points(&[(0.0, 0.0), (64.0, 52.0), (192.0, 204.0), (255.0, 255.0)]),
                     ..Curves::default()
@@ -274,7 +290,7 @@ fn built_in() -> Vec<Look> {
                 temperature: -40.0,
                 tint: 5.0,
                 saturation: -20.0,
-                vignette: -20.0,
+                vignette: vignette(-20.0),
                 grading: Grading {
                     shadows: tint(225.0, 35.0),
                     ..Grading::default()
@@ -308,7 +324,7 @@ fn built_in() -> Vec<Look> {
                 contrast: -15.0,
                 saturation: -15.0,
                 temperature: 10.0,
-                grain: 20.0,
+                grain: grain(20.0),
                 grading: Grading {
                     shadows: tint(190.0, 10.0),
                     highlights: tint(40.0, 15.0),
@@ -326,7 +342,7 @@ fn built_in() -> Vec<Look> {
                 tint: 5.0,
                 contrast: -5.0,
                 fade: 6.0,
-                grain: 15.0,
+                grain: grain(15.0),
                 mixer: mixer(&[
                     (Band::Green, 0.0, -20.0, 0.0),
                     (Band::Blue, 0.0, -15.0, 0.0),
@@ -342,7 +358,7 @@ fn built_in() -> Vec<Look> {
             Grade {
                 contrast: 10.0,
                 saturation: 10.0,
-                vignette: -15.0,
+                vignette: vignette(-15.0),
                 curves: Curves {
                     red: points(&[(0.0, 0.0), (64.0, 50.0), (192.0, 210.0), (255.0, 255.0)]),
                     blue: points(&[(0.0, 28.0), (255.0, 222.0)]),
@@ -436,8 +452,8 @@ fn built_in() -> Vec<Look> {
             Grade {
                 saturation: -100.0,
                 contrast: 40.0,
-                vignette: -20.0,
-                grain: 15.0,
+                vignette: vignette(-20.0),
+                grain: grain(15.0),
                 mixer: mixer(&[
                     (Band::Blue, 0.0, 0.0, -40.0),
                     (Band::Aqua, 0.0, 0.0, -30.0),
@@ -581,7 +597,7 @@ fn built_in() -> Vec<Look> {
             "Black and white, reds kept",
             Grade {
                 contrast: 35.0,
-                vignette: -30.0,
+                vignette: vignette(-30.0),
                 mixer: mixer(&[
                     (Band::Red, 0.0, 20.0, 0.0),
                     (Band::Orange, 0.0, -60.0, 0.0),
@@ -686,8 +702,8 @@ fn built_in() -> Vec<Look> {
             "Green monochrome screen",
             Grade {
                 contrast: 25.0,
-                vignette: -25.0,
-                grain: 10.0,
+                vignette: vignette(-25.0),
+                grain: grain(10.0),
                 gradient: gradient(
                     &[
                         (0.0, 0x010801),

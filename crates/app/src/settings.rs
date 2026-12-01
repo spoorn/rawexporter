@@ -1,10 +1,10 @@
 //! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
 //! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
 //! shape and the folder tree's width, whether the viewer showed photos side by side, and where
-//! Move by Format last moved each format. They live in `%APPDATA%\imangoe\settings.json` and are
-//! saved whenever they change.
+//! Move by Format last moved each format; and the looks the user saved, My looks. They live in
+//! `%APPDATA%\imangoe\settings.json` and are saved whenever they change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,8 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Window};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use imangoe_core::fileops::OnConflict;
-use serde::{Deserialize, Serialize};
+use imangoe_core::grade::Grade;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::browser::{ThumbnailShape, ViewMode};
 
@@ -173,7 +174,47 @@ pub struct MoveSettings {
     pub on_conflict: SavedConflict,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A look the user saved: the grades of the edit it was saved from, which it applies in turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedLook {
+    /// Tells it from the others for as long as it's kept, renamed or not.
+    pub id: u64,
+    pub name: String,
+    pub grades: Vec<Grade>,
+}
+
+/// My looks as the file has them: one that can't be read is left out rather than all of them,
+/// and so is everything but a list.
+fn looks_that_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SavedLook>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(looks) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(looks
+        .into_iter()
+        .filter_map(|look| serde_json::from_value(look).ok())
+        .collect())
+}
+
+/// `looks` as the app can use them: each grade within its sliders' ranges, and each look with an
+/// id no other has, the first keeping it and the others taking new ones.
+fn tidy_looks(looks: Vec<SavedLook>) -> Vec<SavedLook> {
+    let mut next = looks.iter().map(|look| look.id).max().unwrap_or(0);
+    let mut seen = HashSet::new();
+    looks
+        .into_iter()
+        .map(|mut look| {
+            if !seen.insert(look.id) {
+                next += 1;
+                look.id = next;
+            }
+            look.grades = look.grades.iter().map(Grade::clamped).collect();
+            look
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
@@ -196,6 +237,9 @@ pub struct Settings {
     /// Formats Side by Side was left.
     pub side_by_side: bool,
     pub move_by_format: MoveSettings,
+    /// The looks the user saved, My looks, in the order they were saved.
+    #[serde(deserialize_with = "looks_that_read")]
+    pub my_looks: Vec<SavedLook>,
 }
 
 impl Default for Settings {
@@ -212,6 +256,7 @@ impl Default for Settings {
             tree_width: DEFAULT_TREE_WIDTH,
             side_by_side: false,
             move_by_format: MoveSettings::default(),
+            my_looks: Vec::new(),
         }
     }
 }
@@ -219,7 +264,8 @@ impl Default for Settings {
 impl Settings {
     /// Reads the settings at `path`. A missing file gives the defaults, and so does one that
     /// can't be read or parsed, so a damaged file never stops the app from starting. Missing
-    /// fields get their defaults and unknown ones are ignored.
+    /// fields get their defaults and unknown ones are ignored; a look that can't be read is left
+    /// out.
     pub fn load(path: &Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
@@ -231,6 +277,7 @@ impl Settings {
         settings.tree_width = settings
             .tree_width
             .clamp(*TREE_WIDTHS.start(), *TREE_WIDTHS.end());
+        settings.my_looks = tidy_looks(std::mem::take(&mut settings.my_looks));
         settings
     }
 
@@ -353,7 +400,52 @@ mod tests {
                 ]),
                 on_conflict: SavedConflict::KeepBoth,
             },
+            my_looks: vec![SavedLook {
+                id: 1,
+                name: "Warm skin".to_owned(),
+                grades: vec![
+                    imangoe_core::grade::looks()[2].grade.clone(),
+                    Grade {
+                        exposure: 0.25,
+                        ..Grade::default()
+                    },
+                ],
+            }],
         }
+    }
+
+    #[test]
+    fn a_look_that_cant_be_read_is_left_out_and_the_rest_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(
+            &file,
+            r#"{
+                "theme": "dark",
+                "my_looks": [
+                    { "id": 4, "name": "Teal", "grades": [{ "contrast": 20 }] },
+                    { "id": 5, "name": "Broken", "grades": "not grades" },
+                    { "id": 4, "name": "Same id", "grades": [{ "contrast": 900 }] }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let settings = Settings::load(&file);
+
+        assert_eq!(settings.theme, ThemeChoice::Dark);
+        let looks: Vec<(u64, &str, f32)> = settings
+            .my_looks
+            .iter()
+            .map(|look| (look.id, look.name.as_str(), look.grades[0].contrast))
+            .collect();
+        // The one with an id taken gets one of its own, and its grade is kept within range.
+        assert_eq!(looks, [(4, "Teal", 20.0), (5, "Same id", 100.0)]);
+
+        fs::write(&file, r#"{ "theme": "light", "my_looks": "none" }"#).unwrap();
+        let settings = Settings::load(&file);
+        assert_eq!(settings.theme, ThemeChoice::Light);
+        assert!(settings.my_looks.is_empty());
     }
 
     #[test]

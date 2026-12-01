@@ -208,6 +208,9 @@ Left out of it, for later:
 - A gradient map's colors are evenly spaced from dark to light; the looks'
   own put theirs anywhere. Dragging a color along the strip would place it.
 - The curve editor takes the mouse alone: no keys to nudge a point.
+- My looks are shown newest first and can only be renamed or deleted: not
+  put in an order of the user's, changed in place, or shared as a file. A
+  look deleted can't be brought back.
 
 ## Crisp pixels when zoomed in past 100%
 

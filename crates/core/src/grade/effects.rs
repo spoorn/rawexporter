@@ -11,6 +11,9 @@ use super::lut::ChannelOrder;
 /// How finely [`ENCODED`] covers linear light.
 const ENCODE_SIZE: usize = 4096;
 
+/// The largest grain, in pixels of the photo's full size, across; the smallest is one.
+const LARGEST_GRAIN: f64 = 8.0;
+
 /// The linear light of each level a channel has.
 static DECODED: LazyLock<[f64; 256]> =
     LazyLock::new(|| std::array::from_fn(|level| decode(level as f64 / 255.0)));
@@ -22,27 +25,69 @@ static ENCODED: LazyLock<Vec<f64>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Adds the vignette and grain to `pixels`, `width` by `height` in `order`. `vignette`, −1 to 1,
-/// darkens the corners by up to 1.6 stops, or lightens them, the same at any size as it's
-/// measured from the frame. `grain`, 0 to 1, is noise of about a pixel and a half, strongest in
-/// the midtones; on a picture at `scale` of the photo's full size it's as faint as it would look
-/// shrunk that much. Alpha stays.
+/// An edit's vignette and grain, worked out from its grades.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Effects {
+    /// −1 to 1: the corners darker for negative, by up to 1.6 stops, or lighter.
+    pub vignette: f64,
+    /// 0 to 1: how far in from the corners the vignette reaches.
+    pub size: f64,
+    /// 0 to 1: how gently it comes in.
+    pub feather: f64,
+    /// 0 to 1.
+    pub grain: f64,
+    /// 0 to 1: from grains a pixel of the photo's full size across to [`LARGEST_GRAIN`].
+    pub grain_size: f64,
+}
+
+impl Effects {
+    /// Whether it adds anything to a picture.
+    pub fn add_anything(&self) -> bool {
+        self.vignette != 0.0 || self.grain != 0.0
+    }
+}
+
+/// How much of the vignette a pixel gets, 0 to 1, `reach` of the way out from the middle to a
+/// corner: none in the middle, rising across a band around it, an ellipse of the frame's shape.
+/// `size` moves the band in from the corners and `feather` widens it; at 0.5 each it rises from
+/// 0.3 of the way out to 1.05.
+fn vignette_mask(reach: f64, size: f64, feather: f64) -> f64 {
+    let middle = 0.675 - 0.6 * (size - 0.5);
+    let half = (0.05 + 1.4 * feather) / 2.0;
+    smoothstep(middle - half, middle + half, reach)
+}
+
+/// Adds the vignette and grain `effects` says to `pixels`, `width` by `height` in `order`, a
+/// picture of the photo at `scale` of its full size. The vignette, up to 1.6 stops, is the same
+/// at any size, as it's measured from the frame. The grain is noise strongest in the midtones,
+/// of grains as large as `effects` says in the full size's pixels: larger than the picture's
+/// pixels, they're the full size's own, as a picture of the photo shows them at any size;
+/// smaller, each pixel has its own, as faint as grains that small would look shrunk to it.
+/// Alpha stays.
 pub(super) fn apply(
     pixels: &mut [u8],
     width: usize,
     height: usize,
     order: ChannelOrder,
-    vignette: f64,
-    grain: f64,
+    effects: &Effects,
     scale: f64,
 ) {
-    if (vignette == 0.0 && grain == 0.0) || width == 0 || height == 0 {
+    if !effects.add_anything() || width == 0 || height == 0 {
         return;
     }
-    let amplitude = grain * 0.07 * 255.0 * scale.min(1.0);
+    let Effects {
+        vignette,
+        size,
+        feather,
+        grain,
+        grain_size,
+    } = *effects;
+    // How many of the picture's pixels a grain is across.
+    let spacing = LARGEST_GRAIN.powf(grain_size.clamp(0.0, 1.0)) * scale;
+    let amplitude = grain * 0.07 * 255.0 * spacing.min(1.0);
     let offsets = order.offsets();
     in_parallel(pixels, width * 4, |first_row, rows| {
-        let mut noise = (grain != 0.0).then(|| Grain::new(width, height));
+        let mut noise = (grain != 0.0).then(|| Noise::new(width, height, spacing));
         for (y, line) in (first_row..).zip(rows.chunks_exact_mut(width * 4)) {
             let dy = (y as f64 + 0.5) / height as f64 - 0.5;
             let grain_row = noise.as_mut().map(|noise| noise.row(y));
@@ -52,7 +97,7 @@ pub(super) fn apply(
                 if vignette != 0.0 {
                     let dx = (x as f64 + 0.5) / width as f64 - 0.5;
                     let reach = (dx * dx + dy * dy).sqrt() / FRAC_1_SQRT_2;
-                    let mask = smoothstep(0.3, 1.05, reach);
+                    let mask = vignette_mask(reach, size, feather);
                     if mask > 0.0 {
                         let gain = 2_f64.powf(1.6 * vignette * mask) * ENCODE_SIZE as f64;
                         rgb = levels.map(|level| {
@@ -85,10 +130,45 @@ fn hash(x: u32, y: u32, seed: u32) -> f64 {
     f64::from(h) / 4_294_967_296.0
 }
 
-/// The grain of a picture, row by row: each pixel's noise is the sum of four even ones, near a
-/// bell curve, softened with its neighbors by a 3×3 blur, with a mean of 0 and a standard
-/// deviation of 1.
-struct Grain {
+/// A number near a bell curve for a point and the first of four seeds, the sum of four even ones:
+/// a mean of 0 and a standard deviation of 1.
+fn bell(x: u32, y: u32, first_seed: u32) -> f32 {
+    let sum = (first_seed..first_seed + 4)
+        .map(|seed| hash(x, y, seed))
+        .sum::<f64>();
+    ((sum - 2.0) * 3_f64.sqrt()) as f32
+}
+
+/// The grain of a picture, row by row, with a mean of 0 and a standard deviation of 1.
+enum Noise {
+    /// Grains no larger than the picture's pixels: each pixel's own.
+    Fine(Fine),
+    /// Grains larger than the picture's pixels.
+    Coarse(Coarse),
+}
+
+impl Noise {
+    /// The grain of a picture `width` by `height` whose grains are `spacing` of its pixels across.
+    fn new(width: usize, height: usize, spacing: f64) -> Self {
+        if spacing > 1.0 {
+            Self::Coarse(Coarse::new(width, spacing))
+        } else {
+            Self::Fine(Fine::new(width, height))
+        }
+    }
+
+    /// The grain of row `y`, for each pixel of it. Quickest asked for row after row.
+    fn row(&mut self, y: usize) -> Vec<f32> {
+        match self {
+            Self::Fine(fine) => fine.row(y),
+            Self::Coarse(coarse) => coarse.row(y),
+        }
+    }
+}
+
+/// Grains no larger than a pixel: each pixel's noise near a bell curve, softened with its
+/// neighbors by a 3×3 blur, with a mean of 0 and a standard deviation of 1.
+struct Fine {
     width: usize,
     height: usize,
     /// The noise of a row before softening.
@@ -102,7 +182,7 @@ struct Grain {
     row: Vec<f32>,
 }
 
-impl Grain {
+impl Fine {
     fn new(width: usize, height: usize) -> Self {
         Self {
             width,
@@ -147,14 +227,118 @@ impl Grain {
     fn soften(&mut self, y: usize, out: &mut [f32]) {
         let row = y as u32;
         for (x, raw) in self.raw.iter_mut().enumerate() {
-            let column = x as u32;
-            let sum = (1..=4).map(|seed| hash(column, row, seed)).sum::<f64>();
-            *raw = ((sum - 2.0) * 3_f64.sqrt()) as f32;
+            *raw = bell(x as u32, row, 1);
         }
         let last = self.width - 1;
         for (x, out) in out.iter_mut().enumerate() {
             *out = self.raw[x.saturating_sub(1)] + 2.0 * self.raw[x] + self.raw[(x + 1).min(last)];
         }
+    }
+}
+
+/// Where the pixel `at` falls among lattice points `spacing` pixels apart, the first over the
+/// middle of the first `spacing` pixels: the point before it, and how far on toward the next, 0
+/// to 1.
+fn on_lattice(at: usize, spacing: f64) -> (i64, f64) {
+    let place = (at as f64 + 0.5) / spacing - 0.5;
+    let before = place.floor();
+    (before as i64, place - before)
+}
+
+/// The cubic B-spline's weights of the four lattice points around a pixel `t` of the way from
+/// the second to the third, scaled so their squares add up to 1: noise with a standard deviation
+/// of 1 at the points keeps it between them.
+fn weights(t: f64) -> [f32; 4] {
+    let (t2, t3) = (t * t, t * t * t);
+    let weights = [
+        (1.0 - t).powi(3) / 6.0,
+        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+        t3 / 6.0,
+    ];
+    let norm = weights
+        .iter()
+        .map(|weight| weight * weight)
+        .sum::<f64>()
+        .sqrt();
+    weights.map(|weight| (weight / norm) as f32)
+}
+
+/// Grains larger than a pixel: noise near a bell curve on a lattice of points a grain apart,
+/// smoothed between them by a cubic B-spline, with a mean of 0 and a standard deviation of 1.
+/// The lattice is laid over the photo's full size, a grain apart there, so a picture of the photo
+/// at any size takes the same grains from it.
+struct Coarse {
+    /// How many pixels apart the lattice's points are.
+    spacing: f64,
+    /// The lattice's first column any pixel takes.
+    first: i64,
+    /// For each pixel of a row: the first of the four lattice columns it takes, counted from
+    /// `first`, and their weights.
+    columns: Vec<(usize, [f32; 4])>,
+    /// Lattice rows made, by their place: those the last pixel row asked for took.
+    rows: Vec<(i64, Vec<f32>)>,
+    /// The lattice rows a pixel row takes, weighted and added, for each lattice column.
+    across: Vec<f32>,
+}
+
+impl Coarse {
+    fn new(width: usize, spacing: f64) -> Self {
+        let first = on_lattice(0, spacing).0 - 1;
+        let columns: Vec<(usize, [f32; 4])> = (0..width)
+            .map(|x| {
+                let (before, t) = on_lattice(x, spacing);
+                ((before - 1 - first) as usize, weights(t))
+            })
+            .collect();
+        let span = columns.last().map_or(0, |&(at, _)| at + 4);
+        Self {
+            spacing,
+            first,
+            columns,
+            rows: Vec::new(),
+            across: vec![0.0; span],
+        }
+    }
+
+    /// The lattice's row `j`, a point for each lattice column from `first`.
+    fn lattice_row(&self, j: i64) -> Vec<f32> {
+        (0..self.across.len())
+            .map(|i| bell((self.first + i as i64) as u32, j as u32, 5))
+            .collect()
+    }
+
+    /// The grain of row `y`, for each pixel of it. Quickest asked for row after row.
+    fn row(&mut self, y: usize) -> Vec<f32> {
+        let (before, t) = on_lattice(y, self.spacing);
+        let taken = before - 1..=before + 2;
+        self.rows.retain(|(j, _)| taken.contains(j));
+        for j in taken {
+            if !self.rows.iter().any(|(made, _)| *made == j) {
+                let row = self.lattice_row(j);
+                self.rows.push((j, row));
+            }
+        }
+        self.across.fill(0.0);
+        for (k, weight) in weights(t).into_iter().enumerate() {
+            let j = before - 1 + k as i64;
+            if let Some((_, points)) = self.rows.iter().find(|(made, _)| *made == j) {
+                for (sum, point) in self.across.iter_mut().zip(points) {
+                    *sum += weight * point;
+                }
+            }
+        }
+        self.columns
+            .iter()
+            .map(|&(at, weights)| {
+                let points = &self.across[at..at + 4];
+                weights
+                    .iter()
+                    .zip(points)
+                    .map(|(weight, point)| weight * point)
+                    .sum()
+            })
+            .collect()
     }
 }
 
@@ -166,19 +350,23 @@ mod tests {
         [level, level, level, 255].repeat(width * height)
     }
 
+    /// A vignette and grain of these amounts, shaped as they start.
+    fn effects(vignette: f64, grain: f64) -> Effects {
+        Effects {
+            vignette,
+            size: 0.5,
+            feather: 0.5,
+            grain,
+            grain_size: 0.0,
+        }
+    }
+
     #[test]
     fn the_vignette_darkens_the_corners_and_leaves_the_middle() {
         let (width, height) = (300, 200);
         let mut pixels = grey(width, height, 180);
-        apply(
-            &mut pixels,
-            width,
-            height,
-            ChannelOrder::Rgba,
-            -0.5,
-            0.0,
-            1.0,
-        );
+        let darker = effects(-0.5, 0.0);
+        apply(&mut pixels, width, height, ChannelOrder::Rgba, &darker, 1.0);
         let at = |x: usize, y: usize| pixels[(y * width + x) * 4];
         assert_eq!(at(150, 100), 180, "the middle stays");
         assert!(at(0, 0) < 150, "a corner darker: {}", at(0, 0));
@@ -193,20 +381,74 @@ mod tests {
             small_width,
             small_height,
             ChannelOrder::Bgra,
-            -0.5,
-            0.0,
+            &darker,
             0.5,
         );
         assert!((i32::from(small[0]) - i32::from(at(0, 0))).abs() <= 2);
     }
 
     #[test]
+    fn a_larger_vignette_reaches_further_in_and_a_softer_one_comes_in_more_gently() {
+        let (width, height) = (400, 400);
+        let shaded = |size: f64, feather: f64| {
+            let mut pixels = grey(width, height, 180);
+            let effects = Effects {
+                size,
+                feather,
+                ..effects(-1.0, 0.0)
+            };
+            apply(
+                &mut pixels,
+                width,
+                height,
+                ChannelOrder::Rgba,
+                &effects,
+                1.0,
+            );
+            pixels
+        };
+        let at = |pixels: &[u8], x: usize, y: usize| pixels[(y * width + x) * 4];
+
+        // A third of the way out to the corners, across from the middle.
+        let (small, large) = (shaded(0.0, 0.5), shaded(1.0, 0.5));
+        assert_eq!(at(&small, 299, 200), 180, "a small vignette leaves it");
+        assert!(at(&large, 299, 200) < 150, "a large one reaches it");
+        assert!(
+            at(&small, 0, 0) < 180,
+            "a small one still darkens the corners"
+        );
+
+        // Six tenths of the way out to a corner, and three quarters, on either side of where the
+        // vignette is half as strong: no feather draws a hard edge between, much a gentle rise.
+        let (hard, soft) = (shaded(0.5, 0.0), shaded(0.5, 1.0));
+        let (inside, outside) = ((80, 80), (50, 50));
+        assert_eq!(at(&hard, inside.0, inside.1), 180);
+        assert!(at(&hard, outside.0, outside.1) < 120);
+        assert!(at(&soft, inside.0, inside.1) < 170);
+        assert!(at(&soft, outside.0, outside.1) > at(&hard, outside.0, outside.1));
+    }
+
+    #[test]
     fn grain_is_the_same_every_time_and_keeps_the_brightness() {
         let (width, height) = (400, 300);
         let mut once = grey(width, height, 128);
-        apply(&mut once, width, height, ChannelOrder::Rgba, 0.0, 0.5, 1.0);
+        apply(
+            &mut once,
+            width,
+            height,
+            ChannelOrder::Rgba,
+            &effects(0.0, 0.5),
+            1.0,
+        );
         let mut again = grey(width, height, 128);
-        apply(&mut again, width, height, ChannelOrder::Rgba, 0.0, 0.5, 1.0);
+        apply(
+            &mut again,
+            width,
+            height,
+            ChannelOrder::Rgba,
+            &effects(0.0, 0.5),
+            1.0,
+        );
         assert_eq!(once, again);
 
         let (mean, deviation) = spread(&once);
@@ -225,8 +467,7 @@ mod tests {
             width,
             height,
             ChannelOrder::Rgba,
-            0.0,
-            0.5,
+            &effects(0.0, 0.5),
             0.25,
         );
         let (_, shrunk_deviation) = spread(&shrunk);
@@ -234,6 +475,81 @@ mod tests {
             (shrunk_deviation / deviation - 0.25).abs() < 0.05,
             "{shrunk_deviation}"
         );
+    }
+
+    #[test]
+    fn larger_grain_is_smoother_and_as_strong() {
+        let (width, height) = (300, 200);
+        let grainy = |grain_size: f64| {
+            let mut pixels = grey(width, height, 128);
+            let effects = Effects {
+                grain_size,
+                ..effects(0.0, 1.0)
+            };
+            apply(
+                &mut pixels,
+                width,
+                height,
+                ChannelOrder::Rgba,
+                &effects,
+                1.0,
+            );
+            pixels
+        };
+
+        let (fine, coarse) = (grainy(0.0), grainy(1.0));
+
+        let (_, fine_deviation) = spread(&fine);
+        let (coarse_mean, coarse_deviation) = spread(&coarse);
+        assert!((coarse_mean - 128.0).abs() < 2.0, "{coarse_mean}");
+        assert!(
+            (coarse_deviation / fine_deviation - 1.0).abs() < 0.15,
+            "{coarse_deviation} against {fine_deviation}"
+        );
+        let (fine_alike, coarse_alike) = (neighbors(&fine, width), neighbors(&coarse, width));
+        assert!(fine_alike < 0.8, "{fine_alike}");
+        assert!(coarse_alike > 0.9, "{coarse_alike}");
+        assert_eq!(grainy(1.0), coarse, "the same every time");
+        let between = grainy(0.5);
+        assert!(neighbors(&between, width) > fine_alike);
+        assert!(neighbors(&between, width) < coarse_alike);
+    }
+
+    #[test]
+    fn grain_larger_than_a_pixel_is_the_full_sizes_at_any_size() {
+        let (width, height) = (400, 300);
+        let effects = Effects {
+            grain_size: 1.0,
+            ..effects(0.0, 1.0)
+        };
+        let mut full = grey(width, height, 128);
+        apply(&mut full, width, height, ChannelOrder::Rgba, &effects, 1.0);
+        let (half_width, half_height) = (width / 2, height / 2);
+        let mut half = grey(half_width, half_height, 128);
+        apply(
+            &mut half,
+            half_width,
+            half_height,
+            ChannelOrder::Rgba,
+            &effects,
+            0.5,
+        );
+
+        // Each pixel at half size against the four of the full size it stands for.
+        let red = |x: usize, y: usize| f64::from(full[(y * width + x) * 4]);
+        let shrunk: Vec<f64> = (0..half_height)
+            .flat_map(|y| (0..half_width).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let (x, y) = (2 * x, 2 * y);
+                (red(x, y) + red(x + 1, y) + red(x, y + 1) + red(x + 1, y + 1)) / 4.0
+            })
+            .collect();
+        let reds: Vec<f64> = half
+            .chunks_exact(4)
+            .map(|pixel| f64::from(pixel[0]))
+            .collect();
+        let alike = correlation(&shrunk, &reds);
+        assert!(alike > 0.95, "{alike}");
     }
 
     /// The mean and standard deviation of the red of `pixels`.
@@ -247,12 +563,47 @@ mod tests {
         (mean, variance.sqrt())
     }
 
+    /// How alike `a` and `b` go up and down: their correlation, −1 to 1.
+    fn correlation(a: &[f64], b: &[f64]) -> f64 {
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        let (mean_a, mean_b) = (mean(a), mean(b));
+        let mut products = 0.0;
+        let (mut squares_a, mut squares_b) = (0.0, 0.0);
+        for (a, b) in a.iter().zip(b) {
+            products += (a - mean_a) * (b - mean_b);
+            squares_a += (a - mean_a).powi(2);
+            squares_b += (b - mean_b).powi(2);
+        }
+        products / (squares_a * squares_b).sqrt()
+    }
+
+    /// How alike the red of each pixel of `pixels`, `width` wide, is to its right neighbor's.
+    fn neighbors(pixels: &[u8], width: usize) -> f64 {
+        let reds: Vec<f64> = pixels
+            .chunks_exact(4)
+            .map(|pixel| f64::from(pixel[0]))
+            .collect();
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for row in reds.chunks_exact(width) {
+            left.extend_from_slice(&row[..width - 1]);
+            right.extend_from_slice(&row[1..]);
+        }
+        correlation(&left, &right)
+    }
+
     #[test]
     fn grain_rows_come_out_the_same_in_any_order() {
-        let mut in_order = Grain::new(50, 20);
+        let mut in_order = Fine::new(50, 20);
         let rows: Vec<Vec<f32>> = (0..20).map(|y| in_order.row(y)).collect();
-        let mut out_of_order = Grain::new(50, 20);
+        let mut out_of_order = Fine::new(50, 20);
         for y in [7, 3, 19, 0, 12] {
+            assert_eq!(out_of_order.row(y), rows[y], "row {y}");
+        }
+
+        let mut in_order = Coarse::new(50, 3.5);
+        let rows: Vec<Vec<f32>> = (0..20).map(|y| in_order.row(y)).collect();
+        let mut out_of_order = Coarse::new(50, 3.5);
+        for y in [7, 3, 19, 0, 12, 13] {
             assert_eq!(out_of_order.row(y), rows[y], "row {y}");
         }
     }
@@ -260,7 +611,14 @@ mod tests {
     #[test]
     fn nothing_to_add_changes_nothing() {
         let mut pixels = grey(64, 64, 77);
-        apply(&mut pixels, 64, 64, ChannelOrder::Rgba, 0.0, 0.0, 1.0);
+        apply(
+            &mut pixels,
+            64,
+            64,
+            ChannelOrder::Rgba,
+            &effects(0.0, 0.0),
+            1.0,
+        );
         assert_eq!(pixels, grey(64, 64, 77));
     }
 }

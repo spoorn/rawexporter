@@ -1,10 +1,12 @@
 //! The edit panel, to the right of the photo in edit mode. Looks come first: None, Previous, and
-//! the built-in looks of the group picked, each a thumbnail of the photo with that look alone,
-//! then the look's Amount. Light and Color follow, then the color mixer, by band, the palette, of
-//! up to three colors, color grading, a tint for each range of tones, the gradient map, of two to
-//! four colors picked, and curves, drawn over the photo's histogram. Done, Copy and Save as JPEG…
-//! stay at the bottom. Which sections are open, the look group, the band and the curve's channel
-//! stay as they were left this session.
+//! the looks of the group picked, each a thumbnail of the photo with that look alone, then the
+//! look's Amount. The last group is My looks, the looks the user saved with Save as Look…, each
+//! with Rename… and Delete… in its right-click menu. Light and Color follow, then the color mixer,
+//! by band, the palette, of up to three colors, color grading, a tint for each range of tones,
+//! the gradient map, of two to four colors picked, curves, drawn over the photo's histogram, and
+//! effects: the vignette and grain. Done, Copy and Save as JPEG… stay at the bottom. Which
+//! sections are open, the look group, the band and the curve's channel stay as they were left
+//! this session.
 //!
 //! The panel keeps the [`EditState`] and says whenever it changed ([`PanelEvent::Edited`]), for the
 //! viewer to grade the photo again and the menus to follow. A slider changes the edit as it's
@@ -19,6 +21,7 @@ use gpui_kit::component::accordion::Accordion;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -33,15 +36,16 @@ use gpui_kit::{
     RenderImage, Rgba, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div,
     fill, hsla, img, linear_color_stop, linear_gradient, point, px, quad, size,
 };
-use imangoe_core::grade::{Band, Curve, GROUPS, Histogram, Pipeline, looks};
+use imangoe_core::grade::{Band, Curve, GROUPS, Grade, Histogram, Pipeline, looks};
 
-use super::curves;
 use super::edit::{
     Adjustments, Channel, Control, EditState, MAX_GRADIENT_COLORS, MIN_GRADIENT_COLORS, MixSetting,
-    PALETTE_COLORS, TintSetting, ToneRange,
+    PALETTE_COLORS, Picked, TintSetting, ToneRange,
 };
 use super::pictures::{self, Picture};
+use super::{curves, my_looks};
 use crate::commands;
+use crate::name_dialog::{self, Request, Rules};
 
 /// How wide the panel is, in logical pixels.
 pub const PANEL_WIDTH: f32 = 300.;
@@ -59,6 +63,10 @@ const POINT_REACH: f32 = 9.;
 const DRAGGED_OFF: f32 = 24.;
 /// How many colors a hue slider's strip is drawn with.
 const HUE_STRIP: usize = 36;
+/// The name of the last group of looks: the user's own.
+const MY_LOOKS: &str = "My looks";
+/// The place of My looks among the groups, after the built-in ones.
+const MY_LOOKS_GROUP: usize = GROUPS.len();
 
 /// What the panel tells the viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,10 +105,11 @@ pub enum PanelSection {
     ColorGrading,
     GradientMap,
     Curves,
+    Effects,
 }
 
 impl PanelSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Looks,
         Self::Light,
         Self::Color,
@@ -109,6 +118,7 @@ impl PanelSection {
         Self::ColorGrading,
         Self::GradientMap,
         Self::Curves,
+        Self::Effects,
     ];
 
     pub fn title(self) -> &'static str {
@@ -121,6 +131,7 @@ impl PanelSection {
             Self::ColorGrading => "Color grading",
             Self::GradientMap => "Gradient map",
             Self::Curves => "Curves",
+            Self::Effects => "Effects",
         }
     }
 }
@@ -130,8 +141,8 @@ impl PanelSection {
 pub struct Layout {
     /// Which of the sections are open, in [`PanelSection::ALL`]'s order: the first three at
     /// first.
-    pub open: [bool; 8],
-    /// The group of looks shown, by its place in `GROUPS`.
+    pub open: [bool; 9],
+    /// The group of looks shown, by its place in `GROUPS`, or after them, My looks.
     pub group: usize,
     /// The color mixer's band shown.
     pub band: Band,
@@ -165,13 +176,20 @@ impl Global for PanelLayout {}
 struct Thumbnails {
     /// The picture they're made of, by its image's id, and its longer side.
     source: Option<(ImageId, u32)>,
+    /// That picture shrunk, which the thumbnails are made of, and its scale of the photo's full
+    /// size: kept for the looks saved later.
+    small: Option<(Picture, f64)>,
     /// The photo as it is, for None.
     none: Option<Arc<RenderImage>>,
     /// The photo with the last edit left, for Previous.
     previous: Option<Arc<RenderImage>>,
     /// Each built-in look's, in the order of `looks()`.
     looks: Vec<Option<Arc<RenderImage>>>,
+    /// My looks', by their ids, `None` for one that couldn't be made.
+    mine: Vec<(u64, Option<Arc<RenderImage>>)>,
     making: Option<Task<()>>,
+    /// Making the thumbnails of My looks that have none.
+    making_mine: Option<Task<()>>,
     /// Thumbnails let go of, whose copies on the GPU go as the panel is next drawn.
     retired: Vec<Arc<RenderImage>>,
 }
@@ -180,20 +198,59 @@ impl Thumbnails {
     /// Every thumbnail it has, which may have a copy on the GPU.
     fn all(&mut self) -> Vec<Arc<RenderImage>> {
         let looks = self.looks.drain(..).flatten();
+        let mine = self.mine.drain(..).filter_map(|(_, image)| image);
         self.none
             .take()
             .into_iter()
             .chain(self.previous.take())
             .chain(looks)
+            .chain(mine)
             .collect()
+    }
+
+    /// The thumbnail of the look of My looks with the id `id`, if it's made.
+    fn of_mine(&self, id: u64) -> Option<Arc<RenderImage>> {
+        self.mine
+            .iter()
+            .find(|(made, _)| *made == id)
+            .and_then(|(_, image)| image.clone())
     }
 }
 
 /// What a thumbnail-making task made.
 struct Made {
+    /// The picture the thumbnails are made of, which None shows, and its scale of the photo's
+    /// full size.
     none: Picture,
+    scale: f64,
     previous: Option<Picture>,
     looks: Vec<Option<Picture>>,
+    mine: Vec<(u64, Option<Picture>)>,
+}
+
+/// The thumbnails of `looks`, each the grades of one of My looks by its id, made of `small`, a
+/// picture at `scale` of the photo's full size.
+fn thumbnails_of_mine(
+    small: &Picture,
+    scale: f64,
+    looks: &[(u64, Vec<Grade>)],
+) -> Vec<(u64, Option<Picture>)> {
+    looks
+        .iter()
+        .map(|(id, grades)| {
+            let pipeline = Pipeline::of(grades);
+            let picture = pictures::graded(small, &pipeline, &pipeline.lut(), scale);
+            (*id, picture.map(|(picture, _)| picture))
+        })
+        .collect()
+}
+
+/// The grades of each of My looks, by its id.
+fn grades_of_mine(cx: &App) -> Vec<(u64, Vec<Grade>)> {
+    my_looks::mine(cx)
+        .iter()
+        .map(|look| (look.id, look.grades.clone()))
+        .collect()
 }
 
 /// A point of a curve being dragged.
@@ -371,10 +428,107 @@ impl EditPanel {
         cx.notify();
     }
 
-    /// Picks a built-in look, by its place among `looks()`, or none.
-    fn pick_look(&mut self, look: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Picks a look, or none.
+    fn pick_look(&mut self, look: Option<Picked>, window: &mut Window, cx: &mut Context<Self>) {
         self.state.pick_look(look);
         self.edited(window, cx);
+    }
+
+    /// Asks for a name, then saves the edit as one of My looks, as a look of its own: what it
+    /// does at 100% is what the edit does. The My looks group shows it then.
+    pub fn save_as_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.changes_anything() {
+            return;
+        }
+        let grades = self.state.edit().as_look();
+        let taken = my_looks::names_taken(my_looks::mine(cx), None);
+        let request = Request {
+            title: "Save as Look",
+            name: my_looks::offered_name(&taken),
+            extension: None,
+            others: Vec::new(),
+            taken,
+            confirm: "Save",
+            rules: Rules::Look,
+        };
+        let panel = cx.weak_entity();
+        name_dialog::open_dialog(
+            request,
+            move |named, _, cx| {
+                my_looks::save(named.name, grades.clone(), cx);
+                let _ = panel.update(cx, |panel, cx| panel.saved_look(cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// A look of My looks was saved: the Looks section shows My looks, the newest first, with
+    /// its thumbnail once it's made.
+    fn saved_look(&mut self, cx: &mut Context<Self>) {
+        self.layout.group = MY_LOOKS_GROUP;
+        self.layout.open[PanelSection::Looks as usize] = true;
+        self.keep_layout(cx);
+        self.make_thumbnails_of_mine(cx);
+    }
+
+    /// Asks for a new name for the look of My looks with the id `id`.
+    fn rename_look(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let mine = my_looks::mine(cx);
+        let Some(look) = mine.iter().find(|look| look.id == id) else {
+            return;
+        };
+        let request = Request {
+            title: "Rename Look",
+            name: look.name.clone(),
+            extension: None,
+            others: Vec::new(),
+            taken: my_looks::names_taken(mine, Some(id)),
+            confirm: "Rename",
+            rules: Rules::Look,
+        };
+        let panel = cx.weak_entity();
+        name_dialog::open_dialog(
+            request,
+            move |named, _, cx| {
+                my_looks::rename(id, named.name, cx);
+                let _ = panel.update(cx, |_, cx| cx.notify());
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Asks before deleting the look of My looks with the id `id`.
+    fn delete_look(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = my_looks::mine(cx)
+            .iter()
+            .find(|look| look.id == id)
+            .map(|look| look.name.clone())
+        else {
+            return;
+        };
+        let panel = cx.weak_entity();
+        my_looks::ask_to_delete(
+            &name,
+            move |_, cx| {
+                my_looks::delete(id, cx);
+                let _ = panel.update(cx, |panel, cx| panel.deleted_look(id, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The look of My looks with the id `id` was deleted: its thumbnail goes. An edit made with
+    /// it stays as it is.
+    fn deleted_look(&mut self, id: u64, cx: &mut Context<Self>) {
+        let thumbnails = &mut self.thumbnails;
+        if let Some(at) = thumbnails.mine.iter().position(|(made, _)| *made == id) {
+            let (_, image) = thumbnails.mine.remove(at);
+            thumbnails.retired.extend(image);
+        }
+        cx.notify();
     }
 
     /// Takes the last edit left, whole.
@@ -634,6 +788,7 @@ impl EditPanel {
         self.thumbnails.source = Some((source.image.id, source.side));
         let source = source.clone();
         let previous = self.previous.as_ref().map(Adjustments::edit);
+        let mine = grades_of_mine(cx);
         let make = cx.background_spawn(async move {
             let small = pictures::shrink(&source, THUMBNAIL_SIDE)?;
             let scale = f64::from(small.side) / f64::from(full_side.max(1));
@@ -648,18 +803,25 @@ impl EditPanel {
                     pictures::graded(&small, pipeline, table, scale).map(|(picture, _)| picture)
                 })
                 .collect();
+            let mine = thumbnails_of_mine(&small, scale, &mine);
             Some(Made {
                 none: small,
+                scale,
                 previous,
                 looks,
+                mine,
             })
         });
+        // What was being made of the picture before goes with it.
+        self.thumbnails.making_mine = None;
         self.thumbnails.making = Some(cx.spawn(async move |panel, cx| {
             let made = make.await;
             let _ = panel.update(cx, |panel, cx| {
                 panel.thumbnails.making = None;
                 if let Some(made) = made {
                     panel.take_thumbnails(made);
+                    // Looks saved meanwhile.
+                    panel.make_thumbnails_of_mine(cx);
                     cx.notify();
                 }
             });
@@ -669,6 +831,7 @@ impl EditPanel {
     fn take_thumbnails(&mut self, made: Made) {
         let old = self.thumbnails.all();
         self.thumbnails.retired.extend(old);
+        self.thumbnails.small = Some((made.none.clone(), made.scale));
         self.thumbnails.none = Some(made.none.image);
         self.thumbnails.previous = made.previous.map(|picture| picture.image);
         self.thumbnails.looks = made
@@ -676,6 +839,50 @@ impl EditPanel {
             .into_iter()
             .map(|picture| picture.map(|picture| picture.image))
             .collect();
+        self.thumbnails.mine = made
+            .mine
+            .into_iter()
+            .map(|(id, picture)| (id, picture.map(|picture| picture.image)))
+            .collect();
+    }
+
+    /// Makes the thumbnails of My looks that have none, of the picture the others were made of,
+    /// unless they're being made already.
+    fn make_thumbnails_of_mine(&mut self, cx: &mut Context<Self>) {
+        let thumbnails = &self.thumbnails;
+        if thumbnails.making.is_some() || thumbnails.making_mine.is_some() {
+            return;
+        }
+        let Some((small, scale)) = thumbnails.small.clone() else {
+            return;
+        };
+        let wanted: Vec<(u64, Vec<Grade>)> = grades_of_mine(cx)
+            .into_iter()
+            .filter(|(id, _)| !thumbnails.mine.iter().any(|(made, _)| made == id))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let make = cx.background_spawn(async move { thumbnails_of_mine(&small, scale, &wanted) });
+        self.thumbnails.making_mine = Some(cx.spawn(async move |panel, cx| {
+            let made = make.await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.thumbnails.making_mine = None;
+                let kept: Vec<u64> = my_looks::mine(cx).iter().map(|look| look.id).collect();
+                for (id, picture) in made {
+                    let image = picture.map(|picture| picture.image);
+                    if kept.contains(&id) {
+                        panel.thumbnails.mine.push((id, image));
+                    } else {
+                        // Deleted while it was made.
+                        panel.thumbnails.retired.extend(image);
+                    }
+                }
+                // Looks saved meanwhile.
+                panel.make_thumbnails_of_mine(cx);
+                cx.notify();
+            });
+        }));
     }
 
     /// Lets go of every thumbnail, as edit mode ends, and hands them over: their copies on the
@@ -693,6 +900,12 @@ impl EditPanel {
         self.thumbnails.none.is_some()
             && !self.thumbnails.looks.is_empty()
             && self.thumbnails.looks.iter().all(Option::is_some)
+    }
+
+    /// Whether the thumbnail of the look of My looks with the id `id` is made, for a test.
+    #[cfg(test)]
+    pub fn has_thumbnail_of_mine(&self, id: u64) -> bool {
+        self.thumbnails.of_mine(id).is_some()
     }
 
     /// The color picker of the gradient map's color at `at`, for a test to pick with.
@@ -804,12 +1017,13 @@ impl EditPanel {
                 cx.listener(|panel, _: &ClickEvent, window, cx| panel.apply_previous(window, cx)),
                 cx,
             ));
+        let names = GROUPS.iter().copied().chain([MY_LOOKS]);
         let groups = h_flex()
             .flex_wrap()
             .gap_1()
-            .children(GROUPS.iter().enumerate().map(|(at, group)| {
+            .children(names.enumerate().map(|(at, group)| {
                 Button::new(("edit-look-group", at))
-                    .label(*group)
+                    .label(group)
                     .ghost()
                     .xsmall()
                     .selected(at == self.layout.group)
@@ -818,32 +1032,118 @@ impl EditPanel {
                         panel.keep_layout(cx);
                     }))
             }));
-        let group = GROUPS.get(self.layout.group).copied().unwrap_or(GROUPS[0]);
-        let in_group = looks()
-            .iter()
-            .enumerate()
-            .filter(|(_, each)| each.group == group)
-            .map(|(at, each)| {
-                let image = thumbnails.looks.get(at).cloned().flatten();
-                self.render_tile(
-                    ElementId::from(("edit-look", at)),
-                    each.name.into(),
-                    image,
-                    look == Some(at),
-                    true,
-                    Some(each.does.into()),
-                    cx.listener(move |panel, _: &ClickEvent, window, cx| {
-                        panel.pick_look(Some(at), window, cx);
-                    }),
-                    cx,
-                )
-            });
+        let tiles = if self.layout.group == MY_LOOKS_GROUP {
+            self.render_my_looks(cx).into_any_element()
+        } else {
+            let group = GROUPS.get(self.layout.group).copied().unwrap_or(GROUPS[0]);
+            let in_group = looks()
+                .iter()
+                .enumerate()
+                .filter(|(_, each)| each.group == group)
+                .map(|(at, each)| {
+                    let image = thumbnails.looks.get(at).cloned().flatten();
+                    self.render_tile(
+                        ElementId::from(("edit-look", at)),
+                        each.name.into(),
+                        image,
+                        look == Some(&Picked::BuiltIn(at)),
+                        true,
+                        Some(each.does.into()),
+                        cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                            panel.pick_look(Some(Picked::BuiltIn(at)), window, cx);
+                        }),
+                        cx,
+                    )
+                });
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children(in_group)
+                .into_any_element()
+        };
         v_flex()
             .gap_3()
             .child(fixed)
             .child(groups)
-            .child(h_flex().flex_wrap().gap_2().children(in_group))
+            .child(tiles)
             .child(self.render_slider(Control::Amount, cx))
+    }
+
+    /// My looks, the newest first, each with Rename… and Delete… in its right-click menu, or
+    /// while there are none, what they're for; then Save as Look….
+    fn render_my_looks(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let picked = match self.state.look() {
+            Some(Picked::Mine { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let panel = cx.weak_entity();
+        let mine = my_looks::mine(cx);
+        let tiles = mine.iter().rev().map(|look| {
+            let id = look.id;
+            let grades: Arc<[Grade]> = look.grades.clone().into();
+            let name = SharedString::from(look.name.clone());
+            let tile = self.render_tile(
+                ("edit-my-look", id as usize),
+                name.clone(),
+                self.thumbnails.of_mine(id),
+                picked == Some(id),
+                true,
+                Some(name),
+                cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                    let look = Picked::Mine {
+                        id,
+                        grades: grades.clone(),
+                    };
+                    panel.pick_look(Some(look), window, cx);
+                }),
+                cx,
+            );
+            let panel = panel.clone();
+            div()
+                .id(("edit-my-look-menu", id as usize))
+                .child(tile)
+                .context_menu(move |menu, _, _| {
+                    let (rename, delete) = (panel.clone(), panel.clone());
+                    menu.item(
+                        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                            let _ =
+                                rename.update(cx, |panel, cx| panel.rename_look(id, window, cx));
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
+                            let _ =
+                                delete.update(cx, |panel, cx| panel.delete_look(id, window, cx));
+                        }),
+                    )
+                })
+        });
+        let tiles = if mine.is_empty() {
+            div()
+                .id("edit-my-looks-none")
+                .test_support()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Save an edit as a look to use it on other photos.")
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children(tiles)
+                .into_any_element()
+        };
+        let save = Button::new("edit-save-look")
+            .label("Save as Look…")
+            .outline()
+            .xsmall()
+            .tooltip(commands::tooltip("Save as Look…"))
+            .disabled(!self.state.changes_anything())
+            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                panel.save_as_look(window, cx);
+            }));
+        v_flex().gap_3().child(tiles).child(h_flex().child(save))
     }
 
     /// A tile to pick a look by: its thumbnail, if it's made, and its name under it, outlined
@@ -1301,6 +1601,25 @@ impl EditPanel {
             .child(editor)
     }
 
+    /// Effects: the vignette's Amount, Size and Feather, then the grain's Amount and Size, each
+    /// under its name.
+    fn render_effects(&self, cx: &Context<Self>) -> impl IntoElement {
+        let part = |title: &'static str, controls: &[Control]| {
+            v_flex()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                .children(
+                    controls
+                        .iter()
+                        .map(|&control| self.render_slider(control, cx)),
+                )
+        };
+        v_flex()
+            .gap_4()
+            .child(part("Vignette", &Control::VIGNETTE))
+            .child(part("Grain", &Control::GRAIN))
+    }
+
     fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let can_save = self.state.changes_anything() && !self.busy;
@@ -1369,6 +1688,7 @@ impl EditPanel {
             PanelSection::ColorGrading => self.render_grading(cx).into_any_element(),
             PanelSection::GradientMap => self.render_gradient(cx).into_any_element(),
             PanelSection::Curves => self.render_curves(cx).into_any_element(),
+            PanelSection::Effects => self.render_effects(cx).into_any_element(),
         }
     }
 }

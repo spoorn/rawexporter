@@ -36,6 +36,7 @@
 mod curves;
 mod edit;
 mod edit_panel;
+mod my_looks;
 mod pictures;
 mod state;
 mod unsaved;
@@ -69,13 +70,13 @@ use crate::commands::{
     self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
     CopyPath, CopyTo, DeletePhoto, DoneEditing, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
     FitToWindow, LastPhoto, MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetEdit, SaveAsJpeg,
-    ShowInExplorer, ShowOriginal, ShowPhotoDetails, ShowProperties, ToggleFullScreen,
+    SaveAsLook, ShowInExplorer, ShowOriginal, ShowPhotoDetails, ShowProperties, ToggleFullScreen,
     ToggleSideBySide, Undo, VIEWER_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use edit::Adjustments;
 #[cfg(test)]
-pub use edit::{Control, MixSetting, TintSetting, ToneRange};
+pub use edit::{Control, MixSetting, Picked, TintSetting, ToneRange};
 #[cfg(test)]
 pub use edit_panel::open_sections;
 use edit_panel::{EditPanel, PanelEvent, Subject};
@@ -2073,6 +2074,15 @@ impl Viewer {
             .is_some_and(|editing| editing.panel.read(cx).has_thumbnails())
     }
 
+    /// Whether the edit panel has made the thumbnail of the look of My looks with the id `id`,
+    /// for a test.
+    #[cfg(test)]
+    pub fn has_thumbnail_of_my_look(&self, id: u64, cx: &App) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.panel.read(cx).has_thumbnail_of_mine(id))
+    }
+
     /// Whether the edit panel has the photo's histogram, for a test.
     #[cfg(test)]
     pub fn has_histogram(&self, cx: &App) -> bool {
@@ -2597,6 +2607,13 @@ impl Render for Viewer {
             }))
             .on_action(cx.listener(|viewer, _: &SaveAsJpeg, _, cx| {
                 viewer.save_edit(Then::KeepEditing, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &SaveAsLook, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.save_as_look(window, cx),
+                    window,
+                    cx,
+                );
             }))
             .on_action(cx.listener(|viewer, _: &DeletePhoto, _, cx| viewer.delete_shown(cx)))
             .on_action(cx.listener(|viewer, _: &CopyFiles, _, cx| {

@@ -17,7 +17,8 @@ use imangoe_core::details::photo_details;
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
 use imangoe_core::grade::{
-    ChannelOrder, Edit, Grade, Pipeline, SAVE_QUALITY, edit_name_in, looks, save_jpeg,
+    ChannelOrder, Edit, Grade, Grain, Pipeline, SAVE_QUALITY, Vignette, edit_name_in, looks,
+    save_jpeg,
 };
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::thumbnail::{
@@ -430,15 +431,26 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
         pipeline.grade_pixels(&mut pixels, ChannelOrder::Rgba);
         Ok(())
     });
-    let effects = Pipeline::of(&[Grade {
-        vignette: -25.0,
-        grain: 20.0,
-        ..Grade::default()
-    }]);
-    timed(
-        path,
-        "grading: vignette and grain on the full picture",
-        || {
+    // The finest grain is each pixel's own; any larger is smoothed from a lattice.
+    for (grain_size, what) in [
+        (0.0, "grading: vignette and fine grain on the full picture"),
+        (
+            100.0,
+            "grading: vignette and coarse grain on the full picture",
+        ),
+    ] {
+        let effects = Pipeline::of(&[Grade {
+            vignette: Vignette {
+                amount: -25.0,
+                ..Vignette::default()
+            },
+            grain: Grain {
+                amount: 20.0,
+                size: grain_size,
+            },
+            ..Grade::default()
+        }]);
+        timed(path, what, || {
             effects.add_effects(
                 &mut pixels,
                 width as usize,
@@ -447,8 +459,8 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
                 1.0,
             );
             Ok(())
-        },
-    );
+        });
+    }
     drop(pixels);
 
     let output = edit_name_in(dir, path).unwrap();

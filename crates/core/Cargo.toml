@@ -15,6 +15,8 @@ hpvcd.workspace = true
 # app builds it either way.
 image = { workspace = true, features = ["jpeg", "png"] }
 jpeg-decoder.workspace = true
+# A grade, as the looks the user saves are kept in the app's settings.
+serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The shell's IFileOperation, which moves files to the Recycle Bin, is a COM interface, and so
@@ -57,4 +59,5 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 # The JPEG encoder makes test photos.
 image = { workspace = true, features = ["jpeg", "png"] }
+serde_json.workspace = true
 tempfile.workspace = true

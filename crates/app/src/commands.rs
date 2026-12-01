@@ -129,6 +129,8 @@ gpui_kit::actions!(
         ResetEdit,
         /// Saves the edit as a new JPEG beside the photo, under a name asked for.
         SaveAsJpeg,
+        /// Saves the edit as one of My looks, under a name asked for, to use on other photos.
+        SaveAsLook,
     ]
 );
 
@@ -504,6 +506,11 @@ pub fn commands() -> Vec<Command> {
             .available_when(|available| {
                 available.editing && available.edit_changes && !available.busy
             }),
+        // No key: a look is saved now and then, and Ctrl+Shift+S is Save As elsewhere.
+        Command::new::<SaveAsLook>("Save as Look…")
+            .in_editing()
+            .menu(File, 0)
+            .available_when(|available| available.editing && available.edit_changes),
         // Esc leaves edit mode rather than the photo: bound after Close Photo, it takes Esc from
         // it while editing.
         Command::new::<DoneEditing>("Done Editing")
@@ -1263,6 +1270,7 @@ mod tests {
                 "Open",
                 "(Close Photo)",
                 "(Save as JPEG…)",
+                "(Save as Look…)",
                 "---",
                 "New Folder…",
                 "Rename…",
@@ -1330,6 +1338,7 @@ mod tests {
                 "(Open)",
                 "Close Photo",
                 "(Save as JPEG…)",
+                "(Save as Look…)",
                 "---",
                 "(New Folder…)",
                 "Rename…",
@@ -1682,11 +1691,12 @@ mod tests {
         );
         // The edit is saved as a JPEG; the photo isn't renamed, moved or deleted meanwhile.
         assert_eq!(
-            items(&menus, "File")[..8],
+            items(&menus, "File")[..9],
             [
                 "(Open)",
                 "Close Photo",
                 "Save as JPEG…",
+                "Save as Look…",
                 "---",
                 "(New Folder…)",
                 "(Rename…)",
@@ -1782,7 +1792,7 @@ mod tests {
         );
         // No photos to move, or none selected.
         assert_eq!(
-            items(&shown, "File")[4..10],
+            items(&shown, "File")[5..11],
             [
                 "New Folder…",
                 "(Rename…)",
@@ -1797,7 +1807,7 @@ mod tests {
             ..availability
         };
         assert_eq!(
-            items(&menus(&unselected), "File")[8..10],
+            items(&menus(&unselected), "File")[9..11],
             [
                 "(Move Selected Photos by Format…)",
                 "Move All Photos by Format…"
@@ -1824,7 +1834,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            items(&menus(&busy), "File")[4..13],
+            items(&menus(&busy), "File")[5..14],
             [
                 "(New Folder…)",
                 "(Rename…)",

@@ -81,6 +81,15 @@ More sections below open with a click, and stay open for the next photo:
 - Curves: drag the curve of all three channels, or of red, green or blue, over
   the photo's histogram. Click to add a point, drag it, and drag it off or
   double-click it to remove it.
+- Effects: a vignette, darkening the corners or lightening them, with its Size
+  and Feather, which shape a look's vignette too, and film grain, from fine to
+  coarse. At Fit, grain looks as it will in the saved JPEG shown at that size.
+
+To use an edit again on other photos, save it as a look: Save as Look… in the
+File menu, or under the last group of looks, My looks, asks for a name. Your
+looks show there, newest first, and apply like the built-in ones, Amount
+included. Right-click one to rename or delete it. They're kept with the app's
+settings, so they're there next time.
 
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the

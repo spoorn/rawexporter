@@ -4,9 +4,10 @@
 use std::sync::LazyLock;
 
 use super::color::decode;
+use super::effects::{self, Effects};
 use super::lut::{ChannelOrder, LUT_SIZE, Lut};
 use super::stage::Stage;
-use super::{Edit, Grade, effects, in_parallel};
+use super::{Edit, Grade, in_parallel};
 
 /// The linear light of each level a channel has: what the first stage starts from.
 static DECODED: LazyLock<[f64; 256]> =
@@ -16,10 +17,8 @@ static DECODED: LazyLock<[f64; 256]> =
 pub struct Pipeline {
     /// The grades that change colors, in order.
     stages: Vec<Stage>,
-    /// −1 to 1.
-    vignette: f64,
-    /// 0 to 1.
-    grain: f64,
+    /// The vignette and grain, after the colors.
+    effects: Effects,
 }
 
 impl Pipeline {
@@ -29,19 +28,32 @@ impl Pipeline {
     }
 
     /// What `grades` do one after the other. Their vignettes and grains add up, as far as the
-    /// sliders go.
+    /// sliders go, as one vignette and one grain. Each takes its shape from the last of them
+    /// that gives it one, a size or a feather not where it starts: the panel's shapes a look's
+    /// vignette too.
     pub fn of(grades: &[Grade]) -> Self {
         let stages = grades
             .iter()
             .map(Stage::new)
             .filter(|stage| !stage.is_identity())
             .collect();
-        let vignette: f32 = grades.iter().map(|grade| grade.vignette).sum();
-        let grain: f32 = grades.iter().map(|grade| grade.grain).sum();
+        let starts = Grade::default();
+        let shape = |get: fn(&Grade) -> f32| {
+            let start = get(&starts);
+            let shape = grades.iter().rev().map(get).find(|&value| value != start);
+            f64::from(shape.unwrap_or(start).clamp(0.0, 100.0)) / 100.0
+        };
+        let vignette: f32 = grades.iter().map(|grade| grade.vignette.amount).sum();
+        let grain: f32 = grades.iter().map(|grade| grade.grain.amount).sum();
         Self {
             stages,
-            vignette: f64::from(vignette.clamp(-100.0, 100.0)) / 100.0,
-            grain: f64::from(grain.clamp(0.0, 100.0)) / 100.0,
+            effects: Effects {
+                vignette: f64::from(vignette.clamp(-100.0, 100.0)) / 100.0,
+                size: shape(|grade| grade.vignette.size),
+                feather: shape(|grade| grade.vignette.feather),
+                grain: f64::from(grain.clamp(0.0, 100.0)) / 100.0,
+                grain_size: shape(|grade| grade.grain.size),
+            },
         }
     }
 
@@ -52,7 +64,7 @@ impl Pipeline {
 
     /// Whether it changes anything, colors, vignette or grain.
     pub fn changes_anything(&self) -> bool {
-        self.changes_colors() || self.vignette != 0.0 || self.grain != 0.0
+        self.changes_colors() || self.effects.add_anything()
     }
 
     /// What the display color `rgb`, each channel 0 to 1, becomes.
@@ -115,8 +127,8 @@ impl Pipeline {
 
     /// Adds the vignette and grain to `pixels`, `width` by `height` in `order`, a picture of the
     /// photo at `scale` of its full size: the vignette is measured from the frame, and the grain
-    /// is as faint as it would look shrunk that much. Uses up to eight threads for a large
-    /// picture.
+    /// is the full size's, or as faint as it would look shrunk that much where it's finer than
+    /// the picture's pixels. Uses up to eight threads for a large picture.
     pub fn add_effects(
         &self,
         pixels: &mut [u8],
@@ -125,22 +137,14 @@ impl Pipeline {
         order: ChannelOrder,
         scale: f64,
     ) {
-        effects::apply(
-            pixels,
-            width,
-            height,
-            order,
-            self.vignette,
-            self.grain,
-            scale,
-        );
+        effects::apply(pixels, width, height, order, &self.effects, scale);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grade::{Histogram, looks};
+    use crate::grade::{Grain, Histogram, Vignette, looks};
 
     /// A few thousand colors, the same every time.
     fn colors(count: usize) -> Vec<u8> {
@@ -264,13 +268,60 @@ mod tests {
     #[test]
     fn vignettes_and_grains_add_up_as_far_as_the_sliders_go() {
         let darker = Grade {
-            vignette: -80.0,
-            grain: 70.0,
+            vignette: Vignette {
+                amount: -80.0,
+                ..Vignette::default()
+            },
+            grain: Grain {
+                amount: 70.0,
+                ..Grain::default()
+            },
             ..Grade::default()
         };
         let pipeline = Pipeline::of(&[darker.clone(), darker]);
-        assert_eq!((pipeline.vignette, pipeline.grain), (-1.0, 1.0));
+        let effects = pipeline.effects;
+        assert_eq!((effects.vignette, effects.grain), (-1.0, 1.0));
+        assert_eq!(
+            (effects.size, effects.feather, effects.grain_size),
+            (0.5, 0.5, 0.0)
+        );
         assert!(!pipeline.changes_colors());
         assert!(pipeline.changes_anything());
+    }
+
+    #[test]
+    fn the_last_grade_to_shape_the_vignette_or_grain_shapes_them() {
+        let look = Grade {
+            vignette: Vignette {
+                amount: -30.0,
+                size: 20.0,
+                feather: 50.0,
+            },
+            grain: Grain {
+                amount: 15.0,
+                size: 40.0,
+            },
+            ..Grade::default()
+        };
+        let mut panel = Grade::default();
+
+        // The panel shaping nothing, the look's shapes go.
+        let effects = Pipeline::of(&[look.clone(), panel.clone()]).effects;
+        assert_eq!((effects.size, effects.grain_size), (0.2, 0.4));
+        // A shape of the panel's goes for the look's vignette too, with no vignette of its own.
+        panel.vignette.feather = 90.0;
+        panel.grain.size = 100.0;
+        let effects = Pipeline::of(&[look, panel.clone()]).effects;
+        assert_eq!(
+            (
+                effects.vignette,
+                effects.size,
+                effects.feather,
+                effects.grain_size
+            ),
+            (-0.3, 0.2, 0.9, 1.0)
+        );
+        // Shapes alone add nothing.
+        assert!(!Pipeline::of(&[panel]).changes_anything());
     }
 }

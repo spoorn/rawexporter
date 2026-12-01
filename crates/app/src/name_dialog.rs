@@ -1,10 +1,12 @@
 //! The dialog that asks for a name: Rename… for a photo or a folder, with the other formats of a
 //! photo's shot renamed along with it, New Folder…, and Save as JPEG… for an edit, of each format
-//! of the shot when the whole shot is edited.
+//! of the shot when the whole shot is edited; and a look's, for Save as Look… and Rename… of one
+//! of My looks.
 //!
 //! As the name is typed, it says why the name can't be used: a character Windows doesn't take,
-//! or the name of something the folder already shows. Nothing is renamed or made here: the
-//! browser does that with the name given, and the rename itself still never replaces anything.
+//! or the name of something the folder already shows, or for a look, the name of another. Nothing
+//! is renamed or made here: whoever asked does that with the name given, and the rename of a
+//! file itself still never replaces anything.
 
 use std::rc::Rc;
 
@@ -31,10 +33,22 @@ pub struct Request {
     pub extension: Option<String>,
     /// The other files offered along with it, each ticked.
     pub others: Vec<Other>,
-    /// The names of what else the folder shows, which a new name can't take.
+    /// The names of what else the folder shows, or of the other looks, which a new name can't
+    /// take.
     pub taken: Vec<String>,
     /// The label of the button that does it, as `Rename`.
     pub confirm: &'static str,
+    /// What the name is of, which says what it can be.
+    pub rules: Rules,
+}
+
+/// What a name is of, which says what it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rules {
+    /// A file's or a folder's: one Windows takes, and none of what the folder shows.
+    File,
+    /// A look's: any but another look's.
+    Look,
 }
 
 /// Another file offered along with the one named, as the other format of a shot is.
@@ -95,6 +109,15 @@ impl NameDialog {
         let typed = self.typed(cx);
         if typed.is_empty() {
             return Some("Type a name".to_owned());
+        }
+        if self.request.rules == Rules::Look {
+            let lower = typed.to_lowercase();
+            let taken = self
+                .request
+                .taken
+                .iter()
+                .any(|taken| taken.to_lowercase() == lower);
+            return taken.then(|| format!("There's a look called {typed} already"));
         }
         for name in self.new_names(&typed) {
             if let Some(problem) = fileops::name_problem(&name) {

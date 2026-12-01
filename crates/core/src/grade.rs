@@ -2,10 +2,12 @@
 //! what they make of a photo's colors, and the JPEGs of a graded photo.
 //!
 //! A [`Grade`] holds every setting of the panel; the default changes nothing. An [`Edit`] is a
-//! look, a grade of its own, at an amount, with the panel's settings on top. A [`Pipeline`] works
-//! out what each color becomes under an edit: through a [`Lut`] for the picture on screen, which
-//! is quick, or pixel by pixel for a JPEG, which is exact. Vignette and grain, which depend on
-//! where a pixel is, come after either.
+//! look at an amount, with the panel's settings on top: a built-in look is a grade of its own,
+//! and a look the user saved the grades of the edit it was saved from, applied in turn. A
+//! [`Pipeline`] works out what each color becomes under an edit: through a [`Lut`] for the
+//! picture on screen, which is quick, or pixel by pixel for a JPEG, which is exact. Vignette and
+//! grain, which depend on where a pixel is, come after either. A grade goes to and from JSON with
+//! `serde`, as the app keeps the looks the user saves.
 //!
 //! Each color goes through these in order: white balance, in linear light; exposure, contrast,
 //! highlights and shadows, on its luminance, keeping its hue and saturation; the color mixer, the
@@ -20,6 +22,8 @@ mod lut;
 mod pipeline;
 mod save;
 mod stage;
+
+use serde::{Deserialize, Serialize};
 
 pub use looks::{GROUPS, Look, looks};
 pub use lut::{ChannelOrder, Histogram, Lut};
@@ -69,7 +73,8 @@ impl Band {
 /// One band of the color mixer, each setting from −100 to 100: `hue` turns the band's colors up
 /// to 30° toward the next band, or the one before for negative, `saturation` makes them richer or
 /// greyer, and `luminance` lighter or darker.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mix {
     pub hue: f32,
     pub saturation: f32,
@@ -78,7 +83,8 @@ pub struct Mix {
 
 /// A tint of color grading: a hue on a color wheel, 0 red, 120 green, 240 blue, and its
 /// strength, 0 to 100.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tint {
     pub hue: f32,
     pub strength: f32,
@@ -86,7 +92,8 @@ pub struct Tint {
 
 /// Color grading: a tint each for the shadows, the midtones and the highlights, and `balance`,
 /// −100 to 100, which moves the split between them toward the highlights for positive.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Grading {
     pub shadows: Tint,
     pub midtones: Tint,
@@ -97,7 +104,8 @@ pub struct Grading {
 /// The palette pull: every color's hue moves toward the nearest of `hues`, colors on a color
 /// wheel, by `pull`, 0 to 100, and colors far from all of them lose saturation by `mute`, 0 to
 /// 100. Without hues it does nothing.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Palette {
     pub hues: Vec<f32>,
     pub pull: f32,
@@ -105,7 +113,7 @@ pub struct Palette {
 }
 
 /// A color of a gradient map, where it is from dark, 0, to light, 100.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Stop {
     pub at: f32,
     /// As displayed, red, green and blue.
@@ -116,16 +124,49 @@ pub struct Stop {
 /// with its own by `amount`, 0 to 100. With `keep_light`, it takes only their hue and saturation,
 /// keeping its own lightness, so the photo's contrast stays. With fewer than two stops it does
 /// nothing.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GradientMap {
     pub stops: Vec<Stop>,
     pub amount: f32,
     pub keep_light: bool,
 }
 
+/// The vignette: the corners darker, for a negative `amount`, or lighter, from −100 to 100.
+/// `size`, 0 to 100, is how far in from the corners it reaches, and `feather`, 0 to 100, how
+/// gently it comes in; at 50 each, as the built-in looks have them, it starts a third of the way
+/// out to the corners.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vignette {
+    pub amount: f32,
+    pub size: f32,
+    pub feather: f32,
+}
+
+impl Default for Vignette {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            size: 50.0,
+            feather: 50.0,
+        }
+    }
+}
+
+/// Film grain: `amount`, 0 to 100, and `size`, 0 to 100, from grain of about a pixel of the
+/// photo's full size, as the built-in looks have it, to grain eight times as large.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grain {
+    pub amount: f32,
+    pub size: f32,
+}
+
 /// Curves, as points from 0 to 255 each way: `rgb` for the three channels, then each alone. A
 /// curve of fewer than two points is the straight line.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Curves {
     pub rgb: Vec<[f32; 2]>,
     pub red: Vec<[f32; 2]>,
@@ -154,39 +195,62 @@ impl Curve {
 }
 
 /// Every setting of the edit panel. The default changes nothing; each slider's 0 is where it
-/// changes nothing.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// changes nothing, but for the vignette's size and feather, which shape a vignette there is.
+///
+/// As JSON, a setting where it starts is left out, and one missing is taken to be there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Grade {
     /// In stops, −3 to 3.
+    #[serde(skip_serializing_if = "is_default")]
     pub exposure: f32,
     /// −100 to 100, as the sliders here are where nothing else is said.
+    #[serde(skip_serializing_if = "is_default")]
     pub contrast: f32,
+    #[serde(skip_serializing_if = "is_default")]
     pub highlights: f32,
+    #[serde(skip_serializing_if = "is_default")]
     pub shadows: f32,
     /// Lifts the blacks, 0 to 100.
+    #[serde(skip_serializing_if = "is_default")]
     pub fade: f32,
     /// Warmer for positive and bluer for negative, white moving along the black-body line.
+    #[serde(skip_serializing_if = "is_default")]
     pub temperature: f32,
     /// Toward magenta for positive, green for negative.
+    #[serde(skip_serializing_if = "is_default")]
     pub tint: f32,
+    #[serde(skip_serializing_if = "is_default")]
     pub vibrance: f32,
+    #[serde(skip_serializing_if = "is_default")]
     pub saturation: f32,
     /// A band for each [`Band`], in its order.
+    #[serde(skip_serializing_if = "is_default")]
     pub mixer: [Mix; 8],
+    #[serde(skip_serializing_if = "is_default")]
     pub palette: Palette,
+    #[serde(skip_serializing_if = "is_default")]
     pub grading: Grading,
+    #[serde(skip_serializing_if = "is_default")]
     pub gradient: GradientMap,
+    #[serde(skip_serializing_if = "is_default")]
     pub curves: Curves,
-    /// Darker corners for negative, lighter for positive.
-    pub vignette: f32,
-    /// 0 to 100.
-    pub grain: f32,
+    #[serde(skip_serializing_if = "is_default")]
+    pub vignette: Vignette,
+    #[serde(skip_serializing_if = "is_default")]
+    pub grain: Grain,
+}
+
+/// Whether `value` is where its kind starts, so its JSON can leave it out.
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl Grade {
     /// The grade at `amount`, 1 being as it is: each setting moved that far from where it changes
     /// nothing, as far as its slider goes. Curves move toward the straight line, the palette's
-    /// pull and mute and the gradient map's amount scale too, and hues and colors stay.
+    /// pull and mute, the gradient map's amount, and the vignette's and the grain's scale too;
+    /// hues, colors and the vignette's and the grain's shape stay.
     pub fn scaled(&self, amount: f32) -> Self {
         let both = |value: f32| (value * amount).clamp(-100.0, 100.0);
         let one = |value: f32| (value * amount).clamp(0.0, 100.0);
@@ -237,8 +301,100 @@ impl Grade {
                 green: curve(&self.curves.green),
                 blue: curve(&self.curves.blue),
             },
-            vignette: both(self.vignette),
-            grain: one(self.grain),
+            vignette: Vignette {
+                amount: both(self.vignette.amount),
+                ..self.vignette
+            },
+            grain: Grain {
+                amount: one(self.grain.amount),
+                ..self.grain
+            },
+        }
+    }
+
+    /// The grade with each setting within its slider's range, and each hue on the color wheel,
+    /// as a grade read from a file may not be.
+    pub fn clamped(&self) -> Self {
+        let within = |value: f32, min: f32, max: f32| {
+            if value.is_nan() {
+                0.0
+            } else {
+                value.clamp(min, max)
+            }
+        };
+        let both = |value: f32| within(value, -100.0, 100.0);
+        let one = |value: f32| within(value, 0.0, 100.0);
+        let hue = |value: f32| {
+            if value.is_finite() {
+                value.rem_euclid(360.0)
+            } else {
+                0.0
+            }
+        };
+        let tint = |tint: Tint| Tint {
+            hue: hue(tint.hue),
+            strength: one(tint.strength),
+        };
+        let curve = |points: &[[f32; 2]]| -> Vec<[f32; 2]> {
+            points
+                .iter()
+                .map(|point| point.map(|level| within(level, 0.0, 255.0)))
+                .collect()
+        };
+        Self {
+            exposure: within(self.exposure, -3.0, 3.0),
+            contrast: both(self.contrast),
+            highlights: both(self.highlights),
+            shadows: both(self.shadows),
+            fade: one(self.fade),
+            temperature: both(self.temperature),
+            tint: both(self.tint),
+            vibrance: both(self.vibrance),
+            saturation: both(self.saturation),
+            mixer: self.mixer.map(|mix| Mix {
+                hue: both(mix.hue),
+                saturation: both(mix.saturation),
+                luminance: both(mix.luminance),
+            }),
+            palette: Palette {
+                hues: self.palette.hues.iter().map(|&each| hue(each)).collect(),
+                pull: one(self.palette.pull),
+                mute: one(self.palette.mute),
+            },
+            grading: Grading {
+                shadows: tint(self.grading.shadows),
+                midtones: tint(self.grading.midtones),
+                highlights: tint(self.grading.highlights),
+                balance: both(self.grading.balance),
+            },
+            gradient: GradientMap {
+                stops: self
+                    .gradient
+                    .stops
+                    .iter()
+                    .map(|stop| Stop {
+                        at: one(stop.at),
+                        color: stop.color,
+                    })
+                    .collect(),
+                amount: one(self.gradient.amount),
+                keep_light: self.gradient.keep_light,
+            },
+            curves: Curves {
+                rgb: curve(&self.curves.rgb),
+                red: curve(&self.curves.red),
+                green: curve(&self.curves.green),
+                blue: curve(&self.curves.blue),
+            },
+            vignette: Vignette {
+                amount: both(self.vignette.amount),
+                size: one(self.vignette.size),
+                feather: one(self.vignette.feather),
+            },
+            grain: Grain {
+                amount: one(self.grain.amount),
+                size: one(self.grain.size),
+            },
         }
     }
 }
@@ -246,8 +402,9 @@ impl Grade {
 /// What the edit panel says: a look at an amount, and the panel's own settings on top of it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Edit {
-    /// The look picked, as it's made, if one is.
-    pub look: Option<Grade>,
+    /// The look picked, as it's made: the grades it applies in turn, none without a look. A
+    /// built-in look is one grade; a look the user saved has those of the edit it was saved from.
+    pub look: Vec<Grade>,
     /// How strong the look is: 1 as it's made, from 0 to 1.5.
     pub amount: f32,
     /// The panel's own settings.
@@ -258,21 +415,30 @@ impl Edit {
     /// `look` as it's made, and nothing else.
     pub fn look(look: Grade) -> Self {
         Self {
-            look: Some(look),
+            look: vec![look],
             amount: 1.0,
             settings: Grade::default(),
         }
     }
 
-    /// The grades it applies to each color, in order: the look at its amount, then the panel's
+    /// The grades it applies to each color, in order: the look's at its amount, then the panel's
     /// settings.
     pub fn grades(&self) -> Vec<Grade> {
-        let mut grades = Vec::with_capacity(2);
-        if let Some(look) = &self.look {
-            grades.push(look.scaled(self.amount));
-        }
-        grades.push(self.settings.clone());
-        grades
+        self.look
+            .iter()
+            .map(|grade| grade.scaled(self.amount))
+            .chain(std::iter::once(self.settings.clone()))
+            .collect()
+    }
+
+    /// Its grades as a look of their own, which at 100% does what it does: the look's at its
+    /// amount, unless that's 0, and the panel's settings, unless they change nothing.
+    pub fn as_look(&self) -> Vec<Grade> {
+        let look = self.look.iter().filter(|_| self.amount != 0.0);
+        let settings = (self.settings != Grade::default()).then_some(&self.settings);
+        look.map(|grade| grade.scaled(self.amount))
+            .chain(settings.cloned())
+            .collect()
     }
 }
 
@@ -363,10 +529,33 @@ mod tests {
                 blue: vec![[0.0, 28.0], [255.0, 222.0]],
                 ..Curves::default()
             },
+            vignette: Vignette {
+                amount: -80.0,
+                size: 70.0,
+                feather: 20.0,
+            },
+            grain: Grain {
+                amount: 40.0,
+                size: 60.0,
+            },
             ..Grade::default()
         };
 
         let half = grade.scaled(0.5);
+        assert_eq!(
+            (half.vignette, half.grain),
+            (
+                Vignette {
+                    amount: -40.0,
+                    ..grade.vignette
+                },
+                Grain {
+                    amount: 20.0,
+                    size: 60.0
+                }
+            ),
+            "the amounts scale and the shapes stay"
+        );
         assert!((half.exposure + 0.2).abs() < 1e-6);
         assert_eq!(half.contrast, 40.0);
         assert_eq!(half.mixer[Band::Green as usize].hue, 50.0);
@@ -390,10 +579,19 @@ mod tests {
         assert_eq!(more.grading.shadows.strength, 100.0);
         assert_eq!(more.gradient.amount, 100.0);
         assert_eq!(more.curves.blue, [[0.0, 42.0], [255.0, 205.5]]);
+        assert_eq!((more.vignette.amount, more.grain.amount), (-100.0, 60.0));
 
         assert_eq!(
             grade.scaled(0.0),
             Grade {
+                vignette: Vignette {
+                    amount: 0.0,
+                    ..grade.vignette
+                },
+                grain: Grain {
+                    amount: 0.0,
+                    size: 60.0,
+                },
                 palette: Palette {
                     hues: vec![30.0, 185.0],
                     ..Palette::default()
@@ -436,6 +634,156 @@ mod tests {
         assert_eq!(grades[0].contrast, 10.0);
         assert_eq!(grades[1].exposure, 1.0);
         assert_eq!(Edit::default().grades(), [Grade::default()]);
+
+        // A look of several grades, as a look the user saved, applies each at the amount.
+        let saved = Grade {
+            saturation: -40.0,
+            ..Grade::default()
+        };
+        edit.look.push(saved);
+        let grades = edit.grades();
+        assert_eq!(grades.len(), 3);
+        assert_eq!((grades[0].contrast, grades[1].saturation), (10.0, -20.0));
+    }
+
+    #[test]
+    fn an_edit_as_a_look_does_what_it_does_at_100_percent() {
+        let look = Grade {
+            contrast: 20.0,
+            ..Grade::default()
+        };
+        let mut edit = Edit::look(look);
+        edit.amount = 0.5;
+        edit.settings.exposure = 1.0;
+
+        let saved = edit.as_look();
+
+        assert_eq!(saved.len(), 2);
+        assert_eq!((saved[0].contrast, saved[1].exposure), (10.0, 1.0));
+        let again = Edit {
+            look: saved,
+            amount: 1.0,
+            settings: Grade::default(),
+        };
+        assert_eq!(
+            Pipeline::new(&again).color([0.3, 0.5, 0.7]),
+            Pipeline::new(&edit).color([0.3, 0.5, 0.7])
+        );
+
+        // A look at 0%, and settings that change nothing, aren't kept.
+        edit.amount = 0.0;
+        assert_eq!(edit.as_look().len(), 1);
+        edit.settings = Grade::default();
+        assert!(edit.as_look().is_empty());
+    }
+
+    #[test]
+    fn a_grade_as_json_has_only_what_it_changes() {
+        let grade = Grade {
+            contrast: 25.0,
+            palette: Palette {
+                hues: vec![30.0],
+                pull: 80.0,
+                mute: 0.0,
+            },
+            vignette: Vignette {
+                amount: -20.0,
+                ..Vignette::default()
+            },
+            ..Grade::default()
+        };
+
+        let json = serde_json::to_string(&grade).unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"contrast":25.0,"palette":{"hues":[30.0],"pull":80.0,"mute":0.0},"vignette":{"amount":-20.0,"size":50.0,"feather":50.0}}"#
+        );
+        assert_eq!(serde_json::from_str::<Grade>(&json).unwrap(), grade);
+        assert_eq!(serde_json::to_string(&Grade::default()).unwrap(), "{}");
+        // What's missing is where it starts, and what isn't known is passed over.
+        let read: Grade =
+            serde_json::from_str(r#"{"vignette":{"amount":-30},"from_a_newer_version":1}"#)
+                .unwrap();
+        assert_eq!(
+            read.vignette,
+            Vignette {
+                amount: -30.0,
+                size: 50.0,
+                feather: 50.0
+            }
+        );
+        assert_eq!(read.contrast, 0.0);
+    }
+
+    #[test]
+    fn a_grade_clamped_is_within_its_sliders() {
+        let wild = Grade {
+            exposure: 9.0,
+            contrast: -400.0,
+            fade: -5.0,
+            palette: Palette {
+                hues: vec![-30.0, 725.0, f32::INFINITY],
+                pull: 300.0,
+                mute: 0.0,
+            },
+            gradient: GradientMap {
+                stops: vec![Stop {
+                    at: 140.0,
+                    color: [1, 2, 3],
+                }],
+                amount: 50.0,
+                keep_light: true,
+            },
+            curves: Curves {
+                rgb: vec![[-4.0, 300.0]],
+                ..Curves::default()
+            },
+            vignette: Vignette {
+                amount: -120.0,
+                size: 101.0,
+                feather: f32::NAN,
+            },
+            grain: Grain {
+                amount: 1e9,
+                size: -1.0,
+            },
+            ..Grade::default()
+        };
+
+        let clamped = wild.clamped();
+
+        assert_eq!(
+            (clamped.exposure, clamped.contrast, clamped.fade),
+            (3.0, -100.0, 0.0)
+        );
+        assert_eq!(clamped.palette.hues, [330.0, 5.0, 0.0]);
+        assert_eq!(clamped.palette.pull, 100.0);
+        assert_eq!(clamped.gradient.stops[0].at, 100.0);
+        assert_eq!(clamped.curves.rgb, [[0.0, 255.0]]);
+        assert_eq!(
+            clamped.vignette,
+            Vignette {
+                amount: -100.0,
+                size: 100.0,
+                feather: 0.0
+            }
+        );
+        assert_eq!(
+            clamped.grain,
+            Grain {
+                amount: 100.0,
+                size: 0.0
+            }
+        );
+        for look in looks() {
+            assert_eq!(
+                look.grade.clamped(),
+                look.grade,
+                "{} stays as it is",
+                look.name
+            );
+        }
     }
 
     #[test]

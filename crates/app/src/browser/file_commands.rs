@@ -29,7 +29,7 @@ use crate::commands::{
     self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
 };
 use crate::move_by_format::{self, Kind, Scope};
-use crate::name_dialog::{self, Named, Other, Request};
+use crate::name_dialog::{self, Named, Other, Request, Rules};
 use crate::open_file;
 use crate::photo_details;
 use crate::settings::{AppSettings, SavedSort};
@@ -643,6 +643,7 @@ impl Browser {
             others,
             taken,
             confirm: "Save",
+            rules: Rules::File,
         };
         let browser = cx.weak_entity();
         name_dialog::open_dialog(
@@ -861,6 +862,7 @@ impl Browser {
                 .collect(),
             taken,
             confirm: "Rename",
+            rules: Rules::File,
         };
         let browser = cx.weak_entity();
         name_dialog::open_dialog(
@@ -1170,6 +1172,7 @@ impl Browser {
             others: Vec::new(),
             taken,
             confirm: "Make Folder",
+            rules: Rules::File,
         };
         let browser = cx.weak_entity();
         name_dialog::open_dialog(

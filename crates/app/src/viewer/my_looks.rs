@@ -1,0 +1,178 @@
+//! My looks: the looks the user saved, kept in the settings as the grades of the edit each was
+//! saved from. Saving, renaming and deleting one, the names a look can't take and the name a new
+//! one is offered, and the dialog that asks before deleting one.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{App, SharedString, TestSupportExt as _, Window, div};
+use imangoe_core::grade::{Grade, looks};
+
+use crate::settings::{AppSettings, SavedLook};
+
+/// What a new look is called at first, numbered while another has the name.
+const FIRST_NAME: &str = "My look";
+
+/// My looks, in the order they were saved.
+pub fn mine(cx: &App) -> &[SavedLook] {
+    if cx.try_global::<AppSettings>().is_some() {
+        &AppSettings::get(cx).my_looks
+    } else {
+        &[]
+    }
+}
+
+/// The names a look can't take: the built-in looks', and those of `mine` but the one with the id
+/// `except`, as a look keeps its own name when renamed.
+pub fn names_taken(mine: &[SavedLook], except: Option<u64>) -> Vec<String> {
+    let built_in = looks().iter().map(|look| look.name.to_owned());
+    let others = mine
+        .iter()
+        .filter(|look| Some(look.id) != except)
+        .map(|look| look.name.clone());
+    built_in.chain(others).collect()
+}
+
+/// The name a new look is offered: `My look`, or the first of `My look 2`, `My look 3` and on
+/// that no other look has, by any case.
+pub fn offered_name(taken: &[String]) -> String {
+    let taken: Vec<String> = taken.iter().map(|name| name.to_lowercase()).collect();
+    std::iter::once(FIRST_NAME.to_owned())
+        .chain((2..).map(|number| format!("{FIRST_NAME} {number}")))
+        .find(|name| !taken.contains(&name.to_lowercase()))
+        .unwrap_or_else(|| FIRST_NAME.to_owned())
+}
+
+/// Saves `grades` as one of My looks called `name`, after the others, with an id none has.
+/// Returns the id.
+pub fn save(name: String, grades: Vec<Grade>, cx: &mut App) -> u64 {
+    let mut id = 0;
+    AppSettings::update(cx, |settings| {
+        id = settings
+            .my_looks
+            .iter()
+            .map(|look| look.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        settings.my_looks.push(SavedLook { id, name, grades });
+    });
+    id
+}
+
+/// Gives the look of My looks with the id `id` the name `name`.
+pub fn rename(id: u64, name: String, cx: &mut App) {
+    AppSettings::update(cx, |settings| {
+        if let Some(look) = settings.my_looks.iter_mut().find(|look| look.id == id) {
+            look.name = name;
+        }
+    });
+}
+
+/// Deletes the look of My looks with the id `id`. An edit made with it stays as it is.
+pub fn delete(id: u64, cx: &mut App) {
+    AppSettings::update(cx, |settings| {
+        settings.my_looks.retain(|look| look.id != id);
+    });
+}
+
+/// Opens the dialog that asks before deleting the look called `name`. Enter or Delete hands it
+/// to `on_delete`, once; Esc or Cancel closes it.
+pub fn ask_to_delete(
+    name: &str,
+    on_delete: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let question = SharedString::from(format!("Delete the look {name}?"));
+    // Enter and the button both delete it, but once between them: the builder can run again.
+    let deleted = Rc::new(Cell::new(false));
+    let delete = Rc::new(move |window: &mut Window, cx: &mut App| {
+        if !deleted.replace(true) {
+            on_delete(window, cx);
+        }
+        window.close_dialog(cx);
+    });
+    window.open_dialog(cx, move |base, _, cx| {
+        let muted = cx.theme().muted_foreground;
+        let (on_ok, on_click) = (delete.clone(), delete.clone());
+        base.title(
+            div()
+                .id("delete-look-question")
+                .test_support()
+                .aria_label(question.clone())
+                .child(question.clone()),
+        )
+        .close_button(false)
+        .entrance(DialogEntrance::None)
+        .on_ok(move |_, window, cx| {
+            // Closed here rather than by returning true, which would give the keyboard back only
+            // after an exit animation.
+            on_ok(window, cx);
+            false
+        })
+        .child(
+            v_flex()
+                .gap_4()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("It can't be brought back. Edits made with it stay as they are."),
+                )
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("delete-look-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("delete-look-confirm")
+                                .label("Delete")
+                                .danger()
+                                .on_click(move |_, window, cx| on_click(window, cx)),
+                        ),
+                ),
+        )
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(id: u64, name: &str) -> SavedLook {
+        SavedLook {
+            id,
+            name: name.to_owned(),
+            grades: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_look_cant_take_a_built_in_name_or_another_of_mine() {
+        let mine = [saved(1, "Warm skin"), saved(2, "Night")];
+
+        let taken = names_taken(&mine, None);
+        assert!(taken.iter().any(|name| name == "Moody"));
+        assert!(taken.iter().any(|name| name == "Night"));
+        // Renamed, a look keeps its own name free.
+        let taken = names_taken(&mine, Some(2));
+        assert!(!taken.iter().any(|name| name == "Night"));
+        assert!(taken.iter().any(|name| name == "Warm skin"));
+    }
+
+    #[test]
+    fn a_new_look_is_offered_the_first_name_free() {
+        assert_eq!(offered_name(&[]), "My look");
+        let taken = ["my LOOK".to_owned(), "My look 2".to_owned()];
+        assert_eq!(offered_name(&taken), "My look 3");
+    }
+}

@@ -1,14 +1,16 @@
-//! Edit mode's model: the look picked and its Amount, and the panel's own settings, from Light and
-//! Color to the color mixer, the palette, color grading, the gradient map and curves; the edit's
-//! own history, which Undo and Redo go through while editing, whether the edit has been saved,
-//! and whether the original shows in its place. It has no UI code: the panel shows it, and the
-//! viewer grades the photo as it says.
+//! Edit mode's model: the look picked, built in or one of My looks, and its Amount, and the
+//! panel's own settings, from Light and Color to the color mixer, the palette, color grading, the
+//! gradient map, curves, the vignette and grain; the edit's own history, which Undo and Redo go
+//! through while editing, whether the edit has been saved, and whether the original shows in its
+//! place. It has no UI code: the panel shows it, and the viewer grades the photo as it says.
 //!
 //! A slider or a curve dragged changes the edit at once, so the photo follows, and the edit's
 //! history takes a step once it's let go ([`EditState::commit`]). Picking a look, Previous, Reset,
 //! and adding or removing a color of the palette or the gradient map are steps of their own.
 
-use imangoe_core::grade::{Band, Edit, Grade, Pipeline, Stop, Tint, looks};
+use std::sync::Arc;
+
+use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
 
 /// The most colors a palette has.
 pub const PALETTE_COLORS: usize = 3;
@@ -93,6 +95,8 @@ pub enum Section {
     ColorGrading,
     GradientMap,
     Curves,
+    Vignette,
+    Grain,
 }
 
 impl Section {
@@ -103,6 +107,8 @@ impl Section {
             Self::ColorGrading => "Undo Color Grading",
             Self::GradientMap => "Undo Gradient Map",
             Self::Curves => "Undo Curves",
+            Self::Vignette => "Undo Vignette",
+            Self::Grain => "Undo Grain",
         }
     }
 
@@ -113,6 +119,8 @@ impl Section {
             Self::ColorGrading => "Redo Color Grading",
             Self::GradientMap => "Redo Gradient Map",
             Self::Curves => "Redo Curves",
+            Self::Vignette => "Redo Vignette",
+            Self::Grain => "Redo Grain",
         }
     }
 }
@@ -147,6 +155,15 @@ pub enum Control {
     Balance,
     /// How much the photo takes the gradient map's colors.
     GradientAmount,
+    /// How much darker the corners are, or lighter.
+    VignetteAmount,
+    /// How far in from the corners the vignette reaches.
+    VignetteSize,
+    /// How gently the vignette comes in.
+    VignetteFeather,
+    GrainAmount,
+    /// How large the grains are.
+    GrainSize,
 }
 
 impl Control {
@@ -165,6 +182,13 @@ impl Control {
         Self::Vibrance,
         Self::Saturation,
     ];
+    /// The Effects section's sliders of the vignette, then of the grain, in order.
+    pub const VIGNETTE: [Self; 3] = [
+        Self::VignetteAmount,
+        Self::VignetteSize,
+        Self::VignetteFeather,
+    ];
+    pub const GRAIN: [Self; 2] = [Self::GrainAmount, Self::GrainSize];
 
     /// Every slider, in the panel's order, each at its place: see [`Control::index`].
     pub fn all() -> Vec<Self> {
@@ -182,6 +206,8 @@ impl Control {
             );
         }
         all.extend([Self::Balance, Self::GradientAmount]);
+        all.extend(Self::VIGNETTE);
+        all.extend(Self::GRAIN);
         all
     }
 
@@ -205,12 +231,21 @@ impl Control {
             Self::Grading(range, setting) => 39 + range as usize * 2 + setting as usize,
             Self::Balance => 45,
             Self::GradientAmount => 46,
+            Self::VignetteAmount => 47,
+            Self::VignetteSize => 48,
+            Self::VignetteFeather => 49,
+            Self::GrainAmount => 50,
+            Self::GrainSize => 51,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Amount | Self::GradientAmount => "Amount",
+            Self::Amount | Self::GradientAmount | Self::VignetteAmount | Self::GrainAmount => {
+                "Amount"
+            }
+            Self::VignetteSize | Self::GrainSize => "Size",
+            Self::VignetteFeather => "Feather",
             Self::Exposure => "Exposure",
             Self::Contrast => "Contrast",
             Self::Highlights => "Highlights",
@@ -242,7 +277,11 @@ impl Control {
             | Self::PalettePull
             | Self::PaletteMute
             | Self::Grading(_, TintSetting::Strength)
-            | Self::GradientAmount => (0.0, 100.0),
+            | Self::GradientAmount
+            | Self::VignetteSize
+            | Self::VignetteFeather
+            | Self::GrainAmount
+            | Self::GrainSize => (0.0, 100.0),
             _ => (-100.0, 100.0),
         }
     }
@@ -256,10 +295,14 @@ impl Control {
     }
 
     /// Where it starts, and goes back to when it's reset: where it changes nothing, or for
-    /// Amount, the look as it's made.
+    /// Amount, the look as it's made, and for the vignette's and the grain's shape, the shape
+    /// the built-in looks have.
     pub fn default_value(self) -> f32 {
         match self {
             Self::Amount => 100.0,
+            Self::VignetteSize => Vignette::default().size,
+            Self::VignetteFeather => Vignette::default().feather,
+            Self::GrainSize => Grain::default().size,
             _ => 0.0,
         }
     }
@@ -281,6 +324,10 @@ impl Control {
             Self::PaletteHue(_) | Self::PalettePull | Self::PaletteMute => Some(Section::Palette),
             Self::Grading(..) | Self::Balance => Some(Section::ColorGrading),
             Self::GradientAmount => Some(Section::GradientMap),
+            Self::VignetteAmount | Self::VignetteSize | Self::VignetteFeather => {
+                Some(Section::Vignette)
+            }
+            Self::GrainAmount | Self::GrainSize => Some(Section::Grain),
             _ => None,
         }
     }
@@ -328,12 +375,33 @@ impl Control {
     }
 }
 
+/// A look picked: a built-in one, by its place among [`looks`], or one of My looks, by its id,
+/// with its grades as they were when it was picked, so the edit and its history stay as they are
+/// when the look is renamed or deleted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Picked {
+    BuiltIn(usize),
+    Mine { id: u64, grades: Arc<[Grade]> },
+}
+
+impl Picked {
+    /// The grades it applies, in turn.
+    pub fn grades(&self) -> Vec<Grade> {
+        match self {
+            Self::BuiltIn(at) => looks()
+                .get(*at)
+                .map(|look| vec![look.grade.clone()])
+                .unwrap_or_default(),
+            Self::Mine { grades, .. } => grades.to_vec(),
+        }
+    }
+}
+
 /// Everything the panel says: the look picked, its Amount, and the panel's own settings. A step
 /// of the edit's history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adjustments {
-    /// The built-in look picked, by its place among [`looks`].
-    pub look: Option<usize>,
+    pub look: Option<Picked>,
     /// How strong the look is, in percent: 100 as it's made, from 0 to 150.
     pub amount: f32,
     /// The panel's own settings.
@@ -354,21 +422,19 @@ impl Adjustments {
     /// The edit to grade the photo with.
     pub fn edit(&self) -> Edit {
         Edit {
-            look: self
-                .look
-                .and_then(|look| looks().get(look))
-                .map(|look| look.grade.clone()),
+            look: self.look.as_ref().map(Picked::grades).unwrap_or_default(),
             amount: self.amount / 100.0,
             settings: self.grade.clone(),
         }
     }
 
     /// Whether it changes the photo: a look at more than 0%, or a setting that changes colors,
-    /// as a palette with a color and a pull does, not one with colors alone.
+    /// as a palette with a color and a pull does, not one with colors alone, or a vignette or
+    /// grain.
     pub fn changes_anything(&self) -> bool {
         let mut edit = self.edit();
         if self.amount == 0.0 {
-            edit.look = None;
+            edit.look.clear();
         }
         Pipeline::new(&edit).changes_anything()
     }
@@ -406,6 +472,11 @@ impl Adjustments {
             }
             Control::Balance => grade.grading.balance,
             Control::GradientAmount => grade.gradient.amount,
+            Control::VignetteAmount => grade.vignette.amount,
+            Control::VignetteSize => grade.vignette.size,
+            Control::VignetteFeather => grade.vignette.feather,
+            Control::GrainAmount => grade.grain.amount,
+            Control::GrainSize => grade.grain.size,
         }
     }
 
@@ -479,6 +550,11 @@ impl Adjustments {
             }
             Control::Balance => &mut grade.grading.balance,
             Control::GradientAmount => &mut grade.gradient.amount,
+            Control::VignetteAmount => &mut grade.vignette.amount,
+            Control::VignetteSize => &mut grade.vignette.size,
+            Control::VignetteFeather => &mut grade.vignette.feather,
+            Control::GrainAmount => &mut grade.grain.amount,
+            Control::GrainSize => &mut grade.grain.size,
         })
     }
 
@@ -678,8 +754,8 @@ impl EditState {
         self.now.value(control)
     }
 
-    pub fn look(&self) -> Option<usize> {
-        self.now.look
+    pub fn look(&self) -> Option<&Picked> {
+        self.now.look.as_ref()
     }
 
     /// The edit changed: its version goes up, and whether it changes the photo is worked out
@@ -737,9 +813,9 @@ impl EditState {
         true
     }
 
-    /// Picks a built-in look, by its place among [`looks`], or none, with Amount at 100%. The
-    /// sliders stay. Picking the look picked already changes nothing. A step of its own.
-    pub fn pick_look(&mut self, look: Option<usize>) {
+    /// Picks a look, or none, with Amount at 100%. The sliders stay. Picking the look picked
+    /// already changes nothing. A step of its own.
+    pub fn pick_look(&mut self, look: Option<Picked>) {
         if look == self.now.look {
             return;
         }
@@ -983,6 +1059,11 @@ mod tests {
             .unwrap_or_else(|| panic!("no look called {name}"))
     }
 
+    /// The built-in look called `name`, picked.
+    fn built_in(name: &str) -> Option<Picked> {
+        Some(Picked::BuiltIn(look(name)))
+    }
+
     #[test]
     fn starts_with_nothing_changed_and_nothing_to_undo() {
         let state = EditState::default();
@@ -1007,11 +1088,11 @@ mod tests {
         state.set(Control::Exposure, 0.5);
         state.commit();
 
-        state.pick_look(Some(look("Vivid")));
+        state.pick_look(built_in("Vivid"));
         state.set(Control::Amount, 60.0);
 
         let edit = state.edit();
-        assert_eq!(edit.look.as_ref(), Some(&looks()[look("Vivid")].grade));
+        assert_eq!(edit.look, [looks()[look("Vivid")].grade.clone()]);
         assert!((edit.amount - 0.6).abs() < 1e-6);
         assert_eq!(edit.settings.exposure, 0.5, "the sliders stay");
         assert!(state.changes_anything());
@@ -1025,20 +1106,20 @@ mod tests {
     #[test]
     fn picking_a_look_sets_amount_to_100_and_keeps_the_sliders() {
         let mut state = EditState::default();
-        state.pick_look(Some(look("Moody")));
+        state.pick_look(built_in("Moody"));
         state.set(Control::Amount, 40.0);
         state.set(Control::Contrast, 12.0);
         state.commit();
 
-        state.pick_look(Some(look("Mono")));
+        state.pick_look(built_in("Mono"));
 
-        assert_eq!(state.look(), Some(look("Mono")));
+        assert_eq!(state.look(), built_in("Mono").as_ref());
         assert_eq!(state.value(Control::Amount), 100.0);
         assert_eq!(state.value(Control::Contrast), 12.0);
         // The same look again keeps its Amount.
         state.set(Control::Amount, 70.0);
         state.commit();
-        state.pick_look(Some(look("Mono")));
+        state.pick_look(built_in("Mono"));
         assert_eq!(state.value(Control::Amount), 70.0);
         assert_eq!(state.undo_label(), Some("Undo Amount"));
     }
@@ -1118,7 +1199,7 @@ mod tests {
     #[test]
     fn names_what_each_step_changed() {
         let mut state = EditState::default();
-        state.pick_look(Some(look("Warm")));
+        state.pick_look(built_in("Warm"));
         assert_eq!(state.undo_label(), Some("Undo Look"));
 
         state.reset();
@@ -1126,7 +1207,7 @@ mod tests {
         assert!(!state.changes_anything());
 
         let previous = Adjustments {
-            look: Some(look("Teal & Orange")),
+            look: built_in("Teal & Orange"),
             amount: 80.0,
             grade: Grade {
                 exposure: -0.3,
@@ -1157,7 +1238,7 @@ mod tests {
     #[test]
     fn reset_clears_everything_as_a_step_of_its_own() {
         let mut state = EditState::default();
-        state.pick_look(Some(look("Sepia")));
+        state.pick_look(built_in("Sepia"));
         state.set(Control::Exposure, 1.0);
         state.commit();
 
@@ -1165,7 +1246,7 @@ mod tests {
 
         assert_eq!(state.adjustments(), &Adjustments::default());
         assert!(state.undo());
-        assert_eq!(state.look(), Some(look("Sepia")));
+        assert_eq!(state.look(), built_in("Sepia").as_ref());
         assert_eq!(state.value(Control::Exposure), 1.0);
     }
 
@@ -1236,7 +1317,7 @@ mod tests {
     #[test]
     fn every_slider_has_a_place_of_its_own() {
         let all = Control::all();
-        assert_eq!(all.len(), 47);
+        assert_eq!(all.len(), 52);
         for (at, control) in all.iter().enumerate() {
             assert_eq!(control.index(), at, "{control:?}");
         }
@@ -1398,12 +1479,73 @@ mod tests {
             .iter()
             .position(|look| look.name == "Dramatic")
             .unwrap();
-        state.pick_look(Some(dramatic));
+        state.pick_look(Some(Picked::BuiltIn(dramatic)));
         assert!(state.changes_anything());
 
         state.set(Control::Amount, 0.0);
 
         assert!(!state.changes_anything());
         assert!(!state.is_unsaved());
+    }
+
+    #[test]
+    fn the_vignette_and_grain_are_steps_of_their_own_and_shapes_alone_change_nothing() {
+        let mut state = EditState::default();
+        assert_eq!(state.value(Control::VignetteSize), 50.0);
+        assert_eq!(state.value(Control::VignetteFeather), 50.0);
+        assert_eq!(state.value(Control::GrainSize), 0.0);
+
+        state.set(Control::VignetteSize, 80.0);
+        state.set(Control::VignetteFeather, 20.0);
+        assert!(!state.changes_anything(), "a vignette's shape without one");
+        state.set(Control::VignetteAmount, -30.0);
+        state.commit();
+        assert!(state.changes_anything());
+        assert_eq!(state.undo_label(), Some("Undo Vignette"));
+        assert_eq!(state.adjustments().grade.vignette.size, 80.0);
+
+        state.set(Control::GrainAmount, 25.0);
+        state.set(Control::GrainSize, 60.0);
+        state.commit();
+        assert_eq!(state.undo_label(), Some("Undo Grain"));
+        assert_eq!(Control::VignetteAmount.format(-30.0), "−30");
+        assert_eq!(Control::VignetteFeather.format(20.0), "20");
+        assert_eq!(Control::GrainSize.default_value(), 0.0);
+        state.undo();
+        state.undo();
+        assert!(!state.changes_anything());
+        assert_eq!(state.value(Control::VignetteSize), 50.0);
+    }
+
+    #[test]
+    fn a_look_of_my_own_applies_its_grades_as_they_were_picked() {
+        let mut state = EditState::default();
+        let grades: Arc<[Grade]> = vec![
+            looks()[look("Moody")].grade.clone(),
+            Grade {
+                exposure: 0.5,
+                ..Grade::default()
+            },
+        ]
+        .into();
+        let mine = Picked::Mine {
+            id: 7,
+            grades: grades.clone(),
+        };
+
+        state.pick_look(Some(mine.clone()));
+        state.set(Control::Amount, 50.0);
+
+        assert_eq!(state.look(), Some(&mine));
+        assert_eq!(state.undo_label(), Some("Undo Amount"));
+        let edit = state.edit();
+        assert_eq!(edit.look, grades.to_vec());
+        assert_eq!(edit.grades()[1].exposure, 0.25, "each grade at the Amount");
+        assert_eq!(state.undo_label(), Some("Undo Amount"));
+        state.commit();
+        state.undo();
+        state.undo();
+        assert_eq!(state.look(), None);
+        assert_eq!(state.redo_label(), Some("Redo Look"));
     }
 }

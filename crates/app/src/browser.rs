@@ -1824,7 +1824,9 @@ mod tests {
     use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
-    use crate::viewer::{Adjustments, Control, MixSetting, TintSetting, ToneRange, open_sections};
+    use crate::viewer::{
+        Adjustments, Control, MixSetting, Picked, TintSetting, ToneRange, open_sections,
+    };
     use imangoe_core::grade::Band;
 
     /// Sets up what the app sets up before its window opens. The settings are kept in memory, so
@@ -3062,6 +3064,7 @@ mod tests {
                 "(Open)",
                 "Close Photo",
                 "(Save as JPEG…)",
+                "(Save as Look…)",
                 "(New Folder…)",
                 "Rename…",
                 "Move to…",
@@ -3114,11 +3117,12 @@ mod tests {
         // Back in the folder, with the last photo seen selected.
         act(window, cx, |window, cx| window.press("escape", cx));
         assert_eq!(
-            menu("File", cx)[..10],
+            menu("File", cx)[..11],
             [
                 "Open",
                 "(Close Photo)",
                 "(Save as JPEG…)",
+                "(Save as Look…)",
                 "New Folder…",
                 "Rename…",
                 "Move to…",
@@ -4476,7 +4480,7 @@ mod tests {
         let dir = shoot();
         let (window, _) = open(dir.path(), cx);
         assert_eq!(
-            menu("File", cx)[7..9],
+            menu("File", cx)[8..10],
             [
                 "(Move Selected Photos by Format…)",
                 "Move All Photos by Format…"
@@ -4485,12 +4489,12 @@ mod tests {
 
         // A folder alone has no photos to move.
         act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
-        assert_eq!(menu("File", cx)[7], "(Move Selected Photos by Format…)");
+        assert_eq!(menu("File", cx)[8], "(Move Selected Photos by Format…)");
         act(window, cx, |window, cx| window.press("ctrl-m", cx));
         assert!(!dialog_open(window, cx));
 
         act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
-        assert_eq!(menu("File", cx)[7], "Move Selected Photos by Format…");
+        assert_eq!(menu("File", cx)[8], "Move Selected Photos by Format…");
     }
 
     #[gpui_kit::test]
@@ -6888,7 +6892,7 @@ mod tests {
             cx,
         );
         let warm = adjustments(&browser, cx);
-        assert_eq!(warm.look, Some(look_at("Warm")));
+        assert_eq!(warm.look, Some(Picked::BuiltIn(look_at("Warm"))));
         assert!(warm.grade.exposure < -2.5, "{}", warm.grade.exposure);
 
         // Left without saving, on to the next photo, where Previous gives it whole.
@@ -7059,10 +7063,7 @@ mod tests {
         let edited = doubles.clipboard.edited();
         assert_eq!(edited.len(), 1);
         assert_eq!(edited[0].0, photo);
-        assert_eq!(
-            edited[0].1.look,
-            Some(looks()[look_at("Cool")].grade.clone())
-        );
+        assert_eq!(edited[0].1.look, [looks()[look_at("Cool")].grade.clone()]);
         let jpeg = dir.path().join("a edit.jpg");
         assert_eq!(
             doubles.clipboard.held().unwrap().paths,
@@ -7365,6 +7366,167 @@ mod tests {
         assert!(adjustments(&browser, cx).grade.curves.blue.is_empty());
     }
 
+    /// The red, green and blue of the pixel at `x`, `y` of a picture the viewer draws.
+    fn pixel_at(image: &RenderImage, x: usize, y: usize) -> [u8; 3] {
+        let width = image.size(0).width.0 as usize;
+        let bytes = image.as_bytes(0).expect("the picture's pixels");
+        let at = (y * width + x) * 4;
+        [bytes[at + 2], bytes[at + 1], bytes[at]]
+    }
+
+    #[gpui_kit::test]
+    fn the_vignette_darkens_the_corners_and_grain_roughens_a_flat_photo(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Effects"], cx);
+        let slider = |control: Control| ("edit-slider", control.index());
+        assert_eq!(says(slider(Control::VignetteSize), window, cx), "Size 50");
+        assert_eq!(
+            says(slider(Control::VignetteFeather), window, cx),
+            "Feather 50"
+        );
+        assert_eq!(says(slider(Control::GrainSize), window, cx), "Size 0");
+
+        click_at(
+            on_slider(Control::VignetteAmount, false, window, cx),
+            1,
+            window,
+            cx,
+        );
+
+        let vignette = adjustments(&browser, cx).grade.vignette;
+        assert!(vignette.amount < -90.0, "{vignette:?}");
+        let shaded = drawn(&browser, cx);
+        let (corner, inside) = (pixel_at(&shaded, 0, 0)[0], middle(&shaded)[0]);
+        assert!(corner + 20 < inside, "{corner} against {inside}");
+        assert_eq!(menu("Edit", cx)[0], "Undo Vignette");
+        // A smaller vignette leaves more of the corners.
+        click_at(
+            on_slider(Control::VignetteSize, false, window, cx),
+            1,
+            window,
+            cx,
+        );
+        let smaller = pixel_at(&drawn(&browser, cx), 0, 0)[0];
+        assert!(smaller > corner, "{smaller} against {corner}");
+
+        // The flat photo has grain all over once it's raised.
+        act(window, cx, |window, cx| window.click("edit-reset", cx));
+        click_at(
+            on_slider(Control::GrainAmount, true, window, cx),
+            1,
+            window,
+            cx,
+        );
+        let grainy = drawn(&browser, cx);
+        let size = grainy.size(0);
+        let row = size.height.0 as usize / 2;
+        let levels: std::collections::HashSet<u8> = (0..size.width.0 as usize)
+            .map(|x| pixel_at(&grainy, x, row)[0])
+            .collect();
+        assert!(levels.len() > 10, "{levels:?}");
+        assert_eq!(menu("Edit", cx)[0], "Undo Grain");
+        click_at(
+            on_slider(Control::GrainSize, true, window, cx),
+            1,
+            window,
+            cx,
+        );
+        assert!(adjustments(&browser, cx).grade.grain.size > 90.0);
+        assert_ne!(drawn(&browser, cx).id, grainy.id, "larger grain");
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_saved_as_a_look_is_picked_renamed_and_deleted_in_my_looks(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Looks"], cx);
+        let my_looks = GROUPS.len();
+        act(window, cx, |window, cx| {
+            window.click(("edit-look-group", my_looks), cx)
+        });
+        assert!(shows("edit-my-looks-none", window, cx));
+        assert!(
+            disabled("edit-save-look", window, cx),
+            "nothing to save yet"
+        );
+
+        pick_look("Mono", window, cx);
+        let mono = middle(&drawn(&browser, cx));
+        assert!(menu("File", cx).contains(&"Save as Look…".to_owned()));
+        act(window, cx, |window, cx| {
+            window.click(("edit-look-group", my_looks), cx)
+        });
+        act(window, cx, |window, cx| window.click("edit-save-look", cx));
+
+        assert_eq!(says("name-title", window, cx), "Save as Look");
+        // A built-in look's name is taken, whatever its case.
+        act(window, cx, |window, cx| {
+            window.click("name-input", cx);
+            window.press("ctrl-a", cx);
+            window.input("mono", cx);
+        });
+        assert_eq!(
+            says("name-problem", window, cx),
+            "There's a look called mono already"
+        );
+        act(window, cx, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.input("Night", cx);
+        });
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        let mine = cx.read(|cx| AppSettings::get(cx).my_looks.clone());
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].name, "Night");
+        assert_eq!(mine[0].grades, [looks()[look_at("Mono")].grade.clone()]);
+        let tile = ("edit-my-look", mine[0].id as usize);
+        assert_eq!(says(tile, window, cx), "Night");
+        let has_thumbnail = cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().unwrap();
+            viewer.read(cx).has_thumbnail_of_my_look(mine[0].id, cx)
+        });
+        assert!(has_thumbnail);
+        assert_eq!(
+            adjustments(&browser, cx).look,
+            Some(Picked::BuiltIn(look_at("Mono"))),
+            "the edit stays as it was"
+        );
+
+        // Picked on an edit of nothing, it does what the edit it was saved from did.
+        act(window, cx, |window, cx| window.click("edit-reset", cx));
+        act(window, cx, |window, cx| window.click(tile, cx));
+        assert_eq!(says(tile, window, cx), "Night (picked)");
+        assert_eq!(middle(&drawn(&browser, cx)), mono);
+        assert_eq!(menu("Edit", cx)[0], "Undo Look");
+
+        act(window, cx, |window, cx| window.right_click(tile, cx));
+        assert_eq!(popup(window, cx), ["Rename…", "Delete…"]);
+        choose("Rename…", window, cx);
+        assert_eq!(says("name-title", window, cx), "Rename Look");
+        act(window, cx, |window, cx| {
+            window.click("name-input", cx);
+            window.press("ctrl-a", cx);
+            window.input("Midnight", cx);
+        });
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(says(tile, window, cx), "Midnight (picked)");
+
+        // Deleted once asked, the look goes, and the edit made with it stays.
+        act(window, cx, |window, cx| window.right_click(tile, cx));
+        choose("Delete…", window, cx);
+        assert_eq!(
+            says("delete-look-question", window, cx),
+            "Delete the look Midnight?"
+        );
+        act(window, cx, |window, cx| {
+            window.click("delete-look-confirm", cx)
+        });
+        assert!(cx.read(|cx| AppSettings::get(cx).my_looks.is_empty()));
+        assert!(shows("edit-my-looks-none", window, cx));
+        assert!(matches!(
+            adjustments(&browser, cx).look,
+            Some(Picked::Mine { .. })
+        ));
+        assert_eq!(middle(&drawn(&browser, cx)), mono);
+    }
+
     /// A folder with a shot of two formats, a JPEG and a PNG of one name, large enough to edit,
     /// and a photo of another name.
     fn two_formats() -> TempDir {
@@ -7457,7 +7619,10 @@ mod tests {
         act(window, cx, |window, cx| window.press("e", cx));
         assert!(cell_names(window, cx).is_empty());
         assert_eq!(says("edit-subject", window, cx), "DSC00001.jpg");
-        assert_eq!(adjustments(&browser, cx).look, Some(look_at("Mono")));
+        assert_eq!(
+            adjustments(&browser, cx).look,
+            Some(Picked::BuiltIn(look_at("Mono")))
+        );
         act(window, cx, |window, cx| window.click("edit-whole-shot", cx));
         assert_eq!(cell_names(window, cx).len(), 2);
         assert_eq!(menu("Edit", cx)[0], "Undo Look", "the history stays");

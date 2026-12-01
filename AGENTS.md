@@ -63,8 +63,9 @@ makes the thumbnails' tiles 3:2, the camera's shape, or square. Edit Photo (E)
 opens an edit panel beside the photo in the viewer: 38 built-in looks, shown
 as thumbnails of the photo, with an Amount, the Light and Color sliders, the
 color mixer, a palette of colors to pull toward, color grading, a gradient map
-of colors picked, and curves over the histogram, which the photo follows as
-they move; the edit's own Undo and Redo, Show
+of colors picked, curves over the histogram, a vignette and grain, which the
+photo follows as they move; My looks, edits saved as looks of the user's own
+with Save as Look…, kept in the settings; the edit's own Undo and Redo, Show
 Original and Reset; Save as JPEG… beside the photo, which Undo takes back, and
 Copy of the edit as a JPEG. Esc leaves, asking about an edit not yet saved.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
@@ -258,13 +259,17 @@ For the explorer, `core` also has:
   A request names the file with its listed size and modified time, so a
   changed file is a new request. `preview` reads a quick first picture for
   the viewer without using this cache.
-- `crates/core/src/grade/`: color grading, for the viewer's edit mode, whose
-  panel has every setting but vignette and grain so far (the edit milestone's
-  plan adds those). A `Grade` holds every setting of the edit panel, and its
-  default changes nothing;
-  `Grade::scaled` is a look at an amount, each setting moved from neutral as
-  far as its slider goes. An `Edit` is a look at its amount, with the panel's
-  settings on top. `Pipeline` works out what each color becomes, each grade a
+- `crates/core/src/grade/`: color grading, for the viewer's edit mode. A
+  `Grade` holds every setting of the edit panel, the vignette's and grain's
+  shapes among them (`Vignette`'s size and feather, `Grain`'s size), and its
+  default changes nothing; `Grade::scaled` is a look at an amount, each
+  setting moved from neutral as far as its slider goes, shapes staying.
+  `Grade::clamped` keeps one read from a file within its sliders. A grade goes
+  to JSON and back with `serde`, leaving out what's where it starts. An `Edit`
+  is a look at its amount, the look's grades in turn (one for a built-in look,
+  those of the edit it was saved from for one of My looks), with the panel's
+  settings on top; `Edit::as_look` is the edit as a look of its own, for Save
+  as Look…. `Pipeline` works out what each color becomes, each grade a
   `Stage` in turn (`stage.rs`, the math in `color.rs`): white balance,
   exposure, contrast, highlights and shadows, the color mixer, the palette
   pull, vibrance, saturation, color grading, the gradient map, curves and
@@ -273,9 +278,15 @@ For the explorer, `core` also has:
   grades the picture on screen; `grade_pixels` grades each pixel exactly, for
   a JPEG. `Histogram::of` counts a picture as it is, and `Curve` works out a
   curve of `Curves` as grading does, for the panel to draw. `add_effects`
-  adds the vignette, measured from the frame, and grain, as faint as it would
-  look shrunk on a picture smaller than the photo. All three use up to eight
-  threads (`in_parallel`). `looks` are the 38 built-in
+  adds the vignette, measured from the frame, and grain (`effects.rs`). The
+  grades' vignettes and grains add up, each shaped by the last grade that
+  shapes it, so the panel's Size and Feather shape a look's vignette too.
+  Grain is of grains 1 to 8 pixels of the full size across: those no larger
+  than a pixel of the picture are each pixel's own noise, as faint as they'd
+  look shrunk; larger ones are a lattice of the full size's, smoothed by a
+  cubic B-spline (`Coarse`), so a fitted picture shows the grains a JPEG
+  saved at full size has. All three use up to eight threads (`in_parallel`).
+  `looks` are the 38 built-in
   looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
   anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
   photo, with its EXIF, Orientation 1 and its modified time. The engine is a
@@ -436,12 +447,15 @@ in `crates/app/src/viewer/`:
   `histogram` counts a picture as it is, and `look_grades` works out each
   built-in look with its table once a session, for the looks' thumbnails.
 - `edit.rs`: `EditState`, edit mode's model, UI-free and unit-tested: the
-  `Adjustments` the panel says (the look picked by its place in `looks()`,
-  its Amount in percent, and the panel's own `Grade`), each slider a
-  `Control` with its range, step and how its value reads, as `+0.40` or
+  `Adjustments` the panel says (the look `Picked`: a built-in one by its
+  place in `looks()`, or one of My looks by its id, with its grades as they
+  were picked, so renaming or deleting it changes no edit; its Amount in
+  percent; and the panel's own `Grade`), each slider a `Control` with its
+  range, step, where it starts and how its value reads, as `+0.40` or
   `210°`: Amount, Light and Color, a band's `Mix` of the color mixer, a
   palette color's hue, Pull and Mute, a `ToneRange`'s tint of color grading
-  and Balance, and the gradient map's Amount (`Control::all`, each at its
+  and Balance, the gradient map's Amount, the vignette's Amount, Size and
+  Feather, and the grain's Amount and Size (`Control::all`, each at its
   `index`, which the panel's ids use). A slider moved changes the edit at
   once (`set`), on the slider's steps, as does a curve dragged (`set_curve`,
   by `Channel`, a straight line kept as none) and a gradient map's color
@@ -456,9 +470,14 @@ in `crates/app/src/viewer/`:
   Mixer`. `version` goes up at every change, for the graded pictures, and
   `changes_anything`, worked out with it through a `Pipeline`, says whether
   the edit changes the photo: a palette without a pull or a mute, a gradient
-  map at 0%, or a look at 0% don't. `is_unsaved` says whether leaving would
-  lose an edit that changes the photo and isn't what was last saved
-  (`mark_saved`).
+  map at 0%, a vignette's shape without one, or a look at 0% don't.
+  `is_unsaved` says whether leaving would lose an edit that changes the photo
+  and isn't what was last saved (`mark_saved`).
+- `my_looks.rs`: My looks, kept in the settings (`SavedLook`): `save`,
+  `rename` and `delete` through `AppSettings::update`, the names a look
+  can't take (`names_taken`: the built-in looks' and the others of My
+  looks'), the one a new look is offered (`offered_name`, `My look`, then
+  numbered), and the dialog that asks before deleting one (`ask_to_delete`).
 - `curves.rs`: the curve editor's rules, UI-free and unit-tested: the points
   a curve is edited as, its ends among them (`editable`), the point a press
   is on (`point_at`), adding one where pressed (`added`, not too close
@@ -470,15 +489,20 @@ in `crates/app/src/viewer/`:
   with its formats), with Whole shot where the photo has other formats, Show
   Original and Reset, an `Accordion` of its `PanelSection`s: Looks (None,
   Previous, the groups as buttons, the group's looks as tiles of 124 by 83,
-  and Amount), Light, Color, the color mixer (a swatch for each band, the one
+  and Amount; the last group, My looks, shows the user's newest first, each
+  tile with Rename… and Delete… in its right-click menu, `context_menu` on a
+  div of its own around it, then Save as Look…, `save_as_look`, which asks
+  for a name with the name dialog's `Rules::Look`), Light, Color, the color
+  mixer (a swatch for each band, the one
   picked outlined, a band moved dotted, and its three sliders), the palette
   (each color a hue slider over the colors of the wheel, with a swatch and a
   button to take it away, Add color, Pull and Mute), color grading (a hue and
   a strength for each range under a swatch of its tint, and Balance), the
   gradient map (a strip of its colors, GPUI Kit's `ColorPicker` for each,
   opening to the left, Add color, Amount, and a `Checkbox` to keep the
-  photo's light) and curves (the channel, Reset, and the editor), and Done,
-  Copy and Save as JPEG… at the bottom. A closed section draws nothing.
+  photo's light), curves (the channel, Reset, and the editor) and effects
+  (the vignette's three sliders and the grain's two), and Done, Copy and Save
+  as JPEG… at the bottom. A closed section draws nothing.
   Which are open, the look group, the band and the channel are kept for the
   session in the `PanelLayout` global. A slider's `SliderEvent::Change` sets
   the edit, and `Release` commits it. A double-click on a row is caught in
@@ -496,7 +520,9 @@ in `crates/app/src/viewer/`:
   `curve_dragged`, `curve_released`), and draws the points a drag has
   (`CurveDrag`), so one on the straight line doesn't vanish while dragged.
   The looks' thumbnails are made in the background of the fitted picture
-  shrunk to 288 pixels (`set_source`), each look alone through its table;
+  shrunk to 288 pixels (`set_source`), each look alone through its table, My
+  looks' among them; that picture is kept, so a look saved later gets its own
+  (`make_thumbnails_of_mine`), and a look deleted lets go of its.
   `take_images` hands them over as edit mode ends, for their copies on the
   GPU to go. It tells the viewer through `PanelEvent`: `Edited` whenever the
   edit or its history changed, `Done`, `Copy`, `Save` and `WholeShot`.
@@ -624,17 +650,21 @@ Around the explorer and the viewer, in `crates/app/src/`:
   and Save as JPEG…: it keeps what follows the name, as a file's extension,
   offers other files along with it, each an `Other` with its tick's words and
   what follows the name in its own, as the shot's other formats, and says as
-  the name is typed why it can't be used, for any of them.
+  the name is typed why it can't be used, for any of them. With
+  `Rules::Look`, for Save as Look… and a look's Rename…, any name goes but
+  another look's, by any case.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size and
   shape, tree width, whether the viewer showed formats side by side, and
   where Move by Format last moved each format, with its choice for a name
-  that's taken),
+  that's taken), and My looks (`SavedLook`: an id, a name and grades),
   kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
   whenever they change. A missing or damaged file gives the defaults;
-  unknown fields are ignored and sizes out of range are clamped. Tests pass
-  no file, keeping the settings in memory.
+  unknown fields are ignored and sizes out of range are clamped. A look that
+  can't be read is left out alone (`looks_that_read`), and the looks read are
+  kept within their sliders, each with an id of its own (`tidy_looks`). Tests
+  pass no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
   components, and the Keyboard Shortcuts dialog.
 - `delete.rs`: `Bin`, where deleted photos go, and where Undo puts them back
@@ -819,7 +849,10 @@ mean rewriting `crates/app`.
   keeping the action only to show its key, as the viewer's do. The keys
   shown resolve from where the menu's element is, outside the key context of
   the element it wraps: the grid's menu wraps a child of the grid's div, so
-  the keys bound in `Browser > ThumbnailGrid` show.
+  the keys bound in `Browser > ThumbnailGrid` show. The menu keeps whether
+  it's open under an id made from the element's, or without one from the
+  line of code that made it, which many menus made in a loop would share:
+  give each element its own id, as the edit panel does My looks' tiles.
 - A menu's builder runs inside an update of the menu, the table's inside one
   of its `TableState` too, and reading an entity being updated panics: the
   viewer reads the browser's availability, which reads the viewer, before it
@@ -1250,16 +1283,32 @@ mean rewriting `crates/app`.
   swatch of the tint, and Balance); the gradient map (its colors, two to
   four, evenly spaced from dark to light, as a strip and a color picker each,
   starting from deep blue and cream, Add color before the lightest, Amount,
-  0 to 100, and Keep the photo's light); and curves (RGB, Red, Green or
+  0 to 100, and Keep the photo's light); curves (RGB, Red, Green or
   Blue, each a curve of its own over the photo's histogram as edited, luma
   for RGB: a press adds a point there and drags it, a point dragged stays
   between its neighbors and the ends move only up and down, a point dragged
-  off the editor or double-clicked goes, and Reset makes the curve straight).
+  off the editor or double-clicked goes, and Reset makes the curve straight);
+  and effects (the vignette's Amount, −100 to 100, darker corners or lighter,
+  and its Size and Feather, 0 to 100 from 50, how far in it reaches and how
+  gently it comes in, which shape a look's vignette too; and the grain's
+  Amount and Size, 0 to 100, from grains of about a pixel of the photo to
+  eight). Grain shows at Fit as the saved JPEG will, shrunk: grains larger
+  than a pixel on screen are the full size's own, and smaller ones fainter.
   The settings of a section make one step of the edit's history together, as
-  `Undo Color Mixer`; adding or taking away a color, a color picked, and Keep
-  the photo's light are steps of their own. A double-click on a hue leaves
-  it. Raising the gradient map's Amount starts it from its two colors; a
-  color picked first starts it at 100%.
+  `Undo Color Mixer` or `Undo Vignette`; adding or taking away a color, a
+  color picked, and Keep the photo's light are steps of their own. A
+  double-click on a hue leaves it. Raising the gradient map's Amount starts
+  it from its two colors; a color picked first starts it at 100%.
+- My looks: Save as Look… (the File menu, or the button in the My looks
+  group, after the built-in looks' groups) asks for a name, `My look` first,
+  numbered while taken, and keeps the edit as a look of the user's own in the
+  settings: the look it started from at its Amount, and the panel's settings,
+  in turn, so at 100% it does what the edit did. A name a built-in look or
+  another of My looks has, by any case, is refused. The group shows My looks
+  newest first, each a thumbnail of the photo, picked as a built-in look is,
+  at 100% with the sliders kept; a right-click on one offers Rename… and
+  Delete…, which asks first and can't be undone. A look renamed or deleted
+  changes no edit made with it, nor Previous, nor the edit's history.
 - The formats of a shot in edit mode: Edit Photo edits one photo alone, the
   one open, or from a cell's right-click menu, side by side, the one in that
   cell, which becomes the photo open and is selected in the folder; the
@@ -1675,8 +1724,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
   parallel HEIF pixels exactly, and times the exported JPEG and a temporary
   PNG made from it, and Copy as JPEG of each ARW and HIF. For each ARW and
   HIF it times grading too: a table, a picture fitted to 2560x1440 and the
-  full one through it, the full one graded exactly, vignette and grain, and
-  Save as JPEG; a JPEG saved unedited has to look like the photo. Without
+  full one through it, the full one graded exactly, the vignette with fine
+  grain and with coarse, and Save as JPEG; a JPEG saved unedited has to look
+  like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
 - Color grading: `tests/fixtures/grade-reference.txt` holds what each
   built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
@@ -1686,7 +1736,10 @@ entries stay until trimmed; say so, or clean up only what the check added.
   -p imangoe-core reference`. The table (`Lut`) is checked against grading
   each color exactly: random colors are far more saturated than a photo's,
   and where a palette pull splits between two colors a few of them come out
-  up to 40 levels off through it, at any size of table worth making.
+  up to 40 levels off through it, at any size of table worth making. The
+  vignette and grain are checked on grey pictures (`effects.rs`): grain
+  larger than a pixel at half size against the full size's, shrunk, by
+  correlation.
 - Edit mode: `viewer/edit.rs` tests the edit's model, its history and labels
   included. The browser's UI tests open a PNG of one color (`to_edit`) and
   press E; `open_to_edit` opens it in a window 1500 high, so the panel's
@@ -1704,7 +1757,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
   mouse events: `on_curve` gives the point at levels, and `drag_between`
   presses, moves with the button held, and lets go. A gradient map's color is
   picked through its picker's state (`gradient_picker`, `select_color`), as
-  a swatch of the popover does.
+  a swatch of the popover does. `pixel_at` reads a pixel of the picture
+  drawn, as a corner the vignette darkens. My looks are saved into the test's
+  settings, which are in memory, and read back through `AppSettings::get`.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without
