@@ -19,11 +19,13 @@
 //! two fingers on a touchpad do. Zoom In, Zoom Out, Fit to Window and 100% are commands too.
 //!
 //! Edit Photo opens the edit panel beside the photo, which is shown alone and in the window while
-//! editing, and doesn't step. The photo follows the panel: its picture is graded again, in the
-//! background, whenever the edit changes, through the edit's table, which is quick. Zoomed in, the
-//! sharper picture is graded once the edit keeps still. The last graded picture stays on screen
-//! meanwhile. Ctrl+Z and Ctrl+Y go through the edit's own history, and Copy copies the edit as a
-//! JPEG. Esc leaves edit mode, asking first about an edit that hasn't been saved.
+//! editing, and doesn't step; Edit Whole Shot edits every format of its name with one edit, side
+//! by side. The photos follow the panel: their pictures are graded again, in the background,
+//! whenever the edit changes, through the edit's table, which is quick. Zoomed in, the sharper
+//! pictures are graded once the edit keeps still. The last graded picture stays on screen
+//! meanwhile. Ctrl+Z and Ctrl+Y go through the edit's own history, Copy copies the edit as a
+//! JPEG, Save as JPEG… has the browser save it beside the photo, and Save as Look… keeps it as one
+//! of My looks. Esc leaves edit mode, asking first about an edit that hasn't been saved.
 //!
 //! A photo shows first as the quick picture built into it, if it has one, then as a picture the
 //! size it's fitted at. Zoomed in, it's drawn from its full picture, or below 50% from a copy of

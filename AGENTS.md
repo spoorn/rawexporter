@@ -15,7 +15,8 @@ Scope for now:
   Sony RAW (`.arw`). Extensions match case-insensitively; the camera writes
   `.ARW` and `.HIF`. The thumbnail grid and Details table show folders and
   these files only; the folder tree shows every file, as a file explorer does.
-- ARW displays the camera's embedded JPEG. No RAW development (demosaicing).
+- ARW displays the camera's embedded JPEG, and edit mode grades that JPEG. No
+  RAW development (demosaicing).
 - Edits are color grading only, in the viewer's edit mode, saved as new
   JPEGs; the photo never changes. Not yet: retouching, cropping, keeping an
   edit with its photo, or a catalog database.
@@ -576,13 +577,14 @@ it is (`count_histogram`). `done_editing` leaves at once, or asks first
 close the photo. `SaveEdit` asks the browser for the name dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
 formats shown that can be. Once the name is given, the browser saves as a job
-and calls `saving`, which marks the edit saved and goes on as `then` said. The
-edit left is kept for Previous in the `PreviousEdit` global. While editing,
-stepping is off (the keys go on to the slider with the keyboard,
-`step_by_key`), and so are Formats Side by Side, Full Screen, and the file
-commands that move, rename or delete the photo; Copy copies the edit of the
-photo open once it changes the photo (`copy_edit`), and Undo and Redo are the
-edit's.
+and calls `saving`, which marks the edit saved and goes on as `then` said.
+Save as Look… goes to the panel (`save_as_look`), which asks for the name
+itself, as a look is no file. The edit left is kept for Previous in the
+`PreviousEdit` global. While editing, stepping is off (the keys go on to the
+slider with the keyboard, `step_by_key`), and so are Formats Side by Side,
+Full Screen, and the file commands that move, rename or delete the photo; Copy
+copies the edit of the photo open once it changes the photo (`copy_edit`), and
+Undo and Redo are the edit's.
 
 Around the explorer and the viewer, in `crates/app/src/`:
 
@@ -1246,7 +1248,8 @@ mean rewriting `crates/app`.
   ends, though the setting stays as it was. Looks first: None, Previous (the
   last edit left this session, whole) and the 38 built-in looks, by group as
   buttons, each a thumbnail of the photo with that look alone and its words
-  in a tooltip; picking one sets Amount to 100%, from 0 to 150%. Then Light
+  in a tooltip, then the user's own in the last group, My looks (below);
+  picking one sets Amount to 100%, from 0 to 150%. Then Light
   (Exposure −3 to +3, Contrast, Highlights, Shadows, Fade) and Color
   (Temperature, Tint, Vibrance, Saturation), which apply on top of the look,
   so switching looks keeps them. The photo follows a slider as it moves, at

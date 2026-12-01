@@ -8,7 +8,9 @@ The app is in early development. It browses folders like a file explorer, with
 a folder tree, thumbnails or a Details list, multi-selection and a menu bar.
 Thumbnails show for all four formats, HIF included, and the Details list shows
 each photo's dimensions and the date it was taken. A camera card shows up in
-the folder tree when it's put in.
+the folder tree when it's put in. A photo opens in a viewer that zooms, shows
+the formats of a shot side by side, and changes the photo's colors in an edit
+panel, with looks and sliders, saving the result as a new JPEG.
 
 The folder tree lists each folder's folders and then all its files, as a file
 explorer does, not only photos; the thumbnails and Details list show photos
@@ -202,10 +204,10 @@ as a paste does.
 
 Copy as JPEG, Delete and Save as JPEG show in the status bar while they work,
 in the viewer too, as `Making JPEGs: 3 of 12 · DSC00274.HIF`, with a bar and a
-Cancel button. Cancel stops once the photo being worked on is done: a cancelled Copy
-as JPEG leaves the clipboard as it was, and a cancelled delete leaves the
-photos it hadn't got to. Until it's done, the commands that change files or
-the clipboard are greyed out; browsing and viewing photos go on.
+Cancel button. Cancel stops once the photo being worked on is done: a
+cancelled Copy as JPEG leaves the clipboard as it was, and a cancelled delete
+leaves the photos it hadn't got to. Until it's done, the commands that change
+files or the clipboard are greyed out; browsing and viewing photos go on.
 
 Undo (Ctrl+Z) takes back the last thing a file command did, and Redo (Ctrl+Y,
 or Ctrl+Shift+Z) does it again. The Edit menu says what that is, as Undo Move,
@@ -215,13 +217,13 @@ deletes to the Recycle Bin, Move by Format, Move to…, Copy to…, pastes, drop
 and edits saved as JPEGs. Photos deleted come back from the Recycle Bin,
 photos moved go back where they were under their old names, the folders a
 move made go once they're empty again, and copies and saved JPEGs go to the
-Recycle Bin. What comes back into the folder
-shown is selected; in the viewer, Del then Ctrl+Z shows the photo just deleted
-again. Nothing is undone over anything: a file of the same name there now, a
-copy changed since it was made, a folder with something new in it, or a photo
-no longer in the Recycle Bin stays as it is, and the notification names it
-with the reason, along with what was undone. An undo runs in the status bar as
-a delete does, with Cancel, and what it hadn't got to can be undone next.
+Recycle Bin. What comes back into the folder shown is selected; in the
+viewer, Del then Ctrl+Z shows the photo just deleted again. Nothing is undone
+over anything: a file of the same name there now, a copy changed since it was
+made, a folder with something new in it, or a photo no longer in the Recycle
+Bin stays as it is, and the notification names it with the reason, along with
+what was undone. An undo runs in the status bar as a delete does, with Cancel,
+and what it hadn't got to can be undone next.
 
 A card has no Recycle Bin, so undoing a copy onto one asks before deleting the
 copies for good, saying where the originals stay. With the card taken out,
@@ -237,9 +239,9 @@ goes back. The slider on the toolbar makes the thumbnails larger or smaller,
 and so does the mouse wheel over them with Ctrl held, as in Explorer, or two
 fingers on a touchpad. In the viewer, right-click a photo for the same file
 commands, which then act on the photo under the pointer, side by side too,
-along with Fit to Window, 100%, Edit Photo, Formats Side by Side, Full Screen
-and Close Photo; Cut and Paste are the folder's. Ctrl+C there copies the photo shown,
-with its picture.
+along with Fit to Window, 100%, Edit Photo, Edit Whole Shot, Formats Side by
+Side, Full Screen and Close Photo; Cut and Paste are the folder's. Ctrl+C
+there copies the photo shown, with its picture.
 
 `AGENTS.md` describes the goal, the layout and the conventions.
 
@@ -266,8 +268,8 @@ Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and shape and
 the folder tree's width, so it opens the same way next time, whether the
 viewer shows formats side by side, where Move by Format last moved each
-format, and the folders Move to… and Copy to… last used.
-Thumbnails are kept in
+format, and the folders Move to… and Copy to… last used. The looks you save
+in the edit panel are kept there too. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys.

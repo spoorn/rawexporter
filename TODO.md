@@ -185,17 +185,20 @@ What a drag does now is in `AGENTS.md`. Not done yet:
 
 ## Edit mode, further
 
-The edit milestone's plan (in the project's knowledge, "Edit milestone:
-color grading in the viewer") has the rest of the panel: the color mixer,
-palette, color grading, gradient map, curves, My looks, vignette and grain.
-Left out of it, for later:
+What the edit milestone (its plan is in the project's knowledge, "Edit
+milestone: color grading in the viewer") left out, and what it did more
+simply than it could:
 
 - Keeping each photo's edit across restarts, or as the photo is left: an
-  edit lasts while edit mode is open. Previous, and My looks once they're
-  made, carry a grade to other photos.
+  edit lasts while edit mode is open. Previous and My looks carry a grade to
+  other photos.
 - Grading several photos at once.
 - 16-bit HIFs: `hpvcd`'s `to_rgba8_with_color` gives 8 bits, and
   `VideoFrame::to_yuv` has the 10-bit planes.
+- Grading an ARW's raw data. An ARW is graded from its full-size embedded
+  JPEG, the picture the viewer shows: 8-bit and processed by the camera
+  already, so blown highlights and deep shadows can't be brought back. That
+  needs RAW development, which the app doesn't do.
 - Importing `.cube` LUT files.
 - Asking about an edit not saved when the window closes, as Esc and Close
   Photo do.
