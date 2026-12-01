@@ -16,7 +16,7 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, SharedString, TestSupportExt as _, Window, div};
 use imangoe_core::browse::{Entry, SortDirection, SortKey, SortOrder, shot_key};
-use imangoe_core::clipboard::ClipboardFiles;
+use imangoe_core::clipboard::{ClipboardFiles, MadeOf, Shared};
 use imangoe_core::format::ImageFormat;
 use imangoe_core::grade::{self, Edit};
 use imangoe_core::undo::{self, Change};
@@ -473,11 +473,13 @@ impl Browser {
                 running.is_none_or(|running| running.job.is_cancelling())
             });
             let cancelled = made.len() < photos.len() || cancelling.unwrap_or(true);
-            let jpegs: Vec<PathBuf> = made
-                .iter()
-                .filter_map(|made| made.as_ref().ok())
-                .cloned()
-                .collect();
+            // The formats of a shot can share a JPEG, which goes once.
+            let mut jpegs: Vec<PathBuf> = Vec::new();
+            for shared in made.iter().filter_map(|made| made.as_ref().ok()) {
+                if !jpegs.contains(&shared.jpeg) {
+                    jpegs.push(shared.jpeg.clone());
+                }
+            }
             let put = if cancelled || jpegs.is_empty() {
                 None
             } else {
@@ -703,7 +705,7 @@ impl Browser {
                 let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
                 let made = cx
                     .background_spawn(async move {
-                        grade::save_jpeg(&photo, &edit, &output, grade::SAVE_QUALITY)?;
+                        grade::save_jpeg(&photo, &edit, &output)?;
                         Ok::<_, anyhow::Error>((undo::made_file(&output), output))
                     })
                     .await;
@@ -1248,20 +1250,45 @@ impl Browser {
     }
 }
 
-/// Says how Copy as JPEG went for `photos`, given what became of each, in order: the JPEG put on
-/// the clipboard, or why none could be made.
+/// Says how Copy as JPEG went for `photos`, given what became of each, in order: the JPEGs put on
+/// the clipboard, counted once each, as the formats of a shot share one, what an ARW's was made
+/// of where that's not plain, and why the others couldn't be made.
 fn said_how_jpegs_went(
     photos: &[PathBuf],
-    made: Vec<anyhow::Result<PathBuf>>,
+    made: Vec<anyhow::Result<Shared>>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mut jpegs = Vec::new();
+    let mut jpegs: Vec<PathBuf> = Vec::new();
+    let mut copied = 0;
     let mut failed = Vec::new();
+    // The JPEGs of ARWs made of the HIF of their shot, which wasn't copied with them.
+    let mut of_heifs: Vec<PathBuf> = Vec::new();
+    // The ARWs whose HIF couldn't be read.
+    let mut instead = Vec::new();
     for (photo, made) in photos.iter().zip(made) {
-        match made {
-            Ok(jpeg) => jpegs.push(jpeg),
-            Err(error) => failed.push(format!("{}: {}", name_of(photo), reason(&error))),
+        let shared = match made {
+            Ok(shared) => shared,
+            Err(error) => {
+                failed.push(format!("{}: {}", name_of(photo), reason(&error)));
+                continue;
+            }
+        };
+        copied += 1;
+        if !jpegs.contains(&shared.jpeg) {
+            jpegs.push(shared.jpeg.clone());
+        }
+        match shared.made_of {
+            MadeOf::Heif(heif) if heif != *photo && !photos.contains(&heif) => {
+                of_heifs.push(shared.jpeg);
+            }
+            MadeOf::CameraJpegInstead { heif, reason } => instead.push(format!(
+                "the camera's JPEG of {}, as {} couldn't be read ({})",
+                name_of(photo),
+                name_of(&heif),
+                tidy(&reason)
+            )),
+            _ => {}
         }
     }
     let (kind, title) = match (jpegs.as_slice(), failed.len()) {
@@ -1282,19 +1309,37 @@ fn said_how_jpegs_went(
         ),
         (_, _) => (
             NotificationType::Warning,
-            format!("Copied {} of {} photos to share", jpegs.len(), photos.len()),
+            format!("Copied {copied} of {} photos to share", photos.len()),
         ),
     };
-    let detail = if failed.is_empty() {
-        "ready to paste".to_owned()
-    } else if let ([], [only]) = (jpegs.as_slice(), failed.as_slice()) {
-        // The title names the photo already.
-        only.split_once(": ")
-            .map_or(only.clone(), |(_, why)| why.to_owned())
-    } else {
-        failed.join("; ")
+    // A JPEG less good than it could be draws the eye.
+    let kind = match kind {
+        NotificationType::Success if !instead.is_empty() => NotificationType::Warning,
+        kind => kind,
     };
-    tell(kind, title, Some(detail), window, cx);
+    let of_heifs = match of_heifs.as_slice() {
+        [] => None,
+        [_] if jpegs.len() == 1 => Some("made from its HIF".to_owned()),
+        [jpeg] => Some(format!("{} made from its HIF", name_of(jpeg))),
+        _ => Some(format!("{} made from their HIFs", of_heifs.len())),
+    };
+    let mut parts = Vec::new();
+    if let ([], [only]) = (jpegs.as_slice(), failed.as_slice()) {
+        // The title names the photo already.
+        parts.push(
+            only.split_once(": ")
+                .map_or(only.clone(), |(_, why)| why.to_owned()),
+        );
+    } else if !failed.is_empty() {
+        parts.push(failed.join("; "));
+    }
+    parts.extend(instead);
+    match (failed.is_empty(), of_heifs) {
+        (true, Some(of_heifs)) => parts.push(format!("{of_heifs}, ready to paste")),
+        (true, None) => parts.push("ready to paste".to_owned()),
+        (false, of_heifs) => parts.extend(of_heifs),
+    }
+    tell(kind, title, Some(parts.join("; ")), window, cx);
 }
 
 /// What to add when `paths` are copied, unless `cut`, with an ARW among them: a chat takes an ARW
@@ -1342,9 +1387,14 @@ pub(super) fn tell(
 /// Why something failed, as a notification says it: the words of what went wrong, without
 /// Windows' error number.
 fn reason(error: &anyhow::Error) -> String {
-    let text = error.root_cause().to_string();
+    tidy(&error.root_cause().to_string())
+}
+
+/// The words of what went wrong, `text`, as a notification says them: without Windows' error
+/// number or a full stop, from a capital letter.
+fn tidy(text: &str) -> String {
     let text = match text.find(" (os error ") {
-        Some(at) => text[..at].to_owned(),
+        Some(at) => &text[..at],
         None => text,
     };
     let text = text.trim_end_matches('.');

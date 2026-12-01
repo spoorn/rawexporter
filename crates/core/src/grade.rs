@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 pub use looks::{GROUPS, Look, looks};
 pub use lut::{ChannelOrder, Histogram, Lut};
 pub use pipeline::Pipeline;
-pub use save::{SAVE_QUALITY, edit_name, edit_name_in, edited_jpeg, save_jpeg};
+pub use save::{edit_name, edit_name_in, edited_jpeg, save_jpeg};
 
 /// A color of the color mixer, in the order they go round the color wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

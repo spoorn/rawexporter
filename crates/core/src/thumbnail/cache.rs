@@ -32,8 +32,9 @@ use super::{Thumbnail, ThumbnailRequest};
 const MAGIC: &[u8; 8] = b"imangoeT";
 /// The version of the entries' layout and of the thumbnails in them. Bump it when either changes,
 /// such as when thumbnails start converting color profiles, so the entries made before are made
-/// again. Version 2 corrects the scale of thin and lossless JPEGs.
-const VERSION: u32 = 2;
+/// again. Version 2 corrects the scale of thin and lossless JPEGs; version 3 makes a HEIF's
+/// colours here, blended between samples and rounded, rather than by the decoder.
+const VERSION: u32 = 3;
 const ENTRY_EXTENSION: &str = "thumb";
 const TEMP_EXTENSION: &str = "tmp";
 /// The largest thumbnail kept, on its longer side. Requests for larger ones aren't cached, and an

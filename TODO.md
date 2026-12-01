@@ -193,8 +193,6 @@ simply than it could:
   edit lasts while edit mode is open. Previous and My looks carry a grade to
   other photos.
 - Grading several photos at once.
-- 16-bit HIFs: `hpvcd`'s `to_rgba8_with_color` gives 8 bits, and
-  `VideoFrame::to_yuv` has the 10-bit planes.
 - Grading an ARW's raw data. An ARW is graded from its full-size embedded
   JPEG, the picture the viewer shows: 8-bit and processed by the camera
   already, so blown highlights and deep shadows can't be brought back. That
@@ -214,6 +212,53 @@ simply than it could:
 - My looks are shown newest first and can only be renamed or deleted: not
   put in an order of the user's, changed in place, or shared as a file. A
   look deleted can't be brought back.
+
+## The colour profile of a HEIF file
+
+A JPEG's or PNG's ICC profile goes with its saved edit, but a HEIF file's
+doesn't, nor with its Copy as JPEG: the a6700's HIFs say sRGB with an `nclx`
+`colr` box, but a phone's HEIC can hold a Display P3 profile, in a `colr` box
+of type `prof`, whose colours then look duller elsewhere.
+
+What's known:
+
+- `parse_property` in `crates/core/src/heif.rs` reads `colr` boxes of type
+  `nclx` alone; the profile follows the type in a `prof` or `rICC` box.
+- `core::jpeg::encode` takes an ICC profile, and `FullPicture` carries one.
+
+Ways to do it:
+
+1. Read the profile as a property of its own, find it on the main picture or
+   its first tile, and give it to `FullPicture` and `write_heif_jpeg`.
+
+## JPEGs a few percent smaller
+
+The JPEGs the app makes use the standard Huffman tables. Tables made for each
+picture would save about 7%, as measured on a test picture.
+
+What's known:
+
+- `jpeg-encoder` 0.6.1 makes such tables only with a scan for each
+  component, which JPEG allows but few encoders write. zune-jpeg, the decoder
+  `image` 0.25 uses, reads a flat picture written so over 200 levels off, as
+  `jpeg::tests::decodes_alike_in_the_decoders_at_hand` describes; jpeg-decoder,
+  FFmpeg and Windows read it right.
+
+Ways to do it:
+
+1. Ask `jpeg-encoder` for tables made for the picture with one interleaved
+   scan, or tell zune-jpeg of what it misreads, then turn them on.
+
+## Checking a move's copy on the disk itself
+
+A move to another drive reads its copy back to check it, but Windows may
+answer from its cache rather than the disk, and the card is read once.
+
+Ways to do it:
+
+1. Read the copy back with the cache bypassed (`FILE_FLAG_NO_BUFFERING`, in
+   whole sectors), and the original a second time, before removing it. It
+   about doubles a card's reading.
 
 ## Crisp pixels when zoomed in past 100%
 

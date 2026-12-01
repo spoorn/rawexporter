@@ -7,7 +7,10 @@
 //! An a6700 HIF holds the full-size 6192x4128 picture as a 2x2 grid of HEVC tiles, a 1616x1080
 //! HEVC preview, a 320x212 HEVC thumbnail and a 160x120 JPEG thumbnail. Each HEVC picture is coded
 //! at a size padded to whole coding blocks, 320x256 for the thumbnail, and cropped to the size its
-//! properties declare. HEVC is decoded by `hpvcd`, which is pure Rust.
+//! properties declare. HEVC is decoded by `hpvcd`, which is pure Rust, and its YCbCr made RGB
+//! here (`convert`), as 8-bit RGBA to show or 16-bit RGB for an edit saved.
+
+mod convert;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,7 +19,13 @@ use std::thread;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use hpvcd::{Cicp, MatrixCoefficients, Primaries, TransferFunction};
-use image::{RgbaImage, imageops};
+use image::{ImageBuffer, RgbaImage, imageops};
+
+pub(crate) use self::convert::HeifPixel;
+use self::convert::{Conversion, convert, from_rgba8};
+
+/// A picture decoded to `P` pixels.
+pub(crate) type Decoded<P> = ImageBuffer<P, Vec<<P as HeifPixel>::Channel>>;
 
 /// The largest `meta` box read. An a6700's is under 2 KB.
 const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
@@ -180,14 +189,25 @@ impl HeifFile {
         item.rest().get(offset..).map(<[u8]>::to_vec)
     }
 
-    /// Decodes a picture as RGBA, cropped to its declared size and the right way up. For a grid,
-    /// `max_tile_threads` includes the calling thread; one decodes all its tiles in sequence.
+    /// Decodes a picture as 8-bit RGBA, cropped to its declared size and the right way up. For a
+    /// grid, `max_tile_threads` includes the calling thread; one decodes all its tiles in
+    /// sequence.
     pub fn decode<R: Read + Seek>(
         &self,
         reader: &mut R,
         picture: &Picture,
         max_tile_threads: usize,
     ) -> Result<RgbaImage> {
+        self.decode_as(reader, picture, max_tile_threads)
+    }
+
+    /// [`HeifFile::decode`] as `P` pixels: 16-bit RGB keeps all of a 10-bit picture.
+    pub(crate) fn decode_as<P: HeifPixel, R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        picture: &Picture,
+        max_tile_threads: usize,
+    ) -> Result<Decoded<P>> {
         ensure!(
             u64::from(picture.width) * u64::from(picture.height) <= MAX_PIXELS,
             "the {}x{} picture is too large",
@@ -261,19 +281,19 @@ impl HeifFile {
     }
 
     /// Decodes a stream and crops its padding to the item's declared size, as stored.
-    fn decode_hevc(&self, picture: &Picture, stream: &[u8]) -> Result<RgbaImage> {
+    fn decode_hevc<P: HeifPixel>(&self, picture: &Picture, stream: &[u8]) -> Result<Decoded<P>> {
         let (id, width, height) = (picture.id, picture.width, picture.height);
         let colour = self.properties_of(id).find_map(|property| match property {
             Property::Colour(colour) => Some(*colour),
             _ => None,
         });
-        let (coded_width, coded_height, pixels) =
-            decode_frame(stream, colour).with_context(|| format!("unable to decode item {id}"))?;
+        let (coded_width, coded_height, pixels) = decode_frame::<P>(stream, colour)
+            .with_context(|| format!("unable to decode item {id}"))?;
         ensure!(
             coded_width >= width && coded_height >= height,
             "item {id} decodes to {coded_width}x{coded_height}, smaller than its {width}x{height}"
         );
-        let image = RgbaImage::from_raw(coded_width, coded_height, pixels)
+        let image = Decoded::<P>::from_raw(coded_width, coded_height, pixels)
             .ok_or_else(|| anyhow!("item {id} decoded to the wrong number of pixels"))?;
         if (coded_width, coded_height) == (width, height) {
             Ok(image)
@@ -282,13 +302,14 @@ impl HeifFile {
         }
     }
 
-    /// Decodes a grid of HEVC tiles into one picture.
-    fn decode_grid<R: Read + Seek>(
+    /// Decodes a grid of HEVC tiles into one picture. Each tile's colour is converted alone, so
+    /// at a tile's right edge its last colour sample stands alone, as at the picture's.
+    fn decode_grid<P: HeifPixel, R: Read + Seek>(
         &self,
         reader: &mut R,
         grid: &Picture,
         max_tile_threads: usize,
-    ) -> Result<RgbaImage> {
+    ) -> Result<Decoded<P>> {
         let data = self.read_item(reader, grid.id, MAX_ITEM_BYTES)?;
         let mut layout = Bytes::new(&data);
         layout.u8()?;
@@ -325,8 +346,8 @@ impl HeifFile {
                 && u64::from(tile_height) * u64::from(rows) >= u64::from(height),
             "the grid's tiles don't cover it"
         );
-        let mut canvas = RgbaImage::new(width, height);
-        let mut place = |index: usize, image: &RgbaImage| {
+        let mut canvas = Decoded::<P>::new(width, height);
+        let mut place = |index: usize, image: &Decoded<P>| {
             let row = index as i64 / i64::from(columns);
             let column = index as i64 % i64::from(columns);
             imageops::replace(
@@ -354,7 +375,7 @@ impl HeifFile {
                         "the grid's tiles differ"
                     );
                     let stream = self.hevc_stream(reader, id)?;
-                    let decode = move || self.decode_hevc(&picture, &stream);
+                    let decode = move || self.decode_hevc::<P>(&picture, &stream);
                     let index = batch_index * threads + offset;
                     if offset + 1 == batch.len() {
                         // Decode the last tile here. A one-thread budget spawns no workers.
@@ -653,11 +674,16 @@ fn annex_b(config: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(stream)
 }
 
-/// Decodes the first picture of an HEVC stream as RGBA at its coded size, converting its colours
-/// as `colour` says, or else as the stream says, or else as HEIF's default. The decoder is
-/// a dependency: should it panic on a damaged file, that becomes an error, not a crash.
-fn decode_frame(stream: &[u8], colour: Option<Cicp>) -> Result<(u32, u32, Vec<u8>)> {
-    let decoded = catch_unwind(AssertUnwindSafe(|| -> Result<(u32, u32, Vec<u8>)> {
+/// Decodes the first picture of an HEVC stream as `P` pixels at its coded size, converting its
+/// colours as `colour` says, or else as the stream says, or else as HEIF's default: here, for
+/// the matrices `Conversion` knows, and otherwise by the decoder's own conversion, in 8 bits. The
+/// decoder is a dependency: should it panic on a damaged file, that becomes an error, not a
+/// crash.
+fn decode_frame<P: HeifPixel>(
+    stream: &[u8],
+    colour: Option<Cicp>,
+) -> Result<(u32, u32, Vec<P::Channel>)> {
+    let decoded = catch_unwind(AssertUnwindSafe(|| -> Result<_> {
         let frames = hpvcd::decode_hevc(stream)?;
         let frame = frames
             .first()
@@ -667,12 +693,18 @@ fn decode_frame(stream: &[u8], colour: Option<Cicp>) -> Result<(u32, u32, Vec<u8
             .unwrap_or_else(Cicp::heif_default);
         let width = u32::try_from(frame.width())?;
         let height = u32::try_from(frame.height())?;
-        Ok((width, height, frame.to_rgba8_with_color(colour)))
+        let conversion = Conversion::new(colour, frame.bit_depth())
+            .filter(|_| !frame.chroma_format().is_monochrome());
+        let pixels = match conversion {
+            Some(conversion) => convert::<P>(&frame.to_yuv(), &conversion)?,
+            None => from_rgba8::<P>(&frame.to_rgba8_with_color(colour)),
+        };
+        Ok((width, height, pixels))
     }));
     decoded.unwrap_or_else(|_| bail!("the HEVC decoder failed"))
 }
 
-fn apply_transforms(image: RgbaImage, transforms: &[Transform]) -> RgbaImage {
+fn apply_transforms<P: HeifPixel>(image: Decoded<P>, transforms: &[Transform]) -> Decoded<P> {
     transforms
         .iter()
         .fold(image, |image, transform| match transform {
@@ -837,6 +869,30 @@ pub(crate) mod tests {
             "/tests/fixtures/a6700.hif"
         ))
         .unwrap()
+    }
+
+    /// The fixture made into a HIF whose main picture can be decoded, with `exif` in its Exif
+    /// item. The fixture's main picture is a grid whose tiles were cut, so its 320x212 thumbnail,
+    /// item 7, becomes the main picture (`pitm`, at byte 97), which the Exif item describes
+    /// (`cdsc`, at byte 430). The Exif item, bytes 61,440 to 102,399, is zeroed in the fixture:
+    /// it starts with the distance to its TIFF header, 0, then `exif`, or stays zeroed without
+    /// it.
+    pub(crate) fn decodable(exif: Option<&[u8]>) -> Vec<u8> {
+        let mut bytes = fixture();
+        for at in [97, 430] {
+            assert_eq!(
+                bytes[at..at + 2],
+                5_u16.to_be_bytes(),
+                "item 5 at byte {at}"
+            );
+            bytes[at..at + 2].copy_from_slice(&7_u16.to_be_bytes());
+        }
+        if let Some(exif) = exif {
+            let item = &mut bytes[61_440..102_400];
+            assert!(item.iter().all(|&byte| byte == 0) && exif.len() + 4 <= item.len());
+            item[4..4 + exif.len()].copy_from_slice(exif);
+        }
+        bytes
     }
 
     fn read(data: &[u8]) -> Result<HeifFile> {

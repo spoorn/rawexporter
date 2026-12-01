@@ -1812,6 +1812,7 @@ mod tests {
 
     use gpui_kit::component::slider::SliderEvent;
     use imangoe_core::browse::{Root, RootKind};
+    use imangoe_core::clipboard::{MadeOf, Shared};
     use imangoe_core::grade::{GROUPS, looks};
     use imangoe_core::info::ImageInfo;
     use imangoe_core::shell::Opener;
@@ -5213,6 +5214,67 @@ mod tests {
         assert_eq!(
             says("file-notice", window, cx),
             "Couldn't make a JPEG of broken.jpg: The photo is damaged"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copies_an_arw_as_the_jpeg_of_its_hif_and_each_shot_once(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        let file = |name: &str| dir.path().join(name);
+        let shared = |name: &str| dir.path().join("shared").join(name);
+        // As core makes them: the shot's JPEG of its HIF for both formats.
+        let of_hif = Shared {
+            jpeg: shared("DSC00001.JPG"),
+            made_of: MadeOf::Heif(file("DSC00001.HIF")),
+        };
+        doubles
+            .clipboard
+            .share_as(&file("DSC00001.ARW"), of_hif.clone());
+        doubles.clipboard.share_as(&file("DSC00001.HIF"), of_hif);
+
+        // The ARW alone: the notification says what its JPEG is made of.
+        select_tiles(&[1], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(
+            doubles.clipboard.held().unwrap().paths,
+            [shared("DSC00001.JPG")]
+        );
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied DSC00001.JPG: made from its HIF, ready to paste"
+        );
+
+        // Both formats and another photo: the shot's JPEG goes once, and the HIF was copied, so
+        // there's nothing to say about it.
+        select_tiles(&[1, 2, 4], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(
+            doubles.clipboard.held().unwrap().paths,
+            [shared("DSC00001.JPG"), file("IMG_0001.JPG")]
+        );
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied 2 photos to share: ready to paste"
+        );
+
+        // An ARW whose HIF can't be read gives the camera's JPEG, which the notification warns of.
+        doubles.clipboard.share_as(
+            &file("DSC00002.ARW"),
+            Shared {
+                jpeg: shared("DSC00002.JPG"),
+                made_of: MadeOf::CameraJpegInstead {
+                    heif: file("DSC00002.HIF"),
+                    reason: "item 1 runs past the end of the file".to_owned(),
+                },
+            },
+        );
+        select_tiles(&[3], window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Copied DSC00002.JPG: the camera's JPEG of DSC00002.ARW, as DSC00002.HIF couldn't be \
+             read (Item 1 runs past the end of the file); ready to paste"
         );
     }
 

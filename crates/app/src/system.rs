@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use imangoe_core::clipboard::{self, ClipboardFiles};
+use imangoe_core::clipboard::{self, ClipboardFiles, Shared};
 use imangoe_core::dragdrop::{self, DragRequest, Ended};
 use imangoe_core::grade::Edit;
 use imangoe_core::shell::{self, Opener};
@@ -39,14 +39,15 @@ pub trait Clipboard: Send + Sync {
 
 /// The JPEGs Copy as JPEG makes of a few photos, one at a time.
 pub trait Jpegs: Send {
-    /// The JPEG to share of the photo at `path`, one of those it was started on: the camera's
-    /// own for an ARW, one made of a HIF, a JPEG or PNG as it is. Slow for a HIF, so call it off
-    /// the UI thread.
-    fn make(&mut self, path: &Path) -> Result<PathBuf>;
+    /// The JPEG to share of the photo at `path`, one of those it was started on, with what it's
+    /// made of: one made of a HIF, or of the HIF of an ARW's shot beside it, else the camera's
+    /// own for an ARW, and a JPEG or PNG as it is. An ARW and the HIF of its shot get the same.
+    /// Slow for a HIF, so call it off the UI thread.
+    fn make(&mut self, path: &Path) -> Result<Shared>;
 }
 
 impl Jpegs for clipboard::JpegBatch {
-    fn make(&mut self, path: &Path) -> Result<PathBuf> {
+    fn make(&mut self, path: &Path) -> Result<Shared> {
         clipboard::JpegBatch::make(self, path)
     }
 }
@@ -209,7 +210,8 @@ pub mod tests {
     }
 
     /// A clipboard for tests: it holds files as the system's would, with the photo whose picture
-    /// was promised, and remembers the photos asked for as JPEGs, which it gives as they are.
+    /// was promised, and remembers the photos asked for as JPEGs, which it gives as they are, or
+    /// as a test says.
     #[derive(Default)]
     pub struct TestClipboard {
         files: Mutex<Option<ClipboardFiles>>,
@@ -218,21 +220,31 @@ pub mod tests {
         edited: Mutex<Vec<(PathBuf, Edit)>>,
         sequence: AtomicU32,
         failing: Mutex<Vec<(PathBuf, String)>>,
+        shared: Mutex<Vec<(PathBuf, Shared)>>,
     }
 
-    /// The JPEGs a [`TestClipboard`] makes: the photos themselves, but for those it can't make.
+    /// The JPEGs a [`TestClipboard`] makes: the photos themselves, but for those it can't make
+    /// and those a test gave JPEGs of their own.
     struct TestJpegs {
         asked: Arc<Mutex<Vec<PathBuf>>>,
         failing: Vec<(PathBuf, String)>,
+        shared: Vec<(PathBuf, Shared)>,
     }
 
     impl Jpegs for TestJpegs {
-        fn make(&mut self, path: &Path) -> Result<PathBuf> {
+        fn make(&mut self, path: &Path) -> Result<Shared> {
             self.asked.lock().unwrap().push(path.to_path_buf());
-            match self.failing.iter().find(|(failing, _)| failing == path) {
-                Some((_, reason)) => Err(anyhow::anyhow!("{reason}")),
-                None => Ok(path.to_path_buf()),
+            if let Some((_, reason)) = self.failing.iter().find(|(failing, _)| failing == path) {
+                anyhow::bail!("{reason}");
             }
+            let given = self.shared.iter().find(|(photo, _)| photo == path);
+            Ok(given.map_or_else(
+                || Shared {
+                    jpeg: path.to_path_buf(),
+                    made_of: clipboard::MadeOf::Photo,
+                },
+                |(_, shared)| shared.clone(),
+            ))
         }
     }
 
@@ -276,6 +288,13 @@ pub mod tests {
             failing.push((path.to_path_buf(), reason.to_owned()));
         }
 
+        /// From now on, the JPEG of the photo at `path` is `shared`, as one made of the HIF of
+        /// an ARW's shot is.
+        pub fn share_as(&self, path: &Path, shared: Shared) {
+            let mut given = self.shared.lock().unwrap();
+            given.push((path.to_path_buf(), shared));
+        }
+
         fn hold(&self, files: Option<ClipboardFiles>) -> u32 {
             *self.files.lock().unwrap() = files;
             *self.picture.lock().unwrap() = None;
@@ -297,6 +316,7 @@ pub mod tests {
             Box::new(TestJpegs {
                 asked: self.as_jpeg.clone(),
                 failing: self.failing.lock().unwrap().clone(),
+                shared: self.shared.lock().unwrap().clone(),
             })
         }
 

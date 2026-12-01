@@ -58,12 +58,8 @@ fn vignette_mask(reach: f64, size: f64, feather: f64) -> f64 {
 }
 
 /// Adds the vignette and grain `effects` says to `pixels`, `width` by `height` in `order`, a
-/// picture of the photo at `scale` of its full size. The vignette, up to 1.6 stops, is the same
-/// at any size, as it's measured from the frame. The grain is noise strongest in the midtones,
-/// of grains as large as `effects` says in the full size's pixels: larger than the picture's
-/// pixels, they're the full size's own, as a picture of the photo shows them at any size;
-/// smaller, each pixel has its own, as faint as grains that small would look shrunk to it.
-/// Alpha stays.
+/// picture of the photo at `scale` of its full size, as [`Shading`] works them out, through the
+/// tables of light: quick, for the screen. Alpha stays.
 pub(super) fn apply(
     pixels: &mut [u8],
     width: usize,
@@ -75,49 +71,127 @@ pub(super) fn apply(
     if !effects.add_anything() || width == 0 || height == 0 {
         return;
     }
-    let Effects {
-        vignette,
-        size,
-        feather,
-        grain,
-        grain_size,
-    } = *effects;
-    // How many of the picture's pixels a grain is across.
-    let spacing = LARGEST_GRAIN.powf(grain_size.clamp(0.0, 1.0)) * scale;
-    let amplitude = grain * 0.07 * 255.0 * spacing.min(1.0);
     let offsets = order.offsets();
     in_parallel(pixels, width * 4, |first_row, rows| {
-        let mut noise = (grain != 0.0).then(|| Noise::new(width, height, spacing));
+        let mut shading = Shading::new(effects, width, height, scale);
         for (y, line) in (first_row..).zip(rows.chunks_exact_mut(width * 4)) {
-            let dy = (y as f64 + 0.5) / height as f64 - 0.5;
-            let grain_row = noise.as_mut().map(|noise| noise.row(y));
+            let row = shading.row(y);
             for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
-                let levels = offsets.map(|offset| pixel[offset]);
-                let mut rgb = levels.map(f64::from);
-                if vignette != 0.0 {
-                    let dx = (x as f64 + 0.5) / width as f64 - 0.5;
-                    let reach = (dx * dx + dy * dy).sqrt() / FRAC_1_SQRT_2;
-                    let mask = vignette_mask(reach, size, feather);
-                    if mask > 0.0 {
-                        let gain = 2_f64.powf(1.6 * vignette * mask) * ENCODE_SIZE as f64;
-                        rgb = levels.map(|level| {
-                            let at = (DECODED[usize::from(level)] * gain + 0.5) as usize;
-                            ENCODED[at.min(ENCODE_SIZE)]
-                        });
-                    }
-                }
-                if let Some(grain_row) = &grain_row {
-                    let luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0;
-                    let add =
-                        amplitude * f64::from(grain_row[x]) * (0.25 + 3.0 * luma * (1.0 - luma));
-                    rgb = rgb.map(|channel| channel + add);
-                }
-                for (offset, channel) in offsets.into_iter().zip(rgb) {
+                let levels = offsets.map(|offset| f64::from(pixel[offset]));
+                let shaded = row.shade(x, levels, table_light, table_level);
+                for (offset, channel) in offsets.into_iter().zip(shaded) {
                     pixel[offset] = (channel.clamp(0.0, 255.0) + 0.5) as u8;
                 }
             }
         }
     });
+}
+
+/// The linear light of `level`, a whole level from 0 to 255, from the table of each one's.
+pub(super) fn table_light(level: f64) -> f64 {
+    DECODED[(level as usize).min(255)]
+}
+
+/// The level, 0 to 255, of linear light from 0 to 1, from the table of [`ENCODE_SIZE`] steps.
+pub(super) fn table_level(light: f64) -> f64 {
+    ENCODED[((light * ENCODE_SIZE as f64 + 0.5) as usize).min(ENCODE_SIZE)]
+}
+
+/// The linear light of `level`, from 0 to 255, worked out exactly.
+pub(super) fn exact_light(level: f64) -> f64 {
+    decode(level / 255.0)
+}
+
+/// The level, 0 to 255, of linear light from 0 to 1, worked out exactly.
+pub(super) fn exact_level(light: f64) -> f64 {
+    encode(light.clamp(0.0, 1.0)) * 255.0
+}
+
+/// The vignette and grain of a picture `width` by `height`, at `scale` of the photo's full size,
+/// worked out a row at a time, alike for the picture on screen and a JPEG saved. The vignette,
+/// up to 1.6 stops, is the same at any size, as it's measured from the frame. The grain is noise
+/// strongest in the midtones, of grains as large as `effects` says in the full size's pixels:
+/// larger than the picture's pixels, they're the full size's own, as a picture of the photo shows
+/// them at any size; smaller, each pixel has its own, as faint as grains that small would look
+/// shrunk to it.
+pub(super) struct Shading<'a> {
+    effects: &'a Effects,
+    width: usize,
+    height: usize,
+    /// How strong the grain is, in levels.
+    amplitude: f64,
+    noise: Option<Noise>,
+}
+
+impl<'a> Shading<'a> {
+    pub(super) fn new(effects: &'a Effects, width: usize, height: usize, scale: f64) -> Self {
+        // How many of the picture's pixels a grain is across.
+        let spacing = LARGEST_GRAIN.powf(effects.grain_size.clamp(0.0, 1.0)) * scale;
+        Self {
+            effects,
+            width,
+            height,
+            amplitude: effects.grain * 0.07 * 255.0 * spacing.min(1.0),
+            noise: (effects.grain != 0.0).then(|| Noise::new(width, height, spacing)),
+        }
+    }
+
+    /// Row `y`'s vignette and grain. Quickest asked for row after row.
+    pub(super) fn row(&mut self, y: usize) -> Row<'a> {
+        Row {
+            effects: self.effects,
+            width: self.width,
+            dy: (y as f64 + 0.5) / self.height as f64 - 0.5,
+            grain: self.noise.as_mut().map(|noise| noise.row(y)),
+            amplitude: self.amplitude,
+        }
+    }
+}
+
+/// The vignette and grain of a row of a picture, from [`Shading::row`].
+pub(super) struct Row<'a> {
+    effects: &'a Effects,
+    width: usize,
+    /// How far the row is from the middle, down, the frame's height being 1.
+    dy: f64,
+    /// Each of its pixels' grain, with a standard deviation of 1.
+    grain: Option<Vec<f32>>,
+    amplitude: f64,
+}
+
+impl Row<'_> {
+    /// What the vignette and grain make of `rgb`, levels from 0 to 255, at the pixel `x` of the
+    /// row: the vignette multiplies its linear light, which `light` gives of a level and `level`
+    /// turns back into one, then the grain adds to its levels.
+    pub(super) fn shade(
+        &self,
+        x: usize,
+        mut rgb: [f64; 3],
+        light: impl Fn(f64) -> f64,
+        level: impl Fn(f64) -> f64,
+    ) -> [f64; 3] {
+        let Effects {
+            vignette,
+            size,
+            feather,
+            ..
+        } = *self.effects;
+        if vignette != 0.0 {
+            let dx = (x as f64 + 0.5) / self.width as f64 - 0.5;
+            let reach = (dx * dx + self.dy * self.dy).sqrt() / FRAC_1_SQRT_2;
+            let mask = vignette_mask(reach, size, feather);
+            if mask > 0.0 {
+                let gain = 2_f64.powf(1.6 * vignette * mask);
+                rgb = rgb.map(|channel| level(light(channel) * gain));
+            }
+        }
+        if let Some(grain) = &self.grain {
+            let luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0;
+            let add = self.amplitude * f64::from(grain[x]) * (0.25 + 3.0 * luma * (1.0 - luma));
+            rgb = rgb.map(|channel| channel + add);
+        }
+        rgb
+    }
 }
 
 /// A number from 0 to 1 for a pixel and a seed, the same every time.

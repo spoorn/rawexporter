@@ -12,17 +12,17 @@ use std::time::Instant;
 
 use exif::{In, Reader, Tag};
 use image::imageops::{self, FilterType};
-use imangoe_core::clipboard::jpeg_for;
+use imangoe_core::clipboard::{MadeOf, jpeg_for};
 use imangoe_core::details::photo_details;
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
 use imangoe_core::grade::{
-    ChannelOrder, Edit, Grade, Grain, Pipeline, SAVE_QUALITY, Vignette, edit_name_in, looks,
-    save_jpeg,
+    ChannelOrder, Edit, Grade, Grain, Pipeline, Vignette, edit_name_in, looks, save_jpeg,
 };
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::thumbnail::{
-    Thumbnail, ThumbnailCache, ThumbnailRequest, preview, thumbnail, thumbnail_with_tile_threads,
+    Thumbnail, ThumbnailCache, ThumbnailRequest, full_picture, preview, thumbnail,
+    thumbnail_with_tile_threads,
 };
 use tempfile::TempDir;
 
@@ -426,10 +426,13 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
     timed(path, "grading: the full picture through the table", || {
         Ok(lut.apply(&mut pixels, ChannelOrder::Rgba))
     });
-    let mut pixels = full.image.as_raw().clone();
+    drop(pixels);
+    let picture = timed(path, "the full picture at its precision", || {
+        full_picture(path)
+    });
+    assert_eq!(picture.pixels.dimensions(), (width, height));
     timed(path, "grading: the full picture exactly", || {
-        pipeline.grade_pixels(&mut pixels, ChannelOrder::Rgba);
-        Ok(())
+        Ok(pipeline.render(&picture.pixels))
     });
     // The finest grain is each pixel's own; any larger is smoothed from a lattice.
     for (grain_size, what) in [
@@ -450,22 +453,13 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
             },
             ..Grade::default()
         }]);
-        timed(path, what, || {
-            effects.add_effects(
-                &mut pixels,
-                width as usize,
-                height as usize,
-                ChannelOrder::Rgba,
-                1.0,
-            );
-            Ok(())
-        });
+        timed(path, what, || Ok(effects.render(&picture.pixels)));
     }
-    drop(pixels);
+    drop(picture);
 
     let output = edit_name_in(dir, path).unwrap();
     timed(path, "Save as JPEG with Blockbuster", || {
-        save_jpeg(path, &edit, &output, SAVE_QUALITY)
+        save_jpeg(path, &edit, &output)
     });
     eprintln!("  {} bytes", fs::metadata(&output).unwrap().len());
     assert_eq!(image::image_dimensions(&output).unwrap(), (width, height));
@@ -478,7 +472,7 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
     assert_eq!(orientation, Some(1), "{}", output.display());
 
     let unedited = edit_name_in(dir, path).unwrap();
-    save_jpeg(path, &Edit::default(), &unedited, SAVE_QUALITY).unwrap();
+    save_jpeg(path, &Edit::default(), &unedited).unwrap();
     let photo = thumbnail(path, 256).unwrap();
     let db = psnr(
         &photo,
@@ -528,11 +522,23 @@ fn handles_the_sample_photos() {
         drop(full);
         if matches!(format, ImageFormat::Arw | ImageFormat::Heif) {
             // A folder of its own, which Copy as JPEG keeps to its newest few.
-            let shared = dir.path().join("shared");
-            let jpeg = timed(&path, "Copy as JPEG", || jpeg_for(&path, &shared));
-            eprintln!("  {} bytes", fs::metadata(&jpeg).unwrap().len());
-            let db = psnr(&made, &sized_like(thumbnail(&jpeg, 256).unwrap(), &made));
+            let folder = dir.path().join("shared");
+            let shared = timed(&path, "Copy as JPEG", || jpeg_for(&path, &folder));
+            let jpeg = &shared.jpeg;
+            eprintln!(
+                "  {} bytes, made of {:?}",
+                fs::metadata(jpeg).unwrap().len(),
+                shared.made_of
+            );
+            let db = psnr(&made, &sized_like(thumbnail(jpeg, 256).unwrap(), &made));
             assert!(db > SAME_SHOT_PSNR, "{}'s JPEG: {db:.1} dB", path.display());
+            // An ARW with the HIF the camera wrote with it gives that HIF's JPEG.
+            let beside = ["HIF", "hif"].map(|extension| path.with_extension(extension));
+            if format == ImageFormat::Arw
+                && let Some(hif) = beside.into_iter().find(|hif| hif.exists())
+            {
+                assert_eq!(shared.made_of, MadeOf::Heif(hif), "{}", path.display());
+            }
         }
         if format == ImageFormat::Heif
             && let Some(arw) = ["ARW", "arw"]

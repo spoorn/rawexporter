@@ -80,7 +80,15 @@ tool has been removed, and its code is the start of `core`:
   lists every embedded JPEG with its size, plus the orientation. An a6700 ARW
   holds a small thumbnail, an HD preview and a full-size 6192x4128 JPEG.
 - `crates/core/src/jpeg.rs` reads JPEG frame dimensions and inserts an EXIF
-  segment, replacing any existing one, without touching the image data.
+  segment, replacing any existing one, without touching the image data. Its
+  `encode`, through `jpeg-encoder`, makes every JPEG the app makes of a
+  picture, at `QUALITY` (95): baseline, 4:4:4, one interleaved scan with the
+  standard Huffman tables, each coefficient rounded to its step, with a JFIF
+  segment, then the EXIF and an ICC profile when given. `image`'s encoder cuts
+  each coefficient short before rounding it. Tables made for the picture would
+  save a few percent, but `jpeg-encoder` then writes a scan for each
+  component, which `image`'s decoder, zune-jpeg, reads tens of levels off on
+  flat areas.
 - `crates/core/src/metadata.rs` copies the ARW's standard EXIF fields with
   `kamadak-exif`, dropping MakerNotes.
 - `crates/core/src/export.rs` writes an ARW's embedded JPEG to a file of its
@@ -209,14 +217,21 @@ For the explorer, `core` also has:
   says whether there are any without opening the clipboard, and
   `clear_files` empties it once a cut is pasted. Copy as JPEG's `JpegBatch`
   makes a JPEG of each photo in `temp_folder`, one at a time (`jpegs_for`
-  makes them all, `jpeg_for` one alone): an ARW's camera JPEG with its EXIF,
-  or one made of a HIF at quality 90, with its EXIF and Orientation 1; a
-  JPEG or PNG is the photo itself. `edited_jpeg_for` makes one of a photo as
-  an edit grades it, `DSC00273 edit.jpg`, through `grade::edited_jpeg`, at
-  quality 90, numbered while the name is taken. The same photo copied again
-  gets the JPEG made before, by its name and modified time; an ARW and the
-  HIF of its shot have both the same, so the JFIF segment a JPEG encoded here
-  has, and the camera's lacks, tells theirs apart. The newest `JPEGS_KEPT`
+  makes them all, `jpeg_for` one alone), each a `Shared`: the JPEG and what
+  it's made of (`MadeOf`). A HIF gives one made of its picture at
+  `jpeg::QUALITY`, with its EXIF and Orientation 1. An ARW gives the JPEG of
+  the HIF of its shot when one is beside it (`heif_of_shot`: a HEIF file of
+  the same `shot_key`, by its extension and first bytes, each folder read
+  once a batch), which holds far more of the camera's picture than its own;
+  without one, or if that HIF can't be read (`CameraJpegInstead`, with why),
+  the camera's JPEG with its EXIF. A JPEG or PNG is the photo itself. Both
+  formats of a shot get the one JPEG, given once a batch. `edited_jpeg_for`
+  makes one of a photo as an edit grades it, `DSC00273 edit.jpg`, through
+  `grade::edited_jpeg`, numbered while the name is taken. A photo copied
+  again gets the JPEG made before, found by the name and modified time of
+  what it's made of; an ARW and the HIF of its shot have both the same, so
+  the JFIF segment a JPEG encoded here has, and the camera's lacks, tells
+  theirs apart. The newest `JPEGS_KEPT`
   stay, and all of the last batch, as a chat app may read a file pasted into
   it only when the message is sent. `remove_old` clears what's a day old at
   start, going on Windows by when a file was made, as a JPEG has its photo's
@@ -278,14 +293,26 @@ For the explorer, `core` also has:
   pictures.
 - `crates/core/src/heif.rs`: reads a HEIF file's item list by seeking (the
   pictures, their properties, thumbnails and grid tiles) and decodes a picture
-  to RGBA, cropped and turned the right way up. The HEVC data goes to `hpvcd`.
+  to RGBA (`decode`), or to 16-bit RGB for an edit saved (`decode_as`, by its
+  `HeifPixel`), cropped and turned the right way up. The HEVC data goes to
+  `hpvcd`, and `heif/convert.rs` makes its YCbCr RGB (`Conversion`, for
+  BT.601, BT.709 and BT.2020's matrices in either range, from
+  `VideoFrame::to_yuv`): each colour sample blended across the pixels it lies
+  between, as HEVC places them, and rounded once. `hpvcd`'s own conversion,
+  which other matrices and monochrome still take, cuts a 10-bit picture to 8
+  rather than rounding, and gives a 4:2:2 picture's colour sample to two
+  pixels alike. Each tile of a grid is converted alone, so at its right edge
+  its last colour sample stands alone, a column at each seam.
 - `crates/core/src/info.rs`: `image_info`, an image's size the right way up
   and its date taken, from headers and EXIF alone, for the Details table.
 - `crates/core/src/thumbnail/`: thumbnails of all four formats, the queue that
   decides which to make next, and `ThumbnailCache`, which keeps them on disk.
   A request names the file with its listed size and modified time, so a
   changed file is a new request. `preview` reads a quick first picture for
-  the viewer without using this cache.
+  the viewer without using this cache. `full_picture` (`full.rs`) gives a
+  photo's full picture at the precision its file has, for an edit saved
+  (`FullPixels`): 16-bit RGB for a HIF, 16 bits for a 16-bit PNG, with its
+  alpha, and 8-bit RGBA otherwise, with the ICC profile a JPEG or PNG has.
 - `crates/core/src/grade/`: color grading, for the viewer's edit mode. A
   `Grade` holds every setting of the edit panel, the vignette's and grain's
   shapes among them (`Vignette`'s size and feather, `Grain`'s size), and its
@@ -302,10 +329,16 @@ For the explorer, `core` also has:
   pull, vibrance, saturation, color grading, the gradient map, curves and
   fade. Through `Pipeline::lut`, a 33×33×33 `Lut` applied by tetrahedral
   interpolation to RGBA or BGRA pixels in place, counting a `Histogram`, it
-  grades the picture on screen; `grade_pixels` grades each pixel exactly, for
-  a JPEG. `Histogram::of` counts a picture as it is, and `Curve` works out a
-  curve of `Curves` as grading does, for the panel to draw. `add_effects`
-  adds the vignette, measured from the frame, and grain (`effects.rs`). The
+  grades the picture on screen. `Pipeline::render` grades a `FullPixels` for
+  a JPEG in one pass, a row at a time: each pixel's color exactly from every
+  bit it has (its linear light from a table of each 8-bit or 16-bit level's),
+  then the vignette and grain worked out exactly, then over white where it
+  isn't opaque, rounded to 8 bits once. `Histogram::of` counts a picture as it
+  is, and `Curve` works out a curve of `Curves` as grading does, for the
+  panel to draw. `add_effects` adds the vignette, measured from the frame, and
+  grain to a picture on screen (`effects.rs`), through tables of light; both
+  it and `render` take each row's from `Shading` and each pixel's from its
+  `Row::shade`, so the screen shows what's saved. The
   grades' vignettes and grains add up, each shaped by the last grade that
   shapes it, so the panel's Size and Feather shape a look's vignette too.
   Grain is of grains 1 to 8 pixels of the full size across: those no larger
@@ -316,8 +349,9 @@ For the explorer, `core` also has:
   `looks` are the 38 built-in
   looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
   anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
-  photo, with its EXIF, Orientation 1 and its modified time; `edited_jpeg`
-  puts what a PNG has transparent over white (`over_white`), as a JPEG has no
+  photo, with its EXIF, Orientation 1, the ICC profile of a JPEG or PNG and
+  its modified time; `edited_jpeg` makes it from `full_picture` through
+  `render`, so what a PNG has transparent goes over white, as a JPEG has no
   transparency and the colors under it aren't to show. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
@@ -666,7 +700,9 @@ Around the explorer and the viewer, in `crates/app/src/`:
   and `Drag`, which drags files out of the window. The app's call core; tests
   have `TestClipboard`, `TestShell` and `TestDrag`, which remember what they
   were asked and touch nothing. `TestClipboard` holds files as the system's
-  would, and takes some as if from Explorer (`put_from_elsewhere`).
+  would, and takes some as if from Explorer (`put_from_elsewhere`). Its
+  `Jpegs` give each photo itself as its JPEG, unless a test says otherwise
+  (`fail`, or `share_as`, as for an ARW's JPEG made of its HIF).
   `TestShell` gives a kind of file no app, unless a test gives it one
   (`opens_with`). `TestDrag` keeps the drag it was given until a test ends it
   (`end`).
@@ -1139,8 +1175,13 @@ mean rewriting `crates/app`.
   an ARW, the notification says that Copy as JPEG is the one for a chat,
   which takes the 30 MB raw as it is and can't show it. Copy as JPEG
   (Ctrl+Shift+C) puts a JPEG of each photo selected on the clipboard as
-  files, for sharing: an ARW's camera JPEG, one made of a HIF, a JPEG or PNG
-  as it is. It's a job, and a notification names any that couldn't be made.
+  files, for sharing, at quality 95: one made of a HIF; for an ARW, the one
+  made of the HIF of its shot when that's beside it, which holds far more of
+  the camera's picture, and otherwise the camera's own JPEG; a JPEG or PNG as
+  it is. The formats of a shot share one JPEG, which goes once. It's a job,
+  and a notification names any that couldn't be made, says when an ARW's JPEG
+  was made of its HIF that wasn't copied too, as `Copied DSC00273.JPG: made
+  from its HIF, ready to paste`, and warns when its HIF couldn't be read.
   Copy Path (Alt+Shift+C) puts each path selected in quotes on a line, or
   the folder's. Rename… (F2) asks for a name, keeping the extension, and
   renames the other formats of the shot with it unless they're unticked; a
@@ -1326,9 +1367,11 @@ mean rewriting `crates/app`.
   Formats Side by Side, Full Screen, Rename…, Move to…, Copy to… and Delete…
   are greyed out. Save as JPEG… (Ctrl+S, the panel or the File menu) asks for
   a name, `DSC01234 edit` first, numbered while the folder shows the name
-  taken, and saves the full-size photo graded, each pixel exactly, as a JPEG
-  of quality 95 beside it, with its EXIF, Orientation 1 and the photo's
-  modified time, over white where a PNG is transparent, never over anything:
+  taken, and saves the full-size photo graded, each pixel exactly from every
+  bit it has, a HIF's 10 and a 16-bit PNG's 16, rounded once, as a JPEG of
+  quality 95 beside it, with its EXIF, Orientation 1, a JPEG's or PNG's
+  colour profile and the photo's modified time, over white where a PNG is
+  transparent, never over anything:
   a job, which Undo takes back after editing. The JPEG joins the folder. Only
   once every JPEG is saved does the edit count as saved; one that fails or is
   cancelled leaves it open, still to save. Copy (Ctrl+C, Ctrl+Shift+C or the
@@ -1515,12 +1558,20 @@ mean rewriting `crates/app`.
   The previews are coded padded to whole coding blocks (320x256, 1664x1088)
   and cropped to their declared size. Colour is in the container's `nclx`
   (BT.601 matrix, full range), which overrides the stream's own; without
-  either, HEIF's default applies. Thumbnails use the smallest built-in
-  picture that covers them and take the main picture's exact shape. For a
-  grid, one thread reads the compressed tiles and assembles the picture.
-  Decoding uses at most four threads including that one, within the CPU and
-  tile-pixel limits. The thumbnail grid uses one per file because it already
-  decodes multiple files at once.
+  either, HEIF's default applies. The YCbCr becomes RGB in `heif/convert.rs`,
+  not in `hpvcd`: a 4:2:2 picture's colour sample sits over the first of its
+  two pixels, which takes it, and the next takes the mean of the samples
+  either side; a 4:2:0 picture's sample rows lie between pixel rows, each
+  pixel row taking three quarters of the nearer and a quarter of the farther.
+  Every level is rounded once, to 8 bits to show or 16 for an edit saved.
+  Thumbnails use the smallest built-in picture that covers them and take the
+  main picture's exact shape. For a grid, one thread reads the compressed
+  tiles and assembles the picture. Decoding uses at most four threads
+  including that one, within the CPU and tile-pixel limits; each tile's
+  colour is converted on its own thread. The thumbnail grid uses one per file
+  because it already decodes multiple files at once. A full-size a6700 HIF
+  decodes in about 260 ms in 8 bits and 310 ms in 16, as the real-photo test
+  times it in WSL.
 - JPEG: `jpeg-decoder`, which can decode at 1/2, 1/4 or 1/8 size, so a
   thumbnail of a 24 MP JPEG needs about 1 MB of pixels instead of 76 MB. Its
   `scale` stops when either axis covers its target, so pass the desired long
@@ -1530,9 +1581,20 @@ mean rewriting `crates/app`.
   are scaled to 8 by them. The decoder's `rayon` feature is off, since
   thumbnails already run in parallel.
 - PNG, and resizing: the `image` crate.
+- JPEGs made: `core::jpeg::encode`, through `jpeg-encoder`, at quality 95
+  (`jpeg::QUALITY`), 4:4:4, baseline with one interleaved scan, for Copy as
+  JPEG of a HIF, Save as JPEG and the edit's Copy. The thumbnail cache keeps
+  its own JPEGs at 90 with `image`'s encoder. An ARW's JPEG for sharing is
+  its HIF's when the camera wrote one beside it: the camera's JPEG in an
+  a6700 ARW is 3 MB, its brightness steps 4 4 4 8 8 16 20 28 along the first
+  row of its quantization table where quality 95's are 2 1 1 2 2 4 5 6, while
+  the HIF holds about 5 MB of 10-bit 4:2:2 HEVC. A JPEG made of the HIF comes
+  to about 7.6 MB.
 - Color: display as 8-bit sRGB, converting from the file's color information
   (ICC profile, HEIF color profile, EXIF color space). The a6700 can also
-  record Adobe RGB. Not done yet: thumbnails ignore color profiles.
+  record Adobe RGB. Not done yet: thumbnails ignore color profiles. An edit
+  saved keeps a JPEG's or PNG's ICC profile, so its colours mean what they
+  did; a HEIF's `colr` profile (`prof`) isn't read (`TODO.md`).
 - Orientation: apply EXIF orientation to JPEG and ARW (the embedded JPEG is
   stored unrotated). HEIF applies its own `irot` (quarter turns anticlockwise)
   and `imir` (axis 0 swaps top and bottom, as libheif reads it) and ignores
@@ -1567,7 +1629,7 @@ mean rewriting `crates/app`.
   their modified time, down to 90%. Using an entry moves its modified time
   forward, at most once a day. Bump `VERSION` in `thumbnail/cache.rs` when
   the entries or the thumbnails change, such as with color management, so
-  old ones are made again.
+  old ones are made again. Version 3 came with the HEIF colour conversion.
 - The grid makes thumbnails at 256 pixels on the longer side, or 512 when the
   tile times the display scale is larger, with one job per core but one,
   from 2 to 8. It asks for the rows in view, then a screenful below and
@@ -1675,6 +1737,11 @@ These are original photos. Every action follows these rules:
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
+- A JPEG made of a picture is made at `jpeg::QUALITY`, 95, with every colour
+  sample, from the most precise picture the file gives, rounded to 8 bits
+  once, at the end. Copy as JPEG gives an ARW the JPEG of the HIF of its shot
+  where the camera wrote one, as it holds more of the picture than the
+  camera's JPEG in the ARW.
 
 ## Code conventions
 
@@ -1732,9 +1799,9 @@ focus, so an agent's visual check uses the launch below instead.
 Every dependency is Rust, HEIF included, so nothing needs installing besides
 the toolchains. Debug builds and tests optimize the code that makes pictures
 (`[profile.dev.package]` in the root `Cargo.toml`): `hpvcd`, `jpeg-decoder`,
-`image` and `imangoe-core`. Core is among them because `image`'s resizing and
-encoding are generic, built in the crate that calls them, and it converts the
-pixels itself. Unoptimized, a 24 MP photo's fit or Copy as JPEG took 1 to
+`jpeg-encoder`, `image` and `imangoe-core`. Core is among them because
+`image`'s resizing and encoding are generic, built in the crate that calls
+them, and it converts the pixels itself. Unoptimized, a 24 MP photo's fit or Copy as JPEG took 1 to
 7 s, and optimized 0.1 to 1.2 s; core takes a few seconds more to build
 after a change. The app's own code stays unoptimized.
 
@@ -1801,11 +1868,13 @@ entries stay until trimmed; say so, or clean up only what the check added.
   real_photos -- --ignored --nocapture`. It times the quick preview, fit at
   1920x1080 and 2560x1440, and full resolution. It also compares serial and
   parallel HEIF pixels exactly, and times the exported JPEG and a temporary
-  PNG made from it, and Copy as JPEG of each ARW and HIF. For each ARW and
-  HIF it times grading too: a table, a picture fitted to 2560x1440 and the
-  full one through it, the full one graded exactly, the vignette with fine
-  grain and with coarse, and Save as JPEG; a JPEG saved unedited has to look
-  like the photo. Without
+  PNG made from it, and Copy as JPEG of each ARW and HIF, saying what each
+  JPEG is made of: an ARW with its HIF beside it has to give the HIF's. For
+  each ARW and HIF it times grading too: a table, a picture fitted to
+  2560x1440 and the full one through it, the full picture at its precision
+  (`full_picture`), graded exactly through `Pipeline::render`, with the
+  vignette and fine grain and with coarse, and Save as JPEG; a JPEG saved
+  unedited has to look like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
 - Color grading: `tests/fixtures/grade-reference.txt` holds what each
   built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
@@ -1881,7 +1950,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
   in `popup-menu`: `popup` reads them, `---` for a line, and `choose` clicks
   one. Copy and Cut put files on `TestClipboard` (`held`), with the photo
   whose picture is promised (`picture`), Copy as JPEG asks it for JPEGs
-  (`as_jpeg`), which it gives as the photos themselves, and Explorer's
+  (`as_jpeg`), which it gives as the photos themselves, or as a test says
+  (`share_as`, as an ARW's made of its HIF, with what it's made of), and
+  Explorer's
   windows open in `TestShell` (`crate::system::tests`), through
   `open_doubled`, as do files opened in their apps (`Shown::Opened`); copied
   text is read back from the test clipboard. A test

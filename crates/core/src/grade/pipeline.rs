@@ -4,14 +4,23 @@
 use std::sync::LazyLock;
 
 use super::color::decode;
-use super::effects::{self, Effects};
+use super::effects::{self, Effects, Shading, exact_level, exact_light};
 use super::lut::{ChannelOrder, LUT_SIZE, Lut};
 use super::stage::Stage;
 use super::{Edit, Grade, in_parallel};
+use crate::thumbnail::FullPixels;
 
-/// The linear light of each level a channel has: what the first stage starts from.
+/// The linear light of each level an 8-bit channel has: what the first stage starts from.
 static DECODED: LazyLock<[f64; 256]> =
     LazyLock::new(|| std::array::from_fn(|level| decode(level as f64 / 255.0)));
+
+/// The linear light of each level a 16-bit channel has, half a megabyte, made the first time a
+/// 16-bit picture is graded.
+static DECODED_16: LazyLock<Vec<f64>> = LazyLock::new(|| {
+    (0..=u16::MAX)
+        .map(|level| decode(f64::from(level) / 65535.0))
+        .collect()
+});
 
 /// What an edit does to a photo, worked out once for the colors of a picture or many.
 pub struct Pipeline {
@@ -74,14 +83,15 @@ impl Pipeline {
             .fold(rgb, |rgb, stage| stage.grade(rgb.map(decode)))
     }
 
-    /// What the color with the levels `rgb` becomes, each channel 0 to 1.
-    fn color_of_levels(&self, rgb: [u8; 3]) -> [f64; 3] {
+    /// What the display color `rgb` becomes, each channel 0 to 1, given its linear light, as
+    /// [`Pipeline::color`] works it out.
+    fn color_of(&self, rgb: [f64; 3], light: [f64; 3]) -> [f64; 3] {
         let Some((first, rest)) = self.stages.split_first() else {
-            return rgb.map(|level| f64::from(level) / 255.0);
+            return rgb;
         };
-        let start = first.grade(rgb.map(|level| DECODED[usize::from(level)]));
-        rest.iter()
-            .fold(start, |rgb, stage| stage.grade(rgb.map(decode)))
+        rest.iter().fold(first.grade(light), |rgb, stage| {
+            stage.grade(rgb.map(decode))
+        })
     }
 
     /// Its colors as a lookup table, for grading a picture quickly. A table is a few
@@ -107,22 +117,90 @@ impl Pipeline {
         Lut { size, data }
     }
 
-    /// Grades `pixels`, in `order`, in place, working out each pixel's color exactly rather than
-    /// through a table: slower, for a JPEG. Alpha stays. Uses up to eight threads for a large
-    /// picture.
-    pub fn grade_pixels(&self, pixels: &mut [u8], order: ChannelOrder) {
-        if !self.changes_colors() {
-            return;
+    /// `picture`, a photo's full picture, as this grades it, for a JPEG: each pixel's color worked
+    /// out exactly, rather than through a table, from every bit it has, then the vignette and
+    /// grain, also exactly, then over white where it isn't opaque, as a JPEG has no transparency,
+    /// rounded to 8 bits once, at the end. RGB, row by row. Uses up to eight threads.
+    pub fn render(&self, picture: &FullPixels) -> Vec<u8> {
+        let (width, height) = picture.dimensions();
+        let (width, height) = (width as usize, height as usize);
+        let mut rgb = vec![0; width * height * 3];
+        if width == 0 || height == 0 {
+            return rgb;
         }
-        let offsets = order.offsets();
-        in_parallel(pixels, 4, |_, run| {
-            for pixel in run.chunks_exact_mut(4) {
-                let graded = self.color_of_levels(offsets.map(|offset| pixel[offset]));
-                for (offset, channel) in offsets.into_iter().zip(graded) {
-                    pixel[offset] = (channel * 255.0 + 0.5) as u8;
+        let shaded = self.effects.add_anything();
+        in_parallel(&mut rgb, width * 3, |first_row, rows| {
+            let mut shading = shaded.then(|| Shading::new(&self.effects, width, height, 1.0));
+            for (y, line) in (first_row..).zip(rows.chunks_exact_mut(width * 3)) {
+                let row = shading.as_mut().map(|shading| shading.row(y));
+                let out = line.chunks_exact_mut(3);
+                match picture {
+                    FullPixels::Rgba8(image) => {
+                        let pixels = image.as_raw()[y * width * 4..][..width * 4]
+                            .chunks_exact(4)
+                            .map(|pixel| {
+                                let levels = [pixel[0], pixel[1], pixel[2]];
+                                let alpha = f64::from(pixel[3]) / 255.0;
+                                (
+                                    levels.map(|level| f64::from(level) / 255.0),
+                                    levels.map(|level| DECODED[usize::from(level)]),
+                                    alpha,
+                                )
+                            });
+                        self.render_row(out, pixels, row.as_ref());
+                    }
+                    FullPixels::Rgb16(image) => {
+                        let pixels = image.as_raw()[y * width * 3..][..width * 3]
+                            .chunks_exact(3)
+                            .map(|pixel| {
+                                let levels = [pixel[0], pixel[1], pixel[2]];
+                                (
+                                    levels.map(|level| f64::from(level) / 65535.0),
+                                    levels.map(|level| DECODED_16[usize::from(level)]),
+                                    1.0,
+                                )
+                            });
+                        self.render_row(out, pixels, row.as_ref());
+                    }
+                    FullPixels::Rgba16(image) => {
+                        let pixels = image.as_raw()[y * width * 4..][..width * 4]
+                            .chunks_exact(4)
+                            .map(|pixel| {
+                                let levels = [pixel[0], pixel[1], pixel[2]];
+                                let alpha = f64::from(pixel[3]) / 65535.0;
+                                (
+                                    levels.map(|level| f64::from(level) / 65535.0),
+                                    levels.map(|level| DECODED_16[usize::from(level)]),
+                                    alpha,
+                                )
+                            });
+                        self.render_row(out, pixels, row.as_ref());
+                    }
                 }
             }
         });
+        rgb
+    }
+
+    /// [`Pipeline::render`] for a row: `pixels` gives each pixel's display color and linear
+    /// light, each channel 0 to 1, and its alpha, and `out` takes it, graded, shaded as `shading`
+    /// says, over white and rounded.
+    fn render_row<'a>(
+        &self,
+        out: impl Iterator<Item = &'a mut [u8]>,
+        pixels: impl Iterator<Item = ([f64; 3], [f64; 3], f64)>,
+        shading: Option<&effects::Row<'_>>,
+    ) {
+        for (x, (out, (rgb, light, alpha))) in out.zip(pixels).enumerate() {
+            let mut levels = self.color_of(rgb, light).map(|channel| channel * 255.0);
+            if let Some(shading) = shading {
+                levels = shading.shade(x, levels, exact_light, exact_level);
+            }
+            for (out, level) in out.iter_mut().zip(levels) {
+                let over_white = level * alpha + 255.0 * (1.0 - alpha);
+                *out = (over_white.clamp(0.0, 255.0) + 0.5) as u8;
+            }
+        }
     }
 
     /// Adds the vignette and grain to `pixels`, `width` by `height` in `order`, a picture of the
@@ -143,8 +221,11 @@ impl Pipeline {
 
 #[cfg(test)]
 mod tests {
+    use image::{Rgb, Rgba, RgbaImage};
+
     use super::*;
     use crate::grade::{Grain, Histogram, Vignette, looks};
+    use crate::thumbnail::{Rgb16Image, Rgba16Image};
 
     /// A few thousand colors, the same every time.
     fn colors(count: usize) -> Vec<u8> {
@@ -157,6 +238,22 @@ mod tests {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
                 (seed >> 24) as u8
             })
+            .collect()
+    }
+
+    /// `pixels`, RGBA, as a picture a pixel high, graded exactly, as [`Pipeline::render`] grades
+    /// a photo for a JPEG.
+    fn rendered(pipeline: &Pipeline, pixels: &[u8]) -> Vec<u8> {
+        let width = (pixels.len() / 4) as u32;
+        let picture = RgbaImage::from_raw(width, 1, pixels.to_vec()).unwrap();
+        pipeline.render(&FullPixels::Rgba8(picture))
+    }
+
+    /// The red, green and blue of `pixels`, RGBA.
+    fn rgb_of(pixels: &[u8]) -> Vec<u8> {
+        pixels
+            .chunks_exact(4)
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
             .collect()
     }
 
@@ -177,9 +274,7 @@ mod tests {
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
             .collect();
         assert_eq!(Histogram::of(&bgra, ChannelOrder::Bgra), histogram);
-        let mut graded = original.clone();
-        pipeline.grade_pixels(&mut graded, ChannelOrder::Rgba);
-        assert_eq!(graded, original);
+        assert_eq!(rendered(&pipeline, &original), rgb_of(&original));
         // Every level of every channel survives the table.
         for level in 0..=255 {
             assert_eq!(
@@ -193,12 +288,17 @@ mod tests {
     fn the_table_is_close_to_grading_each_color() {
         let original = colors(3000);
         for look in looks() {
-            let pipeline = Pipeline::of(std::slice::from_ref(&look.grade));
+            // Its colors alone: a table has no vignette or grain.
+            let colors = Grade {
+                vignette: Vignette::default(),
+                grain: Grain::default(),
+                ..look.grade.clone()
+            };
+            let pipeline = Pipeline::of(&[colors]);
             let mut through_table = original.clone();
             pipeline.lut().apply(&mut through_table, ChannelOrder::Rgba);
-            let mut exact = original.clone();
-            pipeline.grade_pixels(&mut exact, ChannelOrder::Rgba);
-            let errors: Vec<f64> = through_table
+            let exact = rendered(&pipeline, &original);
+            let errors: Vec<f64> = rgb_of(&through_table)
                 .iter()
                 .zip(&exact)
                 .map(|(&a, &b)| f64::from(a.abs_diff(b)))
@@ -225,21 +325,101 @@ mod tests {
             .chunks_exact(4)
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
             .collect();
-        let ways: [fn(&Pipeline, &mut Vec<u8>, ChannelOrder); 2] = [
-            |pipeline, pixels, order| {
-                pipeline.lut().apply(pixels, order);
-            },
-            |pipeline, pixels, order| pipeline.grade_pixels(pixels, order),
-        ];
-        for apply in ways {
-            let mut as_rgba = rgba.clone();
-            apply(&pipeline, &mut as_rgba, ChannelOrder::Rgba);
-            let mut as_bgra = bgra.clone();
-            apply(&pipeline, &mut as_bgra, ChannelOrder::Bgra);
-            for (a, b) in as_rgba.chunks_exact(4).zip(as_bgra.chunks_exact(4)) {
-                assert_eq!([a[0], a[1], a[2], a[3]], [b[2], b[1], b[0], b[3]]);
-            }
+        let table = pipeline.lut();
+        let mut as_rgba = rgba.clone();
+        table.apply(&mut as_rgba, ChannelOrder::Rgba);
+        let mut as_bgra = bgra.clone();
+        table.apply(&mut as_bgra, ChannelOrder::Bgra);
+        for (a, b) in as_rgba.chunks_exact(4).zip(as_bgra.chunks_exact(4)) {
+            assert_eq!([a[0], a[1], a[2], a[3]], [b[2], b[1], b[0], b[3]]);
         }
+    }
+
+    #[test]
+    fn a_16_bit_picture_keeps_every_level_a_push_spreads_out() {
+        // The shadows of a smooth gradient, a quarter of the way up, pushed two stops brighter.
+        let brighter = Pipeline::of(&[Grade {
+            exposure: 2.0,
+            ..Grade::default()
+        }]);
+        let levels: Vec<u16> = (0..4096).map(|i| i * 4).collect();
+        let deep = Rgb16Image::from_fn(4096, 1, |x, _| Rgb([levels[x as usize]; 3]));
+        // The same gradient as an 8-bit photo has it.
+        let shallow = RgbaImage::from_fn(4096, 1, |x, _| {
+            let level = ((u32::from(levels[x as usize]) * 255 + 32767) / 65535) as u8;
+            Rgba([level, level, level, 255])
+        });
+        let skipped = |rgb: Vec<u8>| {
+            let reds: Vec<u8> = rgb.chunks_exact(3).map(|pixel| pixel[0]).collect();
+            assert!(
+                reds.windows(2).all(|pair| pair[0] <= pair[1]),
+                "it keeps rising"
+            );
+            let (first, last) = (reds[0], reds[reds.len() - 1]);
+            (first..=last).filter(|level| !reds.contains(level)).count()
+        };
+
+        let from_deep = skipped(brighter.render(&FullPixels::Rgb16(deep)));
+        let from_shallow = skipped(brighter.render(&FullPixels::Rgba8(shallow)));
+
+        // Two stops spread each 8-bit level of the shadows over two or three: some are never
+        // reached, as bands in a sky. Sixteen bits reach them all.
+        assert_eq!(from_deep, 0);
+        assert!(from_shallow > 20, "{from_shallow} levels skipped");
+    }
+
+    #[test]
+    fn puts_what_is_not_opaque_over_white() {
+        let none = Pipeline::new(&Edit::default());
+        let shallow =
+            RgbaImage::from_raw(3, 1, vec![10, 20, 30, 255, 255, 0, 0, 0, 0, 0, 0, 128]).unwrap();
+        let deep = Rgba16Image::from_raw(2, 1, vec![0, 0, 0, 0, 0, 0, 0, 32768]).unwrap();
+
+        assert_eq!(
+            none.render(&FullPixels::Rgba8(shallow)),
+            [10, 20, 30, 255, 255, 255, 127, 127, 127]
+        );
+        assert_eq!(
+            none.render(&FullPixels::Rgba16(deep)),
+            [255, 255, 255, 127, 127, 127]
+        );
+    }
+
+    #[test]
+    fn a_jpeg_gets_the_vignette_and_grain_the_screen_shows() {
+        let pipeline = Pipeline::of(&[Grade {
+            vignette: Vignette {
+                amount: -60.0,
+                ..Vignette::default()
+            },
+            grain: Grain {
+                amount: 40.0,
+                size: 70.0,
+            },
+            ..Grade::default()
+        }]);
+        let (width, height) = (120, 80);
+        let picture = RgbaImage::from_pixel(width, height, Rgba([180, 120, 60, 255]));
+        let mut on_screen = picture.as_raw().clone();
+        pipeline.add_effects(
+            &mut on_screen,
+            width as usize,
+            height as usize,
+            ChannelOrder::Rgba,
+            1.0,
+        );
+
+        let saved = pipeline.render(&FullPixels::Rgba8(picture));
+
+        // The same math, through tables on screen and exactly for a JPEG.
+        let worst = rgb_of(&on_screen)
+            .iter()
+            .zip(&saved)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 1, "{worst} levels apart");
+        assert!(saved[..3] != [180, 120, 60], "a corner is shaded");
     }
 
     #[test]

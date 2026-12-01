@@ -95,8 +95,11 @@ settings, so they're there next time.
 
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the
-whole photo at full size, with its camera details, and never over a file
-that's there. A PNG's transparent parts come out white. Ctrl+Z after editing
+whole photo at full size, at quality 95 with every colour detail kept, with its
+camera details, and never over a file that's there. A HIF's edit is worked out
+from all 10 bits the camera recorded, so skies and shadows pushed hard stay
+smooth rather than banding. A JPEG's or PNG's colour profile goes with its
+edit. A PNG's transparent parts come out white. Ctrl+Z after editing
 sends that JPEG to the Recycle Bin. Copy, or Ctrl+C while editing, puts a JPEG
 of the edit on the clipboard instead of the photo, ready to paste into a chat or
 an editor. Esc, or Done, leaves the panel; if the edit hasn't been saved, it
@@ -151,10 +154,15 @@ on the selection in the folder and on the photo shown in the viewer:
   everything in them, as described below.
 - Copy as JPEG (Ctrl+Shift+C) puts a JPEG of each photo selected on the
   clipboard, for sharing in a chat, where a raw file can't be shown and is
-  often too large: the camera's own full-size JPEG of an ARW, and one made of
-  a HIF, which takes a moment each. A JPEG or PNG goes as it is. Copying an
-  ARW with Copy says so in its notification. Copy Path (Alt+Shift+C) copies
-  the paths of what's selected, each in quotes, or the folder's.
+  often too large. A HIF's is made at quality 95, which takes a moment. An
+  ARW's is made of the HIF the camera wrote with it when that's in the same
+  folder: the JPEG the camera puts inside an ARW is compressed much harder,
+  so the HIF's holds more of the picture, at about 7–8 MB rather than 3. The
+  notification says when it's made from the HIF. Without the HIF, the ARW
+  gives the camera's own full-size JPEG. Copied together, an ARW and its HIF
+  give one JPEG. A JPEG or PNG goes as it is. Copying an ARW with Copy says
+  so in its notification. Copy Path (Alt+Shift+C) copies the paths of what's
+  selected, each in quotes, or the folder's.
 - Rename… (F2) keeps the extension, and renames the photo's other formats,
   such as the HIF of an ARW, along with it, unless you untick them. A name
   the folder already has, or one Windows doesn't take, says so and renames

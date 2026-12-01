@@ -3,8 +3,10 @@
 
 mod cache;
 mod decode;
+mod full;
 mod queue;
 
 pub use cache::{ThumbnailCache, Trimmed};
 pub use decode::{Thumbnail, preview, thumbnail, thumbnail_with_tile_threads};
+pub use full::{FullPicture, FullPixels, Rgb16Image, Rgba16Image, full_picture};
 pub use queue::{Job, ThumbnailQueue, ThumbnailRequest};

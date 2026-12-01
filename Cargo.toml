@@ -24,6 +24,11 @@ hpvcd = "=0.3.6"
 image = { version = "0.25.10", default-features = false }
 jiff = "1.0.3"
 jpeg-decoder = { version = "0.3.2", default-features = false }
+# Encodes every JPEG the app makes of a picture: an edit saved or copied, and a HIF's Copy as
+# JPEG. Pure Rust, with no dependencies of its own; `simd` uses AVX2 where the CPU has it. Pinned:
+# an upgrade changes the bytes of every JPEG made, so upgrade it in a change of its own and compare
+# the sizes and the real-photo tests' figures.
+jpeg-encoder = { version = "=0.6.1", features = ["simd"] }
 # The window's handle, for Windows' drag and drop. GPUI builds the same version.
 raw-window-handle = "0.6.2"
 imangoe-core = { path = "crates/core" }
@@ -37,14 +42,17 @@ windows-core = "0.62.2"
 windows-sys = "0.61.2"
 
 # Pictures take seconds unoptimized, so debug builds and tests optimize the code that makes them:
-# the HEVC and JPEG decoders, `image`, which resizes and encodes, and core, which converts the
-# pixels and runs `image`'s generic code, as that's built where it's called. Unoptimized, a 24 MP
-# photo's fit or Copy as JPEG took 1 to 7 s, and optimized 0.1 to 1.2 s, for a few seconds more
-# to build core. The app's own code stays unoptimized.
+# the HEVC and JPEG decoders, the JPEG encoder, `image`, which resizes, and core, which converts
+# the pixels and runs `image`'s generic code, as that's built where it's called. Unoptimized, a
+# 24 MP photo's fit or Copy as JPEG took 1 to 7 s, and optimized 0.1 to 1.2 s, for a few seconds
+# more to build core. The app's own code stays unoptimized.
 [profile.dev.package.hpvcd]
 opt-level = 3
 
 [profile.dev.package.jpeg-decoder]
+opt-level = 3
+
+[profile.dev.package.jpeg-encoder]
 opt-level = 3
 
 [profile.dev.package.image]

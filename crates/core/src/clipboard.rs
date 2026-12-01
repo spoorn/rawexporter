@@ -15,6 +15,7 @@
 //! Copy as JPEG makes a JPEG of each photo to share ([`jpegs_for`]): a chat app can't show an ARW
 //! or a HIF, and makes a PNG of a picture pasted into it, too large to send for a full-size photo.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read as _};
@@ -24,14 +25,15 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result, anyhow, bail};
 #[cfg(any(windows, test))]
 use image::RgbaImage;
-use image::codecs::jpeg::JpegEncoder;
 #[cfg(any(windows, test))]
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
+use crate::browse::shot_key;
 use crate::export::{self, Job, export_embedded_jpeg};
 use crate::fileops::{self, Written};
 use crate::format::{ImageFormat, open_image};
 use crate::grade::{self, Edit};
+use crate::jpeg::{self, Layout};
 use crate::thumbnail::thumbnail;
 use crate::{heif, metadata};
 
@@ -93,9 +95,6 @@ const PIXELS_PER_METRE: i32 = 2835;
 /// How many of the JPEGs made to share stay in their folder, the newest, besides those of the last
 /// Copy as JPEG.
 pub const JPEGS_KEPT: usize = 10;
-
-/// The quality of a JPEG made of a HIF.
-const JPEG_QUALITY: u8 = 90;
 
 /// What the clipboard holds as files, as Explorer's Copy and Cut put them there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,31 +158,56 @@ pub fn shutdown() {
     system::shutdown();
 }
 
+/// A JPEG Copy as JPEG gives for a photo, to share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    /// The JPEG: the photo itself, or one made in the folder given.
+    pub jpeg: PathBuf,
+    /// What its picture is.
+    pub made_of: MadeOf,
+}
+
+/// What the picture of a JPEG to share is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MadeOf {
+    /// The photo, a JPEG or PNG, as it is.
+    Photo,
+    /// The JPEG the camera put in the ARW, which has no HIF of its shot beside it.
+    CameraJpeg,
+    /// The picture of the HIF at this path: the photo itself, or the HIF of an ARW's shot.
+    Heif(PathBuf),
+    /// The JPEG the camera put in the ARW, as the HIF of its shot beside it, at `heif`, couldn't
+    /// be read, for `reason`, the error's words.
+    CameraJpegInstead { heif: PathBuf, reason: String },
+}
+
 /// Copy as JPEG's file of the photo at `path`, to share. By the file's first bytes:
 ///
-/// - an ARW gives the camera's full-size JPEG with the ARW's standard EXIF, as
-///   [`export_embedded_jpeg`] writes it;
-/// - a HIF gives its main picture at full size and the right way up, as a JPEG of quality 90,
+/// - a HIF gives its main picture at full size and the right way up, as a JPEG of quality 95,
 ///   with the HIF's standard EXIF, GPS included, its Orientation 1, as the pixels are turned
 ///   already, and the JPEG's size. A HIF whose EXIF can't be read gives a JPEG without;
+/// - an ARW with the HIF of its shot beside it, a HEIF file of the same name by any case, gives
+///   that HIF's JPEG, which holds far more of the camera's picture than the JPEG the camera
+///   puts in the ARW. Without one, or if it can't be read, it gives the camera's full-size JPEG,
+///   with the ARW's standard EXIF, as [`export_embedded_jpeg`] writes it;
 /// - a JPEG or PNG is the photo itself, and nothing is written.
 ///
-/// A JPEG made goes in `folder`, made if it's missing, under the photo's name with `.JPG`, as
-/// `DSC00273.JPG`, numbered while that's taken, as `DSC00273 (2).JPG`, through a temp file renamed
-/// into place, with the photo's modified time. The same photo copied again gets the JPEG made of
-/// it before, found by its name and modified time, and told from the JPEG of the other format of
-/// the shot, which has both the same. When one is made, only the newest
-/// [`JPEGS_KEPT`] stay, the new one among them, as a chat app may read a file pasted into it only
-/// once the message is sent; nothing goes from a folder the photo itself is in. Reads the whole
-/// photo, and a full-size HIF takes a second or more, so call it off the UI thread.
-pub fn jpeg_for(path: &Path, folder: &Path) -> Result<PathBuf> {
-    jpeg_of(path, folder, &[], true)
-        .with_context(|| format!("unable to make a JPEG of {}", name_of(path)))
+/// A JPEG made goes in `folder`, made if it's missing, under the name of what it's made of with
+/// `.JPG`, as `DSC00273.JPG`, numbered while that's taken, as `DSC00273 (2).JPG`, through a temp
+/// file renamed into place, with the modified time of what it's made of. A photo copied again
+/// gets the JPEG made of it before, found by its name and modified time, and told from the
+/// camera's JPEG of an ARW of the same name and time, by the JFIF segment a JPEG made here has.
+/// When one is made, only the newest [`JPEGS_KEPT`] stay, the new one among them, as a chat app
+/// may read a file pasted into it only once the message is sent; nothing goes from a folder the
+/// photo itself is in. Reads the whole photo, and a full-size HIF takes a second or more, so call
+/// it off the UI thread.
+pub fn jpeg_for(path: &Path, folder: &Path) -> Result<Shared> {
+    JpegBatch::in_folder(folder).make_one(path, true)
 }
 
 /// [`jpeg_for`] for each of `paths`, in order: a photo that fails gives its error, which names it,
 /// and the others go on, as a [`JpegBatch`] makes them.
-pub fn jpegs_for(paths: &[PathBuf], folder: &Path) -> Vec<Result<PathBuf>> {
+pub fn jpegs_for(paths: &[PathBuf], folder: &Path) -> Vec<Result<Shared>> {
     let mut batch = JpegBatch::new(paths, folder);
     paths.iter().map(|path| batch.make(path)).collect()
 }
@@ -192,8 +216,11 @@ pub fn jpegs_for(paths: &[PathBuf], folder: &Path) -> Vec<Result<PathBuf>> {
 /// and stop between them.
 pub struct JpegBatch {
     folder: PathBuf,
-    /// The JPEGs given so far, none of which is given again.
-    made: Vec<PathBuf>,
+    /// The JPEGs given so far, by the file each was made of, or the photo, for a JPEG or PNG: the
+    /// same file gets the same JPEG, and no other gets it.
+    made: Vec<(PathBuf, PathBuf)>,
+    /// The HEIF files of each folder an ARW was in, by the key of their shot.
+    heifs: HashMap<PathBuf, HashMap<String, PathBuf>>,
 }
 
 impl JpegBatch {
@@ -205,25 +232,143 @@ impl JpegBatch {
             // What can't be removed now goes another time.
             let _ = keep_newest(folder, JPEGS_KEPT);
         }
+        Self::in_folder(folder)
+    }
+
+    fn in_folder(folder: &Path) -> Self {
         Self {
             folder: folder.to_path_buf(),
             made: Vec::new(),
+            heifs: HashMap::new(),
         }
     }
 
     /// [`jpeg_for`] the photo at `path`, one of those the batch was started on, without making
-    /// room: no two photos of the batch get one JPEG. A photo that fails gives its error, which
-    /// names it. Slow for a HIF, so call it off the UI thread.
-    pub fn make(&mut self, path: &Path) -> Result<PathBuf> {
-        let jpeg = jpeg_of(path, &self.folder, &self.made, false)
-            .with_context(|| format!("unable to make a JPEG of {}", name_of(path)))?;
-        self.made.push(jpeg.clone());
+    /// room. Two photos of the batch get one JPEG only when it's made of the same file, as an
+    /// ARW and the HIF of its shot. A photo that fails gives its error, which names it. Slow for a
+    /// HIF, so call it off the UI thread.
+    pub fn make(&mut self, path: &Path) -> Result<Shared> {
+        self.make_one(path, false)
+    }
+
+    /// [`JpegBatch::make`], making room first, before a JPEG is made, with `make_room`.
+    fn make_one(&mut self, path: &Path, make_room: bool) -> Result<Shared> {
+        self.shared(path, make_room)
+            .with_context(|| format!("unable to make a JPEG of {}", name_of(path)))
+    }
+
+    fn shared(&mut self, path: &Path, make_room: bool) -> Result<Shared> {
+        let (format, _) = open_image(path)?;
+        let made_of = match format {
+            ImageFormat::Jpeg | ImageFormat::Png => {
+                return Ok(Shared {
+                    jpeg: path.to_path_buf(),
+                    made_of: MadeOf::Photo,
+                });
+            }
+            ImageFormat::Heif => {
+                let jpeg = self.jpeg_of(path, format, make_room)?;
+                return Ok(Shared {
+                    jpeg,
+                    made_of: MadeOf::Heif(path.to_path_buf()),
+                });
+            }
+            ImageFormat::Arw => match self.heif_of_shot(path) {
+                Some(heif) => match self.jpeg_of(&heif, ImageFormat::Heif, make_room) {
+                    Ok(jpeg) => {
+                        return Ok(Shared {
+                            jpeg,
+                            made_of: MadeOf::Heif(heif),
+                        });
+                    }
+                    Err(error) => MadeOf::CameraJpegInstead {
+                        heif,
+                        reason: error.root_cause().to_string(),
+                    },
+                },
+                None => MadeOf::CameraJpeg,
+            },
+        };
+        let jpeg = self.jpeg_of(path, ImageFormat::Arw, make_room)?;
+        Ok(Shared { jpeg, made_of })
+    }
+
+    /// The JPEG of `source`, a HIF or an ARW, as `format` says: the one given for it already in
+    /// this batch, or one made of it before, or else one made now.
+    fn jpeg_of(&mut self, source: &Path, format: ImageFormat, make_room: bool) -> Result<PathBuf> {
+        if let Some((_, jpeg)) = self.made.iter().find(|(made_of, _)| made_of == source) {
+            return Ok(jpeg.clone());
+        }
+        let folder = &self.folder;
+        let stem = source
+            .file_stem()
+            .ok_or_else(|| anyhow!("{} has no name", source.display()))?;
+        fs::create_dir_all(folder)
+            .with_context(|| format!("unable to make {}", folder.display()))?;
+        let taken: Vec<&Path> = self.made.iter().map(|(_, jpeg)| jpeg.as_path()).collect();
+        let encoded_here = format == ImageFormat::Heif;
+        let jpeg = match jpeg_made_of(source, encoded_here, folder, stem, &taken) {
+            Some(made) => made,
+            None => {
+                if make_room && !is_in(source, folder) {
+                    // What can't be removed now goes another time.
+                    let _ = keep_newest(folder, JPEGS_KEPT - 1);
+                }
+                let output = jpeg_path(folder, stem)?;
+                if encoded_here {
+                    write_heif_jpeg(source, &output)?;
+                } else {
+                    let job = Job {
+                        source: source.to_path_buf(),
+                        output: output.clone(),
+                    };
+                    match export_embedded_jpeg(&job, true)? {
+                        export::Outcome::Exported(_) => {}
+                        export::Outcome::Skipped => {
+                            bail!("{} was made meanwhile", output.display())
+                        }
+                    }
+                }
+                output
+            }
+        };
+        self.made.push((source.to_path_buf(), jpeg.clone()));
         Ok(jpeg)
+    }
+
+    /// The HIF of the shot of the ARW at `arw`: a HEIF file beside it, by its extension and its
+    /// first bytes, with the same name by any case. Each folder is read once a batch.
+    fn heif_of_shot(&mut self, arw: &Path) -> Option<PathBuf> {
+        let folder = arw.parent()?;
+        let heifs = self
+            .heifs
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| heifs_in(folder));
+        let heif = heifs.get(&shot_key(arw))?;
+        matches!(open_image(heif), Ok((ImageFormat::Heif, _))).then(|| heif.clone())
     }
 }
 
+/// The files in `folder` whose extension says HEIF, by the key of their shot: where two have one
+/// key, as `DSC00273.HIF` and `DSC00273.HEIC`, the first by name. None when it can't be read.
+fn heifs_in(folder: &Path) -> HashMap<String, PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| ImageFormat::from_path(path) == Some(ImageFormat::Heif))
+        .collect();
+    found.sort();
+    let mut by_shot = HashMap::new();
+    for path in found {
+        by_shot.entry(shot_key(&path)).or_insert(path);
+    }
+    by_shot
+}
+
 /// Copy as JPEG's file of the photo at `path` as `edit` grades it, to share: its full picture, the
-/// right way up, graded, at quality 90, with the photo's standard EXIF, GPS included, Orientation
+/// right way up, graded, at quality 95, with the photo's standard EXIF, GPS included, Orientation
 /// 1 and the JPEG's size, when it can be read. It goes in `folder`, made if it's missing, as
 /// `DSC00273 edit.jpg`, numbered while that's taken, through a temp file renamed into place, with
 /// the photo's modified time. Only the newest [`JPEGS_KEPT`] stay, the new one among them, unless
@@ -237,7 +382,7 @@ pub fn edited_jpeg_for(path: &Path, edit: &Edit, folder: &Path) -> Result<PathBu
             // What can't be removed now goes another time.
             let _ = keep_newest(folder, JPEGS_KEPT - 1);
         }
-        let jpeg = grade::edited_jpeg(path, edit, JPEG_QUALITY)?;
+        let jpeg = grade::edited_jpeg(path, edit)?;
         let output = grade::edit_name_in(folder, path)?;
         let modified = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
@@ -288,55 +433,22 @@ fn names_of(paths: &[PathBuf]) -> String {
     }
 }
 
-/// [`jpeg_for`], without the photo's name in its errors. A JPEG in `taken` isn't given again, and
-/// with `make_room`, only the newest stay before one is made.
-fn jpeg_of(path: &Path, folder: &Path, taken: &[PathBuf], make_room: bool) -> Result<PathBuf> {
-    let (format, _) = open_image(path)?;
-    match format {
-        ImageFormat::Jpeg | ImageFormat::Png => return Ok(path.to_path_buf()),
-        ImageFormat::Arw | ImageFormat::Heif => {}
-    }
-    let stem = path
-        .file_stem()
-        .ok_or_else(|| anyhow!("{} has no name", path.display()))?;
-    fs::create_dir_all(folder).with_context(|| format!("unable to make {}", folder.display()))?;
-    if let Some(made) = jpeg_made_of(path, format, folder, stem, taken) {
-        return Ok(made);
-    }
-    if make_room && !is_in(path, folder) {
-        // What can't be removed now goes another time.
-        let _ = keep_newest(folder, JPEGS_KEPT - 1);
-    }
-    let output = jpeg_path(folder, stem)?;
-    if format == ImageFormat::Arw {
-        let job = Job {
-            source: path.to_path_buf(),
-            output: output.clone(),
-        };
-        match export_embedded_jpeg(&job, true)? {
-            export::Outcome::Exported(_) => {}
-            export::Outcome::Skipped => bail!("{} was made meanwhile", output.display()),
-        }
-    } else {
-        write_heif_jpeg(path, &output)?;
-    }
-    Ok(output)
-}
-
 /// Writes a JPEG of the HIF at `path` to `output`: its main picture at full size, the right way
-/// up, with its EXIF for a picture that needs no turning, and the HIF's modified time.
+/// up, at the app's JPEG quality, with its EXIF for a picture that needs no turning, and the
+/// HIF's modified time.
 fn write_heif_jpeg(path: &Path, output: &Path) -> Result<()> {
     let image = thumbnail(path, u32::MAX)?.image;
     let (width, height) = image.dimensions();
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
-        .encode_image(&image)
-        .context("unable to make the JPEG")?;
+    let exif = heif_exif(path, width, height);
+    let jpeg = jpeg::encode(
+        image.as_raw(),
+        (width, height),
+        Layout::Rgba,
+        jpeg::QUALITY,
+        exif.as_deref(),
+        None,
+    )?;
     drop(image);
-    let jpeg = match heif_exif(path, width, height) {
-        Some(tiff) => crate::jpeg::inject_exif(&jpeg, &tiff)?,
-        None => jpeg,
-    };
     let modified = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
         .ok();
@@ -371,17 +483,17 @@ fn is_in(path: &Path, folder: &Path) -> bool {
     }
 }
 
-/// The JPEG [`jpeg_for`] made of the photo at `path`, of `format`, before, if it's still in
-/// `folder` and not `taken`: a file of its name, or numbered, with the photo's modified time,
-/// which it was given. The ARW and HIF of a shot have the same name and modified time, so the
-/// JPEG is also one made of a photo of that format: a HIF's was encoded here, with a JFIF segment,
-/// which the camera's JPEG an ARW gives has not.
+/// The JPEG [`jpeg_for`] made of the file at `path` before, if it's still in `folder` and not
+/// `taken`: a file of its name, `stem`, or numbered, with its modified time, which it was given.
+/// The ARW and HIF of a shot have the same name and modified time, so the JPEG has to be one made
+/// the same way too: `encoded_here`, as a HIF's is, with a JFIF segment, or the camera's JPEG of
+/// an ARW, which has none.
 fn jpeg_made_of(
     path: &Path,
-    format: ImageFormat,
+    encoded_here: bool,
     folder: &Path,
     stem: &OsStr,
-    taken: &[PathBuf],
+    taken: &[&Path],
 ) -> Option<PathBuf> {
     let modified = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
@@ -391,8 +503,8 @@ fn jpeg_made_of(
         let metadata = fs::symlink_metadata(&candidate).ok()?;
         if metadata.is_file()
             && metadata.modified().ok() == Some(modified)
-            && !taken.contains(&candidate)
-            && jfif_in(&candidate) == Some(format == ImageFormat::Heif)
+            && !taken.contains(&candidate.as_path())
+            && jfif_in(&candidate) == Some(encoded_here)
         {
             return Some(candidate);
         }
@@ -740,6 +852,7 @@ mod tests {
     use std::io::Cursor;
 
     use exif::{Field, In, Tag, Value};
+    use image::codecs::jpeg::JpegEncoder;
     use image::{Rgb, RgbImage, Rgba};
 
     use super::*;
@@ -854,33 +967,12 @@ mod tests {
         path
     }
 
-    /// The committed a6700 HIF, made into one whose main picture can be decoded, as `name` in
-    /// `folder`, with `exif` in its Exif item. The fixture's main picture is a grid whose tiles
-    /// were cut, so its 320x212 thumbnail, item 7, becomes the main picture (`pitm`, at byte 97),
-    /// which the Exif item describes (`cdsc`, at byte 430). The Exif item, bytes 61,440 to
-    /// 102,399, is zeroed in the fixture: it starts with the distance to its TIFF header, 0, then
-    /// `exif`, or stays zeroed without it.
+    /// The committed a6700 HIF, made into one whose 320x212 main picture can be decoded, as
+    /// `name` in `folder`, with `exif` in its Exif item, as [`crate::heif::tests::decodable`]
+    /// makes it.
     fn hif_in(folder: &Path, name: &str, exif: Option<&[u8]>) -> PathBuf {
-        let mut bytes = fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/a6700.hif"
-        ))
-        .unwrap();
-        for at in [97, 430] {
-            assert_eq!(
-                bytes[at..at + 2],
-                5_u16.to_be_bytes(),
-                "item 5 at byte {at}"
-            );
-            bytes[at..at + 2].copy_from_slice(&7_u16.to_be_bytes());
-        }
-        if let Some(exif) = exif {
-            let item = &mut bytes[61_440..102_400];
-            assert!(item.iter().all(|&byte| byte == 0) && exif.len() + 4 <= item.len());
-            item[4..4 + exif.len()].copy_from_slice(exif);
-        }
         let path = folder.join(name);
-        fs::write(&path, bytes).unwrap();
+        fs::write(&path, crate::heif::tests::decodable(exif)).unwrap();
         path
     }
 
@@ -1222,7 +1314,16 @@ mod tests {
             let path = dir.path().join(name);
             fs::write(&path, bytes).unwrap();
 
-            assert_eq!(jpeg_for(&path, &folder).unwrap(), path, "{name}");
+            let shared = jpeg_for(&path, &folder).unwrap();
+
+            assert_eq!(
+                shared,
+                Shared {
+                    jpeg: path,
+                    made_of: MadeOf::Photo
+                },
+                "{name}"
+            );
         }
         assert!(!folder.exists(), "nothing is written");
     }
@@ -1241,8 +1342,10 @@ mod tests {
         written_ago(&same_name, Duration::from_secs(2 * 60 * 60));
         fs::write(folder.join(".DSC00099.JPG.imangoe-1-0.tmp"), b"cut short").unwrap();
 
-        let jpeg = jpeg_for(&arw, &folder).unwrap();
+        let shared = jpeg_for(&arw, &folder).unwrap();
 
+        assert_eq!(shared.made_of, MadeOf::CameraJpeg, "no HIF beside it");
+        let jpeg = shared.jpeg;
         assert_eq!(jpeg, folder.join("DSC00273 (2).JPG"));
         assert_eq!(
             names(&folder),
@@ -1274,11 +1377,13 @@ mod tests {
         let hif = hif_in(dir.path(), "DSC00273.HIF", Some(&camera_exif()));
         let folder = dir.path().join("clipboard");
 
-        let jpeg = jpeg_for(&hif, &folder).unwrap();
+        let shared = jpeg_for(&hif, &folder).unwrap();
 
+        assert_eq!(shared.made_of, MadeOf::Heif(hif.clone()));
+        let jpeg = shared.jpeg;
         assert_eq!(jpeg, folder.join("DSC00273.JPG"));
         assert_eq!(names(&folder), ["DSC00273.JPG"]);
-        // The HIF's picture, as the app shows it, at quality 90.
+        // The HIF's picture, as the app shows it, at quality 95.
         let made = image::open(&jpeg).unwrap().into_rgba8();
         assert_eq!(made.dimensions(), (320, 212));
         let difference = difference(&made, &decode(&hif).unwrap());
@@ -1300,7 +1405,7 @@ mod tests {
         let made_before = self::jpeg(&RgbImage::from_pixel(8, 8, Rgb(BLUE)));
         fs::write(&jpeg, &made_before).unwrap();
         set_modified(&jpeg, modified(&hif));
-        assert_eq!(jpeg_for(&hif, &folder).unwrap(), jpeg);
+        assert_eq!(jpeg_for(&hif, &folder).unwrap().jpeg, jpeg);
         assert_eq!(fs::read(&jpeg).unwrap(), made_before);
     }
 
@@ -1310,7 +1415,7 @@ mod tests {
         let hif = hif_in(dir.path(), "DSC00273.HIF", None);
         let folder = dir.path().join("clipboard");
 
-        let jpeg = jpeg_for(&hif, &folder).unwrap();
+        let jpeg = jpeg_for(&hif, &folder).unwrap().jpeg;
 
         assert_eq!(image::image_dimensions(&jpeg).unwrap(), (320, 212));
         assert!(exif_of(&jpeg).is_err());
@@ -1361,9 +1466,9 @@ mod tests {
         let first = arw_in(dir.path(), "DSC00273.ARW");
         let folder = dir.path().join("imangoe").join("clipboard");
 
-        let jpeg = jpeg_for(&first, &folder).unwrap();
+        let jpeg = jpeg_for(&first, &folder).unwrap().jpeg;
         // Copied again: the JPEG made of it before.
-        assert_eq!(jpeg_for(&first, &folder).unwrap(), jpeg);
+        assert_eq!(jpeg_for(&first, &folder).unwrap().jpeg, jpeg);
         assert_eq!(names(&folder), ["DSC00273.JPG"]);
         written_ago(&jpeg, Duration::from_secs(60 * 60));
 
@@ -1387,7 +1492,7 @@ mod tests {
         // A folder isn't removed, so its name stays taken.
         fs::create_dir_all(folder.join("DSC00273.JPG")).unwrap();
 
-        let jpeg = jpeg_for(&arw, &folder).unwrap();
+        let jpeg = jpeg_for(&arw, &folder).unwrap().jpeg;
 
         assert_eq!(jpeg, folder.join("DSC00273 (2).JPG"));
         assert!(jpeg.is_file());
@@ -1401,7 +1506,7 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let arw = arw_in(&folder, "DSC00273.ARW");
 
-        let jpeg = jpeg_for(&arw, &folder).unwrap();
+        let jpeg = jpeg_for(&arw, &folder).unwrap().jpeg;
 
         assert_eq!(jpeg, folder.join("DSC00273.JPG"));
         assert_eq!(names(&folder), ["DSC00273.ARW", "DSC00273.JPG"]);
@@ -1448,7 +1553,7 @@ mod tests {
 
         let jpegs: Vec<PathBuf> = jpegs_for(&photos, &folder)
             .into_iter()
-            .map(Result::unwrap)
+            .map(|shared| shared.unwrap().jpeg)
             .collect();
 
         let expected: Vec<PathBuf> = (0..JPEGS_KEPT + 2)
@@ -1490,63 +1595,113 @@ mod tests {
     }
 
     #[test]
-    fn gives_each_format_of_a_shot_a_jpeg_of_its_own() {
+    fn gives_both_formats_of_a_shot_the_jpeg_of_its_hif() {
         let dir = tempfile::tempdir().unwrap();
         let arw = arw_in(dir.path(), "DSC00273.ARW");
         let hif = hif_in(dir.path(), "DSC00273.HIF", Some(&camera_exif()));
         // The camera writes both at once.
         set_modified(&hif, modified(&arw));
         let folder = dir.path().join("clipboard");
-        let photos = [arw, hif];
+        let photos = [arw, hif.clone()];
 
-        let jpegs: Vec<PathBuf> = jpegs_for(&photos, &folder)
+        let shared: Vec<Shared> = jpegs_for(&photos, &folder)
             .into_iter()
             .map(Result::unwrap)
             .collect();
 
-        assert_eq!(
-            jpegs,
-            [folder.join("DSC00273.JPG"), folder.join("DSC00273 (2).JPG")]
-        );
-        assert_eq!(image::image_dimensions(&jpegs[0]).unwrap(), (1616, 1080));
-        assert_eq!(image::image_dimensions(&jpegs[1]).unwrap(), (320, 212));
-        // Copied again, together, each gets its own again.
-        let again: Vec<PathBuf> = jpegs_for(&photos, &folder)
+        // One JPEG, made of the HIF: its 320x212 main picture, where the ARW's own is 1616x1080.
+        let jpeg = folder.join("DSC00273.JPG");
+        let of_hif = Shared {
+            jpeg: jpeg.clone(),
+            made_of: MadeOf::Heif(hif),
+        };
+        assert_eq!(shared, [of_hif.clone(), of_hif.clone()]);
+        assert_eq!(image::image_dimensions(&jpeg).unwrap(), (320, 212));
+        assert_eq!(names(&folder), ["DSC00273.JPG"]);
+        // Copied again, together, they get it again.
+        let again: Vec<Shared> = jpegs_for(&photos, &folder)
             .into_iter()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(again, jpegs);
-        assert_eq!(names(&folder).len(), 2);
+        assert_eq!(again, [of_hif.clone(), of_hif]);
+        assert_eq!(names(&folder), ["DSC00273.JPG"]);
     }
 
     #[test]
-    fn the_formats_of_a_shot_copied_apart_keep_their_own_jpegs() {
+    fn an_arw_copied_alone_gives_the_jpeg_of_its_hif() {
         let dir = tempfile::tempdir().unwrap();
         let arw = arw_in(dir.path(), "DSC00273.ARW");
-        let hif = hif_in(dir.path(), "DSC00273.HIF", Some(&camera_exif()));
-        set_modified(&hif, modified(&arw));
+        // Named by another case, and written a moment after the ARW.
+        let hif = hif_in(dir.path(), "dsc00273.hif", Some(&camera_exif()));
+        set_modified(&hif, modified(&arw) + Duration::from_secs(1));
         let folder = dir.path().join("clipboard");
 
-        let of_hif = jpeg_for(&hif, &folder).unwrap();
         let of_arw = jpeg_for(&arw, &folder).unwrap();
 
-        assert_eq!(of_hif, folder.join("DSC00273.JPG"));
-        assert_eq!(of_arw, folder.join("DSC00273 (2).JPG"));
-        // The ARW's is the camera's, not the one made of the HIF.
-        assert_eq!(image::image_dimensions(&of_arw).unwrap(), (1616, 1080));
-        assert_eq!(jpeg_for(&arw, &folder).unwrap(), of_arw);
-        assert_eq!(jpeg_for(&hif, &folder).unwrap(), of_hif);
-        assert_eq!(names(&folder).len(), 2);
+        let jpeg = folder.join("dsc00273.JPG");
+        assert_eq!(
+            of_arw,
+            Shared {
+                jpeg: jpeg.clone(),
+                made_of: MadeOf::Heif(hif.clone())
+            }
+        );
+        assert_eq!(image::image_dimensions(&jpeg).unwrap(), (320, 212));
+        // It's the HIF's, with its time: the HIF copied apart gets it too, and so does the ARW
+        // again.
+        assert_eq!(modified(&jpeg), modified(&hif));
+        assert_eq!(jpeg_for(&hif, &folder).unwrap().jpeg, jpeg);
+        assert_eq!(jpeg_for(&arw, &folder).unwrap().jpeg, jpeg);
+        assert_eq!(names(&folder).len(), 1);
+    }
+
+    #[test]
+    fn an_arw_whose_hif_cannot_be_read_gives_the_cameras_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let arw = arw_in(dir.path(), "DSC00273.ARW");
+        // The fixture as it is: its main picture's tiles were cut.
+        let hif = dir.path().join("DSC00273.HIF");
+        fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/a6700.hif"),
+            &hif,
+        )
+        .unwrap();
+        // Named as a HIF of the shot, but a JPEG by its first bytes: no HIF.
+        let other = arw_in(dir.path(), "DSC00274.ARW");
+        fs::write(
+            dir.path().join("DSC00274.HIF"),
+            jpeg(&RgbImage::from_pixel(8, 8, Rgb(RED))),
+        )
+        .unwrap();
+        let folder = dir.path().join("clipboard");
+
+        let shared = jpegs_for(&[arw, other], &folder);
+
+        let first = shared[0].as_ref().unwrap();
+        assert_eq!(first.jpeg, folder.join("DSC00273.JPG"));
+        assert_eq!(image::image_dimensions(&first.jpeg).unwrap(), (1616, 1080));
+        let MadeOf::CameraJpegInstead { heif, reason } = &first.made_of else {
+            panic!("{:?}", first.made_of);
+        };
+        assert_eq!(heif, &hif);
+        assert!(reason.contains("runs past the end of the file"), "{reason}");
+        let second = shared[1].as_ref().unwrap();
+        assert_eq!(second.made_of, MadeOf::CameraJpeg);
+        assert_eq!(names(&folder), ["DSC00273.JPG", "DSC00274.JPG"]);
     }
 
     #[test]
     fn tells_a_jpeg_encoded_here_by_its_jfif_segment() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("clipboard");
-        let of_arw = jpeg_for(&arw_in(dir.path(), "DSC00273.ARW"), &folder).unwrap();
+        let of_arw = jpeg_for(&arw_in(dir.path(), "DSC00273.ARW"), &folder)
+            .unwrap()
+            .jpeg;
         let hif = hif_in(dir.path(), "DSC00274.HIF", Some(&camera_exif()));
-        let of_hif = jpeg_for(&hif, &folder).unwrap();
-        let without_exif = jpeg_for(&hif_in(dir.path(), "DSC00275.HIF", None), &folder).unwrap();
+        let of_hif = jpeg_for(&hif, &folder).unwrap().jpeg;
+        let without_exif = jpeg_for(&hif_in(dir.path(), "DSC00275.HIF", None), &folder)
+            .unwrap()
+            .jpeg;
         let other = dir.path().join("other.JPG");
         fs::write(&other, b"\xff\xd8\xff\xe0\x00\x10JFXX\0").unwrap();
 
@@ -1573,13 +1728,13 @@ mod tests {
 
         let jpegs = jpegs_for(&photos, &folder);
 
-        assert_eq!(jpegs[0].as_ref().unwrap(), &folder.join("DSC00273.JPG"));
+        assert_eq!(jpegs[0].as_ref().unwrap().jpeg, folder.join("DSC00273.JPG"));
         let message = format!("{:#}", jpegs[1].as_ref().unwrap_err());
         assert!(
             message.starts_with("unable to make a JPEG of notes.ARW: "),
             "{message}"
         );
-        assert_eq!(jpegs[2].as_ref().unwrap(), &photo);
+        assert_eq!(jpegs[2].as_ref().unwrap().jpeg, photo);
     }
 
     #[test]
@@ -1609,7 +1764,7 @@ mod tests {
         let arw = arw_in(dir.path(), "DSC00273.ARW");
         written_ago(&arw, 2 * DAY);
         let folder = dir.path().join("clipboard");
-        let jpeg = jpeg_for(&arw, &folder).unwrap();
+        let jpeg = jpeg_for(&arw, &folder).unwrap().jpeg;
         assert_eq!(modified(&jpeg), modified(&arw));
 
         remove_old(&folder, DAY).unwrap();

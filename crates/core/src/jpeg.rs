@@ -1,11 +1,75 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 const SOF_MARKERS: [u8; 13] = [
     0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
 ];
+
+/// The quality of every JPEG the app encodes from a picture: an edit saved or copied, and a HIF's
+/// Copy as JPEG. At 95 the steps the picture's detail is rounded to are a fraction of those of
+/// the JPEG an a6700 puts in an ARW. The thumbnail cache, whose JPEGs nothing shares, keeps its
+/// own.
+pub(crate) const QUALITY: u8 = 95;
+
+/// How the pixels given to [`encode`] are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Red, green and blue, a byte each.
+    Rgb,
+    /// Red, green, blue and alpha, a byte each. Alpha is left out.
+    Rgba,
+}
+
+/// `pixels`, `width` by `height` in `layout`, as a baseline JPEG at `quality`: a JFIF segment,
+/// then `exif`, TIFF data, in an APP1 segment and `icc`, an ICC profile, in APP2 segments, when
+/// they're given. Every colour sample is kept (4:4:4), each coefficient is rounded to its step
+/// rather than cut first, as `image`'s encoder does, and the picture is one scan of all three
+/// components, a row of blocks at a time, as every decoder reads.
+///
+/// The Huffman tables are the standard ones. Tables made for the picture would save a few percent,
+/// but this encoder then writes a scan for each component, which is allowed and rare: the JPEG
+/// decoder `image` uses reads a flat picture written so tens of levels off.
+pub(crate) fn encode(
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    layout: Layout,
+    quality: u8,
+    exif: Option<&[u8]>,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let too_large = || anyhow!("a {width}x{height} picture is too large for a JPEG");
+    let width = u16::try_from(width).map_err(|_| too_large())?;
+    let height = u16::try_from(height).map_err(|_| too_large())?;
+    let mut jpeg = Vec::new();
+    let mut encoder = Encoder::new(&mut jpeg, quality);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.set_optimized_huffman_tables(false);
+    encoder.set_progressive(false);
+    if let Some(tiff) = exif {
+        let mut segment = Vec::with_capacity(6 + tiff.len());
+        segment.extend_from_slice(b"Exif\0\0");
+        segment.extend_from_slice(tiff);
+        encoder
+            .add_app_segment(1, &segment)
+            .context("the EXIF is too large for a JPEG")?;
+    }
+    if let Some(icc) = icc {
+        encoder
+            .add_icc_profile(icc)
+            .context("the colour profile is too large for a JPEG")?;
+    }
+    let color_type = match layout {
+        Layout::Rgb => ColorType::Rgb,
+        Layout::Rgba => ColorType::Rgba,
+    };
+    encoder
+        .encode(pixels, width, height, color_type)
+        .context("unable to make the JPEG")?;
+    Ok(jpeg)
+}
 
 /// What a JPEG's frame header says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +331,161 @@ mod tests {
             1
         );
         assert_eq!(dimensions(&output).unwrap(), (640, 480));
+    }
+
+    /// A picture `width` by `height` with what a photo has: smooth gradients, fine texture, an
+    /// edge and a little noise, the same every time. RGB, a byte each.
+    fn photo_like(width: u32, height: u32) -> Vec<u8> {
+        let mut seed = 7_u32;
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let noise = f64::from(seed >> 24) / 255.0 - 0.5;
+                let (fx, fy) = (
+                    f64::from(x) / f64::from(width),
+                    f64::from(y) / f64::from(height),
+                );
+                let texture = (fx * 40.0).sin() * (fy * 25.0).cos();
+                let edge = if x > width / 2 { 40.0 } else { 0.0 };
+                let rgb = [
+                    60.0 + 120.0 * fx + 25.0 * texture + 10.0 * noise + edge,
+                    90.0 + 80.0 * fy + 20.0 * texture + 10.0 * noise,
+                    150.0 - 70.0 * fx * fy + 15.0 * texture + 10.0 * noise - edge,
+                ];
+                pixels.extend(rgb.map(|value: f64| value.round().clamp(0.0, 255.0) as u8));
+            }
+        }
+        pixels
+    }
+
+    /// The mean squared difference between `jpeg` decoded and `pixels`, RGB.
+    fn error_of(jpeg: &[u8], pixels: &[u8]) -> f64 {
+        let decoded = jpeg_decoder::Decoder::new(jpeg).decode().unwrap();
+        assert_eq!(decoded.len(), pixels.len());
+        let squared: f64 = decoded
+            .iter()
+            .zip(pixels)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        squared / pixels.len() as f64
+    }
+
+    /// The markers of `jpeg`'s segments before its picture data, after its start.
+    fn markers(jpeg: &[u8]) -> Vec<u8> {
+        let mut markers = Vec::new();
+        let mut at = 2;
+        while jpeg[at] == 0xff && jpeg[at + 1] != 0xda {
+            markers.push(jpeg[at + 1]);
+            at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        }
+        markers
+    }
+
+    /// How many scans `jpeg`, with no segments of its own data, has.
+    fn scans(jpeg: &[u8]) -> usize {
+        // Inside a scan's data a 0xFF byte is always followed by 0 or a restart marker.
+        jpeg.windows(2).filter(|pair| *pair == [0xff, 0xda]).count()
+    }
+
+    #[test]
+    fn encodes_closer_to_the_picture_than_image_does() {
+        let (width, height) = (192, 128);
+        let pixels = photo_like(width, height);
+
+        let ours = encode(&pixels, (width, height), Layout::Rgb, QUALITY, None, None).unwrap();
+
+        // `image`'s encoder, at the same quality and with the same tables, cuts each coefficient
+        // to a whole number before rounding it.
+        let mut theirs = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut theirs, QUALITY)
+            .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (our_error, their_error) = (error_of(&ours, &pixels), error_of(&theirs, &pixels));
+        assert!(
+            our_error < their_error,
+            "{our_error:.3} against {their_error:.3}"
+        );
+        assert_eq!(dimensions(&ours).unwrap(), (192, 128));
+        // Every colour sample kept: each of the three components sampled once a pixel, in one
+        // scan.
+        assert_eq!(sampling(&ours), [0x11, 0x11, 0x11]);
+        assert_eq!(scans(&ours), 1);
+    }
+
+    #[test]
+    fn decodes_alike_in_the_decoders_at_hand() {
+        // Flat areas, as a cutout put over white has, and a photo's detail. Written as a scan for
+        // each component, the flat one came out over 200 levels off in `image`'s decoder.
+        let flat: Vec<u8> = (0..32 * 16)
+            .flat_map(|i| if i % 32 < 16 { [255_u8; 3] } else { [127; 3] })
+            .collect();
+        for (pixels, size) in [(flat, (32, 16)), (photo_like(192, 128), (192, 128))] {
+            let jpeg = encode(&pixels, size, Layout::Rgb, QUALITY, None, None).unwrap();
+
+            let ours = jpeg_decoder::Decoder::new(&jpeg[..]).decode().unwrap();
+            let theirs = image::load_from_memory(&jpeg).unwrap().to_rgb8().into_raw();
+            // Their inverse transforms round a little differently.
+            let worst = ours
+                .iter()
+                .zip(&theirs)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(worst <= 4, "{size:?}: {worst} levels apart");
+        }
+    }
+
+    /// The sampling factors of each component of `jpeg`, as its frame header has them.
+    fn sampling(jpeg: &[u8]) -> Vec<u8> {
+        let mut at = 2;
+        while jpeg[at + 1] != 0xc0 {
+            at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        }
+        let count = usize::from(jpeg[at + 9]);
+        (0..count).map(|i| jpeg[at + 11 + 3 * i]).collect()
+    }
+
+    #[test]
+    fn writes_jfif_then_the_exif_then_the_colour_profile() {
+        let pixels = [200_u8, 100, 50, 255].repeat(16 * 8);
+        let tiff = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+        // Longer than a segment holds, so it takes two.
+        let icc: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+
+        let jpeg = encode(
+            &pixels,
+            (16, 8),
+            Layout::Rgba,
+            QUALITY,
+            Some(tiff),
+            Some(&icc),
+        )
+        .unwrap();
+
+        assert_eq!(markers(&jpeg)[..4], [0xe0, 0xe1, 0xe2, 0xe2]);
+        assert_eq!(&jpeg[6..11], b"JFIF\0");
+        let mut decoder = jpeg_decoder::Decoder::new(&jpeg[..]);
+        let decoded = decoder.decode().unwrap();
+        assert_eq!(decoder.exif_data(), Some(&tiff[..]));
+        assert_eq!(decoder.icc_profile(), Some(icc));
+        // Alpha is left out.
+        assert_eq!(decoded.len(), 16 * 8 * 3);
+        assert!(decoded.chunks_exact(3).all(|pixel| {
+            pixel
+                .iter()
+                .zip([200_u8, 100, 50])
+                .all(|(&a, b)| a.abs_diff(b) <= 2)
+        }));
+    }
+
+    #[test]
+    fn a_picture_too_large_for_a_jpeg_is_an_error() {
+        let pixels = vec![0; 3 * 70_000];
+
+        let error = encode(&pixels, (70_000, 1), Layout::Rgb, QUALITY, None, None).unwrap_err();
+
+        assert!(format!("{error:#}").contains("too large"), "{error:#}");
     }
 
     fn fake_jpeg(width: u16, height: u16) -> Vec<u8> {
