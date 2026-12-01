@@ -2,24 +2,27 @@
 //!
 //! Before the shell deletes a file, it tells the operation's progress sink whether the file is
 //! going to the Recycle Bin. One that isn't would be deleted for good, so the sink, [`Guard`],
-//! stops it, as Electron's `shell.trashItem` does.
+//! stops it, as Electron's `shell.trashItem` does. After, it tells the sink where in the
+//! Recycle Bin the file went, for Undo to put it back from there.
 
-use std::cell::Cell;
-use std::os::windows::ffi::OsStrExt as _;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::{iter, thread};
+use std::{fs, iter, thread};
 
 use windows::Win32::Foundation::{E_ABORT, E_ACCESSDENIED};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
+    CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_ACCESSDENIED_READONLY,
     COPYENGINE_E_PATH_TOO_DEEP_SRC, COPYENGINE_E_REQUIRES_ELEVATION,
     COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_NO_UI, FOFX_RECYCLEONDELETE, FileOperation,
     IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-    SHCreateItemFromParsingName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify, SHCreateItemFromParsingName, SIGDN,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows_core::{ComObject, Error, HRESULT, PCWSTR, Ref, Result, implement};
 
@@ -65,12 +68,19 @@ fn recycle_one(path: &Path) -> Outcome {
     if is_missing(path) {
         return Outcome::Missing;
     }
-    match send(path) {
-        Ok(Sent::Recycled) if is_missing(path) => Outcome::Deleted,
+    let guard = ComObject::new(Guard {
+        refused: Cell::new(false),
+        failure: Cell::new(None),
+        recycled_to: RefCell::new(None),
+    });
+    let sent = send(path, &guard);
+    let bin = guard.recycled_to.take();
+    match sent {
+        Ok(Sent::Recycled) if is_missing(path) => Outcome::Recycled { bin },
         Ok(Sent::Recycled) => Outcome::Failed("Windows left it where it is".to_owned()),
         Ok(Sent::Refused) => Outcome::NoRecycleBin,
         // It went, whatever the shell says.
-        Err(_) if is_missing(path) => Outcome::Deleted,
+        Err(_) if is_missing(path) => Outcome::Recycled { bin },
         Err(error) => Outcome::Failed(reason(error.code())),
     }
 }
@@ -82,9 +92,9 @@ enum Sent {
     Refused,
 }
 
-/// Sends the file at `path` to the Recycle Bin, in an operation of its own: a file the shell is
-/// stopped from deleting cancels the rest of its operation.
-fn send(path: &Path) -> Result<Sent> {
+/// Sends the file at `path` to the Recycle Bin, in an operation of its own, which tells `guard`
+/// how it goes: a file the shell is stopped from deleting cancels the rest of its operation.
+fn send(path: &Path, guard: &ComObject<Guard>) -> Result<Sent> {
     let name = shell_name(path);
     // SAFETY: COM is set up on this thread, by `in_apartment`.
     let operation: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
@@ -93,10 +103,6 @@ fn send(path: &Path) -> Result<Sent> {
     unsafe { operation.SetOperationFlags(FOF_NO_UI | FOFX_RECYCLEONDELETE) }?;
     // SAFETY: `name` is a NUL-terminated UTF-16 path that outlives the call.
     let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None) }?;
-    let guard = ComObject::new(Guard {
-        refused: Cell::new(false),
-        failure: Cell::new(None),
-    });
     let sink: IFileOperationProgressSink = guard.to_interface();
     // SAFETY: `item` and `sink` are live COM objects, and stay alive until the operation is done.
     unsafe { operation.DeleteItem(&item, &sink) }?;
@@ -123,6 +129,8 @@ struct Guard {
     refused: Cell<bool>,
     /// Why the shell couldn't delete the file.
     failure: Cell<Option<HRESULT>>,
+    /// Where the file went in the Recycle Bin, its `$R` file there.
+    recycled_to: RefCell<Option<PathBuf>>,
 }
 
 #[allow(non_snake_case)] // The names are COM's.
@@ -141,11 +149,14 @@ impl IFileOperationProgressSink_Impl for Guard_Impl {
         _flags: u32,
         _item: Ref<'_, IShellItem>,
         result: HRESULT,
-        _in_recycle_bin: Ref<'_, IShellItem>,
+        in_recycle_bin: Ref<'_, IShellItem>,
     ) -> Result<()> {
         // Success codes include the copy engine's own, such as the one for a recycled folder.
         if result.is_err() && !self.refused.get() {
             self.failure.set(Some(result));
+        }
+        if let Some(item) = in_recycle_bin.as_ref() {
+            *self.recycled_to.borrow_mut() = file_path_of(item);
         }
         Ok(())
     }
@@ -249,6 +260,46 @@ impl IFileOperationProgressSink_Impl for Guard_Impl {
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Where the file of a shell item is, as the Recycle Bin's items say: the path of their `$R` file
+/// in it. `None` when the item gives none that's there.
+fn file_path_of(item: &IShellItem) -> Option<PathBuf> {
+    [SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING]
+        .into_iter()
+        .find_map(|kind| display_name(item, kind))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && fs::symlink_metadata(path).is_ok())
+}
+
+/// The name of `kind` that `item` gives, if it gives one.
+fn display_name(item: &IShellItem, kind: SIGDN) -> Option<OsString> {
+    // SAFETY: `item` is a live shell item. The name it returns is ours, to free below.
+    let name = unsafe { item.GetDisplayName(kind) }.ok()?;
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: `name` is the NUL-terminated UTF-16 string the call made, not freed yet.
+    let text = OsString::from_wide(unsafe { name.as_wide() });
+    // SAFETY: the call allocated `name` with the COM allocator, and it isn't used after this.
+    unsafe { CoTaskMemFree(Some(name.0 as *const _)) };
+    Some(text)
+}
+
+/// Tells the shell that a file left the Recycle Bin's `folder`, so the Recycle Bin, open in
+/// Explorer or as its icon, shows it gone.
+pub(super) fn bin_changed(folder: &Path) {
+    let wide = shell_name(folder);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call, which turns it into
+    // an item of its own before it returns.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW,
+            Some(wide.as_ptr().cast()),
+            None,
+        )
+    };
 }
 
 /// `path` as the shell parses it, a NUL-terminated UTF-16 string. The shell doesn't take a path

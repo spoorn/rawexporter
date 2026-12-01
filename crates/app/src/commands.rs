@@ -55,6 +55,11 @@ gpui_kit::actions!(
 gpui_kit::actions!(
     file,
     [
+        /// Takes back the last change a file command made to the files, as its menu item names
+        /// it, such as `Undo Move`.
+        Undo,
+        /// Does again what Undo took back.
+        Redo,
         /// Puts what's selected on the clipboard as files, as Explorer's Copy does, to paste in
         /// Explorer, a chat or the app. One photo goes with a picture of it too, for Paint and
         /// editors, made only once one asks.
@@ -237,6 +242,11 @@ pub struct Availability {
     /// The photos selected, or in the viewer those shown, can be deleted: there's a photo among
     /// them, and no delete is under way.
     pub delete: bool,
+    /// What Undo would take back, as its menu item says it, such as `Undo Move`; `None` with
+    /// nothing to undo.
+    pub undo: Option<&'static str>,
+    /// What Redo would do again, as `Redo Move`; `None` with nothing to redo.
+    pub redo: Option<&'static str>,
 }
 
 /// The commands that act on files, for a view that chooses the files itself: the viewer's menu
@@ -292,6 +302,8 @@ pub struct Command {
     context_menus: &'static [(ContextMenu, u8)],
     /// What the right-click menus call it, when that's shorter than its label.
     context_label: Option<&'static str>,
+    /// What its menu items say right now, in place of its label, when that changes.
+    label_in: Option<fn(&Availability) -> Option<&'static str>>,
     action: fn() -> Box<dyn Action>,
     bind: fn(&'static str, Option<&'static str>) -> KeyBinding,
     available: fn(&Availability) -> bool,
@@ -309,6 +321,7 @@ impl Command {
             submenu: None,
             context_menus: &[],
             context_label: None,
+            label_in: None,
             action: || Box::new(A::default()),
             bind: |keys, context| KeyBinding::new(keys, A::default(), context),
             available: |_| true,
@@ -383,6 +396,20 @@ impl Command {
         self
     }
 
+    /// Its menu items say what `label` gives, as `Undo Move`, or its own label when that's
+    /// `None`.
+    fn label_when(mut self, label: fn(&Availability) -> Option<&'static str>) -> Self {
+        self.label_in = Some(label);
+        self
+    }
+
+    /// What its menu items say right now.
+    pub fn label_for(&self, availability: &Availability) -> &'static str {
+        self.label_in
+            .and_then(|label| label(availability))
+            .unwrap_or(self.label)
+    }
+
     fn available_when(mut self, available: fn(&Availability) -> bool) -> Self {
         self.available = available;
         self
@@ -433,7 +460,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<NewFolder>("New Folder…")
             .keys(&["ctrl-shift-n"])
             .menu(File, 1)
-            .in_context_menus(&[(Folder, 3)])
+            .in_context_menus(&[(Folder, 4)])
             .available_when(|available| !available.viewing && available.folder && !available.busy),
         Command::new::<Rename>("Rename…")
             .keys(&["f2"])
@@ -481,7 +508,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<MoveAllByFormat>("Move All Photos by Format…")
             .keys(&["ctrl-shift-m"])
             .menu(File, 1)
-            .in_context_menus(&[(Folder, 3)])
+            .in_context_menus(&[(Folder, 4)])
             .available_when(|available| available.photos && !available.busy),
         // Shift+Delete, which deletes for good in Explorer, stays unbound: photos go to the Recycle
         // Bin wherever there's one.
@@ -493,11 +520,11 @@ pub fn commands() -> Vec<Command> {
             .available_when(|available| available.delete),
         Command::new::<DeleteAllPhotos>("Delete All Photos…")
             .menu(File, 2)
-            .in_context_menus(&[(Folder, 4)])
+            .in_context_menus(&[(Folder, 5)])
             .available_when(|available| !available.viewing && available.photos && !available.busy),
         Command::new::<ShowInExplorer>("Show in Explorer")
             .menu(File, 3)
-            .in_context_menus(&[(Selection, 4), (Folder, 5), (Viewer, 3)])
+            .in_context_menus(&[(Selection, 4), (Folder, 6), (Viewer, 3)])
             .available_when(|available| {
                 if available.viewing {
                     available.viewer_photo
@@ -510,7 +537,7 @@ pub fn commands() -> Vec<Command> {
             .keys(&["alt-enter"])
             .on_files()
             .menu(File, 3)
-            .in_context_menus(&[(Selection, 4), (Folder, 5), (Viewer, 3)])
+            .in_context_menus(&[(Selection, 4), (Folder, 6), (Viewer, 3)])
             .available_when(|available| {
                 if available.viewing {
                     available.viewer_photo
@@ -539,11 +566,27 @@ pub fn commands() -> Vec<Command> {
             .keys(&["alt-f4"])
             .in_app()
             .menu(File, 5),
+        // Explorer's keys, and Ctrl+Shift+Z as other programs have it, in either view of the
+        // folder and the viewer. The path bar's text has its own, as the dialogs' fields do.
+        Command::new::<Undo>("Undo")
+            .keys(&["ctrl-z"])
+            .on_files()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Folder, 3)])
+            .label_when(|available| available.undo)
+            .available_when(|available| available.undo.is_some() && !available.busy),
+        Command::new::<Redo>("Redo")
+            .keys(&["ctrl-y", "ctrl-shift-z"])
+            .on_files()
+            .menu(Edit, 0)
+            .in_context_menus(&[(Folder, 3)])
+            .label_when(|available| available.redo)
+            .available_when(|available| available.redo.is_some() && !available.busy),
         // The keys Explorer has, on the files selected; folders go too, for Explorer to paste.
         Command::new::<CutFiles>("Cut")
             .keys(&["ctrl-x"])
             .in_contents()
-            .menu(Edit, 0)
+            .menu(Edit, 1)
             .in_context_menus(&[(Selection, 1)])
             .available_when(|available| {
                 !available.viewing && available.selected && !available.busy
@@ -553,7 +596,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<CopyFiles>("Copy")
             .keys(&["ctrl-c"])
             .on_files()
-            .menu(Edit, 0)
+            .menu(Edit, 1)
             .in_context_menus(&[(Selection, 1), (Viewer, 0)])
             .available_when(|available| {
                 !available.busy
@@ -567,7 +610,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<CopyAsJpeg>("Copy as JPEG")
             .keys(&["ctrl-shift-c"])
             .on_files()
-            .menu(Edit, 0)
+            .menu(Edit, 1)
             .in_context_menus(&[(Selection, 1), (Viewer, 0)])
             .available_when(|available| {
                 !available.busy
@@ -580,7 +623,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<PasteFiles>("Paste")
             .keys(&["ctrl-v"])
             .in_contents()
-            .menu(Edit, 0)
+            .menu(Edit, 1)
             .in_context_menus(&[(Folder, 2)])
             .available_when(|available| {
                 !available.viewing
@@ -592,8 +635,8 @@ pub fn commands() -> Vec<Command> {
         Command::new::<CopyPath>("Copy Path")
             .keys(&["alt-shift-c"])
             .on_files()
-            .menu(Edit, 0)
-            .in_context_menus(&[(Selection, 1), (Folder, 5), (Viewer, 0)])
+            .menu(Edit, 1)
+            .in_context_menus(&[(Selection, 1), (Folder, 6), (Viewer, 0)])
             .available_when(|available| {
                 !available.busy
                     && if available.viewing {
@@ -605,7 +648,7 @@ pub fn commands() -> Vec<Command> {
         Command::new::<SelectAll>("Select All")
             .keys(&["ctrl-a"])
             .in_contents()
-            .menu(Edit, 1)
+            .menu(Edit, 2)
             .in_context_menus(&[(Folder, 1)])
             .available_when(|available| available.entries),
         // Not Explorer's Ctrl+Shift+2 and Ctrl+Shift+6: GPUI on Windows reads Shift with a digit as
@@ -851,7 +894,7 @@ pub fn tooltip(label: &'static str) -> String {
 /// A command's item in a menu.
 fn menu_item(command: &Command, availability: &Availability) -> MenuItem {
     MenuItem::Action {
-        name: command.label.into(),
+        name: command.label_for(availability).into(),
         action: command.action(),
         os_action: None,
         checked: command.is_checked(availability),
@@ -971,7 +1014,9 @@ pub fn context_menu(menu: ContextMenu, availability: &Availability) -> Vec<Conte
         }
         last_group = Some(group);
         items.push(ContextItem::Command {
-            label: command.context_label.unwrap_or(command.label),
+            label: command
+                .context_label
+                .unwrap_or_else(|| command.label_for(availability)),
             action: command.action(),
             disabled: !command.is_available(availability),
             checked: command.checked.map(|checked| checked(availability)),
@@ -1050,6 +1095,8 @@ mod tests {
             clipboard_files: true,
             thumbnails: true,
             delete: true,
+            undo: Some("Undo Rename"),
+            redo: Some("Redo Move"),
             ..Availability::default()
         }
     }
@@ -1068,6 +1115,7 @@ mod tests {
             zoom_in: true,
             fitted: true,
             delete: true,
+            undo: Some("Undo Delete"),
             ..Availability::default()
         }
     }
@@ -1188,9 +1236,13 @@ mod tests {
             ]
         );
         // The photo shown can be copied, as a file or a picture; nothing is cut or pasted there.
+        // A delete there can be undone.
         assert_eq!(
-            items(&menus, "Edit")[..7],
+            items(&menus, "Edit")[..10],
             [
+                "Undo Delete",
+                "(Redo)",
+                "---",
                 "(Cut)",
                 "Copy",
                 "Copy as JPEG",
@@ -1369,6 +1421,9 @@ mod tests {
             "f2",
             "alt-enter",
             "ctrl-i",
+            "ctrl-z",
+            "ctrl-y",
+            "ctrl-shift-z",
         ] {
             assert_eq!(
                 contexts_of(key),
@@ -1414,8 +1469,11 @@ mod tests {
         let edit = items(&menus(&everything_available()), "Edit");
 
         assert_eq!(
-            edit[..8],
+            edit[..11],
             [
+                "Undo Rename",
+                "Redo Move",
+                "---",
                 "Cut",
                 "Copy",
                 "Copy as JPEG",
@@ -1427,10 +1485,32 @@ mod tests {
             ]
         );
         assert_eq!(
-            edit[8],
+            edit[11],
             "(Move the selection: Arrow keys, Page Up, Page Down, Home, End)"
         );
-        assert_eq!(edit.len(), 8 + SELECTION_HINTS.len());
+        assert_eq!(edit.len(), 11 + SELECTION_HINTS.len());
+    }
+
+    #[test]
+    fn undo_and_redo_name_what_they_take_back_and_wait_for_a_job() {
+        let nothing = Availability {
+            undo: None,
+            redo: None,
+            ..everything_available()
+        };
+        assert_eq!(items(&menus(&nothing), "Edit")[..2], ["(Undo)", "(Redo)"]);
+
+        let busy = Availability {
+            busy: true,
+            ..everything_available()
+        };
+        assert_eq!(
+            items(&menus(&busy), "Edit")[..2],
+            ["(Undo Rename)", "(Redo Move)"]
+        );
+        // The Keyboard Shortcuts dialog and the tooltips go by the command's own label.
+        assert_eq!(tooltip("Undo"), "Undo (Ctrl+Z)");
+        assert_eq!(command_of("ctrl-shift-z", VIEWER_CONTEXT), Some("Redo"));
     }
 
     #[test]
@@ -1446,10 +1526,13 @@ mod tests {
         assert_eq!(items(&shown, "Go")[..3], ["Back", "(Forward)", "(Up)"]);
         assert_eq!(items(&shown, "View")[7], "Refresh");
         assert_eq!(items(&shown, "File")[0], "(Open)");
-        // Nothing selected and nothing to paste: only the folder's path can be copied.
+        // Nothing selected and nothing to paste or undo: only the folder's path can be copied.
         assert_eq!(
-            items(&shown, "Edit")[..7],
+            items(&shown, "Edit")[..10],
             [
+                "(Undo)",
+                "(Redo)",
+                "---",
                 "(Cut)",
                 "(Copy)",
                 "(Copy as JPEG)",
@@ -1490,8 +1573,11 @@ mod tests {
             ..everything_available()
         };
         assert_eq!(
-            items(&menus(&busy), "Edit")[..5],
+            items(&menus(&busy), "Edit")[..8],
             [
+                "(Undo Rename)",
+                "(Redo Move)",
+                "---",
                 "(Cut)",
                 "(Copy)",
                 "(Copy as JPEG)",
@@ -1595,6 +1681,9 @@ mod tests {
                 "Refresh",
                 "---",
                 "Paste",
+                "---",
+                "Undo Rename",
+                "Redo Move",
                 "---",
                 "New Folder…",
                 "Move All Photos by Format…",

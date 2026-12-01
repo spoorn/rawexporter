@@ -29,6 +29,9 @@ pub trait Bin: Send + Sync {
     fn recycle(&self, paths: &[PathBuf]) -> Vec<Outcome>;
     /// Deletes files for good.
     fn delete_permanently(&self, paths: &[PathBuf]) -> Vec<Outcome>;
+    /// Puts the file at `item` in the Recycle Bin, as [`Bin::recycle`] said it went there, back
+    /// at `to`, where it was, never over anything there.
+    fn restore(&self, item: &Path, to: &Path) -> anyhow::Result<()>;
 }
 
 /// The system's Recycle Bin.
@@ -46,6 +49,19 @@ impl Bin for SystemBin {
     fn delete_permanently(&self, paths: &[PathBuf]) -> Vec<Outcome> {
         delete::delete_permanently(paths)
     }
+
+    fn restore(&self, item: &Path, to: &Path) -> anyhow::Result<()> {
+        delete::restore(item, to)
+    }
+}
+
+/// What became of the one file `outcomes` are for, as [`Bin::recycle`] and
+/// [`Bin::delete_permanently`] give them.
+pub fn only(outcomes: Vec<Outcome>) -> Outcome {
+    outcomes
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| Outcome::Failed("Windows didn't answer".to_owned()))
 }
 
 /// Where the photos would go, as the dialog says.
@@ -87,6 +103,9 @@ struct DeleteDialog {
     way: Way,
     /// How many folders were selected with the photos; they stay.
     folders: usize,
+    /// For the copies an undo of a copy removes, the folder their originals stay in. They're
+    /// offered all or none.
+    originals: Option<PathBuf>,
     on_confirm: OnConfirm,
     /// The photos ticked were handed over, by Enter or the button; the dialog is closing.
     confirmed: bool,
@@ -94,9 +113,11 @@ struct DeleteDialog {
 
 impl DeleteDialog {
     fn question(&self) -> String {
-        let what = match self.photos.as_slice() {
-            [(photo, _)] => photo.name.clone(),
-            photos if photos.len() > LISTED => format!("these {} photos", photos.len()),
+        let what = match (self.photos.as_slice(), self.originals.is_some()) {
+            ([(photo, _)], false) => photo.name.clone(),
+            ([(photo, _)], true) => format!("the copy {}", photo.name),
+            (photos, true) => format!("these {} copies", photos.len()),
+            (photos, false) if photos.len() > LISTED => format!("these {} photos", photos.len()),
             _ => "these photos".to_owned(),
         };
         if self.way.is_permanent() {
@@ -113,7 +134,22 @@ impl DeleteDialog {
             .iter()
             .filter_map(|(photo, _)| photo.bytes)
             .sum();
-        format!("{} photos, {}", self.photos.len(), format_size(bytes))
+        let what = if self.originals.is_some() {
+            "copies"
+        } else {
+            "photos"
+        };
+        format!("{} {what}, {}", self.photos.len(), format_size(bytes))
+    }
+
+    /// Where the originals of the copies stay, for an undo of a copy.
+    fn originals_note(&self) -> Option<String> {
+        let folder = self.originals.as_ref()?.display();
+        Some(if self.photos.len() == 1 {
+            format!("The original stays in {folder}.")
+        } else {
+            format!("The originals stay in {folder}.")
+        })
     }
 
     /// What it says of the folders selected with the photos.
@@ -170,12 +206,21 @@ impl DeleteDialog {
 impl Render for DeleteDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let note = match self.folders_note() {
-            Some(folders) => SharedString::from(format!("{folders} {}", self.note())),
-            None => SharedString::from(self.note()),
-        };
-        // Many are summed up: a list of hundreds of ticks would help no one keep a few.
-        let amount = (self.photos.len() > LISTED).then(|| {
+        let note = [
+            self.folders_note(),
+            Some(self.note().to_owned()),
+            self.originals_note(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        let note = SharedString::from(note);
+        let copies = self.originals.is_some();
+        // Many are summed up: a list of hundreds of ticks would help no one keep a few. An undo's
+        // copies go all or none, so they're summed up too.
+        let summed_up = self.photos.len() > LISTED || (copies && self.photos.len() > 1);
+        let amount = summed_up.then(|| {
             let amount = SharedString::from(self.amount());
             div()
                 .id("delete-amount")
@@ -184,7 +229,7 @@ impl Render for DeleteDialog {
                 .child(amount)
         });
         // One photo is named in the question; a few are listed, to untick those to keep.
-        let list = (self.photos.len() > 1 && self.photos.len() <= LISTED).then(|| {
+        let list = (!copies && self.photos.len() > 1 && self.photos.len() <= LISTED).then(|| {
             v_flex()
                 .gap_2()
                 .children(self.photos.iter().enumerate().map(|(at, (photo, ticked))| {
@@ -258,14 +303,43 @@ pub fn open_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    // Made before the dialog opens: its builder can run again.
-    let dialog = cx.new(|_| DeleteDialog {
+    let dialog = DeleteDialog {
         photos: photos.into_iter().map(|photo| (photo, true)).collect(),
         way,
         folders,
+        originals: None,
         on_confirm: Rc::new(on_confirm),
         confirmed: false,
-    });
+    };
+    open(dialog, window, cx);
+}
+
+/// Opens the dialog that asks before deleting `copies` for good, the copies an undo of a copy
+/// removes, as their drive has no Recycle Bin or Windows wouldn't take them into it, as `way`
+/// says. They go all or none, and their originals stay in `originals`. Enter or its button runs
+/// `on_confirm`; Esc or Cancel closes it.
+pub fn open_copies_dialog(
+    copies: Vec<Offered>,
+    way: Way,
+    originals: PathBuf,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let dialog = DeleteDialog {
+        photos: copies.into_iter().map(|copy| (copy, true)).collect(),
+        way,
+        folders: 0,
+        originals: Some(originals),
+        on_confirm: Rc::new(move |_, _, window, cx| on_confirm(window, cx)),
+        confirmed: false,
+    };
+    open(dialog, window, cx);
+}
+
+fn open(dialog: DeleteDialog, window: &mut Window, cx: &mut App) {
+    // Made before the dialog opens: its builder can run again.
+    let dialog = cx.new(|_| dialog);
     let question = SharedString::from(dialog.read(cx).question());
     window.open_dialog(cx, move |base, _, _| {
         let on_ok = dialog.clone();
@@ -350,16 +424,21 @@ fn sentence(reason: &str) -> String {
 pub mod tests {
     use std::fs;
     use std::io;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    use imangoe_core::fileops;
 
     use super::*;
 
-    /// A Recycle Bin for tests: a temp folder of its own that files are moved into. It can also
+    /// A Recycle Bin for tests: a temp folder of its own that files are moved into, each into a
+    /// folder of its own, so files of the same name don't meet, and can be put back. It can also
     /// play a drive without a Recycle Bin, a photo Windows won't take, and one that can't be
     /// deleted.
     pub struct TestBin {
         folder: tempfile::TempDir,
+        /// How many files it has taken, for the name of the next one's folder.
+        taken: AtomicUsize,
         no_recycle_bin: AtomicBool,
         refused: Mutex<Vec<PathBuf>>,
         failing: Mutex<Vec<(PathBuf, String)>>,
@@ -369,6 +448,7 @@ pub mod tests {
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
                 folder: tempfile::tempdir().unwrap(),
+                taken: AtomicUsize::new(0),
                 no_recycle_bin: AtomicBool::new(false),
                 refused: Mutex::new(Vec::new()),
                 failing: Mutex::new(Vec::new()),
@@ -395,6 +475,7 @@ pub mod tests {
         pub fn recycled(&self) -> Vec<String> {
             let mut names: Vec<String> = fs::read_dir(self.folder.path())
                 .unwrap()
+                .flat_map(|item| fs::read_dir(item.unwrap().path()).unwrap())
                 .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
             names.sort();
@@ -426,14 +507,30 @@ pub mod tests {
                     if refused || !self.has_recycle_bin(path) {
                         return Outcome::NoRecycleBin;
                     }
-                    let into = self.folder.path().join(path.file_name().unwrap());
-                    match fs::rename(path, into) {
-                        Ok(()) => Outcome::Deleted,
+                    if fs::symlink_metadata(path).is_err() {
+                        return Outcome::Missing;
+                    }
+                    let taken = self.taken.fetch_add(1, Ordering::Relaxed);
+                    let item = self.folder.path().join(taken.to_string());
+                    fs::create_dir(&item).unwrap();
+                    let into = item.join(path.file_name().unwrap());
+                    match fs::rename(path, &into) {
+                        Ok(()) => Outcome::Recycled { bin: Some(into) },
                         Err(error) if error.kind() == io::ErrorKind::NotFound => Outcome::Missing,
                         Err(error) => Outcome::Failed(error.to_string()),
                     }
                 })
                 .collect()
+        }
+
+        fn restore(&self, item: &Path, to: &Path) -> anyhow::Result<()> {
+            match fileops::move_to(item, to)? {
+                fileops::Outcome::Moved { .. } => Ok(()),
+                fileops::Outcome::Skipped { .. } => {
+                    anyhow::bail!("a file of that name is there now")
+                }
+                _ => anyhow::bail!("{}", delete::NOT_IN_BIN),
+            }
         }
 
         fn delete_permanently(&self, paths: &[PathBuf]) -> Vec<Outcome> {

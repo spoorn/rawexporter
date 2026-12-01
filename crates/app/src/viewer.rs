@@ -56,8 +56,8 @@ use crate::browser::{Job, job_status, notice};
 use crate::commands::{
     self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
     CopyPath, CopyTo, DeletePhoto, FileAction, FirstPhoto, FitToWindow, LastPhoto, MoveTo,
-    NextPhoto, PreviousPhoto, Rename, ShowInExplorer, ShowPhotoDetails, ShowProperties,
-    ToggleFullScreen, ToggleSideBySide, VIEWER_CONTEXT, ZoomIn, ZoomOut,
+    NextPhoto, PreviousPhoto, Redo, Rename, ShowInExplorer, ShowPhotoDetails, ShowProperties,
+    ToggleFullScreen, ToggleSideBySide, Undo, VIEWER_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 use pictures::{First, Have, Picture, Wanted};
@@ -92,6 +92,9 @@ pub enum ViewerEvent {
     Act(FileAction, Vec<PathBuf>),
     /// The user pressed Cancel on the job the status bar shows.
     CancelJob,
+    /// The user asked to undo the last change a file command made, or to redo it.
+    Undo,
+    Redo,
     /// It's done, and the browser shows the folder again.
     Close,
 }
@@ -1647,6 +1650,9 @@ impl Render for Viewer {
             .on_action(cx.listener(|viewer, _: &ShowPhotoDetails, _, cx| {
                 viewer.act(FileAction::ShowPhotoDetails, None, cx);
             }))
+            // Whatever the last change was, as in the folder: the browser keeps the history.
+            .on_action(cx.listener(|_, _: &Undo, _, cx| cx.emit(ViewerEvent::Undo)))
+            .on_action(cx.listener(|_, _: &Redo, _, cx| cx.emit(ViewerEvent::Redo)))
             // The mouse's back and forward buttons step, as they go back and forward in a browser.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),

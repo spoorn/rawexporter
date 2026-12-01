@@ -56,8 +56,9 @@ pub struct BrowserState {
     view: ViewMode,
     generation: u64,
     selection: Selection,
-    /// The entry to select once the listing arrives: the folder the user just came from.
-    select_on_load: Option<PathBuf>,
+    /// The entries to select once the listing arrives: the folder the user just came from, or
+    /// what an undo put back.
+    select_on_load: Vec<PathBuf>,
     /// The photo to open in the viewer once the listing arrives: one double-clicked in the folder
     /// tree before its folder was listed.
     open_on_load: Option<PathBuf>,
@@ -177,8 +178,14 @@ impl BrowserState {
     /// Lists the current folder again, as [`BrowserState::refresh`] does, and selects the entry
     /// at `path` once it's listed: a folder just made in it.
     pub fn refresh_selecting(&mut self, path: PathBuf) -> Option<LoadRequest> {
+        self.refresh_selecting_all(vec![path])
+    }
+
+    /// Lists the current folder again, as [`BrowserState::refresh`] does, and selects the
+    /// entries at `paths` once it's listed: what an undo put back in it.
+    pub fn refresh_selecting_all(&mut self, paths: Vec<PathBuf>) -> Option<LoadRequest> {
         let request = self.refresh()?;
-        self.select_on_load = Some(path);
+        self.select_on_load = paths;
         Some(request)
     }
 
@@ -195,7 +202,7 @@ impl BrowserState {
     /// Selects the photo at `photo` once the folder being listed is, and has the browser open it
     /// then ([`BrowserState::take_open`]). Opening another folder first forgets it.
     pub fn open_when_listed(&mut self, photo: PathBuf) {
-        self.select_on_load = Some(photo.clone());
+        self.select_on_load = vec![photo.clone()];
         self.open_on_load = Some(photo);
     }
 
@@ -212,19 +219,15 @@ impl BrowserState {
             return false;
         }
         self.contents_version += 1;
-        let select = self.select_on_load.take();
+        let select = std::mem::take(&mut self.select_on_load);
         let open = self.open_on_load.take();
         self.contents = match result {
             Ok(listing) => {
                 let mut entries = listing.entries;
                 sort_entries(&mut entries, self.sort);
                 self.selection.retain(&entries);
-                if let Some(index) = select
-                    .as_deref()
-                    .and_then(|path| entries.iter().position(|entry| entry.path == path))
-                {
-                    self.selection.click(&entries, index, Click::Only);
-                    self.reveal = Some(index);
+                if self.selection.select_paths(&entries, &select) {
+                    self.reveal = self.selection.focus_index(&entries);
                 }
                 // Gone since, or never a photo the folder shows, it isn't opened.
                 self.open = open.filter(|photo| {
@@ -420,7 +423,7 @@ impl BrowserState {
         self.contents = Contents::Loading;
         self.contents_version += 1;
         self.selection.clear();
-        self.select_on_load = came_from;
+        self.select_on_load = came_from.into_iter().collect();
         self.open_on_load = None;
         self.open = None;
         self.reveal = None;

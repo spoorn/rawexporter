@@ -53,8 +53,11 @@ of every kind and folders with everything in them, merging with what's
 there, as Explorer does. Files and folders drag in and out as in Explorer:
 the selection drags out to Explorer, a chat or an editor, and what's dragged
 in, from those or from the app itself, moves or is copied into the folder,
-tile, row or tree folder it's dropped on, as a paste does. The View menu
-sorts, and makes the thumbnails' tiles 3:2, the camera's shape, or square.
+tile, row or tree folder it's dropped on, as a paste does. Undo (Ctrl+Z) and
+Redo (Ctrl+Y) go back and forth through what the commands that change files
+did, renames, new folders, deletes, moves, copies, pastes and drops, as a job,
+never over anything, naming what couldn't be undone. The View menu sorts, and
+makes the thumbnails' tiles 3:2, the camera's shape, or square.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
 embedded JPEG from ARW files; the checkout folder still has that name. The
@@ -86,9 +89,16 @@ For the explorer, `core` also has:
   Recycle Bin through the shell's `IFileOperation` (`delete/windows.rs`, COM
   on a thread of its own) and stops the shell from deleting any of them
   outright: a file it can't recycle, as on a card, stays where it is and comes
-  back as `Outcome::NoRecycleBin`. `delete_permanently` deletes for good,
-  never a read-only file, and `has_recycle_bin` says beforehand whether a
-  folder's drive has a Recycle Bin: fixed drives only.
+  back as `Outcome::NoRecycleBin`. One that went is `Outcome::Recycled`, with
+  where it went when the shell said: its `$R` file in the Recycle Bin, which
+  the progress sink's `PostDeleteItem` gives (`psiNewlyCreated`, read with
+  `SIGDN_FILESYSPATH`). `restore` puts one back, as the Recycle Bin's Restore
+  does: only if the `$I` file beside it names where it's going, with the
+  rename that never replaces, then removes the `$I` file and tells the shell
+  (`SHChangeNotify`). It reads both kinds of `$I` file, Windows 10's and the
+  earlier one (`original_path`). `delete_permanently` deletes for good, never
+  a read-only file, and `has_recycle_bin` says beforehand whether a folder's
+  drive has a Recycle Bin: fixed drives only.
 - `crates/core/src/fileops.rs`: moving files. `move_file` moves one into a
   folder with a rename that never replaces a file (`MoveFileExW` without
   `MOVEFILE_REPLACE_EXISTING`, in `fileops/windows.rs`, given both paths in
@@ -102,9 +112,11 @@ For the explorer, `core` also has:
   apart, as a card's FAT keeps times, stays, and so does the original, moving
   too (`Outcome::AlreadyThere`); a different one stays, and the new one takes
   the first number free, or that of the same file; one copied into its own
-  folder always takes a number. `make_folder` makes a destination, and
-  `what_is_at` says what's at one, for the dialog's hints. `copy_file`
-  copies the same way on any drive, keeping the original. `rename` and
+  folder always takes a number. `make_folder` makes a destination, saying
+  which folders it made, and `what_is_at` says what's at one, for the
+  dialog's hints. `copy_file` copies the same way on any drive, keeping the
+  original. `move_to` and `copy_to` move and copy to a name given, never over
+  anything there, for Undo and Redo. `rename` and
   `rename_all` (a shot's formats, all or none, undone if one fails) and
   `new_folder` never replace anything, and `name_problem` says why Windows
   wouldn't take a name. `same_drive`, `same_path` and `is_within` compare
@@ -122,6 +134,22 @@ For the explorer, `core` also has:
   aren't followed: they stay. `run_step` runs one step; a `MoveFolder` that
   meets another drive hands back the steps that take its place
   (`Done::Planned`), as the drive can't be told from the paths for certain.
+- `crates/core/src/undo.rs`: undoing and redoing what the file commands
+  changed. A `Change` is one change: files renamed (a shot's formats
+  together), a folder made, a folder a move emptied and removed, a file sent
+  to the Recycle Bin, a file moved or a folder moved whole, or a copy made,
+  with its `Stamp` (size and modified time). A move or copy that replaced a
+  file keeps where it went in the Recycle Bin (`Replaced`). `undo` and `redo`
+  run one, against a `RecycleBin` of closures (recycle, delete for good,
+  restore), and say what became of it (`Ran`): done, with the change to keep
+  for going the other way; failed, with why; or a copy Windows wouldn't take
+  into the Recycle Bin (`Refused`). Nothing goes over anything: a name taken
+  now, a copy changed since, a folder with something in it, or a file no
+  longer in the Recycle Bin fails the change. `step_change` and `file_change`
+  say what a step of a paste or drop, or a file moved or copied, changed, and
+  `Change::effects` what undoing or redoing it did to what's where, for the
+  browser. `missing_drive` finds a drive the changes are on that's gone, as a
+  card taken out.
 - `crates/core/src/clipboard.rs`: the clipboard's files, and a photo's
   picture. `put_files` puts files there as Explorer's Copy does
   (`CF_HDROP`), or as its Cut, with "Preferred DropEffect" saying move, and
@@ -272,16 +300,43 @@ in `crates/app/src/browser/`:
   right-click menus of the folder (`context_menu`), which both views build
   through the browser's `BuildMenu`. What became of a command shows in a
   notification (`tell`).
-- `job.rs`: `Job`, the model of a job, Copy as JPEG or a delete, which works
-  through several photos in the background while the browser stays in use:
-  what it does, which photo of how many it's at, whether Cancel was pressed,
-  and what the status bar says. UI-free and unit-tested. The browser runs one
-  at a time (`Running`), from a task that hands each photo to the background
-  and checks for Cancel in between, as Move by Format's `run` does, and gives
-  the viewer the job to show (`set_job`). While it runs, `Availability.busy`
-  greys out the commands that change files or the clipboard. A delete takes
-  the photos gone out of the folder `FORGET_EVERY` (8) at a time, so the
+- `job.rs`: `Job`, the model of a job, Copy as JPEG, a delete, or an undo or
+  redo, which works through several photos in the background while the
+  browser stays in use: what it does, which photo of how many it's at,
+  whether Cancel was pressed, and what the status bar says. UI-free and
+  unit-tested. The browser runs one at a time (`Running`), from a task that
+  hands each photo to the background and checks for Cancel in between, as
+  Move by Format's `run` does, and gives the viewer the job to show
+  (`set_job`). While it runs, `Availability.busy` greys out the commands that
+  change files or the clipboard, and Undo and Redo (`Browser::busy`). A delete
+  takes the photos gone out of the folder `FORGET_EVERY` (8) at a time, so the
   viewer doesn't show each format of a shot alone as the others go.
+- `undo_stack.rs`: `UndoStack`, the history Undo and Redo go through, the
+  last 100 actions (`LIMIT`), each an `Action` of an `ActionKind` (Rename,
+  New Folder, Delete, Move, Move by Format, Copy) with the `Change`s it made;
+  `ActionKind::label` names the Edit menu's items, as `Undo Move`. A new
+  action ends what can be redone (`record`), as a delete for good does
+  (`clear_redo`). An action is taken off to run (`take`), and `settle` sorts
+  out what became of each change: what went goes on the other stack, what the
+  job didn't get to, or copies Windows wouldn't recycle, go back to try again
+  (`put_back`), and what failed is dropped. `notice` says how it went, naming
+  what couldn't be undone. UI-free and unit-tested.
+- `undo.rs`: Undo and Redo in the browser. Each command that changes files
+  records what it changed (`record`): Rename… and New Folder… in
+  `file_commands.rs`, a delete as its job ends, and Move by Format, Move to…,
+  Copy to…, a paste and a drop from their dialogs' events. `take_back` first
+  looks, in the background, for a drive the action is on that's gone
+  (`undo::missing_drive`), which keeps it for when the drive's back, and for
+  copies an undo removes, whether their drive has a Recycle Bin; where it
+  hasn't, the Delete dialog asks first (`ask_to_delete_copies`). `run_history`
+  runs the changes as a job, the last first for an undo, a change at a time
+  in the background; a copy Windows won't recycle stops it to ask. Then
+  `finish_history` puts back what's left, and `show_effects` shows the
+  result: renames through `renamed`, a folder moved through `follow_moved`,
+  what's gone through `forget_deleted`, and what came back by listing the
+  open folder again with it selected (`refresh_selecting_all`), or in the
+  viewer, opening the photo that came back (`open_when_listed`). The browser
+  stays in its folder, unless that folder went.
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
   other views. `job_status` in `status_bar.rs` draws the job, with its bar
   and Cancel, for both status bars. The tree's logic is the UI-free
@@ -334,7 +389,8 @@ neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 `Showing(path)` after each step, which the browser selects, `Delete(paths)`
 for the photos the user asked to delete, `Act(FileAction, paths)` for the
 other file commands, `CancelJob` from the Cancel button of the job its status
-bar shows, and `Close`. Its keys name the photo open or the photos shown;
+bar shows, `Undo` and `Redo` from their keys, and `Close`. Its keys name the
+photo open or the photos shown;
 its right-click menu, the photo under the pointer (`photo_at`). The browser
 gives the viewer the folder's entries again whenever they change
 (`contents_version`), after a delete or a move through `deleted`, which
@@ -359,7 +415,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   by default; `in_viewer` and `in_app` put them in the viewer or everywhere,
   and `on_files` in either view of the folder and the viewer, but not the
   tree or the path bar. `FileAction` names the file commands, for the
-  viewer's menu, which runs them on a photo of its choosing.
+  viewer's menu, which runs them on a photo of its choosing. A command whose
+  menu items say more than its label, as Undo's `Undo Move`, takes it from
+  `Availability` (`label_when`, `label_for`); the tooltips and the Keyboard
+  Shortcuts dialog keep its label.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
   JPEG makes, a `Shell` for Explorer's windows and the apps that open files,
@@ -380,10 +439,12 @@ Around the explorer and the viewer, in `crates/app/src/`:
   `MoveFolder` hands back before the next, and skipping what goes into a
   folder that couldn't be made. It tells the browser through
   `TransferEvent`: `Finished { folders, gone, moved, cancelled, troubles,
-  notice }`, so the folder is listed again, the tree lists the folders that
-  changed, the viewer steps on from what's gone, the browser follows its open
-  folder if it moved (`follow_moved`), and one that went well closes with the
-  notice; `Open(folder)` from the report. Its model is `transfer/state.rs`,
+  notice, copies, changes }`, so the folder is listed again, the tree lists
+  the folders that changed, the viewer steps on from what's gone, the browser
+  follows its open folder if it moved (`follow_moved`), one that went well
+  closes with the notice, and what each step changed (`undo::step_change`)
+  goes in the history; `Open(folder)` from the report. Its model is
+  `transfer/state.rs`,
   UI-free and unit-tested: what was counted (`Counted`), how each item and
   step went, what went (`summary`, `notice`: photos, other files and folders
   every step of which went, files there already, files numbered beside
@@ -407,22 +468,29 @@ Around the explorer and the viewer, in `crates/app/src/`:
   no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
   components, and the Keyboard Shortcuts dialog.
-- `delete.rs`: `Bin`, where deleted photos go: `SystemBin`, core's, in the
-  app, and in tests `TestBin`, a temp folder, so no test touches the real
-  Recycle Bin. Also the Delete dialog (`open_dialog`), which says where the
-  photos would go and, offered a few, lists them with a tick each, or many,
-  says how many and their size, and the notification of those that couldn't
-  be deleted (`report_failures`). The browser asks the bin, opens the dialog
-  and deletes in the background, one delete at a time.
+- `delete.rs`: `Bin`, where deleted photos go, and where Undo puts them back
+  from (`restore`): `SystemBin`, core's, in the app, and in tests `TestBin`,
+  a temp folder, each file in a folder of its own there, so no test touches
+  the real Recycle Bin. Also the Delete dialog (`open_dialog`), which says
+  where the photos would go and, offered a few, lists them with a tick each,
+  or many, says how many and their size, and the notification of those that
+  couldn't be deleted (`report_failures`). The browser asks the bin, opens the
+  dialog and deletes in the background, one delete at a time. The same dialog
+  asks before an undo deletes copies for good (`open_copies_dialog`): all or
+  none, no ticks, saying where the originals stay.
 - `move_by_format.rs`: the Move by Format dialog (`open_dialog`), and the
   move itself, which makes each format's folder, then moves its photos one at
   a time in the background through `core::fileops`, files replaced going to
   the browser's `Bin`. Move to… and Copy to… are the same dialog with one row
   for all the photos (`open_dialog_to`, `Kind::MoveTo` and `Kind::CopyTo`),
   remembering their folders under keys of their own. It tells the browser
-  through `MoveEvent`: `Finished { folders, gone }`, so the folder is listed
-  again, the tree shows the folders made and the viewer steps on from the
-  photos moved away, and `Open(folder)` from the report. Its model is
+  through `MoveEvent`: `Finished { folders, gone, kind, changes }`, so the
+  folder is listed again, the tree shows the folders made, the viewer steps
+  on from the photos moved away, and what the move changed goes in the
+  history: the folders it made, and each photo moved or copied
+  (`undo::file_change`), with where a file it replaced went in the Recycle
+  Bin, which its recycle step notes. `Open(folder)` comes from the report. Its
+  model is
   `move_by_format/state.rs`, UI-free and unit-tested: the rows, one per
   format, where each goes (`resolve`, which checks the text typed), the hint
   under each row, and the run, then the report.
@@ -858,9 +926,39 @@ mean rewriting `crates/app`.
   nothing on the clipboard, and the JPEGs made stay in the temp folder until
   they're a day old; a delete says how many went, and offers none Windows
   wouldn't recycle for deleting for good. Meanwhile Cut, Copy, Copy as JPEG,
-  Paste, Copy Path, Rename…, the moves and copies, Delete… and New Folder…
-  are greyed out, their keys too; browsing, selecting and viewing photos go
-  on.
+  Paste, Copy Path, Rename…, the moves and copies, Delete…, New Folder…, Undo
+  and Redo are greyed out, their keys too; browsing, selecting and viewing
+  photos go on.
+- Undo and Redo: Undo (Ctrl+Z) takes back the last action of the commands
+  that change files, and Redo (Ctrl+Y or Ctrl+Shift+Z) does it again: Rename…,
+  New Folder…, Delete… to the Recycle Bin, Move by Format, Move to…, Copy
+  to…, a paste and a drop, the last 100, in whichever folder they were done.
+  The Edit menu names it, as `Undo Move`, and the folder's right-click menu
+  has both, after Paste; the keys work in either view of the folder and in
+  the viewer, not in the tree or the path bar. A photo deleted comes back
+  from the Recycle Bin, one moved goes back under its old name, a folder the
+  action made goes once it's empty again, one a move emptied and removed
+  comes back, a folder moved whole moves back whole, and a copy goes to the
+  Recycle Bin. It runs as a job, `Undoing Move: 3 of 12 · DSC00274.HIF`, the
+  last change first; Cancel leaves what it hadn't got to for the next Ctrl+Z.
+  Nothing is undone over anything: a name taken now, a copy changed since
+  (by its size and modified time), a folder with something in it, or a photo
+  no longer in the Recycle Bin stays as it is, is named in the notification
+  with why, and leaves the history, so it never holds back older actions;
+  the rest goes. The browser stays in its folder: what came back there is
+  selected, what went leaves it, and the notification says where, as `Moved
+  12 photos back: to E:\DCIM\100MSDCF`; the open folder moves with a folder
+  moved back, and if it went, as a new folder undone, the browser goes up. In
+  the viewer, a photo that came back shows, so Del then Ctrl+Z brings back
+  the one just deleted. On a drive without a Recycle Bin, as a card, undoing
+  a copy asks first, with the Delete dialog, all or none, then deletes the
+  copies for good, or with Cancel keeps it to undo; copies Windows won't
+  recycle on a drive with one are asked about the same way. With a drive the
+  action is on gone, as a card taken out, nothing runs and the notification
+  asks for it back, as `Undo Move needs E:\`. A new action, or a delete for
+  good, ends what can be redone. Cut, Copy, Copy as JPEG and Copy Path change
+  no files and aren't in the history, nor is a drag out, which the program
+  dropped on does. The history lasts until the app closes.
 - Enter or a double-click opens the focused folder, or photo. Backspace or
   Alt+Up goes up, Alt+Left and Alt+Right go back and forward, and F5
   refreshes. Going up or back to a parent selects the folder the user came
@@ -1151,13 +1249,24 @@ These are original photos. Every action follows these rules:
 - A drag out never removes the files: whatever they're dropped on moves or
   copies them. A program that copies and asks the source to remove the
   originals is told no, and they stay.
+- Undo and Redo replace nothing either (`core::undo`). A photo moves back,
+  or again, with `fileops::move_to`, which never goes over a file there and
+  copies and checks across drives. A photo comes back from the Recycle Bin
+  through `delete::restore`, only to the place its `$I` file names, with the
+  rename that never replaces. A copy is removed only if its size and
+  modified time are as they were when it was made, and to the Recycle Bin;
+  for good only once a dialog has said so, and never a read-only one. A
+  folder is removed only if the action made it and nothing is in it
+  (`remove_dir`). A file a move replaced comes back once the photo has gone
+  back; a redo replaces it again, to the Recycle Bin, only if it's as the
+  undo left it.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
-  reported and the rest of the batch continues. Delete and Copy as JPEG are
-  jobs, with both in the status bar: a photo at a time, Cancel checked
-  between photos, and the commands that change files or the clipboard
-  greyed out until they're done. Move by Format, Move to…, Copy to…, Paste
-  and drops have both in their dialog.
+  reported and the rest of the batch continues. Delete, Copy as JPEG, Undo
+  and Redo are jobs, with both in the status bar: a photo at a time, Cancel
+  checked between photos, and the commands that change files or the
+  clipboard greyed out until they're done. Move by Format, Move to…, Copy
+  to…, Paste and drops have both in their dialog.
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
@@ -1298,13 +1407,21 @@ entries stay until trimmed; say so, or clean up only what the check added.
 - Deleting: UI tests delete into `TestBin` (`crate::delete::tests`), a temp
   folder that also plays a drive without a Recycle Bin
   (`without_recycle_bin`), a photo Windows won't take (`refuse`) and one
-  that can't be deleted (`fail`). Two `#[ignore]` tests in
-  `core/src/delete.rs` try the real Recycle Bin on Windows:
-  `cargo test -p imangoe-core --lib delete -- --ignored`. One recycles a
-  temp file, which stays in the Recycle Bin. The other needs a card in a
-  reader, with `IMANGOE_CARD_FOLDER` naming an empty folder of its own on it:
-  it writes a small file there, checks that recycling leaves it in place, and
-  deletes it. It fails without the variable, or if the folder holds anything.
+  that can't be deleted (`fail`), and that restores what it took. Two
+  `#[ignore]` tests in `core/src/delete.rs` try the real Recycle Bin on
+  Windows: `cargo test -p imangoe-core --lib delete -- --ignored`. One
+  recycles a temp file, checks that the shell said where it went and the
+  `$I` file there names it, and restores it, leaving the Recycle Bin as it
+  was. The other needs a card in a reader, with `IMANGOE_CARD_FOLDER` naming
+  an empty folder of its own on it: it writes a small file there, checks
+  that recycling leaves it in place, and deletes it. It fails without the
+  variable, or if the folder holds anything. WSL's tests restore from a
+  Recycle Bin folder of their own, with `$I` files they write.
+- Undo and Redo: `core/src/undo.rs` tests each kind of change both ways on
+  temp folders, with a Recycle Bin of the test's, and what keeps a change
+  from being undone. The browser's tests undo with the keys, or with
+  `take_back` once a dialog has gone, and start an undo without letting it
+  run (`run_history`) to see it in the status bar and cancel it.
 - Moving: `core/src/fileops.rs` tests the move to another drive with a rename
   that says every folder is on a drive of its own (`across_drives`), and
   replacing with a recycle step that moves into a temp folder. Its

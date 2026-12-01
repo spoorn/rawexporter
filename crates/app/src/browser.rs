@@ -15,6 +15,8 @@ mod state;
 mod status_bar;
 mod thumbnail_grid;
 mod toolbar;
+mod undo;
+mod undo_stack;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -40,17 +42,18 @@ use imangoe_core::browse::{Entry, EntryKind, ListOptions, SortDirection, SortKey
 use imangoe_core::delete::Outcome;
 use imangoe_core::fileops;
 use imangoe_core::thumbnail::ThumbnailCache;
+use imangoe_core::undo::Change;
 
 use crate::commands::{
     self, APP_CONTEXT, Availability, BROWSER_CONTEXT, ContextMenu, CopyAsJpeg, CopyFiles, CopyPath,
     CopyTo, CutFiles, DeleteAllPhotos, DeletePhoto, Exit, ExtendDown, ExtendFirst, ExtendLast,
     ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, FileAction, GoBack,
     GoForward, GoUp, MoveAllByFormat, MoveSelectedByFormat, MoveTo, NewFolder, OpenSelected,
-    OpenSettings, PasteFiles, Refresh, Rename, SelectAll, SelectDown, SelectFirst, SelectLast,
-    SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails,
+    OpenSettings, PasteFiles, Redo, Refresh, Rename, SelectAll, SelectDown, SelectFirst,
+    SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails,
     ShowInExplorer, ShowPhotoDetails, ShowProperties, ShowShortcuts, ShowThumbnails, SortAscending,
     SortByModified, SortByName, SortBySize, SortByType, SortDescending, SquareThumbnails,
-    ThreeByTwoThumbnails,
+    ThreeByTwoThumbnails, Undo,
 };
 use crate::delete::{self, Offered, Way};
 use crate::dialogs;
@@ -78,6 +81,7 @@ pub use thumbnail_grid::ThumbnailShape;
 use thumbnail_grid::{
     MAX_TILE_SIZE, MIN_TILE_SIZE, TILE_SIZE_STEP, ThumbnailGrid, ThumbnailGridEvent,
 };
+use undo_stack::{ActionKind, Direction, UndoStack};
 
 /// Opens the entry at an index in the open folder, for a double-click in either view.
 type OpenEntry = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -120,6 +124,8 @@ struct Deleted {
     refused: Vec<PathBuf>,
     /// Those that couldn't be deleted, and why.
     failed: Vec<(PathBuf, String)>,
+    /// Those in the Recycle Bin, and where, for Undo.
+    recycled: Vec<Change>,
 }
 
 impl Deleted {
@@ -196,6 +202,11 @@ pub struct Browser {
     dragging: Option<Task<()>>,
     /// What the browser keeps of a drag over the window: a list scrolling, a folder expanding.
     drag_over: drag_drop::DragOver,
+    /// What the file commands changed, for Undo, and what was undone, for Redo.
+    history: UndoStack,
+    /// Looks at the drives an action to undo or redo is on, and whether copies an undo removes
+    /// would go to the Recycle Bin, before it starts.
+    undoing: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -344,6 +355,8 @@ impl Browser {
             drop_zones,
             dragging: None,
             drag_over: drag_drop::DragOver::default(),
+            history: UndoStack::default(),
+            undoing: None,
             _subscriptions: subscriptions,
         };
         browser.update_menus(cx);
@@ -550,8 +563,19 @@ impl Browser {
                 self.viewer_command(*action, paths.clone(), window, cx);
             }
             ViewerEvent::CancelJob => self.cancel_job(cx),
+            ViewerEvent::Undo => self.undo(window, cx),
+            ViewerEvent::Redo => self.redo(window, cx),
             ViewerEvent::Close => self.close_viewer(window, cx),
         }
+    }
+
+    /// Whether something that changes files is under way, or about to be: the commands that
+    /// change files or the clipboard, Undo and Redo, and drops wait until it's done.
+    fn busy(&self) -> bool {
+        self.deleting.is_some()
+            || self.renaming.is_some()
+            || self.job.is_some()
+            || self.undoing.is_some()
     }
 
     /// Asks before deleting the photos at `paths`, once it's known whether they'd go to the
@@ -567,7 +591,7 @@ impl Browser {
         let Some(folder) = paths.first().and_then(|path| path.parent()) else {
             return;
         };
-        if self.deleting.is_some() || self.renaming.is_some() || self.job.is_some() {
+        if self.busy() {
             return;
         }
         let (bin, folder) = (self.system.bin.clone(), folder.to_path_buf());
@@ -676,6 +700,13 @@ impl Browser {
                     .unwrap_or_else(|| Outcome::Failed("Windows didn't answer".to_owned()));
                 deleted.tried += 1;
                 match outcome {
+                    Outcome::Recycled { bin } => {
+                        deleted.recycled.push(Change::Recycled {
+                            from: path.clone(),
+                            bin,
+                        });
+                        deleted.gone.push(path.clone());
+                    }
                     Outcome::Deleted | Outcome::Missing => deleted.gone.push(path.clone()),
                     Outcome::NoRecycleBin => deleted.refused.push(path.clone()),
                     Outcome::Failed(reason) => deleted.failed.push((path.clone(), reason)),
@@ -693,23 +724,31 @@ impl Browser {
             }
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.end_job(cx);
-                browser.finish_delete(deleted, paths.len(), window, cx);
+                browser.finish_delete(deleted, paths.len(), permanently, window, cx);
             });
         });
         self.start_job(job, task, cx);
     }
 
-    /// Takes what became of the photos a delete of `total` got to. Those gone leave the folder,
-    /// and the viewer moves on from them, and a notification says why any others couldn't be
-    /// deleted. Unless the delete was cancelled, those Windows wouldn't take into the Recycle Bin
-    /// are offered for deleting for good; cancelled, a notification says how many went.
+    /// Takes what became of the photos a delete of `total` got to, for good with `permanently`.
+    /// Those gone leave the folder, and the viewer moves on from them, and a notification says
+    /// why any others couldn't be deleted. Those in the Recycle Bin can be put back with Undo.
+    /// Unless the delete was cancelled, those Windows wouldn't take into the Recycle Bin are
+    /// offered for deleting for good; cancelled, a notification says how many went.
     fn finish_delete(
         &mut self,
         mut deleted: Deleted,
         total: usize,
+        permanently: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let recycled = std::mem::take(&mut deleted.recycled);
+        if !recycled.is_empty() {
+            self.record(ActionKind::Delete, recycled, cx);
+        } else if permanently && deleted.forgotten + deleted.gone.len() > 0 {
+            self.forget_redo(cx);
+        }
         let gone = deleted.take_gone();
         if !gone.is_empty() {
             self.forget_deleted(&gone, cx);
@@ -862,7 +901,18 @@ impl Browser {
             // The photos moved leave the folder, and the folders made for them join it, in the
             // tree too. Nothing else lists it again: the browser doesn't watch the folder. The
             // viewer moves on from photos moved away, as from those deleted.
-            MoveEvent::Finished { folders, gone } => {
+            MoveEvent::Finished {
+                folders,
+                gone,
+                kind,
+                changes,
+            } => {
+                let action = match kind {
+                    move_by_format::Kind::ByFormat => ActionKind::MoveByFormat,
+                    move_by_format::Kind::MoveTo => ActionKind::Move,
+                    move_by_format::Kind::CopyTo => ActionKind::Copy,
+                };
+                self.record(action, changes.clone(), cx);
                 self.forget_deleted(gone, cx);
                 self.refresh(cx);
                 self.tree.update(cx, |tree, cx| tree.show_made(folders, cx));
@@ -892,7 +942,15 @@ impl Browser {
                 cancelled,
                 troubles,
                 notice,
+                copies,
+                changes,
             } => {
+                let action = if *copies {
+                    ActionKind::Copy
+                } else {
+                    ActionKind::Move
+                };
+                self.record(action, changes.clone(), cx);
                 self.forget_deleted(gone, cx);
                 if !self.follow_moved(moved, cx) {
                     self.refresh(cx);
@@ -1050,7 +1108,9 @@ impl Browser {
         let state = self.state.read(cx);
         let thumbnails = state.view() == ViewMode::Thumbnails;
         let square_thumbnails = self.grid.read(cx).shape() == ThumbnailShape::Square;
-        let busy = self.deleting.is_some() || self.renaming.is_some() || self.job.is_some();
+        let busy = self.busy();
+        let undo = self.history.label(Direction::Undo);
+        let redo = self.history.label(Direction::Redo);
         if let Some(viewer) = &self.viewer {
             let viewer = viewer.read(cx);
             return Availability {
@@ -1070,6 +1130,8 @@ impl Browser {
                 actual_size: viewer.is_actual_size(),
                 side_by_side: viewer.is_side_by_side(),
                 delete: viewer.can_delete() && !busy,
+                undo,
+                redo,
                 ..Availability::default()
             };
         }
@@ -1097,6 +1159,8 @@ impl Browser {
             square_thumbnails,
             sort: state.sort(),
             delete: selected_photos && !busy,
+            undo,
+            redo,
             ..Availability::default()
         }
     }
@@ -1623,6 +1687,8 @@ impl Browser {
                 this.file_command(FileAction::ShowPhotoDetails, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.new_folder(window, cx)))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.redo(window, cx)))
             .on_action(cx.listener(|this, _: &SortByName, _, cx| this.sort_by(SortKey::Name, cx)))
             .on_action(cx.listener(|this, _: &SortByModified, _, cx| {
                 this.sort_by(SortKey::Modified, cx);
@@ -1728,6 +1794,7 @@ mod tests {
     use super::drag_drop;
     use super::folder_tree::FolderTreeEvent;
     use super::state::ViewMode;
+    use super::undo_stack::Direction;
     use super::{Browser, ThumbnailShape};
     use crate::commands::{
         self, CopyTo, OpenSettings, ShowDetails, ShowShortcuts, SortBySize, SortDescending,
@@ -4960,6 +5027,9 @@ mod tests {
                 "---",
                 "Paste",
                 "---",
+                "Undo",
+                "Redo",
+                "---",
                 "New Folder…",
                 "Move All Photos by Format…",
                 "---",
@@ -5131,8 +5201,10 @@ mod tests {
             "Making JPEGs: 1 of 3 · a.png"
         );
         assert_eq!(
-            menu("Edit", cx)[..5],
+            menu("Edit", cx)[..7],
             [
+                "(Undo)",
+                "(Redo)",
                 "(Cut)",
                 "(Copy)",
                 "(Copy as JPEG)",
@@ -5160,7 +5232,7 @@ mod tests {
             "Copy as JPEG cancelled: nothing was copied"
         );
         assert_eq!(says("status-summary", window, cx), "1 folder, 4 images");
-        assert_eq!(menu("Edit", cx)[1], "Copy");
+        assert_eq!(menu("Edit", cx)[3], "Copy");
 
         // Left to run, it makes them all.
         act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
@@ -5680,10 +5752,10 @@ mod tests {
         ];
         fs::write(&copied[2], "not a photo").unwrap();
         fs::write(copied[1].join("pick.JPG"), "a pick").unwrap();
-        assert_eq!(menu("Edit", cx)[3], "(Paste)", "nothing to paste yet");
+        assert_eq!(menu("Edit", cx)[5], "(Paste)", "nothing to paste yet");
         doubles.clipboard.put_from_elsewhere(&copied, false);
         cx.update(|cx| browser.update(cx, |browser, cx| browser.clipboard_may_have_changed(cx)));
-        assert_eq!(menu("Edit", cx)[3], "Paste");
+        assert_eq!(menu("Edit", cx)[5], "Paste");
 
         act(window, cx, |window, cx| window.press("ctrl-v", cx));
 
@@ -5762,7 +5834,7 @@ mod tests {
         assert_eq!(names(&browser, cx), ["DSC00002.ARW"]);
         assert_eq!(doubles.clipboard.held(), None, "Explorer empties it too");
         assert!(!is_cut(&browser, &arw, cx));
-        assert_eq!(menu("Edit", cx)[3], "(Paste)");
+        assert_eq!(menu("Edit", cx)[5], "(Paste)");
     }
 
     /// Presses the left button on `from` and moves it a little, as a drag starts. Windows takes
@@ -6173,5 +6245,382 @@ mod tests {
         assert!(!trip.exists());
         assert_eq!(location(&browser, cx), Some(sorted.join("Trip")));
         assert_eq!(names(&browser, cx), ["a.png"]);
+    }
+
+    /// Undoes the last action as Ctrl+Z does, or with `redo`, redoes it as Ctrl+Y does, wherever
+    /// the keyboard is, as after a dialog has gone.
+    fn take_back(
+        redo: bool,
+        window: AnyWindowHandle,
+        browser: &Entity<Browser>,
+        cx: &mut TestAppContext,
+    ) {
+        act(window, cx, |window, cx| {
+            browser.update(cx, |browser, cx| {
+                if redo {
+                    browser.redo(window, cx);
+                } else {
+                    browser.undo(window, cx);
+                }
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_z_renames_a_shot_back_and_ctrl_y_renames_it_again(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        act(window, cx, |window, cx| window.press("f2", cx));
+        act(window, cx, |window, cx| window.input("Harbour", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dir.path().join("Harbour.HIF").exists());
+        assert_eq!(menu("Edit", cx)[..2], ["Undo Rename", "(Redo)"]);
+
+        act(window, cx, |window, cx| window.click(("tile", 2_usize), cx));
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert_eq!(
+            names_in(dir.path()),
+            [
+                "DSC00001.ARW",
+                "DSC00001.HIF",
+                "DSC00002.ARW",
+                "IMG_0001.JPG",
+                "IMG_0002.JPG",
+                "Selects"
+            ]
+        );
+        // It stays selected under its old name.
+        assert_eq!(selected(&browser, cx), ["DSC00001.ARW"]);
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Renamed 2 files back: in {}", dir.path().display())
+        );
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "Redo Rename"]);
+
+        act(window, cx, |window, cx| window.press("ctrl-y", cx));
+        assert!(dir.path().join("Harbour.HIF").exists());
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Renamed 2 files again: in {}", dir.path().display())
+        );
+        // Ctrl+Shift+Z redoes too.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        act(window, cx, |window, cx| window.press("ctrl-shift-z", cx));
+        assert!(dir.path().join("Harbour.ARW").exists());
+        assert!(names(&browser, cx).contains(&"Harbour.ARW".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn undo_puts_the_photos_deleted_back_from_the_recycle_bin_selected(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        select_tiles(&[1, 2], window, cx);
+        act(window, cx, |window, cx| window.press("delete", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(doubles.bin.recycled(), ["DSC00001.ARW", "DSC00001.HIF"]);
+        assert_eq!(menu("Edit", cx)[0], "Undo Delete");
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert!(doubles.bin.recycled().is_empty());
+        assert_eq!(selected(&browser, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Restored 2 photos: to {}", dir.path().display())
+        );
+
+        act(window, cx, |window, cx| window.press("ctrl-y", cx));
+        assert_eq!(doubles.bin.recycled(), ["DSC00001.ARW", "DSC00001.HIF"]);
+        assert_eq!(
+            names(&browser, cx),
+            ["Selects", "DSC00002.ARW", "IMG_0001.JPG", "IMG_0002.JPG"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn delete_then_ctrl_z_in_the_viewer_shows_the_photo_again(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            png(&dir.path().join(name), 30, 20);
+        }
+        let bin = TestBin::new();
+        // The middle photo is opened, and deleted: the next one shows.
+        let (window, browser) = open_deleting(dir.path(), &bin, false, 1, cx);
+        delete_and_press("enter", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "c.png");
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert!(viewing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+        assert_eq!(label("viewer-place", window, cx), "2 / 3");
+        assert!(bin.recycled().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn undoing_move_by_format_moves_the_photos_back_and_removes_the_folders_it_made(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = shoot();
+        let before = names_in(dir.path());
+        let (window, browser) = open_moving(dir.path(), &TestBin::new(), cx);
+        act(window, cx, |window, cx| window.click("move-start", cx));
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        assert_eq!(names_in(dir.path()), ["ARW", "HIF", "JPG", "Selects"]);
+        assert_eq!(menu("Edit", cx)[0], "Undo Move by Format");
+
+        take_back(false, window, &browser, cx);
+
+        assert_eq!(names_in(dir.path()), before);
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Moved 5 photos back: to {}", dir.path().display())
+        );
+        assert_eq!(
+            selected(&browser, cx),
+            [
+                "DSC00001.ARW",
+                "DSC00001.HIF",
+                "DSC00002.ARW",
+                "IMG_0001.JPG",
+                "IMG_0002.JPG"
+            ]
+        );
+
+        take_back(true, window, &browser, cx);
+        assert_eq!(names_in(dir.path()), ["ARW", "HIF", "JPG", "Selects"]);
+        assert_eq!(
+            names_in(&dir.path().join("ARW")),
+            ["DSC00001.ARW", "DSC00002.ARW"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_that_cannot_go_back_is_named_and_dropped_and_the_rest_go_back(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = shoot();
+        let (window, browser) = open_moving(dir.path(), &TestBin::new(), cx);
+        act(window, cx, |window, cx| window.click("move-start", cx));
+        act(window, cx, |window, cx| window.click("move-close", cx));
+        // Another file of a photo's name where it was, meanwhile.
+        fs::write(dir.path().join("DSC00001.HIF"), "another").unwrap();
+
+        take_back(false, window, &browser, cx);
+
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!(
+                "Moved 4 photos back: to {}. 2 couldn't be undone: HIF: something is in it now, \
+                 so it stays; DSC00001.HIF: a file of that name is there now",
+                dir.path().display()
+            )
+        );
+        assert_eq!(names_in(&dir.path().join("HIF")), ["DSC00001.HIF"]);
+        assert!(!dir.path().join("ARW").exists());
+        // What couldn't be undone is dropped, and what went can be redone.
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "Redo Move by Format"]);
+    }
+
+    #[gpui_kit::test]
+    fn an_undo_shows_in_the_status_bar_and_cancel_keeps_it_to_undo(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser) = open_moving(dir.path(), &TestBin::new(), cx);
+        act(window, cx, |window, cx| window.click("move-start", cx));
+        act(window, cx, |window, cx| window.click("move-close", cx));
+
+        // Started, before any photo goes back: the last one moved goes first.
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.run_history(Direction::Undo, false, window, cx);
+            });
+        })
+        .expect("undo in the window");
+
+        assert_eq!(
+            says("status-job", window, cx),
+            "Undoing Move by Format: 1 of 8 · IMG_0002.JPG"
+        );
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "(Redo)"]);
+        cx.update_window(window, |_, window, cx| window.click("job-cancel", cx))
+            .expect("click in the status bar");
+        settle(window, cx);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Undo Move by Format cancelled: 0 of 8 done, the rest still to undo"
+        );
+        assert_eq!(menu("Edit", cx)[0], "Undo Move by Format");
+        assert_eq!(names_in(dir.path()), ["ARW", "HIF", "JPG", "Selects"]);
+    }
+
+    /// A browser on a folder of `photos`, with `shoot`'s two RAWs copied there by a paste from
+    /// another folder, which it returns.
+    fn pasted_copies(
+        cx: &mut TestAppContext,
+    ) -> (TempDir, TempDir, AnyWindowHandle, Entity<Browser>, Doubles) {
+        let dir = photos();
+        let elsewhere = shoot();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        let copied = [
+            elsewhere.path().join("DSC00001.ARW"),
+            elsewhere.path().join("DSC00002.ARW"),
+        ];
+        doubles.clipboard.put_from_elsewhere(&copied, false);
+        cx.update(|cx| browser.update(cx, |browser, cx| browser.clipboard_may_have_changed(cx)));
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+        assert_eq!(says("file-notice", window, cx), "Pasted 2 photos here");
+        assert_eq!(menu("Edit", cx)[0], "Undo Copy");
+        (dir, elsewhere, window, browser, doubles)
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_paste_of_copies_sends_them_to_the_recycle_bin(cx: &mut TestAppContext) {
+        let (dir, elsewhere, window, browser, doubles) = pasted_copies(cx);
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert_eq!(doubles.bin.recycled(), ["DSC00001.ARW", "DSC00002.ARW"]);
+        assert!(!dir.path().join("DSC00001.ARW").exists());
+        assert!(
+            elsewhere.path().join("DSC00001.ARW").exists(),
+            "the originals stay"
+        );
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Removed 2 copies: from {}", dir.path().display())
+        );
+        assert!(!names(&browser, cx).contains(&"DSC00001.ARW".to_owned()));
+
+        act(window, cx, |window, cx| window.press("ctrl-y", cx));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("DSC00002.ARW")).unwrap(),
+            "DSC00002.ARW"
+        );
+        assert!(names(&browser, cx).contains(&"DSC00002.ARW".to_owned()));
+        // A copy changed since stays: undone, it would be lost.
+        fs::write(
+            dir.path().join("DSC00002.ARW"),
+            "edited since it was copied",
+        )
+        .unwrap();
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!(
+                "Removed the copy DSC00001.ARW: from {}. DSC00002.ARW couldn't be undone: it has \
+                 changed since it was copied, so it stays",
+                dir.path().display()
+            )
+        );
+        assert!(dir.path().join("DSC00002.ARW").exists());
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_copy_where_there_is_no_recycle_bin_asks_before_deleting_the_copies(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, elsewhere, window, _browser, doubles) = pasted_copies(cx);
+        doubles.bin.without_recycle_bin();
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert!(dialog_open(window, cx), "Ctrl+Z asks first");
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Delete these 2 copies permanently?"
+        );
+        assert_eq!(
+            label("delete-note", window, cx),
+            format!(
+                "This drive has no Recycle Bin, so they can't be restored. The originals stay in \
+                 {}.",
+                elsewhere.path().display()
+            )
+        );
+        // Esc keeps them, to undo later.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(dir.path().join("DSC00001.ARW").exists());
+        assert_eq!(menu("Edit", cx)[0], "Undo Copy");
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!dir.path().join("DSC00001.ARW").exists());
+        assert!(!dir.path().join("DSC00002.ARW").exists());
+        assert!(doubles.bin.recycled().is_empty(), "deleted for good");
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "Redo Copy"]);
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_new_folder_removes_it_while_nothing_is_in_it(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let folder = dir.path().join("New folder");
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| window.press("ctrl-shift-n", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(folder.is_dir());
+        assert_eq!(menu("Edit", cx)[0], "Undo New Folder");
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert!(!folder.exists());
+        assert!(!names(&browser, cx).contains(&"New folder".to_owned()));
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!(
+                "Removed the new folder New folder: in {}",
+                dir.path().display()
+            )
+        );
+        act(window, cx, |window, cx| window.press("ctrl-y", cx));
+        assert!(folder.is_dir());
+        fs::write(folder.join("notes.txt"), "a note").unwrap();
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't undo New Folder: New folder: something is in it now, so it stays"
+        );
+        assert!(folder.join("notes.txt").exists());
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "(Redo)"]);
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_drop_of_a_folder_moves_it_back_and_the_browser_goes_with_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (trip, sorted) = (dir.path().join("Trip"), dir.path().join("Sorted"));
+        fs::create_dir(&trip).unwrap();
+        fs::create_dir(&sorted).unwrap();
+        png(&trip.join("a.png"), 30, 20);
+        let (window, browser, _) = open_with_card(dir.path(), cx);
+        click_arrow("Card", window, &browser, cx);
+        click_row("Trip", true, window, &browser, cx);
+        let id = cx.read(|cx| browser.read(cx).tree.read(cx).row_named("Sorted"));
+        let over_sorted = bounds_of(("folder-tree-row", id), window, cx).center();
+        let dragged = [trip.clone()];
+        drag_to(
+            over_sorted,
+            &dragged,
+            Keys::default(),
+            true,
+            window,
+            &browser,
+            cx,
+        );
+        assert_eq!(location(&browser, cx), Some(sorted.join("Trip")));
+        assert_eq!(menu("Edit", cx)[0], "Undo Move");
+
+        take_back(false, window, &browser, cx);
+
+        assert!(trip.join("a.png").exists());
+        assert!(!sorted.join("Trip").exists());
+        assert_eq!(location(&browser, cx), Some(trip.clone()));
+        assert_eq!(names(&browser, cx), ["a.png"]);
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Moved 1 folder back: to {}", dir.path().display())
+        );
     }
 }

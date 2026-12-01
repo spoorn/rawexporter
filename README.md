@@ -149,6 +149,27 @@ as JPEG leaves the clipboard as it was, and a cancelled delete leaves the
 photos it hadn't got to. Until it's done, the commands that change files or
 the clipboard are greyed out; browsing and viewing photos go on.
 
+Undo (Ctrl+Z) takes back the last thing a file command did, and Redo (Ctrl+Y,
+or Ctrl+Shift+Z) does it again. The Edit menu says what that is, as Undo Move,
+and the folder's right-click menu has both. They go back through the last
+hundred actions, in whichever folder they were done: renames, new folders,
+deletes to the Recycle Bin, Move by Format, Move to…, Copy to…, pastes and
+drops. Photos deleted come back from the Recycle Bin, photos moved go back
+where they were under their old names, the folders a move made go once they're
+empty again, and copies go to the Recycle Bin. What comes back into the folder
+shown is selected; in the viewer, Del then Ctrl+Z shows the photo just deleted
+again. Nothing is undone over anything: a file of the same name there now, a
+copy changed since it was made, a folder with something new in it, or a photo
+no longer in the Recycle Bin stays as it is, and the notification names it
+with the reason, along with what was undone. An undo runs in the status bar as
+a delete does, with Cancel, and what it hadn't got to can be undone next.
+
+A card has no Recycle Bin, so undoing a copy onto one asks before deleting the
+copies for good, saying where the originals stay. With the card taken out,
+undoing something on it waits until it's back. A delete for good can't be
+undone, nor can Cut, Copy, Copy as JPEG or Copy Path, which change no files,
+and the history lasts until the app closes.
+
 View > Sort by sorts by name, date modified, size or type, either way, in
 either view. Thumbnails sit in tiles of the camera's 3:2 shape, which its
 landscapes fill; View > Square Thumbnails makes the tiles square, as in

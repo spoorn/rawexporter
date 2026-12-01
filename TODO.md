@@ -114,6 +114,36 @@ Ways to do it:
    it. The job lists again the open folder whenever a photo leaves or joins
    it. Browsing would go on, but the file commands would wait for the move.
 
+## Undo and Redo, further
+
+Undo and Redo cover the commands that change files, for as long as the app is
+open. Left for later:
+
+- Undoing a copy of a folder sends each file to the Recycle Bin on its own,
+  then removes the folders the copy made: a large folder takes a while, and
+  the Recycle Bin lists every file. Recycling the folder whole, when nothing
+  was put in it since, would be one item, and quicker.
+- A photo moved back to another drive can't be stopped part way: Cancel
+  waits for the file under way, as the copy is checked before it takes its
+  name.
+- The history goes when the app closes. Keeping it would mean checking every
+  change again at start, as files change meanwhile.
+- A drag out isn't in the history: the program it's dropped on moves or
+  copies the files, and Explorer keeps its own undo.
+
+What's known:
+
+- `core::delete::recycle` says where a file went in the Recycle Bin from what
+  the shell tells the progress sink (`PostDeleteItem`'s `psiNewlyCreated`).
+  When it doesn't say, the delete can't be undone, and the notification says
+  to restore the photo from the Recycle Bin.
+
+Ways to do it:
+
+1. When the shell doesn't say, find the file by the `$I` files of the drive's
+   Recycle Bin (`X:\$Recycle.Bin\<user>\`), the newest naming its path, as
+   `delete::restore` reads them.
+
 ## Thumbnails of moved and renamed photos
 
 The disk cache keys thumbnails by path, so photos that moved, or were
@@ -122,11 +152,11 @@ the old entries stay until the cache trims them.
 
 Ways to do it:
 
-1. Have Move by Format, Move to…, Copy to…, Rename…, Paste and drops move or
-   copy each photo's cache entries along: the cache can rename an entry to
-   the new path's hash, rewriting the path in its header, since the size and
-   modified time stay the same. A folder moved whole by a rename would need
-   its photos' entries found by path.
+1. Have Move by Format, Move to…, Copy to…, Rename…, Paste, drops, Undo and
+   Redo move or copy each photo's cache entries along: the cache can rename
+   an entry to the new path's hash, rewriting the path in its header, since
+   the size and modified time stay the same. A folder moved whole by a rename
+   would need its photos' entries found by path.
 
 ## The rename that never replaces, for exports
 

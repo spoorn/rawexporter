@@ -193,6 +193,22 @@ impl Selection {
         }
     }
 
+    /// Selects the entries at `paths` that `entries` has, alone, the first of them shown taking
+    /// the focus. Returns false, changing nothing, when it has none of them.
+    pub fn select_paths(&mut self, entries: &[Entry], paths: &[PathBuf]) -> bool {
+        let chosen: Vec<&Entry> = entries
+            .iter()
+            .filter(|entry| paths.contains(&entry.path))
+            .collect();
+        let Some(first) = chosen.first() else {
+            return false;
+        };
+        self.anchor = Some(first.path.clone());
+        self.focus = Some(first.path.clone());
+        self.selected = chosen.into_iter().map(|entry| entry.path.clone()).collect();
+        true
+    }
+
     /// Follows entries that have been renamed, given as their old paths with their new ones.
     pub fn rename(&mut self, renamed: &[(PathBuf, PathBuf)]) {
         let new_path = |path: &PathBuf| {

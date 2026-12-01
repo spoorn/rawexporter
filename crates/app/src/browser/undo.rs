@@ -1,0 +1,322 @@
+//! Undo and Redo. The browser keeps what each file command changed in an [`UndoStack`], and takes
+//! the last action back, or does it again, as a job: a change at a time in the background, the
+//! last change first for an undo, shown in the status bar with Cancel. A change that can't be
+//! undone is reported and dropped. The folder, the tree and the viewer then show what came back
+//! and what went, in whichever folder is open: the browser stays where it is.
+//!
+//! Before it starts, the browser looks for the drives the action is on, so one taken out, as a
+//! card, keeps the action for when it's back, and for copies an undo removes, whether their drive
+//! has a Recycle Bin: where it hasn't, the user is asked before they're deleted for good.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::notification::NotificationType;
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Window};
+use imangoe_core::fileops;
+use imangoe_core::format::ImageFormat;
+use imangoe_core::undo::{self, Change, Effects, Ran, RecycleBin};
+
+use super::Browser;
+use super::file_commands::tell;
+use super::job::{Job, JobKind};
+use super::undo_stack::{self, Action, ActionKind, Direction, Tone, name_of};
+use crate::browser::format_size;
+use crate::delete::{self, Offered, Way};
+
+impl Browser {
+    /// Keeps what an action of `kind` changed, for Undo. Nothing is kept of an action that
+    /// changed nothing.
+    pub(super) fn record(
+        &mut self,
+        kind: ActionKind,
+        changes: Vec<Change>,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.record(Action { kind, changes });
+        self.update_menus(cx);
+    }
+
+    /// Files changed in a way the history doesn't keep, as by a delete for good: what was undone
+    /// can't be redone after it.
+    pub(super) fn forget_redo(&mut self, cx: &mut Context<Self>) {
+        self.history.clear_redo();
+        self.update_menus(cx);
+    }
+
+    pub(super) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_back(Direction::Undo, window, cx);
+    }
+
+    pub(super) fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_back(Direction::Redo, window, cx);
+    }
+
+    /// Undoes, or redoes, the next action, once it's known that its drives are there, and for
+    /// the copies an undo removes, whether they'd go to the Recycle Bin.
+    fn take_back(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        let Some(action) = self.history.next(direction).cloned() else {
+            return;
+        };
+        let bin = self.system.bin.clone();
+        let check = cx.background_spawn(async move {
+            let missing = undo::missing_drive(&action.changes);
+            let no_bin = direction == Direction::Undo
+                && missing.is_none()
+                && copies_folder(&action).is_some_and(|folder| !bin.has_recycle_bin(&folder));
+            (action, missing, no_bin)
+        });
+        self.undoing = Some(cx.spawn_in(window, async move |browser, cx| {
+            let (action, missing, no_bin) = check.await;
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.undoing = None;
+                if let Some(drive) = missing {
+                    tell(
+                        NotificationType::Warning,
+                        format!("{} needs {}", action.kind.label(direction), drive.display()),
+                        Some("Put the card or drive back, then try again".to_owned()),
+                        window,
+                        cx,
+                    );
+                } else if no_bin {
+                    browser.ask_to_delete_copies(Way::NoRecycleBin, window, cx);
+                } else {
+                    browser.run_history(direction, false, window, cx);
+                }
+                browser.update_menus(cx);
+            });
+        }));
+        self.update_menus(cx);
+    }
+
+    /// Asks before the copies that the next undo removes are deleted for good, as their drive has
+    /// no Recycle Bin, or Windows wouldn't take them into it, as `way` says. Yes undoes the copy,
+    /// deleting them; Cancel leaves it to undo.
+    fn ask_to_delete_copies(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.history.next(Direction::Undo) else {
+            return;
+        };
+        let copies: Vec<Offered> = action
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Copied { to, stamp, .. } => Some(Offered {
+                    path: to.clone(),
+                    name: name_of(to),
+                    size: Some(format_size(stamp.size)),
+                    bytes: Some(stamp.size),
+                }),
+                _ => None,
+            })
+            .collect();
+        let originals = action.changes.iter().find_map(|change| match change {
+            Change::Copied { from, .. } => from.parent().map(Path::to_path_buf),
+            _ => None,
+        });
+        let Some(originals) = originals else {
+            return;
+        };
+        let browser = cx.weak_entity();
+        delete::open_copies_dialog(
+            copies,
+            way,
+            originals,
+            move |window, cx| {
+                let _ = browser.update(cx, |browser, cx| {
+                    browser.run_history(Direction::Undo, true, window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Undoes, or redoes, the next action as a job, a change at a time in the background, the
+    /// last change first for an undo. With `permanently`, the copies an undo removes are deleted
+    /// for good, as the user said.
+    pub(super) fn run_history(
+        &mut self,
+        direction: Direction,
+        permanently: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(action) = self.history.take(direction) else {
+            return;
+        };
+        let total = action.changes.len();
+        let order: Vec<usize> = match direction {
+            Direction::Undo => (0..total).rev().collect(),
+            Direction::Redo => (0..total).collect(),
+        };
+        let kind = match direction {
+            Direction::Undo => JobKind::Undoing(action.kind),
+            Direction::Redo => JobKind::Redoing(action.kind),
+        };
+        let mut job = Job::new(kind, total);
+        if let Some(&first) = order.first() {
+            job.start_on(name_of(action.changes[first].path()));
+        }
+        let bin = self.system.bin.clone();
+        let task = cx.spawn_in(window, async move |browser, cx| {
+            let mut results: Vec<Option<Ran>> = vec![None; total];
+            for at in order {
+                let change = action.changes[at].clone();
+                let goes_on =
+                    browser.update(cx, |browser, cx| browser.job_goes_on(change.path(), cx));
+                if !matches!(goes_on, Ok(true)) {
+                    break;
+                }
+                let bin = bin.clone();
+                let ran = cx
+                    .background_spawn(async move {
+                        let recycle = |path: &Path| delete::only(bin.recycle(&[path.to_owned()]));
+                        let delete_permanently =
+                            |path: &Path| delete::only(bin.delete_permanently(&[path.to_owned()]));
+                        let restore = |item: &Path, to: &Path| bin.restore(item, to);
+                        let recycle_bin = RecycleBin {
+                            recycle: &recycle,
+                            delete_permanently: &delete_permanently,
+                            restore: &restore,
+                        };
+                        match direction {
+                            Direction::Undo => undo::undo(&change, permanently, &recycle_bin),
+                            Direction::Redo => undo::redo(&change, &recycle_bin),
+                        }
+                    })
+                    .await;
+                // Windows won't take the copies into the Recycle Bin: the rest waits for the user
+                // to say whether to delete them for good.
+                let refused = ran == Ran::Refused;
+                results[at] = Some(ran);
+                if browser
+                    .update(cx, |browser, cx| browser.job_did_one(cx))
+                    .is_err()
+                {
+                    return;
+                }
+                if refused {
+                    break;
+                }
+            }
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.end_job(cx);
+                browser.finish_history(direction, action, results, window, cx);
+            });
+        });
+        self.start_job(job, task, cx);
+    }
+
+    /// Takes what became of each change of `action`, undone or redone: those that went can go
+    /// the other way now, those the job didn't get to wait for the next try, and those that
+    /// failed are dropped. The folder, the tree and the viewer show what changed, and a
+    /// notification says how it went. Copies Windows wouldn't take into the Recycle Bin are
+    /// offered for deleting for good.
+    fn finish_history(
+        &mut self,
+        direction: Direction,
+        action: Action,
+        results: Vec<Option<Ran>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settled = undo_stack::settle(direction, &action, results);
+        self.history.put_back(
+            direction,
+            action.kind,
+            settled.went.clone(),
+            settled.left.clone(),
+        );
+        self.show_effects(&settled.effects, cx);
+        if let Some((tone, title, detail)) = undo_stack::notice(direction, &action, &settled) {
+            let kind = match tone {
+                Tone::Success => NotificationType::Success,
+                Tone::Info => NotificationType::Info,
+                Tone::Warning => NotificationType::Warning,
+                Tone::Error => NotificationType::Error,
+            };
+            tell(kind, title, detail, window, cx);
+        }
+        if settled.refused {
+            self.ask_to_delete_copies(Way::Refused, window, cx);
+        }
+        self.update_menus(cx);
+    }
+
+    /// Shows what undoing or redoing did: files renamed take their new names, a folder that moved
+    /// takes the open folder with it, what's gone leaves the folder and the tree, and what came
+    /// back joins them, selected in the folder, or shown in the viewer.
+    fn show_effects(&mut self, effects: &Effects, cx: &mut Context<Self>) {
+        if !effects.renamed.is_empty() {
+            self.renamed(&effects.renamed, cx);
+        }
+        let followed = self.follow_moved(&effects.moved, cx);
+        if !effects.gone.is_empty() {
+            self.forget_deleted(&effects.gone, cx);
+        }
+        if !effects.appeared.is_empty() {
+            self.tree
+                .update(cx, |tree, cx| tree.show_made(&effects.appeared, cx));
+        }
+        let Some(location) = self.shown_location.clone().filter(|_| !followed) else {
+            return;
+        };
+        // The open folder went, as a new folder undone: up to the folder it was in.
+        if effects
+            .gone
+            .iter()
+            .any(|gone| fileops::is_within(&location, gone))
+        {
+            if let Some(above) = location.parent() {
+                self.navigate(above.to_path_buf(), cx);
+            }
+            return;
+        }
+        let here: Vec<PathBuf> = effects
+            .appeared
+            .iter()
+            .filter(|path| {
+                path.parent()
+                    .is_some_and(|parent| fileops::same_path(parent, &location))
+            })
+            .cloned()
+            .collect();
+        if here.is_empty() {
+            return;
+        }
+        // In the viewer, a photo back in the folder shows, as after Delete and Undo there.
+        if self.viewer.is_some() {
+            if let Some(photo) = here
+                .iter()
+                .find(|path| ImageFormat::from_path(path).is_some())
+            {
+                self.state
+                    .update(cx, |state, _| state.open_when_listed(photo.clone()));
+            }
+            self.refresh(cx);
+            return;
+        }
+        let request = self.state.update(cx, |state, cx| {
+            cx.notify();
+            state.refresh_selecting_all(here)
+        });
+        if let Some(request) = request {
+            self.load(request, cx);
+        }
+    }
+}
+
+/// The folder the copies that an undo of `action` removes are in, if it made copies. They're
+/// all on one drive: a copy goes to one folder, and the folders in it.
+fn copies_folder(action: &Action) -> Option<PathBuf> {
+    action.changes.iter().find_map(|change| match change {
+        Change::Copied { to, .. } => to.parent().map(Path::to_path_buf),
+        _ => None,
+    })
+}

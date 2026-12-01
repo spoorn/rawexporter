@@ -1,7 +1,10 @@
 //! A job: work on several photos that runs in the background while the browser stays in use,
-//! Copy as JPEG or a delete. The status bars say how far it's got, with a Cancel button, and the
-//! commands that change files or the clipboard wait until it's done. This is its model, without
-//! UI code: what it does, how far it's got, and what the status bar says of it.
+//! Copy as JPEG, a delete, or an undo or redo. The status bars say how far it's got, with a
+//! Cancel button, and the commands that change files or the clipboard wait until it's done. This
+//! is its model, without UI code: what it does, how far it's got, and what the status bar says of
+//! it.
+
+use super::undo_stack::ActionKind;
 
 /// What a job does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +15,10 @@ pub enum JobKind {
     Recycling,
     /// Deleting photos for good, where there's no Recycle Bin.
     DeletingPermanently,
+    /// Undoing an action of this kind, a change at a time.
+    Undoing(ActionKind),
+    /// Redoing one.
+    Redoing(ActionKind),
 }
 
 /// How far a job has got.
@@ -75,12 +82,18 @@ impl Job {
                     format!("Deleting {name} permanently")
                 }
                 (JobKind::DeletingPermanently, None) => "Deleting a photo permanently".to_owned(),
+                (JobKind::Undoing(kind), Some(name)) => format!("Undoing {}: {name}", kind.name()),
+                (JobKind::Undoing(kind), None) => format!("Undoing {}", kind.name()),
+                (JobKind::Redoing(kind), Some(name)) => format!("Redoing {}: {name}", kind.name()),
+                (JobKind::Redoing(kind), None) => format!("Redoing {}", kind.name()),
             };
         }
         let doing = match self.kind {
-            JobKind::MakingJpegs => "Making JPEGs",
-            JobKind::Recycling => "Deleting",
-            JobKind::DeletingPermanently => "Deleting permanently",
+            JobKind::MakingJpegs => "Making JPEGs".to_owned(),
+            JobKind::Recycling => "Deleting".to_owned(),
+            JobKind::DeletingPermanently => "Deleting permanently".to_owned(),
+            JobKind::Undoing(kind) => format!("Undoing {}", kind.name()),
+            JobKind::Redoing(kind) => format!("Redoing {}", kind.name()),
         };
         // The photo it's at, counted from 1, as the move dialog counts.
         let at = (self.done + 1).min(self.total);
@@ -160,6 +173,17 @@ mod tests {
         let mut job = Job::new(JobKind::DeletingPermanently, 150);
         job.start_on("DSC00001.ARW");
         assert_eq!(job.text(), "Deleting permanently: 1 of 150 · DSC00001.ARW");
+    }
+
+    #[test]
+    fn says_what_an_undo_or_redo_is_at() {
+        let mut job = Job::new(JobKind::Undoing(ActionKind::MoveByFormat), 14);
+        job.start_on("DSC00003.ARW");
+        assert_eq!(job.text(), "Undoing Move by Format: 1 of 14 · DSC00003.ARW");
+
+        let mut job = Job::new(JobKind::Redoing(ActionKind::Rename), 1);
+        job.start_on("DSC00001.ARW");
+        assert_eq!(job.text(), "Redoing Rename: DSC00001.ARW");
     }
 
     #[test]

@@ -27,6 +27,7 @@ use imangoe_core::dragdrop;
 use imangoe_core::fileops::folders::{self, Done, Step};
 use imangoe_core::fileops::{self, Outcome};
 use imangoe_core::format::ImageFormat;
+use imangoe_core::undo::{self, Change};
 
 pub use state::Origin;
 use state::{Counted, Item, Kind, Stage, TransferState, name_of};
@@ -48,7 +49,8 @@ pub enum TransferEvent {
     /// It has stopped, done or cancelled. The `folders` have something new in them; the files
     /// and folders at `gone` are no longer where they were, and the folders `moved`, from where
     /// to where, went with all that's in them. `troubles` says whether the report names anything
-    /// that didn't go as asked; one that went well closes, with `notice` in a notification.
+    /// that didn't go as asked; one that went well closes, with `notice` in a notification. It
+    /// made the `changes`, moving, or with `copies`, copying, for Undo.
     Finished {
         folders: Vec<PathBuf>,
         gone: Vec<PathBuf>,
@@ -56,6 +58,8 @@ pub enum TransferEvent {
         cancelled: bool,
         troubles: bool,
         notice: (String, Option<String>),
+        copies: bool,
+        changes: Vec<Change>,
     },
     /// Open the folder the files went to.
     Open(PathBuf),
@@ -271,6 +275,8 @@ async fn run(
     }) else {
         return;
     };
+    // What each step changed, for Undo.
+    let mut changes = Vec::new();
     'items: for (at, steps) in work {
         let mut steps: VecDeque<Step> = steps.into();
         // Folders that couldn't be made, and why: what goes into them can't either.
@@ -294,12 +300,20 @@ async fn run(
                         return;
                     }
                     let (work, cancel) = (step.clone(), cancel.clone());
-                    cx.background_executor()
+                    let (result, change) = cx
+                        .background_executor()
                         .spawn(async move {
-                            folders::run_step(&work, copies, &cancel)
-                                .map_err(|error| reason(&error))
+                            let result = folders::run_step(&work, copies, &cancel)
+                                .map_err(|error| reason(&error));
+                            let change = result
+                                .as_ref()
+                                .ok()
+                                .and_then(|done| undo::step_change(&work, done));
+                            (result, change)
                         })
-                        .await
+                        .await;
+                    changes.extend(change);
+                    result
                 }
             };
             match (&step, &result) {
@@ -338,6 +352,8 @@ async fn run(
             cancelled: dialog.state.was_cancelled(),
             troubles: !dialog.state.troubles().is_empty(),
             notice,
+            copies,
+            changes,
         });
         cx.notify();
     });

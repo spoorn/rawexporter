@@ -9,6 +9,7 @@
 
 mod state;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ use gpui_kit::{
 use imangoe_core::browse::Entry;
 use imangoe_core::delete;
 use imangoe_core::fileops::{self, OnConflict};
+use imangoe_core::undo::{self, Change};
 
 use crate::delete::Bin;
 use crate::settings::{AppSettings, SavedConflict};
@@ -58,10 +60,13 @@ const CONFLICT_NOTE: &str = "Keep both adds a number to the name, as DSC00001 (2
 pub enum MoveEvent {
     /// The move has stopped, done or cancelled, having put photos in these `folders`, or made
     /// them: the folder needs listing again, and the folder tree may show new folders. The photos
-    /// at `gone` left the folder; a copy leaves none.
+    /// at `gone` left the folder; a copy leaves none. The move, or copy, as `kind` says, made the
+    /// `changes`, for Undo.
     Finished {
         folders: Vec<PathBuf>,
         gone: Vec<PathBuf>,
+        kind: Kind,
+        changes: Vec<Change>,
     },
     /// Open a folder photos went to.
     Open(PathBuf),
@@ -316,12 +321,12 @@ impl MoveByFormat {
             remembered.on_conflict = SavedConflict::of(on_conflict);
         });
         let from = self.state.folder().to_path_buf();
-        let copies = self.state.kind().copies();
+        let kind = self.state.kind();
         let (bin, cancel) = (self.bin.clone(), self.cancel.clone());
         self.job = Some(cx.spawn(async move |dialog, cx| {
             let how = How {
                 on_conflict,
-                copies,
+                kind,
                 bin,
                 cancel,
             };
@@ -607,11 +612,11 @@ impl Drop for MoveByFormat {
     }
 }
 
-/// How a run moves its photos: what to do with a name that's taken, whether it copies them
-/// instead, where files it replaces go, and what tells it to stop.
+/// How a run moves its photos: what to do with a name that's taken, whether it moves them by
+/// format, to a folder, or copies them, where files it replaces go, and what tells it to stop.
 struct How {
     on_conflict: OnConflict,
-    copies: bool,
+    kind: Kind,
     bin: Arc<dyn Bin>,
     cancel: Arc<AtomicBool>,
 }
@@ -627,12 +632,15 @@ async fn run(
 ) {
     let How {
         on_conflict,
-        copies,
+        kind,
         bin,
         cancel,
     } = how;
+    let copies = kind.copies();
     let mut made = Vec::new();
     let mut gone = Vec::new();
+    // What the move changed, for Undo: the folders it made, and each photo it moved or copied.
+    let mut changes = Vec::new();
     'batches: for batch in batches {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -645,7 +653,7 @@ async fn run(
         };
         let noted = dialog.update(cx, |dialog, cx| {
             match &folder_made {
-                Ok(()) => dialog.state.folder_made(batch.row),
+                Ok(_) => dialog.state.folder_made(batch.row),
                 Err(error) => dialog.state.folder_failed(&batch, reason(error)),
             }
             cx.notify();
@@ -653,9 +661,10 @@ async fn run(
         if noted.is_err() {
             return;
         }
-        if folder_made.is_err() {
+        let Ok(new_folders) = folder_made else {
             continue;
-        }
+        };
+        changes.extend(new_folders.into_iter().map(Change::MadeFolder));
         made.push(batch.folder.clone());
         for photo in &batch.photos {
             if cancel.load(Ordering::Relaxed) {
@@ -672,17 +681,32 @@ async fn run(
                 let (source, folder) = (photo.path.clone(), batch.folder.clone());
                 let (bin, cancel) = (bin.clone(), cancel.clone());
                 cx.background_executor().spawn(async move {
-                    let to_bin = |path: &Path| recycle(bin.as_ref(), path);
+                    // Where a file the photo replaces went in the Recycle Bin, for Undo to put
+                    // it back from there.
+                    let replaced = RefCell::new(None);
+                    let to_bin = |path: &Path| {
+                        let outcome = recycle(bin.as_ref(), path);
+                        if let delete::Outcome::Recycled { bin } = &outcome {
+                            replaced.replace(bin.clone());
+                        }
+                        outcome
+                    };
                     let transfer = if copies {
                         fileops::copy_file
                     } else {
                         fileops::move_file
                     };
-                    transfer(&source, &folder, on_conflict, &to_bin, &cancel)
-                        .map_err(|error| reason(&error))
+                    let result = transfer(&source, &folder, on_conflict, &to_bin, &cancel)
+                        .map_err(|error| reason(&error));
+                    let change = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|outcome| undo::file_change(&source, outcome, replaced.take()));
+                    (result, change)
                 })
             };
-            let result = work.await;
+            let (result, change) = work.await;
+            changes.extend(change);
             if matches!(result, Ok(fileops::Outcome::Moved { .. })) {
                 gone.push(photo.path.clone());
             }
@@ -700,6 +724,8 @@ async fn run(
         cx.emit(MoveEvent::Finished {
             folders: made,
             gone,
+            kind,
+            changes,
         });
         cx.notify();
     });

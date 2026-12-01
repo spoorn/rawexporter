@@ -17,10 +17,12 @@ use gpui_kit::{App, ClipboardItem, Context, SharedString, TestSupportExt as _, W
 use imangoe_core::browse::{Entry, SortDirection, SortKey, SortOrder, shot_key};
 use imangoe_core::clipboard::ClipboardFiles;
 use imangoe_core::format::ImageFormat;
+use imangoe_core::undo::Change;
 use imangoe_core::{details, fileops};
 
 use super::Browser;
 use super::job::{Job, JobKind};
+use super::undo_stack::ActionKind;
 use crate::commands::{
     self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
 };
@@ -625,6 +627,8 @@ impl Browser {
                     Ok(news) => {
                         let renamed: Vec<(PathBuf, PathBuf)> = olds.into_iter().zip(news).collect();
                         browser.renamed(&renamed, cx);
+                        let change = Change::Renamed(renamed);
+                        browser.record(ActionKind::Rename, vec![change], cx);
                     }
                     Err(error) => tell(
                         NotificationType::Error,
@@ -642,7 +646,7 @@ impl Browser {
 
     /// Shows entries under the new names they were given, without listing the folder again. A
     /// photo the viewer shows stays on screen, and the tree shows each under its new name.
-    fn renamed(&mut self, renamed: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+    pub(super) fn renamed(&mut self, renamed: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
         let changed = self.state.update(cx, |state, cx| {
             let changed = state.rename_entries(renamed);
             if changed {
@@ -902,6 +906,8 @@ impl Browser {
                     browser.tree.update(cx, |tree, cx| {
                         tree.show_made(std::slice::from_ref(&made), cx)
                     });
+                    let change = Change::MadeFolder(made.clone());
+                    browser.record(ActionKind::NewFolder, vec![change], cx);
                     let request = browser.state.update(cx, |state, cx| {
                         cx.notify();
                         state.refresh_selecting(made)

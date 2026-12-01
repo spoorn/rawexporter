@@ -372,8 +372,7 @@ impl Browser {
     /// What's under the pointer, and what a drop there would do. Nothing is taken while a
     /// photo is open, a dialog is, or a job that changes files runs.
     fn judge(&self, drag: &FilesDragged, window: &mut Window, cx: &mut App) -> (Found, Answer) {
-        let busy = self.deleting.is_some() || self.renaming.is_some() || self.job.is_some();
-        if self.viewer.is_some() || busy || window.has_active_dialog(cx) {
+        if self.viewer.is_some() || self.busy() || window.has_active_dialog(cx) {
             return (Found::default(), Answer::none());
         }
         let found = self.drop_zones.borrow().at(drag.position, window);

@@ -45,7 +45,7 @@ pub const READ_ONLY: &str = "it's read-only, as photos protected in the camera a
 
 /// How far apart two files' modified times can be for them to count as the same file: a card's
 /// FAT keeps times to two seconds.
-const SAME_TIME: Duration = Duration::from_secs(2);
+pub(crate) const SAME_TIME: Duration = Duration::from_secs(2);
 
 /// What to do with a file of the same name in the folder a file moves to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -143,6 +143,42 @@ pub fn copy_file(
         keep_source: true,
     }
     .run(source, folder)
+}
+
+/// Moves the file at `source` to `target`, a full path whose folder is there, as [`move_file`]
+/// moves one, checked when it goes to another drive: never over anything at `target`, which
+/// keeps it where it is ([`Outcome::Skipped`]). Undo moves a photo back where it was this way.
+/// Blocks until done, so call it off the UI thread.
+pub fn move_to(source: &Path, target: &Path) -> Result<Outcome> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    transfer_to(rename_no_replace, source, target, false)
+}
+
+/// Copies the file at `source` to `target`, a full path whose folder is there, as
+/// [`copy_file`] copies one, checked: never over anything at `target`, which leaves no copy
+/// ([`Outcome::Skipped`]). Redo copies a photo again this way. Blocks until done, so call it off
+/// the UI thread.
+pub fn copy_to(source: &Path, target: &Path) -> Result<Outcome> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    transfer_to(rename_no_replace, source, target, true)
+}
+
+fn transfer_to(rename: Rename, source: &Path, target: &Path, keep_source: bool) -> Result<Outcome> {
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        bail!("{} isn't the path of a file", target.display());
+    };
+    let recycle = |_: &Path| delete::Outcome::Failed("nothing is replaced".to_owned());
+    let cancel = AtomicBool::new(false);
+    Mover {
+        rename,
+        on_conflict: OnConflict::Skip,
+        recycle: &recycle,
+        cancel: &cancel,
+        keep_source,
+    }
+    .run_as(source, folder, name)
 }
 
 /// Why Windows wouldn't take `name` as the name of a file or folder, if it wouldn't: it's empty,
@@ -269,21 +305,30 @@ pub fn new_folder(folder: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Makes `folder`, and the folders above it that are missing, for photos to be moved into from
-/// `from`. Fails when a file has its name, or when it's `from` itself by another name, as
-/// through a link: the photos would be moved onto themselves.
-pub fn make_folder(folder: &Path, from: &Path) -> Result<()> {
+/// `from`, and returns those it made, the one nearest the drive first, for Undo to remove again.
+/// Fails when a file has its name, or when it's `from` itself by another name, as through a
+/// link: the photos would be moved onto themselves.
+pub fn make_folder(folder: &Path, from: &Path) -> Result<Vec<PathBuf>> {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
     if fs::metadata(folder).is_ok_and(|metadata| !metadata.is_dir()) {
         bail!("a file has that name");
     }
+    let missing: Vec<PathBuf> = folder
+        .ancestors()
+        .take_while(|path| {
+            !path.as_os_str().is_empty()
+                && matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect();
     fs::create_dir_all(folder).with_context(|| format!("unable to make {}", folder.display()))?;
     if let (Ok(made), Ok(from)) = (fs::canonicalize(folder), fs::canonicalize(from))
         && made == from
     {
         bail!("it's the folder the photos are in");
     }
-    Ok(())
+    Ok(missing.into_iter().rev().collect())
 }
 
 /// What's at a path photos are to be moved to.
@@ -351,6 +396,12 @@ impl Mover<'_> {
         let name = source
             .file_name()
             .ok_or_else(|| anyhow!("{} has no file name", source.display()))?;
+        self.run_as(source, folder, name)
+    }
+
+    /// Moves or copies the file at `source` into `folder` under the name `name`, or one with a
+    /// number added, as `on_conflict` says.
+    fn run_as(&self, source: &Path, folder: &Path, name: &OsStr) -> Result<Outcome> {
         // A checked copy of the file in `folder`, once it's known to go to another drive, or at
         // once for a copy.
         let mut copy: Option<Staged> = None;
@@ -459,7 +510,9 @@ impl Mover<'_> {
             bail!("it's the file it would replace");
         }
         match (self.recycle)(target) {
-            delete::Outcome::Deleted | delete::Outcome::Missing => Ok(None),
+            delete::Outcome::Recycled { .. }
+            | delete::Outcome::Deleted
+            | delete::Outcome::Missing => Ok(None),
             delete::Outcome::NoRecycleBin => Ok(Some(Outcome::NotReplaced {
                 existing: target.to_path_buf(),
             })),
@@ -722,7 +775,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
 }
 
 /// How far apart two times are, either way round.
-fn apart(a: SystemTime, b: SystemTime) -> Duration {
+pub(crate) fn apart(a: SystemTime, b: SystemTime) -> Duration {
     a.duration_since(b)
         .unwrap_or_else(|earlier| earlier.duration())
 }
@@ -786,7 +839,7 @@ fn path_key(path: &Path) -> Vec<String> {
 }
 
 /// Whether a rename failed because its destination is on another drive.
-fn crosses_drives(error: &io::Error) -> bool {
+pub(crate) fn crosses_drives(error: &io::Error) -> bool {
     #[cfg(windows)]
     if error.raw_os_error() == Some(windows::NOT_SAME_DEVICE) {
         return true;
@@ -794,8 +847,10 @@ fn crosses_drives(error: &io::Error) -> bool {
     error.kind() == ErrorKind::CrossesDevices
 }
 
+/// Renames the file or folder `from` to `to`, on the same drive, failing rather than replace
+/// anything at `to`: [`ErrorKind::AlreadyExists`] says one is there.
 #[cfg(windows)]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     windows::rename_no_replace(from, to)
 }
 
@@ -803,7 +858,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// across file systems. A folder can't have one, so its name is looked at first, which leaves a
 /// moment for another to take it; Windows' rename has no such gap.
 #[cfg(not(windows))]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     if fs::symlink_metadata(from)?.is_dir() {
         if is_taken(to) {
             return Err(io::Error::from(ErrorKind::AlreadyExists));
@@ -1405,11 +1460,63 @@ mod tests {
         let fixture = Fixture::new();
         let deep = fixture.folder("Sorted").join("2026").join("ARW");
 
-        make_folder(&deep, &fixture.folder("DCIM")).unwrap();
+        let made = make_folder(&deep, &fixture.folder("DCIM")).unwrap();
 
         assert!(deep.is_dir());
-        // There already: nothing to do.
-        make_folder(&deep, &fixture.folder("DCIM")).unwrap();
+        let sorted = fixture.folder("Sorted");
+        assert_eq!(made, [sorted.clone(), sorted.join("2026"), deep.clone()]);
+        // There already: nothing to do, and nothing made.
+        assert!(
+            make_folder(&deep, &fixture.folder("DCIM"))
+                .unwrap()
+                .is_empty()
+        );
+        let beside = sorted.join("2026").join("HIF");
+        assert_eq!(
+            make_folder(&beside, &fixture.folder("DCIM")).unwrap(),
+            [beside]
+        );
+    }
+
+    #[test]
+    fn moves_and_copies_a_file_to_a_name_never_over_another() {
+        let fixture = Fixture::new();
+        let target = fixture.folder("ARW").join("Harbour.ARW");
+
+        for rename in [rename_no_replace as Rename, across_drives] {
+            let outcome = transfer_to(rename, &fixture.photo, &target, false).unwrap();
+            assert!(
+                matches!(&outcome, Outcome::Moved { to, .. } if *to == target),
+                "{outcome:?}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "the photo");
+            assert!(!fixture.photo.exists());
+            // And back where it was.
+            transfer_to(rename, &target, &fixture.photo, false).unwrap();
+            assert!(fixture.photo.exists() && !target.exists());
+        }
+
+        let copy = transfer_to(rename_no_replace, &fixture.photo, &target, true).unwrap();
+        assert_eq!(
+            copy,
+            Outcome::Copied {
+                to: target.clone(),
+                replaced: false
+            }
+        );
+        assert!(fixture.photo.exists());
+        // A name that's taken keeps both where they are.
+        for (rename, keep_source) in [(rename_no_replace as Rename, false), (across_drives, true)] {
+            let outcome = transfer_to(rename, &fixture.photo, &target, keep_source).unwrap();
+            assert_eq!(
+                outcome,
+                Outcome::Skipped {
+                    existing: target.clone()
+                }
+            );
+        }
+        assert_eq!(fixture.names("ARW"), ["Harbour.ARW"]);
+        assert_eq!(fixture.names("DCIM"), ["DSC00001.ARW"]);
     }
 
     #[test]
