@@ -59,10 +59,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    Entity, EventEmitter, FocusHandle, Focusable, Global, ImageId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, SharedString, Subscription, Task, TestSupportExt as _, Window, black,
-    canvas, div, point, px, size, white,
+    Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, ImageId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, TestSupportExt as _,
+    Window, black, canvas, div, point, px, size, white,
 };
 use imangoe_core::browse::Entry;
 use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
@@ -140,8 +140,11 @@ pub struct SaveEdit {
     /// shot is edited, after it the other formats of its name that can be shown.
     pub photos: Vec<PathBuf>,
     pub adjustments: Adjustments,
-    /// What the viewer does once the name is given.
+    /// What the viewer does once every JPEG is saved.
     pub then: Then,
+    /// The edit panel of the edit, so a save that ends after it's gone, and another edit is
+    /// open, counts for nothing.
+    pub panel: EntityId,
 }
 
 impl SaveEdit {
@@ -1190,18 +1193,27 @@ impl Viewer {
             photos,
             adjustments: state.adjustments().clone(),
             then,
+            panel: editing.panel.entity_id(),
         })));
     }
 
-    /// The browser is saving the edit `save` asked to, under the name the user gave: it counts as
-    /// saved, and the viewer does as it said.
-    pub fn saving(&mut self, save: &SaveEdit, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editing) = &self.editing {
-            editing
-                .panel
-                .update(cx, |panel, cx| panel.mark_saved(&save.adjustments, cx));
+    /// The browser saved every JPEG of the edit `save` asked to save: if it's of the edit open,
+    /// that edit counts as saved as it was then, and the viewer does as `save` said, asking
+    /// first if the edit has changed since. A save that failed, or was cancelled, comes to
+    /// nothing here: the edit stays open, still to be saved.
+    pub fn saved(&mut self, save: &SaveEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        if editing.panel.entity_id() != save.panel {
+            return;
         }
-        self.finish(save.then, window, cx);
+        editing
+            .panel
+            .update(cx, |panel, cx| panel.mark_saved(&save.adjustments, cx));
+        if save.then != Then::KeepEditing {
+            self.done_editing(save.then, window, cx);
+        }
     }
 
     /// Asks the browser to put a JPEG of the edit on the clipboard, while editing, if the edit
@@ -1340,7 +1352,7 @@ impl Viewer {
         if let (Some(fitted), Some(full)) = (&fitted, lead.and_then(full_side)) {
             editing
                 .panel
-                .update(cx, |panel, cx| panel.set_source(fitted, full, cx));
+                .update(cx, |panel, cx| panel.set_source(open, fitted, full, cx));
         }
         let seen = editing.seen;
         if !seen.changes {
@@ -2083,6 +2095,17 @@ impl Viewer {
         self.editing
             .as_ref()
             .is_some_and(|editing| editing.panel.read(cx).has_thumbnail_of_mine(id))
+    }
+
+    /// The photo the edit panel made the looks' thumbnails of, for a test.
+    #[cfg(test)]
+    pub fn look_thumbnails_of(&self, cx: &App) -> Option<PathBuf> {
+        let editing = self.editing.as_ref()?;
+        editing
+            .panel
+            .read(cx)
+            .thumbnails_of()
+            .map(Path::to_path_buf)
     }
 
     /// Whether the edit panel has the photo's histogram, for a test.

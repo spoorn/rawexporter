@@ -2,8 +2,11 @@
 //! changed, as [`Change`]s, and [`undo`] and [`redo`] take one back or do it again. Neither goes
 //! over anything: a file of the name there now, something put in a folder since, a copy changed
 //! since it was made, or a file no longer in the Recycle Bin keeps a change from being undone,
-//! and [`Ran::Failed`] says why. What's moved back to another drive is copied and checked first,
-//! as any move is.
+//! and [`Ran::Failed`] says why. A copy is deleted for good only while its original is there as
+//! it was, and a photo put back from the Recycle Bin goes there again only as it was put back.
+//! What's moved back to another drive is copied and checked first, as any move is, and
+//! [`drive_problem`] tells beforehand when the card or drive the changes were on is gone, or
+//! another one is in its place.
 
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
@@ -29,6 +32,14 @@ pub const NOT_SAID: &str =
 /// Why a file a command made isn't removed once it has changed.
 pub const CHANGED_SINCE_MADE: &str = "it has changed since it was made, so it stays";
 
+/// Why a file put back from the Recycle Bin isn't deleted again once it has changed, or another
+/// file has its name.
+pub const CHANGED_SINCE_RESTORED: &str = "it has changed since it was put back, so it stays";
+
+/// Why a copy isn't deleted for good once its original has changed: it's the only one left as
+/// it was.
+pub const ORIGINAL_CHANGED: &str = "its original has changed since it was copied, so it stays";
+
 /// A change a file command made, which can be undone, and redone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -39,8 +50,13 @@ pub enum Change {
     MadeFolder(PathBuf),
     /// A folder a move emptied, removed.
     RemovedFolder(PathBuf),
-    /// A file sent to the Recycle Bin from `from`, at `bin` there when Windows said where.
-    Recycled { from: PathBuf, bin: Option<PathBuf> },
+    /// A file sent to the Recycle Bin from `from`, at `bin` there when Windows said where. Once an
+    /// undo has put it back, `restored` is as it was then, so a redo sends nothing else there.
+    Recycled {
+        from: PathBuf,
+        bin: Option<PathBuf>,
+        restored: Option<Stamp>,
+    },
     /// A file moved from `from` to `to`, in place of another one if `replaced` says so.
     Moved {
         from: PathBuf,
@@ -132,10 +148,31 @@ pub enum Ran {
         change: Option<Change>,
         note: Option<String>,
     },
+    /// It's undone, or redone, as the change says, but can't go the other way: a file deleted
+    /// for good can't come back, nor can a copy made again be told later from one changed since.
+    Final(Change),
     /// It couldn't be, for the reason given, and nothing changed unless the reason says so.
     Failed(String),
     /// A copy that Windows wouldn't take into the Recycle Bin: nothing changed.
     Refused,
+}
+
+/// A card or drive the changes of an action were on, by the serial number its volume had then,
+/// which a card gets when it's formatted: another card in the same reader has another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// Its root, as `E:\`.
+    pub root: PathBuf,
+    pub serial: u32,
+}
+
+/// What keeps changes from being undone or redone, on the drives they're on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveProblem {
+    /// Nothing is at this root: the card or drive is gone, as a card taken out.
+    Missing(PathBuf),
+    /// Another card or drive is at this root, as another card in the reader.
+    Other(PathBuf),
 }
 
 /// What undoing or redoing changes did to what's where.
@@ -261,7 +298,9 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
             Emptied::Failed(reason) => Ran::Failed(reason),
         },
         Change::RemovedFolder(folder) => make(folder, change),
-        Change::Recycled { from, bin: item } => {
+        Change::Recycled {
+            from, bin: item, ..
+        } => {
             let Some(item) = item else {
                 return Ran::Failed(NOT_SAID.to_owned());
             };
@@ -269,6 +308,7 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
                 Ok(()) => kept(&Change::Recycled {
                     from: from.clone(),
                     bin: None,
+                    restored: Stamp::read(from),
                 }),
                 Err(error) => Ran::Failed(reason(&error)),
             }
@@ -297,7 +337,7 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
             stamp,
             replaced,
         } => {
-            match remove_copy(to, stamp, permanently, bin) {
+            match remove_copy(from, to, stamp, permanently, bin) {
                 Removal::Removed => {}
                 Removal::Refused => return Ran::Refused,
                 Removal::Failed(reason) => return Ran::Failed(reason),
@@ -320,10 +360,7 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
                 bin: item,
             }),
             // Gone for good, or already: there's nothing to bring back.
-            Unmade::Gone => Ran::Done {
-                change: None,
-                note: None,
-            },
+            Unmade::Gone => Ran::Final(change.clone()),
             Unmade::Refused => Ran::Refused,
             Unmade::Failed(reason) => Ran::Failed(reason),
         },
@@ -358,21 +395,38 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
             },
             Emptied::Failed(reason) => Ran::Failed(reason),
         },
-        Change::Recycled { from, .. } => match (bin.recycle)(from) {
-            delete::Outcome::Recycled { bin } => kept(&Change::Recycled {
-                from: from.clone(),
-                bin,
-            }),
-            delete::Outcome::Deleted => Ran::Done {
-                change: None,
-                note: None,
-            },
-            delete::Outcome::Missing => Ran::Failed(no_longer_in(from)),
-            delete::Outcome::NoRecycleBin => {
-                Ran::Failed("Windows wouldn't take it into the Recycle Bin".to_owned())
+        Change::Recycled { from, restored, .. } => {
+            // Only the file the undo put back goes again, not another that has its name since.
+            if let Some(stamp) = restored {
+                match fs::symlink_metadata(from) {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Ran::Failed(no_longer_in(from));
+                    }
+                    Err(error) => return Ran::Failed(io_reason(&error)),
+                    Ok(metadata) if !stamp.matches(&metadata) => {
+                        return Ran::Failed(CHANGED_SINCE_RESTORED.to_owned());
+                    }
+                    Ok(_) => {}
+                }
             }
-            delete::Outcome::Failed(reason) => Ran::Failed(reason),
-        },
+            match (bin.recycle)(from) {
+                delete::Outcome::Recycled { bin } => kept(&Change::Recycled {
+                    from: from.clone(),
+                    bin,
+                    restored: None,
+                }),
+                delete::Outcome::Deleted => Ran::Final(Change::Recycled {
+                    from: from.clone(),
+                    bin: None,
+                    restored: None,
+                }),
+                delete::Outcome::Missing => Ran::Failed(no_longer_in(from)),
+                delete::Outcome::NoRecycleBin => {
+                    Ran::Failed("Windows wouldn't take it into the Recycle Bin".to_owned())
+                }
+                delete::Outcome::Failed(reason) => Ran::Failed(reason),
+            }
+        }
         Change::Moved { from, to, replaced } => {
             let replaced = match make_way(replaced.as_ref(), to, bin) {
                 Ok(replaced) => replaced,
@@ -395,7 +449,10 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
             Err(reason) => Ran::Failed(reason),
         },
         Change::Copied {
-            from, to, replaced, ..
+            from,
+            to,
+            stamp,
+            replaced,
         } => {
             if to.parent().is_some_and(|folder| !is_folder(folder)) {
                 return Ran::Failed(FOLDER_GONE.to_owned());
@@ -417,10 +474,12 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
                         replaced: replaced.clone(),
                     }),
                     // It can't be told later whether the copy has changed, so it isn't undone.
-                    None => Ran::Done {
-                        change: None,
-                        note: None,
-                    },
+                    None => Ran::Final(Change::Copied {
+                        from: from.clone(),
+                        to: to.clone(),
+                        stamp: *stamp,
+                        replaced: replaced.clone(),
+                    }),
                 },
                 Ok(Outcome::Skipped { .. }) => failed(TAKEN.to_owned()),
                 Ok(Outcome::Missing) => failed("the original is no longer there".to_owned()),
@@ -470,7 +529,9 @@ pub fn step_change(step: &Step, done: &Done) -> Option<Change> {
             to: to.clone(),
         }),
         (Step::File { from, .. }, Done::File(outcome)) => file_change(from, outcome, None),
-        (Step::RemoveEmptied(folder), Done::Removed) => Some(Change::RemovedFolder(folder.clone())),
+        (Step::RemoveEmptied { from, .. }, Done::Removed) => {
+            Some(Change::RemovedFolder(from.clone()))
+        }
         _ => None,
     }
 }
@@ -499,22 +560,78 @@ pub fn file_change(from: &Path, outcome: &Outcome, replaced: Option<PathBuf>) ->
             stamp: Stamp::read(to)?,
             replaced: did_replace.then_some(Replaced::InBin(replaced)),
         }),
-        // Moved to another drive, a read-only original stays: undone, the copy goes.
-        Outcome::CopiedOnly { to, .. } => Some(Change::Copied {
+        // Moved to another drive, a read-only original stays: undone, the copy goes, and what it
+        // replaced comes back.
+        Outcome::CopiedOnly {
+            to,
+            replaced: did_replace,
+            ..
+        } => Some(Change::Copied {
             from,
             to: to.clone(),
             stamp: Stamp::read(to)?,
-            replaced: None,
+            replaced: did_replace.then_some(Replaced::InBin(replaced)),
         }),
         _ => None,
     }
 }
 
-/// The first drive of those `changes` are on that isn't there, as a card taken out: they can't
-/// be undone until it's back. Asks the drives, so call it off the UI thread.
-pub fn missing_drive(changes: &[Change]) -> Option<PathBuf> {
+/// Whether the original of the copy `change` made is where it was, as it was then, so the copy
+/// isn't the only one of it: only then is a copy deleted for good. `None` for a change that made
+/// no copy. Asks the drive, so call it off the UI thread.
+pub fn original_is_there(change: &Change) -> Option<bool> {
+    match change {
+        Change::Copied { from, stamp, .. } => Some(original_problem(from, stamp).is_none()),
+        _ => None,
+    }
+}
+
+/// The cards and drives `changes` are on, each by its volume's serial number now, for telling
+/// later whether it's still the same one there. Asks the drives, so call it off the UI thread.
+pub fn volumes(changes: &[Change]) -> Vec<Volume> {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    roots_of(changes)
+        .into_iter()
+        .filter_map(|root| {
+            let serial = crate::browse::volume_serial(&root)?;
+            Some(Volume { root, serial })
+        })
+        .collect()
+}
+
+/// What keeps `changes` from being undone or redone until the user does something: a drive they
+/// are on that isn't there, as a card taken out, or that's another card or drive than the one
+/// `volumes` says they were on. Asks the drives, so call it off the UI thread.
+pub fn drive_problem(changes: &[Change], volumes: &[Volume]) -> Option<DriveProblem> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    drive_problem_with(changes, volumes, crate::browse::volume_serial)
+}
+
+/// [`drive_problem`], with `serial_of` reading a volume's serial number.
+fn drive_problem_with(
+    changes: &[Change],
+    volumes: &[Volume],
+    serial_of: impl Fn(&Path) -> Option<u32>,
+) -> Option<DriveProblem> {
+    for root in roots_of(changes) {
+        if fs::metadata(&root).is_err() {
+            return Some(DriveProblem::Missing(root));
+        }
+        // A volume whose serial can't be read, then or now, can't be told from another.
+        let was = volumes.iter().find(|volume| volume.root == root);
+        if let Some(was) = was
+            && serial_of(&root).is_some_and(|serial| serial != was.serial)
+        {
+            return Some(DriveProblem::Other(root));
+        }
+    }
+    None
+}
+
+/// The tops of the drives `changes` are on, each once.
+fn roots_of(changes: &[Change]) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in changes
         .iter()
@@ -525,7 +642,7 @@ pub fn missing_drive(changes: &[Change]) -> Option<PathBuf> {
             roots.push(root);
         }
     }
-    roots.into_iter().find(|root| fs::metadata(root).is_err())
+    roots
 }
 
 /// The top of the drive `path` is on, as `E:\`; `None` for a path that isn't full.
@@ -661,15 +778,25 @@ enum Removal {
     Failed(String),
 }
 
-/// Removes the copy at `to`, unless it has changed since it was made, as `stamp` says it was:
-/// to the Recycle Bin, or with `permanently`, for good.
-fn remove_copy(to: &Path, stamp: &Stamp, permanently: bool, bin: &RecycleBin) -> Removal {
+/// Removes the copy at `to` of the file at `from`, unless it has changed since it was made, as
+/// `stamp` says it was: to the Recycle Bin, or with `permanently`, for good, but only while its
+/// original is there as it was, so it's never the last one.
+fn remove_copy(
+    from: &Path,
+    to: &Path,
+    stamp: &Stamp,
+    permanently: bool,
+    bin: &RecycleBin,
+) -> Removal {
     match fs::symlink_metadata(to) {
         // Gone already: nothing to remove.
         Err(error) if error.kind() == ErrorKind::NotFound => return Removal::Removed,
         Err(error) => return Removal::Failed(io_reason(&error)),
         Ok(metadata) if !stamp.matches(&metadata) => return Removal::Failed(CHANGED.to_owned()),
         Ok(_) => {}
+    }
+    if permanently && let Some(why) = original_problem(from, stamp) {
+        return Removal::Failed(why);
     }
     let outcome = if permanently {
         (bin.delete_permanently)(to)
@@ -682,6 +809,19 @@ fn remove_copy(to: &Path, stamp: &Stamp, permanently: bool, bin: &RecycleBin) ->
         }
         delete::Outcome::NoRecycleBin => Removal::Refused,
         delete::Outcome::Failed(reason) => Removal::Failed(reason),
+    }
+}
+
+/// Why the original of a copy, at `from`, isn't as the copy is, `stamp`: gone, or changed since,
+/// which leaves the copy the only one of it as it was. `None` when it's there as it was.
+fn original_problem(from: &Path, stamp: &Stamp) -> Option<String> {
+    match fs::metadata(from) {
+        Ok(metadata) if stamp.matches(&metadata) => None,
+        Ok(_) => Some(ORIGINAL_CHANGED.to_owned()),
+        Err(_) => Some(format!(
+            "its original is no longer in {}, so it stays",
+            folder_name(from)
+        )),
     }
 }
 
@@ -1154,14 +1294,8 @@ mod tests {
         assert_eq!(undone(&change, &bin), Ran::Refused);
         assert!(saved.exists());
         let gone = with(&bin, |recycle_bin| undo(&change, true, recycle_bin));
-        assert_eq!(
-            gone,
-            Ran::Done {
-                change: None,
-                note: None
-            },
-            "nothing to bring back"
-        );
+        assert_eq!(gone, Ran::Final(change.clone()), "nothing to bring back");
+        assert_eq!(change.effects(true).gone, std::slice::from_ref(&saved));
         assert!(!saved.exists());
 
         let Change::MadeFile { stamp, .. } = change else {
@@ -1294,12 +1428,20 @@ mod tests {
         let change = Change::Recycled {
             from: photo.clone(),
             bin: item,
+            restored: None,
         };
 
         let back = kept_by(undone(&change, &bin));
 
         assert_eq!(read(&photo), "the photo");
         assert!(bin.names().is_empty());
+        assert!(matches!(
+            back,
+            Change::Recycled {
+                restored: Some(_),
+                ..
+            }
+        ));
         let again = kept_by(redone(&back, &bin));
         assert!(!photo.exists());
         assert!(matches!(again, Change::Recycled { bin: Some(_), .. }));
@@ -1310,8 +1452,105 @@ mod tests {
         let unsaid = Change::Recycled {
             from: photo,
             bin: None,
+            restored: None,
         };
         assert_eq!(undone(&unsaid, &bin), Ran::Failed(NOT_SAID.to_owned()));
+    }
+
+    #[test]
+    fn a_photo_put_back_goes_again_only_as_it_was_put_back() {
+        let (_dir, photo, arw) = card();
+        let bin = TestBin::new();
+        let delete::Outcome::Recycled { bin: item } = bin.recycle(&photo) else {
+            panic!("recycled");
+        };
+        let change = Change::Recycled {
+            from: photo.clone(),
+            bin: item,
+            restored: None,
+        };
+        let back = kept_by(undone(&change, &bin));
+        // Moved away since, and another file took its name.
+        fs::rename(&photo, arw.join("DSC00001.ARW")).unwrap();
+        fs::write(&photo, "another photo, of the same name").unwrap();
+
+        assert_eq!(
+            redone(&back, &bin),
+            Ran::Failed(CHANGED_SINCE_RESTORED.to_owned())
+        );
+
+        assert_eq!(read(&photo), "another photo, of the same name");
+        assert!(bin.names().is_empty());
+        fs::remove_file(&photo).unwrap();
+        assert_eq!(
+            redone(&back, &bin),
+            Ran::Failed("it's no longer in DCIM".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_copy_is_deleted_for_good_only_while_its_original_is_there() {
+        let (_dir, photo, arw) = card();
+        let bin = TestBin::new();
+        let to = arw.join("DSC00001.ARW");
+        fileops::copy_to(&photo, &to).unwrap();
+        let change = Change::Copied {
+            from: photo.clone(),
+            to: to.clone(),
+            stamp: Stamp::read(&to).unwrap(),
+            replaced: None,
+        };
+        let for_good = |change: &Change| with(&bin, |recycle_bin| undo(change, true, recycle_bin));
+        assert_eq!(original_is_there(&change), Some(true));
+        assert_eq!(original_is_there(&Change::MadeFolder(arw.clone())), None);
+
+        // The original changed since: the copy is the only one as it was.
+        fs::write(&photo, "the photo, edited since").unwrap();
+        assert_eq!(original_is_there(&change), Some(false));
+        assert_eq!(for_good(&change), Ran::Failed(ORIGINAL_CHANGED.to_owned()));
+        // Or it's gone.
+        fs::remove_file(&photo).unwrap();
+        assert_eq!(
+            for_good(&change),
+            Ran::Failed("its original is no longer in DCIM, so it stays".to_owned())
+        );
+        assert_eq!(read(&to), "the photo");
+        // To the Recycle Bin it goes all the same: it can come back from there.
+        kept_by(undone(&change, &bin));
+        assert_eq!(bin.names(), ["DSC00001.ARW"]);
+    }
+
+    #[test]
+    fn a_read_only_original_that_stayed_puts_back_what_its_copy_replaced() {
+        let (_dir, photo, arw) = card();
+        let bin = TestBin::new();
+        // Moved to another drive with Replace: the file there went to the Recycle Bin, and the
+        // protected original stayed.
+        let to = arw.join("DSC00001.ARW");
+        fs::write(&to, "older").unwrap();
+        let delete::Outcome::Recycled { bin: item } = bin.recycle(&to) else {
+            panic!("recycled");
+        };
+        fs::copy(&photo, &to).unwrap();
+        let outcome = Outcome::CopiedOnly {
+            to: to.clone(),
+            reason: fileops::READ_ONLY.to_owned(),
+            replaced: true,
+        };
+        let change = file_change(&photo, &outcome, item).unwrap();
+        assert!(matches!(
+            &change,
+            Change::Copied {
+                replaced: Some(Replaced::InBin(Some(_))),
+                ..
+            }
+        ));
+
+        kept_by(undone(&change, &bin));
+
+        assert_eq!(read(&to), "older");
+        assert_eq!(read(&photo), "the photo");
+        assert_eq!(bin.names(), ["DSC00001.ARW"], "the copy went there");
     }
 
     #[test]
@@ -1348,9 +1587,14 @@ mod tests {
             existing: copy.clone(),
         });
         assert_eq!(step_change(&file, &there), None, "nothing changed");
+        let emptied = Step::RemoveEmptied {
+            from: arw.clone(),
+            to: photo.with_file_name("Sorted"),
+        };
+        assert_eq!(step_change(&emptied, &Done::NotEmpty), None);
         assert_eq!(
-            step_change(&Step::RemoveEmptied(arw.clone()), &Done::NotEmpty),
-            None
+            step_change(&emptied, &Done::Removed),
+            Some(Change::RemovedFolder(arw.clone()))
         );
     }
 
@@ -1375,16 +1619,36 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_drive_a_change_is_on_when_it_is_gone() {
+    fn finds_the_drive_a_change_is_on_when_it_is_gone_or_another() {
         let dir = tempfile::tempdir().unwrap();
         let change = Change::MadeFolder(dir.path().join("New folder"));
+        let changes = std::slice::from_ref(&change);
+        let root = roots_of(changes).remove(0);
+        let was = [Volume {
+            root: root.clone(),
+            serial: 0x1234_5678,
+        }];
 
-        assert_eq!(missing_drive(std::slice::from_ref(&change)), None);
+        assert_eq!(drive_problem(changes, &[]), None);
+        assert_eq!(
+            drive_problem_with(changes, &was, |_| Some(0x1234_5678)),
+            None
+        );
+        // Another card in the reader has another serial number.
+        assert_eq!(
+            drive_problem_with(changes, &was, |_| Some(0x0bad_cafe)),
+            Some(DriveProblem::Other(root.clone()))
+        );
+        // One that can't be read, then or now, can't be told from another.
+        assert_eq!(drive_problem_with(changes, &was, |_| None), None);
+        assert_eq!(drive_problem_with(changes, &[], |_| Some(1)), None);
         assert_eq!(drive_root(Path::new("relative")), None);
         #[cfg(windows)]
         assert_eq!(
             drive_root(Path::new(r"E:\DCIM\DSC00001.ARW")),
             Some(PathBuf::from(r"E:\"))
         );
+        #[cfg(windows)]
+        assert!(volumes(changes).iter().all(|volume| volume.root == root));
     }
 }

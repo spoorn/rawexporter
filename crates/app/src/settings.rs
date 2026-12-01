@@ -240,6 +240,9 @@ pub struct Settings {
     /// The looks the user saved, My looks, in the order they were saved.
     #[serde(deserialize_with = "looks_that_read")]
     pub my_looks: Vec<SavedLook>,
+    /// The id the last look saved was given. A look saved after takes the next, never one a
+    /// look deleted had, which an edit, its history or Previous may still pick it by.
+    pub last_look_id: u64,
 }
 
 impl Default for Settings {
@@ -257,6 +260,7 @@ impl Default for Settings {
             side_by_side: false,
             move_by_format: MoveSettings::default(),
             my_looks: Vec::new(),
+            last_look_id: 0,
         }
     }
 }
@@ -278,6 +282,8 @@ impl Settings {
             .tree_width
             .clamp(*TREE_WIDTHS.start(), *TREE_WIDTHS.end());
         settings.my_looks = tidy_looks(std::mem::take(&mut settings.my_looks));
+        let highest = settings.my_looks.iter().map(|look| look.id).max();
+        settings.last_look_id = settings.last_look_id.max(highest.unwrap_or(0));
         settings
     }
 
@@ -411,6 +417,7 @@ mod tests {
                     },
                 ],
             }],
+            last_look_id: 3,
         }
     }
 
@@ -441,6 +448,8 @@ mod tests {
             .collect();
         // The one with an id taken gets one of its own, and its grade is kept within range.
         assert_eq!(looks, [(4, "Teal", 20.0), (5, "Same id", 100.0)]);
+        // A look saved next takes an id after theirs.
+        assert_eq!(settings.last_look_id, 5);
 
         fs::write(&file, r#"{ "theme": "light", "my_looks": "none" }"#).unwrap();
         let settings = Settings::load(&file);

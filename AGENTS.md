@@ -84,16 +84,19 @@ tool has been removed, and its code is the start of `core`:
 - `crates/core/src/metadata.rs` copies the ARW's standard EXIF fields with
   `kamadak-exif`, dropping MakerNotes.
 - `crates/core/src/export.rs` writes an ARW's embedded JPEG to a file of its
-  own, through `fileops::write_new`, never over a file made meanwhile. Copy
-  as JPEG makes an ARW's JPEG with it; it becomes the app's ARW → JPEG action
-  too.
+  own, through `fileops::write_new`, never over anything, even a file made
+  meanwhile. Copy as JPEG makes an ARW's JPEG with it; it becomes the app's
+  ARW → JPEG action too, which will replace a file only through the Recycle
+  Bin.
 
 For the explorer, `core` also has:
 
 - `crates/core/src/format.rs`: the four formats, recognized by extension and
   by their first bytes.
 - `crates/core/src/browse/`: the drive list and whether it has changed
-  (`drives_changed`), what kind of drive a path is on (`drive_kind`), folder
+  (`drives_changed`), what kind of drive a path is on (`drive_kind`), a
+  volume's serial number (`volume_serial`), which tells one card from another
+  in the same reader, folder
   listings and sort orders, and `shot_key`, which says which files of a
   folder are one shot: the file name without its extension, in lower case. A
   listing has folders and photos, or with `ListOptions::all_files`, as the
@@ -118,8 +121,20 @@ For the explorer, `core` also has:
   folder with a rename that never replaces a file (`MoveFileExW` without
   `MOVEFILE_REPLACE_EXISTING`, in `fileops/windows.rs`, given both paths in
   their `\\?\` form so a path of any length goes; a hard link elsewhere, for
-  the tests). To another drive it copies, reads the copy back to check its
-  CRC-32, and only then removes the original. A file of the same name is
+  the tests). To another drive it copies, named streams too, as the
+  `Zone.Identifier` mark of a file from the internet (`named_streams`,
+  `FindFirstStreamW`), reads the copy back to check its CRC-32, and only then
+  removes the original. Meanwhile it holds the original open, on Windows for
+  reading alone (`open_to_move`: `FILE_SHARE_READ`, with the right to
+  delete), so nothing else can write to it, delete it or put another file in
+  its place, and it removes it through that handle (`delete_open`, a
+  `FileDispositionInfo`): what goes is what was copied. Elsewhere, for the
+  tests, it removes it by its path only while that's the same file,
+  unchanged (`CHANGED_WHILE_MOVED`). An original whose streams of its own the
+  other drive can't keep, as a card's FAT can't, stays (`STREAMS_STAY`);
+  `Zone.Identifier` alone is dropped there, as Explorer drops it. An original
+  that stays, as a read-only one, says whether its copy replaced a file
+  (`Outcome::CopiedOnly`'s `replaced`). A file of the same name is
   skipped, kept beside it with a number, or replaced (`OnConflict`), sent to
   the Recycle Bin through the recycle step it's given, which in the app is
   `delete::recycle`. A paste or a drop merges instead (`OnConflict::Merge`):
@@ -145,30 +160,39 @@ For the explorer, `core` also has:
   (`MoveFolder`); otherwise the folders are made (`MakeFolder`, which merges
   into one of the same name), each file is moved or copied, merging (`File`),
   and for a move, each folder it emptied is removed once nothing is left in
-  it, the deepest first (`RemoveEmptied`; never a recursive delete). A file of
+  it, the deepest first, and only once the folder it was emptied into is
+  there (`RemoveEmptied { from, to }`; never a recursive delete). A file of
   the folder's name in the way, or a copy into the folder it's in, gives it a
   number at the end of its name, as `2026.11.29 (2)`. Links and junctions
-  aren't followed: they stay. `run_step` runs one step; a `MoveFolder` that
-  meets another drive hands back the steps that take its place
-  (`Done::Planned`), as the drive can't be told from the paths for certain.
+  aren't followed: they stay. Planning stops once its Cancel is set
+  (`CANCELLED`). `run_step` runs one step; a `MoveFolder` that meets another
+  drive hands back the steps that take its place (`Done::Planned`), as the
+  drive can't be told from the paths for certain.
 - `crates/core/src/undo.rs`: undoing and redoing what the file commands
   changed. A `Change` is one change: files renamed (a shot's formats
   together), a folder made, a folder a move emptied and removed, a file sent
-  to the Recycle Bin, a file moved or a folder moved whole, a copy made, with
-  its `Stamp` (size and modified time), or a file made, as Save as JPEG
-  writes one (`MadeFile`, from `made_file`), which an undo sends to the
-  Recycle Bin and a redo puts back from there. A move or copy that replaced a
-  file keeps where it went in the Recycle Bin (`Replaced`). `undo` and `redo`
+  to the Recycle Bin (with its `Stamp` once an undo put it back, `restored`,
+  so a redo deletes nothing else of its name), a file moved or a folder moved
+  whole, a copy made, with its `Stamp` (size and modified time), or a file
+  made, as Save as JPEG writes one (`MadeFile`, from `made_file`), which an
+  undo sends to the Recycle Bin and a redo puts back from there. A move or
+  copy that replaced a file keeps where it went in the Recycle Bin
+  (`Replaced`), a move whose read-only original stayed too. `undo` and `redo`
   run one, against a `RecycleBin` of closures (recycle, delete for good,
   restore), and say what became of it (`Ran`): done, with the change to keep
-  for going the other way; failed, with why; or a copy Windows wouldn't take
+  for going the other way; done for good, with nothing to keep (`Final`), as
+  a JPEG deleted for good; failed, with why; or a copy Windows wouldn't take
   into the Recycle Bin (`Refused`). Nothing goes over anything: a name taken
   now, a copy changed since, a folder with something in it, or a file no
-  longer in the Recycle Bin fails the change. `step_change` and `file_change`
-  say what a step of a paste or drop, or a file moved or copied, changed, and
-  `Change::effects` what undoing or redoing it did to what's where, for the
-  browser. `missing_drive` finds a drive the changes are on that's gone, as a
-  card taken out.
+  longer in the Recycle Bin fails the change. A copy is deleted for good only
+  while its original is where it was, as it was (`original_is_there`), so
+  it's never the last one. `step_change` and `file_change` say what a step of
+  a paste or drop, or a file moved or copied, changed, and `Change::effects`
+  what undoing or redoing it did to what's where, for the browser. `volumes`
+  reads the serial number of each card or drive the changes are on, and
+  `drive_problem` finds one that's gone, as a card taken out
+  (`DriveProblem::Missing`), or that's another one now, as another card in
+  the same reader (`DriveProblem::Other`).
 - `crates/core/src/clipboard.rs`: the clipboard's files, and a photo's
   picture. `put_files` puts files there as Explorer's Copy does
   (`CF_HDROP`), or as its Cut, with "Preferred DropEffect" saying move, and
@@ -239,7 +263,9 @@ For the explorer, `core` also has:
   `IDragSourceHelper2` with drop descriptions allowed. `register_drop_target`
   puts the app's drop target on the window in place of GPUI's
   (`RevokeDragDrop`, then `RegisterDragDrop`): it reads the paths
-  (`clipboard::paths_in`), asks the app's `DropHandler` at each move, sets
+  (`clipboard::paths_in`, which reads a list in UTF-16, or one an old program
+  wrote in the ANSI code page in that code page, `MultiByteToWideChar`), asks
+  the app's `DropHandler` at each move, sets
   the effect and the drop description, has `IDropTargetHelper` draw the
   drag's picture over the window, and once the app takes a move, tells the
   source `DROPEFFECT_NONE` and a "Performed DropEffect" of none, with a
@@ -290,7 +316,9 @@ For the explorer, `core` also has:
   `looks` are the 38 built-in
   looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
   anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
-  photo, with its EXIF, Orientation 1 and its modified time. The engine is a
+  photo, with its EXIF, Orientation 1 and its modified time; `edited_jpeg`
+  puts what a PNG has transparent over white (`over_white`), as a JPEG has no
+  transparency and the colors under it aren't to show. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
 
@@ -328,7 +356,8 @@ in `crates/app/src/browser/`:
   constructor calls the browser's `start_drag` (`StartDrag`): it selects the
   entry alone unless it's selected, as a right-click does, and hands the
   selection, with `drag_picture` of the thumbnail pressed on if the grid has
-  it, to `System::drag`. The end comes back through a channel
+  it, to `System::drag`, unless a job runs (`busy`), which drags nothing out
+  and says so. The end comes back through a channel
   (`async-channel`) to a task, which lists the folder again. Each view marks
   where files can be dropped as it draws (`mark`, a `canvas` inserting a
   `Normal` hitbox): folders' tiles and rows (`Zone::Folder`), drives and
@@ -372,23 +401,32 @@ in `crates/app/src/browser/`:
 - `undo_stack.rs`: `UndoStack`, the history Undo and Redo go through, the
   last 100 actions (`LIMIT`), each an `Action` of an `ActionKind` (Rename,
   New Folder, Delete, Move, Move by Format, Copy, Save as JPEG) with the
-  `Change`s it made;
+  `Change`s it made, an id it's given as it's kept (`record`), and the
+  `Volume`s its changes were on, read after (`note_volumes`), which the parts
+  it splits into keep too;
   `ActionKind::label` names the Edit menu's items, as `Undo Move`. A new
   action ends what can be redone (`record`), as a delete for good does
   (`clear_redo`). An action is taken off to run (`take`), and `settle` sorts
-  out what became of each change: what went goes on the other stack, what the
-  job didn't get to, or copies Windows wouldn't recycle, go back to try again
-  (`put_back`), and what failed is dropped. `notice` says how it went, naming
-  what couldn't be undone. UI-free and unit-tested.
+  out what became of each change: what went goes on the other stack, what
+  went for good (`went_for_good`, as a JPEG deleted for good) is only said,
+  what the job didn't get to, or copies Windows wouldn't recycle, go back to
+  try again (`put_back`), and what failed is dropped. `notice` says how it
+  went, naming what couldn't be undone. UI-free and unit-tested.
 - `undo.rs`: Undo and Redo in the browser. Each command that changes files
   records what it changed (`record`): Rename…, New Folder… and Save as JPEG
   (`undo::made_file`) in `file_commands.rs`, a delete as its job ends, and
   Move by Format, Move to…, Copy to…, a paste and a drop from their dialogs'
-  events. `take_back` first looks, in the background, for a drive the action
-  is on that's gone (`undo::missing_drive`), which keeps it for when the
-  drive's back, and for copies an undo removes, or a JPEG Save as JPEG made,
-  whether their drive has a Recycle Bin; where it hasn't, the Delete dialog
-  asks first (`ask_to_delete_copies`). `run_history`
+  events; `record` then reads the serial numbers of the cards and drives the
+  changes are on in the background (`undo::volumes`). `take_back` first
+  looks, in the background, for a drive the action is on that's gone, or
+  that's another card or drive than it was (`undo::drive_problem`), which
+  keeps it for when the right one's back, and for copies an undo removes, or
+  a JPEG Save as JPEG made, whether their drive has a Recycle Bin; where it
+  hasn't, the Delete dialog asks first (`ask_to_delete_copies`), once it has
+  looked in the background which copies can be deleted for good
+  (`to_delete`): a JPEG Save as JPEG made, and a copy whose original is
+  there as it was. A copy whose original has gone or changed isn't offered:
+  the undo leaves it, saying why. `run_history`
   runs the changes as a job, the last first for an undo, a change at a time
   in the background; a copy Windows won't recycle stops it to ask. Then
   `finish_history` puts back what's left, and `show_effects` shows the
@@ -396,7 +434,8 @@ in `crates/app/src/browser/`:
   what's gone through `forget_deleted`, and what came back by listing the
   open folder again with it selected (`refresh_selecting_all`), or in the
   viewer, opening the photo that came back (`open_when_listed`). The browser
-  stays in its folder, unless that folder went.
+  stays in its folder, unless that folder went: then it goes up to the
+  nearest folder above it that the action didn't remove too.
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
   other views. `job_status` in `status_bar.rs` draws the job, with its bar
   and Cancel, for both status bars. The tree's logic is the UI-free
@@ -474,8 +513,10 @@ in `crates/app/src/viewer/`:
   map at 0%, a vignette's shape without one, or a look at 0% don't.
   `is_unsaved` says whether leaving would lose an edit that changes the photo
   and isn't what was last saved (`mark_saved`).
-- `my_looks.rs`: My looks, kept in the settings (`SavedLook`): `save`,
-  `rename` and `delete` through `AppSettings::update`, the names a look
+- `my_looks.rs`: My looks, kept in the settings (`SavedLook`): `save`, which
+  gives a look an id no look has had (`last_look_id`), as a look deleted may
+  still be picked in an edit by its id, `rename` and `delete` through
+  `AppSettings::update`, the names a look
   can't take (`names_taken`: the built-in looks' and the others of My
   looks'), the one a new look is offered (`offered_name`, `My look`, then
   numbered), and the dialog that asks before deleting one (`ask_to_delete`).
@@ -520,8 +561,10 @@ in `crates/app/src/viewer/`:
   reach wider than itself and `Window::on_mouse_event` (`curve_pressed`,
   `curve_dragged`, `curve_released`), and draws the points a drag has
   (`CurveDrag`), so one on the straight line doesn't vanish while dragged.
-  The looks' thumbnails are made in the background of the fitted picture
-  shrunk to 288 pixels (`set_source`), each look alone through its table, My
+  The looks' thumbnails are made in the background of the photo edited's
+  fitted picture shrunk to 288 pixels (`set_source`; another photo, as
+  another format of the shot edited alone, gets its own), each look alone
+  through its table, My
   looks' among them; that picture is kept, so a look saved later gets its own
   (`make_thumbnails_of_mine`), and a look deleted lets go of its.
   `take_images` hands them over as edit mode ends, for their copies on the
@@ -576,8 +619,11 @@ it is (`count_histogram`). `done_editing` leaves at once, or asks first
 (`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
 close the photo. `SaveEdit` asks the browser for the name dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
-formats shown that can be. Once the name is given, the browser saves as a job
-and calls `saving`, which marks the edit saved and goes on as `then` said.
+formats shown that can be, and the panel the edit is of. Once the name is
+given, the browser saves as a job, and once every JPEG is saved, calls
+`saved`, which marks the edit saved, if it's of the panel still open, and
+goes on as `then` said, asking first if the edit has changed meanwhile. A
+save that fails, or is cancelled, leaves the edit open and unsaved.
 Save as Look… goes to the panel (`save_as_look`), which asks for the name
 itself, as a look is no file. The edit left is kept for Previous in the
 `PreviousEdit` global. While editing, stepping is off (the keys go on to the
@@ -629,10 +675,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
   once: it counts what it's given in the background (`count`: each file is a
   `Step::File`, each folder `folders::plan_folder`'s steps; links and whole
   drives are left out, and a move of what's in the folder already is
-  dropped), then runs the steps one at a time in the background, with a
-  progress bar by bytes and Cancel between steps, putting the steps a
-  `MoveFolder` hands back before the next, and skipping what goes into a
-  folder that couldn't be made. It tells the browser through
+  dropped; Cancel stops the counting too), then runs the steps one at a
+  time in the background, with a progress bar by bytes and Cancel between
+  steps, putting the steps a `MoveFolder` hands back before the next, and
+  skipping what goes into a folder that couldn't be made, and the removal of
+  a folder whose contents were to go there. It tells the browser through
   `TransferEvent`: `Finished { folders, gone, moved, cancelled, troubles,
   notice, copies, changes }`, so the folder is listed again, the tree lists
   the folders that changed, the viewer steps on from what's gone, the browser
@@ -665,7 +712,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   whenever they change. A missing or damaged file gives the defaults;
   unknown fields are ignored and sizes out of range are clamped. A look that
   can't be read is left out alone (`looks_that_read`), and the looks read are
-  kept within their sliders, each with an id of its own (`tidy_looks`). Tests
+  kept within their sliders, each with an id of its own (`tidy_looks`), the
+  last id given never lower than theirs (`last_look_id`). Tests
   pass no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
   components, and the Keyboard Shortcuts dialog.
@@ -678,7 +726,9 @@ Around the explorer and the viewer, in `crates/app/src/`:
   couldn't be deleted (`report_failures`). The browser asks the bin, opens the
   dialog and deletes in the background, one delete at a time. The same dialog
   asks before an undo deletes copies for good (`open_copies_dialog`): all or
-  none, no ticks, saying where the originals stay.
+  none, no ticks, saying where the originals stay (`CopiesOf::Originals`), or
+  for the JPEGs Save as JPEG made, that the photos stay (`CopiesOf::Photos`),
+  and how many copies stay as their originals have gone or changed.
 - `move_by_format.rs`: the Move by Format dialog (`open_dialog`), and the
   move itself, which makes each format's folder, then moves its photos one at
   a time in the background through `core::fileops`, files replaced going to
@@ -1122,10 +1172,12 @@ mean rewriting `crates/app`.
   moves in one rename, all or nothing, as when a file in it is open;
   otherwise its folders are made, its files moved or copied one by one, and
   the folders a move emptied removed, those with something left staying,
-  named in the report. Links and junctions, and whole drives, are left out
+  named in the report, as are those whose folder where they went couldn't be
+  made. Links and junctions, and whole drives, are left out
   and named; what's moved into the folder it's in already is skipped. The
-  dialog counts the files first ("Counting files…"), then shows its progress
-  by bytes, with Cancel between files, or at once during a copy; the report
+  dialog counts the files first ("Counting files…"), which Cancel stops too,
+  then shows its progress by bytes, with Cancel between files, or at once
+  during a copy; the report
   says what went, what was there already and what took a number, and what
   didn't go as asked. If the open folder, or one above it, moved, the browser
   goes with it.
@@ -1133,7 +1185,8 @@ mean rewriting `crates/app`.
   folders too, or the entry pressed alone, selected first, if it isn't
   selected. The pointer carries the thumbnail of the photo pressed on, if
   the grid has it, with the number of items in a blue badge for several;
-  without one, Windows draws its own. The program it's dropped on decides:
+  without one, Windows draws its own. Nothing drags out while a job runs,
+  and a notification says it waits. The program it's dropped on decides:
   Explorer moves on the same drive and copies to another, the keys choosing.
   The app removes nothing for a drag: a program that copies and asks for the
   originals to go is told no, and a notification says they stayed. Once the
@@ -1161,9 +1214,9 @@ mean rewriting `crates/app`.
   nothing on the clipboard, and the JPEGs made stay in the temp folder until
   they're a day old; a delete says how many went, and offers none Windows
   wouldn't recycle for deleting for good. Meanwhile Cut, Copy, Copy as JPEG,
-  Paste, Copy Path, Rename…, the moves and copies, Delete…, New Folder…, Undo
-  and Redo are greyed out, their keys too; browsing, selecting and viewing
-  photos go on.
+  Paste, Copy Path, Rename…, the moves and copies, Move by Format, Delete…,
+  New Folder…, Undo and Redo are greyed out, their keys too, and nothing
+  drags out; browsing, selecting and viewing photos go on.
 - Undo and Redo: Undo (Ctrl+Z) takes back the last action of the commands
   that change files, and Redo (Ctrl+Y or Ctrl+Shift+Z) does it again: Rename…,
   New Folder…, Delete… to the Recycle Bin, Move by Format, Move to…, Copy
@@ -1190,9 +1243,18 @@ mean rewriting `crates/app`.
   the one just deleted. On a drive without a Recycle Bin, as a card, undoing
   a copy asks first, with the Delete dialog, all or none, then deletes the
   copies for good, or with Cancel keeps it to undo; copies Windows won't
-  recycle on a drive with one are asked about the same way. With a drive the
-  action is on gone, as a card taken out, nothing runs and the notification
-  asks for it back, as `Undo Move needs E:\`. A new action, or a delete for
+  recycle on a drive with one are asked about the same way. Only copies whose
+  originals are where they were, as they were, are deleted for good: one
+  whose original has gone or changed is the last of it, so it stays, the
+  dialog says how many do, and the notification names them. Undoing a Save
+  as JPEG there deletes the JPEG for good the same way, saying the photo
+  stays, and says it's removed. With a drive the action is on gone, as a
+  card taken out, nothing runs and the notification asks for it back, as
+  `Undo Move needs E:\`; with another card or drive in its place, told by
+  its serial number, it asks for the one the files were on, as `Undo Move
+  needs the card or drive that was E:\`. A photo deleted again by Redo goes
+  only as it was put back: another file that has its name since stays. A new
+  action, or a delete for
   good, ends what can be redone. Cut, Copy, Copy as JPEG and Copy Path change
   no files and aren't in the history, nor is a drag out, which the program
   dropped on does. The history lasts until the app closes.
@@ -1266,14 +1328,17 @@ mean rewriting `crates/app`.
   a name, `DSC01234 edit` first, numbered while the folder shows the name
   taken, and saves the full-size photo graded, each pixel exactly, as a JPEG
   of quality 95 beside it, with its EXIF, Orientation 1 and the photo's
-  modified time, never over anything: a job, which Undo takes back after
-  editing. The JPEG joins the folder. Copy (Ctrl+C, Ctrl+Shift+C or the
+  modified time, over white where a PNG is transparent, never over anything:
+  a job, which Undo takes back after editing. The JPEG joins the folder. Only
+  once every JPEG is saved does the edit count as saved; one that fails or is
+  cancelled leaves it open, still to save. Copy (Ctrl+C, Ctrl+Shift+C or the
   panel's Copy) puts a JPEG of the edit on the clipboard, as Copy as JPEG
   does, `DSC01234 edit.jpg` with its picture promised; with nothing changed,
   they copy the photo as outside edit mode. Esc, E or Done leaves; with an
   edit that changes the photo and isn't saved as it is, a dialog asks first:
-  Save as JPEG… (Enter), Discard, or Keep Editing (Esc). Close Photo asks the
-  same, then closes. An edit isn't kept with its photo: it lasts while edit
+  Save as JPEG… (Enter), which leaves once the JPEG is saved, Discard, or Keep
+  Editing (Esc). Close Photo asks the same, then closes, once saved. An edit
+  isn't kept with its photo: it lasts while edit
   mode is open, and Previous carries the last one to the next photo.
 - Edit mode's other sections, closed at first, each staying open or closed
   for the session once clicked: the color mixer (a swatch for each of eight
@@ -1459,8 +1524,11 @@ mean rewriting `crates/app`.
 - JPEG: `jpeg-decoder`, which can decode at 1/2, 1/4 or 1/8 size, so a
   thumbnail of a 24 MP JPEG needs about 1 MB of pixels instead of 76 MB. Its
   `scale` stops when either axis covers its target, so pass the desired long
-  side for both axes. Lossless JPEG has no scaled decode. The decoder's
-  `rayon` feature is off, since thumbnails already run in parallel.
+  side for both axes. Lossless JPEG has no scaled decode; its samples of
+  more than 8 bits come in the machine's byte order, each of as many bits as
+  the frame header says (`jpeg::frame_at`), which the decoder doesn't, and
+  are scaled to 8 by them. The decoder's `rayon` feature is off, since
+  thumbnails already run in parallel.
 - PNG, and resizing: the `image` crate.
 - Color: display as 8-bit sRGB, converting from the file's color information
   (ICC profile, HEIF color profile, EXIF color space). The a6700 can also
@@ -1541,12 +1609,17 @@ These are original photos. Every action follows these rules:
   with the rename that never replaces, as `fileops::write_new` does for Copy
   as JPEG, `export_embedded_jpeg` and Save as JPEG. A move across
   volumes copies, verifies, then removes the source: `core::fileops` copies
-  to a temp file named with a dot, reads it back against the CRC-32 taken
-  while copying, gives it the source's modified and created times, renames
-  it into place with the rename that never replaces, and then removes the
-  source. A read-only source, as a photo protected in the camera, isn't
-  removed, on any system, so WSL's tests try that too. The read-back may come
-  from Windows' cache rather than the disk.
+  to a temp file named with a dot, with the source's named streams, reads it
+  back against the CRC-32 taken while copying, gives it the source's
+  modified and created times, renames it into place with the rename that
+  never replaces, and then removes the source. From the copy to the removal
+  the source is held open, for reading alone, so nothing can write to it or
+  put another file in its place, and it's removed through that handle: what
+  goes is what was copied. A source another program has open to write to
+  isn't moved. A read-only source, as a photo protected in the camera, isn't
+  removed, on any system, so WSL's tests try that too, nor is one whose
+  streams of its own the destination can't keep, as a card's FAT can't. The
+  read-back may come from Windows' cache rather than the disk.
 - Replacing a file goes through `delete::recycle`, never `trash` or a plain
   delete: where there's no Recycle Bin, as on a card, the file stays and
   nothing is replaced. Across volumes, the file being replaced goes only once
@@ -1567,8 +1640,9 @@ These are original photos. Every action follows these rules:
   the clipboard; they change no file.
 - Folders move and copy through `fileops::folders`. A move never deletes a
   folder with anything in it: each folder it emptied is removed with
-  `remove_dir`, which fails on one that isn't empty, and there's no recursive
-  delete. Links and junctions are never followed, neither copied nor moved
+  `remove_dir`, which fails on one that isn't empty, and only once the
+  folder it went to is there; there's no recursive delete. Links and
+  junctions are never followed, neither copied nor moved
   file by file; a folder moved whole by a rename takes them along as they
   are. A folder never goes into itself or a folder in it.
 - A drag out never removes the files: whatever they're dropped on moves or
@@ -1580,7 +1654,9 @@ These are original photos. Every action follows these rules:
   through `delete::restore`, only to the place its `$I` file names, with the
   rename that never replaces. A copy is removed only if its size and
   modified time are as they were when it was made, and to the Recycle Bin;
-  for good only once a dialog has said so, and never a read-only one. A
+  for good only once a dialog has said so, only while its original is there
+  as it was, so it's never the last one, and never a read-only one. A photo
+  deleted again by a redo goes only if it's as the undo put it back. A
   folder is removed only if the action made it and nothing is in it
   (`remove_dir`). A file a move replaced comes back once the photo has gone
   back; a redo replaces it again, to the Recycle Bin, only if it's as the

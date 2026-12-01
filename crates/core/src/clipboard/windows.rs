@@ -14,10 +14,12 @@
 //! they're never promised, so reading them asks nothing of a window.
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::io;
 use std::iter;
 use std::marker::PhantomData;
 use std::mem;
+use std::os::windows::ffi::OsStringExt as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -33,6 +35,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_CLASS_ALREADY_EXISTS, GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT,
     WPARAM,
 };
+#[cfg(test)]
+use windows_sys::Win32::Globalization::GetACP;
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -762,6 +767,36 @@ impl Drop for Lock {
         // error, so the result says nothing worth checking.
         unsafe { GlobalUnlock(self.handle) };
     }
+}
+
+/// A path from `name`, a name in the ANSI code page, as old programs put one in a list of files.
+pub(super) fn path_from_ansi(name: &[u8]) -> PathBuf {
+    let Ok(length) = i32::try_from(name.len()) else {
+        return PathBuf::new();
+    };
+    if length == 0 {
+        return PathBuf::new();
+    }
+    // SAFETY: `name` is readable for `length` bytes. With no output, the call says how many
+    // UTF-16 units the name takes.
+    let units =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, name.as_ptr(), length, ptr::null_mut(), 0) };
+    let Ok(capacity) = usize::try_from(units) else {
+        return PathBuf::new();
+    };
+    let mut wide = vec![0_u16; capacity];
+    // SAFETY: as above, and `wide` is writable for the `units` units given.
+    let written =
+        unsafe { MultiByteToWideChar(CP_ACP, 0, name.as_ptr(), length, wide.as_mut_ptr(), units) };
+    wide.truncate(usize::try_from(written).unwrap_or(0));
+    PathBuf::from(OsString::from_wide(&wide))
+}
+
+/// The ANSI code page, as Windows-1252 on a Western system, for the tests.
+#[cfg(test)]
+pub(super) fn ansi_code_page() -> u32 {
+    // SAFETY: takes nothing, and only says which code page the system has.
+    unsafe { GetACP() }
 }
 
 #[cfg(test)]

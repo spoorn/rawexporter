@@ -313,7 +313,7 @@ fn jpeg_of(path: &Path, folder: &Path, taken: &[PathBuf], make_room: bool) -> Re
             source: path.to_path_buf(),
             output: output.clone(),
         };
-        match export_embedded_jpeg(&job, false, true)? {
+        match export_embedded_jpeg(&job, true)? {
             export::Outcome::Exported(_) => {}
             export::Outcome::Skipped => bail!("{} was made meanwhile", output.display()),
         }
@@ -556,8 +556,8 @@ fn files_in(list: &[u8], effect: Option<&[u8]>) -> Result<Option<ClipboardFiles>
 
 /// The paths in `list`, a `CF_HDROP`, in order. Every offset is checked as it's read, so a list
 /// cut short or damaged is an error rather than a panic. Names in UTF-16 are taken as they are;
-/// names in the ANSI code page, which some old programs write, are read as UTF-8, any other byte
-/// becoming U+FFFD.
+/// names in the ANSI code page, which some old programs write, are read in that code page, as
+/// Windows has it.
 #[cfg(any(windows, test))]
 pub(crate) fn paths_in(list: &[u8]) -> Result<Vec<PathBuf>> {
     let cut_short = || anyhow!("the clipboard's list of files is cut short");
@@ -577,11 +577,20 @@ pub(crate) fn paths_in(list: &[u8]) -> Result<Vec<PathBuf>> {
         Ok(names.into_iter().map(path_from_wide).collect())
     } else {
         let names = names_in(names).ok_or_else(cut_short)?;
-        Ok(names
-            .into_iter()
-            .map(|name| PathBuf::from(String::from_utf8_lossy(name).into_owned()))
-            .collect())
+        Ok(names.into_iter().map(path_from_ansi).collect())
     }
+}
+
+/// A path from a name in the ANSI code page, as old programs put one in a list of files.
+#[cfg(windows)]
+fn path_from_ansi(name: &[u8]) -> PathBuf {
+    windows::path_from_ansi(name)
+}
+
+/// Elsewhere, for the tests, a name is taken as UTF-8, any other byte becoming U+FFFD.
+#[cfg(all(test, not(windows)))]
+fn path_from_ansi(name: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(name).into_owned())
 }
 
 /// The names in `units`, each ending in a NUL, up to the empty one that ends the list, or `None`
@@ -1159,14 +1168,18 @@ mod tests {
         let mut list = header(false);
         list.extend_from_slice(b"C:\\DCIM\\DSC00001.ARW\0C:\\DCIM\\caf\xe9.JPG\0\0");
 
-        // A byte that isn't UTF-8 becomes U+FFFD.
-        assert_eq!(
-            paths_in(&list).unwrap(),
-            [
-                PathBuf::from("C:\\DCIM\\DSC00001.ARW"),
-                PathBuf::from("C:\\DCIM\\caf\u{fffd}.JPG"),
-            ]
-        );
+        let paths = paths_in(&list).unwrap();
+
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], PathBuf::from("C:\\DCIM\\DSC00001.ARW"));
+        // Windows reads it in its ANSI code page: é in Windows-1252, as Western systems have.
+        #[cfg(windows)]
+        if windows::ansi_code_page() == 1252 {
+            assert_eq!(paths[1], PathBuf::from("C:\\DCIM\\caf\u{e9}.JPG"));
+        }
+        // Elsewhere, for the tests, a byte that isn't UTF-8 becomes U+FFFD.
+        #[cfg(not(windows))]
+        assert_eq!(paths[1], PathBuf::from("C:\\DCIM\\caf\u{fffd}.JPG"));
         assert!(paths_in(&list[..list.len() - 1]).is_err());
     }
 

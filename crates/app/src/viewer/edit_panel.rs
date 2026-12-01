@@ -14,6 +14,7 @@
 //! on its name, puts it back where it changes nothing, but for a hue. The viewer's keys, Undo and
 //! Redo among them, reach the panel through its methods.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -174,8 +175,8 @@ impl Global for PanelLayout {}
 /// The thumbnails of the looks, made of a picture of the photo.
 #[derive(Default)]
 struct Thumbnails {
-    /// The picture they're made of, by its image's id, and its longer side.
-    source: Option<(ImageId, u32)>,
+    /// The photo they're made of, and the picture of it, by its image's id, and its longer side.
+    source: Option<(PathBuf, ImageId, u32)>,
     /// That picture shrunk, which the thumbnails are made of, and its scale of the photo's full
     /// size: kept for the looks saved later.
     small: Option<(Picture, f64)>,
@@ -777,15 +778,23 @@ impl EditPanel {
         }
     }
 
-    /// Makes the looks' thumbnails of `source`, a picture of the photo, whose full size has
-    /// `full_side` pixels on its longer side, unless they're made of a picture as good already.
-    pub fn set_source(&mut self, source: &Picture, full_side: u32, cx: &mut Context<Self>) {
-        if let Some((id, side)) = self.thumbnails.source
-            && (id == source.image.id || side >= THUMBNAIL_SIDE || source.side <= side)
+    /// Makes the looks' thumbnails of `source`, a picture of the photo at `photo`, whose full size
+    /// has `full_side` pixels on its longer side, unless they're made of a picture of it as good
+    /// already. Another photo, as another format of the shot, gets thumbnails of its own.
+    pub fn set_source(
+        &mut self,
+        photo: &Path,
+        source: &Picture,
+        full_side: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((made_of, id, side)) = &self.thumbnails.source
+            && made_of == photo
+            && (*id == source.image.id || *side >= THUMBNAIL_SIDE || source.side <= *side)
         {
             return;
         }
-        self.thumbnails.source = Some((source.image.id, source.side));
+        self.thumbnails.source = Some((photo.to_path_buf(), source.image.id, source.side));
         let source = source.clone();
         let previous = self.previous.as_ref().map(Adjustments::edit);
         let mine = grades_of_mine(cx);
@@ -906,6 +915,15 @@ impl EditPanel {
     #[cfg(test)]
     pub fn has_thumbnail_of_mine(&self, id: u64) -> bool {
         self.thumbnails.of_mine(id).is_some()
+    }
+
+    /// The photo the looks' thumbnails are made of, for a test.
+    #[cfg(test)]
+    pub fn thumbnails_of(&self) -> Option<&Path> {
+        self.thumbnails
+            .source
+            .as_ref()
+            .map(|(photo, ..)| photo.as_path())
     }
 
     /// The color picker of the gradient map's color at `at`, for a test to pick with.

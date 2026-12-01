@@ -2,10 +2,13 @@
 //! says so, and renaming them, or making a folder, never over anything at all.
 //!
 //! On the same drive a move is a rename, one that fails rather than replace a file of the same
-//! name. To another drive, the file is copied to a temporary file in the folder, the copy is read
-//! back to check it holds the same bytes, given the original's times and renamed into place, and
-//! only then is the original removed. A read-only original, as a photo protected in the camera,
-//! isn't removed: it's then in both places. A copy is made the same way, on any drive, and the
+//! name. To another drive, the file is copied to a temporary file in the folder, its named streams
+//! too, as the mark Windows gives a file from the internet, the copy is read back to check it
+//! holds the same bytes, given the original's times and renamed into place, and only then is the
+//! original removed. Meanwhile the original is held open, so nothing else can write to it or put
+//! another file in its place: what's removed is what was copied. A read-only original, as a photo
+//! protected in the camera, isn't removed: it's then in both places, as is one with streams of its
+//! own that the other drive can't keep. A copy is made the same way, on any drive, and the
 //! original stays.
 //!
 //! A file of the same name already in the folder is dealt with as [`OnConflict`] says: the new one
@@ -42,6 +45,14 @@ const MAX_ATTEMPTS: u32 = 10_000;
 
 /// Why a read-only original isn't removed after it's copied.
 pub const READ_ONLY: &str = "it's read-only, as photos protected in the camera are";
+
+/// Why an original isn't removed after it's copied, when it changed, or another file took its
+/// name, while it was moved: what's there now isn't what was copied.
+pub const CHANGED_WHILE_MOVED: &str = "it changed while it was moved";
+
+/// Why an original isn't removed after it's copied to a drive that can't keep all of it: named
+/// streams of its own, which a card's FAT has no room for.
+pub const STREAMS_STAY: &str = "the drive it went to can't keep all of its data";
 
 /// How far apart two files' modified times can be for them to count as the same file: a card's
 /// FAT keeps times to two seconds.
@@ -82,7 +93,12 @@ pub enum Outcome {
     NotReplaced { existing: PathBuf },
     /// It was copied to `to` on another drive and the copy checked, but the original stays, for
     /// `reason`, such as [`READ_ONLY`]: it's in both places.
-    CopiedOnly { to: PathBuf, reason: String },
+    CopiedOnly {
+        to: PathBuf,
+        reason: String,
+        /// A file of its name was there, and went to the Recycle Bin.
+        replaced: bool,
+    },
     /// A copy of it is at `to`, checked, as [`copy_file`] makes one. The original stays.
     Copied {
         to: PathBuf,
@@ -522,55 +538,105 @@ impl Mover<'_> {
         }
     }
 
-    /// Copies `source` into a temporary file in `folder`, reads the copy back to check it holds
-    /// the same bytes, and gives it the original's times. `None` once the move is cancelled,
-    /// with the copy removed.
+    /// Copies `source` into a temporary file in `folder`, with its named streams, reads the copy
+    /// back to check it holds the same bytes, and gives it the original's times. A move holds the
+    /// original open until it's removed, so nothing else writes to it or takes its place
+    /// meanwhile. `None` once the move is cancelled, with the copy removed.
     fn copy(&self, source: &Path, folder: &Path, name: &OsStr) -> Result<Option<Staged>> {
-        let mut input =
-            File::open(source).with_context(|| format!("unable to open {}", source.display()))?;
+        let moving = !self.keep_source;
+        let mut input = open_original(source, moving)
+            .with_context(|| format!("unable to open {}", source.display()))?;
         let metadata = input
             .metadata()
             .with_context(|| format!("unable to read {}", source.display()))?;
-        let (mut staged, mut output) = Staged::create(folder, name)?;
+        let (mut staged, output) = Staged::create(folder, name)?;
         staged.read_only = metadata.permissions().readonly();
+        let streams_fit = takes_streams(&output);
         let mut buffer = vec![0; CHUNK];
+        let copied = self.copy_checked(
+            (&mut input, source),
+            (output, &staged.path),
+            metadata.len(),
+            &mut buffer,
+        )?;
+        if !copied {
+            return Ok(None);
+        }
+        let streams = named_streams(&input, source)
+            .with_context(|| format!("unable to read {}", source.display()))?;
+        if streams_fit {
+            for (stream, length) in &streams {
+                let (from, to) = (stream_of(source, stream), stream_of(&staged.path, stream));
+                let mut input = File::open(&from)
+                    .with_context(|| format!("unable to open {}", from.display()))?;
+                let output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to)
+                    .with_context(|| format!("unable to make {}", to.display()))?;
+                if !self.copy_checked((&mut input, &from), (output, &to), *length, &mut buffer)? {
+                    return Ok(None);
+                }
+            }
+        } else if moving && loses_data(&streams) {
+            staged.original_stays = Some(STREAMS_STAY);
+        }
+        keep_times(&staged.path, &metadata)
+            .with_context(|| format!("unable to set the times of {}", staged.path.display()))?;
+        if moving {
+            staged.original = Some(Original {
+                file: input,
+                metadata,
+            });
+        }
+        Ok(Some(staged))
+    }
+
+    /// Copies what `input` reads, from the file or stream at its path, to `output`, a new one at
+    /// its path, then reads the copy back to check it holds the same bytes: `expected` of them,
+    /// as the original had when it was looked at. `false` once the move is cancelled.
+    fn copy_checked(
+        &self,
+        (input, from): (&mut File, &Path),
+        (mut output, to): (File, &Path),
+        expected: u64,
+        buffer: &mut [u8],
+    ) -> Result<bool> {
         let mut checksum = crc32fast::Hasher::new();
         let mut length = 0_u64;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
-                return Ok(None);
+                return Ok(false);
             }
-            let read = match input.read(&mut buffer) {
+            let read = match input.read(buffer) {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => {
                     return Err(error)
-                        .with_context(|| format!("unable to read {}", source.display()));
+                        .with_context(|| format!("unable to read {}", from.display()));
                 }
             };
             output
                 .write_all(&buffer[..read])
-                .with_context(|| format!("unable to write {}", staged.path.display()))?;
+                .with_context(|| format!("unable to write {}", to.display()))?;
             checksum.update(&buffer[..read]);
             length += read as u64;
         }
         output
             .sync_all()
-            .with_context(|| format!("unable to write {}", staged.path.display()))?;
+            .with_context(|| format!("unable to write {}", to.display()))?;
         drop(output);
-        if length != metadata.len() {
+        if length != expected {
             bail!("it changed while it was copied");
         }
-        let Some(copied) = self.checksum(&staged.path, &mut buffer)? else {
-            return Ok(None);
+        let Some(copied) = self.checksum(to, buffer)? else {
+            return Ok(false);
         };
         if copied != (checksum.finalize(), length) {
             bail!("the copy didn't match the original");
         }
-        keep_times(&staged.path, &metadata)
-            .with_context(|| format!("unable to set the times of {}", staged.path.display()))?;
-        Ok(Some(staged))
+        Ok(true)
     }
 
     /// The CRC-32 and length of the file at `path`, or `None` once the move is cancelled.
@@ -599,9 +665,9 @@ impl Mover<'_> {
     }
 }
 
-/// What became of a file now at `target`. A copy's original is removed now, unless it's read-only
-/// or can't be, which leaves the file in both places, or unless `keep_source` says it was a copy
-/// all along.
+/// What became of a file now at `target`. A copy's original is removed now, unless it's read-only,
+/// would lose data, changed meanwhile or can't be removed, which leaves the file in both places,
+/// or unless `keep_source` says it was a copy all along.
 fn placed(
     source: &Path,
     target: PathBuf,
@@ -631,13 +697,24 @@ fn placed(
             replaced,
         };
     }
-    if copy.read_only {
+    let stays = if copy.read_only {
+        Some(READ_ONLY)
+    } else {
+        copy.original_stays
+    };
+    if let Some(reason) = stays {
         return Outcome::CopiedOnly {
             to: target,
-            reason: READ_ONLY.to_owned(),
+            reason: reason.to_owned(),
+            replaced,
         };
     }
-    match fs::remove_file(source) {
+    // The original goes once its handle closes, at the end of the arm.
+    let removed = match copy.original.take() {
+        Some(original) => remove_original(&original, source),
+        None => fs::remove_file(source),
+    };
+    match removed {
         Ok(()) => Outcome::Moved {
             to: target,
             copied: true,
@@ -646,8 +723,104 @@ fn placed(
         Err(error) => Outcome::CopiedOnly {
             to: target,
             reason: error.to_string(),
+            replaced,
         },
     }
+}
+
+/// The original of a move to another drive, held open from when it's copied until it's removed.
+struct Original {
+    file: File,
+    /// What it was when it was copied.
+    metadata: Metadata,
+}
+
+/// Opens the file at `path` to copy it. For a move, on Windows, nothing else can write to it,
+/// delete it or put another file in its place while it's open.
+#[cfg(windows)]
+fn open_original(path: &Path, moving: bool) -> io::Result<File> {
+    if moving {
+        windows::open_to_move(path)
+    } else {
+        File::open(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn open_original(path: &Path, _moving: bool) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Removes `original`, the original of a move, at `path`, once its copy has taken its name. On
+/// Windows that's through its handle, which kept anything else from writing to it or taking its
+/// name, so it's the file that was copied that goes.
+#[cfg(windows)]
+fn remove_original(original: &Original, _path: &Path) -> io::Result<()> {
+    if original.file.metadata()?.len() != original.metadata.len() {
+        return Err(io::Error::other(CHANGED_WHILE_MOVED));
+    }
+    windows::delete_open(&original.file)
+}
+
+/// Elsewhere, for the tests, by its path, once the file there is known to be the one copied, as
+/// it was: one put in its place, or written to meanwhile, stays.
+#[cfg(not(windows))]
+fn remove_original(original: &Original, path: &Path) -> io::Result<()> {
+    let there = fs::symlink_metadata(path)?;
+    let was = &original.metadata;
+    let mut same = there.len() == was.len() && there.modified().ok() == was.modified().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        same &= there.dev() == was.dev() && there.ino() == was.ino();
+        // Checked against the handle too, which follows the file wherever its name went.
+        same &= original.file.metadata()?.ino() == was.ino();
+    }
+    if !same {
+        return Err(io::Error::other(CHANGED_WHILE_MOVED));
+    }
+    fs::remove_file(path)
+}
+
+/// The named streams of the file `file` has open, at `path`, as `:Zone.Identifier:$DATA`, with
+/// their sizes: none on a drive that has none, as a card's FAT.
+#[cfg(windows)]
+fn named_streams(file: &File, path: &Path) -> io::Result<Vec<(OsString, u64)>> {
+    windows::named_streams(file, path)
+}
+
+#[cfg(not(windows))]
+fn named_streams(_file: &File, _path: &Path) -> io::Result<Vec<(OsString, u64)>> {
+    Ok(Vec::new())
+}
+
+/// Whether the drive the file `file` has open is on keeps named streams, as NTFS does.
+#[cfg(windows)]
+fn takes_streams(file: &File) -> bool {
+    windows::takes_streams(file)
+}
+
+#[cfg(not(windows))]
+fn takes_streams(_file: &File) -> bool {
+    true
+}
+
+/// The path of the stream `stream`, as `:Zone.Identifier:$DATA`, of the file at `path`.
+fn stream_of(path: &Path, stream: &OsStr) -> PathBuf {
+    let mut named = path.as_os_str().to_owned();
+    named.push(stream);
+    PathBuf::from(named)
+}
+
+/// Whether a file with the named streams `streams` would lose data of its own on a drive without
+/// them. The mark Windows gives a file from the internet, `Zone.Identifier`, is no loss: it says
+/// where the file came from, and Explorer drops it too, moving a file to a card.
+fn loses_data(streams: &[(OsString, u64)]) -> bool {
+    streams.iter().any(|(stream, _)| {
+        !stream
+            .to_string_lossy()
+            .eq_ignore_ascii_case(":Zone.Identifier:$DATA")
+    })
 }
 
 /// Gives the file at `path` the modified time of the file `metadata` is of, and on Windows its
@@ -673,6 +846,10 @@ struct Staged {
     read_only: bool,
     /// It's in place, under the file's name: not to be removed.
     placed: bool,
+    /// For a move, the original, held open until it's removed.
+    original: Option<Original>,
+    /// Why the original of a move stays once the copy is in place, if it does.
+    original_stays: Option<&'static str>,
 }
 
 impl Staged {
@@ -691,6 +868,8 @@ impl Staged {
                         path,
                         read_only: false,
                         placed: false,
+                        original: None,
+                        original_stays: None,
                     };
                     return Ok((staged, file));
                 }
@@ -1476,7 +1655,8 @@ mod tests {
             outcome,
             Outcome::CopiedOnly {
                 to: copy.clone(),
-                reason: READ_ONLY.to_owned()
+                reason: READ_ONLY.to_owned(),
+                replaced: false,
             }
         );
         assert!(fixture.photo.exists());
@@ -1484,6 +1664,121 @@ mod tests {
         assert!(fs::metadata(&copy).unwrap().permissions().readonly());
         set_read_only(&fixture.photo, false);
         set_read_only(&copy, false);
+    }
+
+    #[test]
+    fn a_read_only_original_that_stays_says_what_its_copy_replaced() {
+        let fixture = Fixture::new();
+        fixture.existing("DSC00001.ARW", "another photo");
+        set_read_only(&fixture.photo, true);
+
+        let outcome = fixture.move_across(OnConflict::Replace);
+
+        let copy = fixture.folder("ARW").join("DSC00001.ARW");
+        assert_eq!(
+            outcome,
+            Outcome::CopiedOnly {
+                to: copy.clone(),
+                reason: READ_ONLY.to_owned(),
+                replaced: true,
+            }
+        );
+        let recycled = fixture.folder("bin").join("DSC00001.ARW");
+        assert_eq!(fs::read_to_string(recycled).unwrap(), "another photo");
+        set_read_only(&fixture.photo, false);
+        set_read_only(&copy, false);
+    }
+
+    thread_local! {
+        /// Whether another file took the original's place, in
+        /// [`a_move_removes_the_original_it_copied_and_never_another`].
+        static TOOK_ITS_PLACE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_move_removes_the_original_it_copied_and_never_another() {
+        // As if every folder were a drive of its own. Just before the copy takes its name, a
+        // program saves the original as editors do: a new file put in its place.
+        fn saving_meanwhile(from: &Path, to: &Path) -> io::Result<()> {
+            if from.parent() != to.parent() {
+                return Err(io::Error::from(ErrorKind::CrossesDevices));
+            }
+            let folder = to.parent().unwrap().with_file_name("DCIM");
+            let saved = folder.join("saved.tmp");
+            fs::write(&saved, "saved since").unwrap();
+            let took = fs::rename(&saved, folder.join("DSC00001.ARW")).is_ok();
+            TOOK_ITS_PLACE.set(Some(took));
+            let _ = fs::remove_file(&saved);
+            rename_no_replace(from, to)
+        }
+        let fixture = Fixture::new();
+
+        let outcome = fixture.move_with(saving_meanwhile, OnConflict::Skip, false);
+
+        let copy = fixture.folder("ARW").join("DSC00001.ARW");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "the photo");
+        if cfg!(windows) {
+            // Held open, the original can't be replaced, nor written to: it's what goes.
+            assert_eq!(TOOK_ITS_PLACE.get(), Some(false));
+            assert_eq!(outcome, moved(&fixture, "DSC00001.ARW", true, false));
+            assert!(fixture.names("DCIM").is_empty());
+        } else {
+            // Here it can be, but the file saved in its place isn't the one copied: it stays.
+            assert_eq!(TOOK_ITS_PLACE.get(), Some(true));
+            assert_eq!(
+                outcome,
+                Outcome::CopiedOnly {
+                    to: copy,
+                    reason: CHANGED_WHILE_MOVED.to_owned(),
+                    replaced: false,
+                }
+            );
+            assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "saved since");
+        }
+    }
+
+    #[test]
+    fn only_streams_of_its_own_keep_an_original_a_card_cannot_hold() {
+        let stream = |name: &str| (OsString::from(name), 5);
+
+        assert!(!loses_data(&[]));
+        assert!(!loses_data(&[stream(":Zone.Identifier:$DATA")]));
+        assert!(!loses_data(&[stream(":zone.identifier:$DATA")]));
+        assert!(loses_data(&[
+            stream(":Zone.Identifier:$DATA"),
+            stream(":com.apple.metadata:$DATA")
+        ]));
+    }
+
+    /// NTFS keeps named streams: moved to another drive, a file takes them along.
+    #[cfg(windows)]
+    #[test]
+    fn a_move_to_another_drive_takes_the_named_streams_along() {
+        let fixture = Fixture::new();
+        let zone = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        fs::write(
+            stream_of(&fixture.photo, OsStr::new(":Zone.Identifier")),
+            zone,
+        )
+        .unwrap();
+        fs::write(
+            stream_of(&fixture.photo, OsStr::new(":imangoe")),
+            "of its own",
+        )
+        .unwrap();
+
+        let outcome = fixture.move_across(OnConflict::Skip);
+
+        assert_eq!(outcome, moved(&fixture, "DSC00001.ARW", true, false));
+        let moved = fixture.folder("ARW").join("DSC00001.ARW");
+        assert_eq!(fs::read_to_string(&moved).unwrap(), "the photo");
+        let read = |stream: &str| fs::read_to_string(stream_of(&moved, OsStr::new(stream)));
+        assert_eq!(read(":Zone.Identifier").unwrap(), zone);
+        assert_eq!(read(":imangoe").unwrap(), "of its own");
+        assert!(fixture.names("DCIM").is_empty());
+        // They're the moved file's own, and nothing else is.
+        let file = File::open(&moved).unwrap();
+        assert_eq!(named_streams(&file, &moved).unwrap().len(), 2);
     }
 
     #[test]

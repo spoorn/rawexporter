@@ -7,10 +7,25 @@ const SOF_MARKERS: [u8; 13] = [
     0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
 ];
 
+/// What a JPEG's frame header says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// The bits of each sample: 8, or up to 16 for a lossless JPEG.
+    pub precision: u8,
+}
+
 /// The width and height in the frame header of the JPEG at `range` in `reader`. Only the segment
 /// headers before the frame header are read; the segments themselves are skipped over, so wrap a
 /// file in a `BufReader`.
 pub fn dimensions_at<R: Read + Seek>(reader: &mut R, range: Range<u64>) -> Result<(u32, u32)> {
+    let frame = frame_at(reader, range)?;
+    Ok((frame.width, frame.height))
+}
+
+/// The frame header of the JPEG at `range` in `reader`, read as [`dimensions_at`] reads it.
+pub fn frame_at<R: Read + Seek>(reader: &mut R, range: Range<u64>) -> Result<Frame> {
     reader.seek(SeekFrom::Start(range.start))?;
     let mut segments = Segments {
         reader,
@@ -51,13 +66,17 @@ pub fn dimensions_at<R: Read + Seek>(reader: &mut R, range: Range<u64>) -> Resul
             if segment_length < 8 {
                 bail!("invalid JPEG frame header");
             }
-            let _precision = segments.byte()?;
+            let precision = segments.byte()?;
             let height = u32::from(segments.u16()?);
             let width = u32::from(segments.u16()?);
             if width == 0 || height == 0 {
                 bail!("invalid zero-sized JPEG frame");
             }
-            return Ok((width, height));
+            return Ok(Frame {
+                width,
+                height,
+                precision,
+            });
         }
         segments.skip(body_length)?;
     }
@@ -196,6 +215,25 @@ mod tests {
     #[test]
     fn reads_frame_dimensions() {
         assert_eq!(dimensions(&fake_jpeg(6192, 4128)).unwrap(), (6192, 4128));
+    }
+
+    #[test]
+    fn reads_the_precision_of_a_lossless_frame() {
+        // SOF3, lossless: 12 bits a sample, 32 by 16, one component.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xc3, 0x00, 0x0b, 12, 0x00, 0x10, 0x00, 0x20, 1, 1, 0x11, 0,
+        ];
+
+        let frame = frame_at(&mut Cursor::new(&jpeg), 0..jpeg.len() as u64).unwrap();
+
+        assert_eq!(
+            frame,
+            Frame {
+                width: 32,
+                height: 16,
+                precision: 12
+            }
+        );
     }
 
     #[test]

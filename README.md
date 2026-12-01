@@ -96,11 +96,13 @@ settings, so they're there next time.
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the
 whole photo at full size, with its camera details, and never over a file
-that's there. Ctrl+Z after editing sends that JPEG to the Recycle Bin. Copy, or
-Ctrl+C while editing, puts a JPEG of the edit on the clipboard instead of the
-photo, ready to paste into a chat or an editor. Esc, or Done, leaves the panel;
-if the edit hasn't been saved, it asks first whether to save it, discard it, or
-keep editing. The photo is edited on its own and in the window, so stepping,
+that's there. A PNG's transparent parts come out white. Ctrl+Z after editing
+sends that JPEG to the Recycle Bin. Copy, or Ctrl+C while editing, puts a JPEG
+of the edit on the clipboard instead of the photo, ready to paste into a chat or
+an editor. Esc, or Done, leaves the panel; if the edit hasn't been saved, it
+asks first whether to save it, discard it, or keep editing. Saving leaves once
+the JPEG is saved: if it can't be, the edit stays open to try again. The photo
+is edited on its own and in the window, so stepping,
 side by side and full screen wait until you're done. An edit isn't kept with
 the photo once you leave: save it, or use Previous to give it to the next one.
 
@@ -125,8 +127,10 @@ photo whose name is taken where it goes, choose to skip it, keep both (the new
 one gets a number, as `DSC00001 (2).ARW`), or replace the file that's there,
 which goes to the Recycle Bin. A card has no Recycle Bin, so on a card nothing
 is replaced and both files stay. Photos moved to another drive are copied,
-checked, and only then removed from where they were; a photo protected in the
-camera is copied but left in place. The move runs with a progress bar and a
+checked, and only then removed from where they were; meanwhile no other
+program can change or replace them, so what's removed is what was copied. A
+photo protected in the camera is copied but left in place, as is a file whose
+extra data the other drive can't keep. The move runs with a progress bar and a
 Cancel button, then says what moved where, with a button to open each folder,
 and lists any photo that didn't move, and why.
 
@@ -177,9 +181,10 @@ in what the new one holds. So pasting a card's folder a second time copies
 only the photos that are new. A folder moved on the same drive moves at once.
 Otherwise its files are copied and checked, and for a move, removed from where
 they were along with the folders that end up empty; a folder that still has
-something in it stays. Links aren't followed. The paste runs with a progress
-bar and a Cancel button. If all went well it closes and says so; otherwise its
-report says what didn't go as asked.
+something in it stays, as does one whose new place couldn't be made. Links
+aren't followed. The paste runs with a progress bar and a Cancel button, which
+stops it while it's still counting the files too. If all went well it closes
+and says so; otherwise its report says what didn't go as asked.
 
 Drag photos or folders out of the window, onto Explorer, the desktop, a chat
 or an editor, as from Explorer: a press on something selected drags the whole
@@ -207,7 +212,8 @@ in the viewer too, as `Making JPEGs: 3 of 12 · DSC00274.HIF`, with a bar and a
 Cancel button. Cancel stops once the photo being worked on is done: a
 cancelled Copy as JPEG leaves the clipboard as it was, and a cancelled delete
 leaves the photos it hadn't got to. Until it's done, the commands that change
-files or the clipboard are greyed out; browsing and viewing photos go on.
+files or the clipboard are greyed out, their keys too, and nothing drags out of
+the window; browsing and viewing photos go on.
 
 Undo (Ctrl+Z) takes back the last thing a file command did, and Redo (Ctrl+Y,
 or Ctrl+Shift+Z) does it again. The Edit menu says what that is, as Undo Move,
@@ -226,10 +232,15 @@ what was undone. An undo runs in the status bar as a delete does, with Cancel,
 and what it hadn't got to can be undone next.
 
 A card has no Recycle Bin, so undoing a copy onto one asks before deleting the
-copies for good, saying where the originals stay. With the card taken out,
-undoing something on it waits until it's back. A delete for good can't be
-undone, nor can Cut, Copy, Copy as JPEG or Copy Path, which change no files,
-and the history lasts until the app closes.
+copies for good, saying where the originals stay. Only copies whose originals
+are still there, unchanged, are deleted: one whose original has gone is the
+last of it, so it stays, and the notification says so. Undoing a JPEG saved on
+a card asks the same way. With the card taken out, undoing something on it
+waits until it's back, and with another card in its place, until the one the
+files were on is back. A photo deleted again with Redo goes only if it's still
+the one that came back. A delete for good can't be undone, nor can Cut, Copy,
+Copy as JPEG or Copy Path, which change no files, and the history lasts until
+the app closes.
 
 View > Sort by sorts by name, date modified, size or type, either way, in
 either view. Thumbnails sit in tiles of the camera's 3:2 shape, which its

@@ -264,9 +264,9 @@ async fn run(
     cx: &mut AsyncApp,
 ) {
     let counted = {
-        let into = into.clone();
+        let (into, cancel) = (into.clone(), cancel.clone());
         cx.background_executor()
-            .spawn(async move { count(&paths, &into, copies) })
+            .spawn(async move { count(&paths, &into, copies, &cancel) })
             .await
     };
     let Ok(work) = dialog.update(cx, |dialog, cx| {
@@ -359,23 +359,29 @@ async fn run(
     });
 }
 
-/// Whether `step` puts something in `folder`, or in a folder in it.
+/// Whether `step` puts something in `folder`, or in a folder in it, or removes a folder whose
+/// contents went there: a step that can't, once `folder` couldn't be made.
 fn goes_into(step: &Step, folder: &Path) -> bool {
     match step {
         Step::MakeFolder(made) => fileops::is_within(made, folder),
-        Step::MoveFolder { to, .. } => fileops::is_within(to, folder),
+        Step::MoveFolder { to, .. } | Step::RemoveEmptied { to, .. } => {
+            fileops::is_within(to, folder)
+        }
         Step::File { into, .. } => fileops::is_within(into, folder),
-        Step::RemoveEmptied(_) => false,
     }
 }
 
 /// Looks at each of `paths`, files and folders to move into the folder `into`, or with
 /// `copies`, to copy there, and plans what each takes. A move leaves out what's in `into`
-/// already, which would stay where it is. Links and whole drives are left out too. Asks the
-/// drive, so call it off the UI thread.
-pub fn count(paths: &[PathBuf], into: &Path, copies: bool) -> Counted {
+/// already, which would stay where it is. Links and whole drives are left out too. Once
+/// `cancel` is set, it stops, and has counted nothing. Asks the drive, so call it off the UI
+/// thread.
+pub fn count(paths: &[PathBuf], into: &Path, copies: bool, cancel: &AtomicBool) -> Counted {
     let mut counted = Counted::default();
     for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return Counted::default();
+        }
         let name = name_of(path);
         if dragdrop::is_drive(path) {
             counted.left_out.push(name);
@@ -391,19 +397,23 @@ pub fn count(paths: &[PathBuf], into: &Path, copies: bool) -> Counted {
             Err(error) if error.kind() == io::ErrorKind::NotFound => counted.missing.push(name),
             Err(error) => counted.failed.push((name, error.to_string())),
             Ok(metadata) if metadata.file_type().is_symlink() => counted.left_out.push(name),
-            Ok(metadata) if metadata.is_dir() => match folders::plan_folder(path, into, copies) {
-                Ok(plan) => {
-                    counted.note_plan(path, &plan);
-                    counted.items.push(Item {
-                        path: path.clone(),
-                        name,
-                        kind: Kind::Folder,
-                        target: plan.target,
-                        steps: plan.steps,
-                    });
+            Ok(metadata) if metadata.is_dir() => {
+                match folders::plan_folder(path, into, copies, cancel) {
+                    // Cancelled while it looked through the folder.
+                    Err(_) if cancel.load(Ordering::Relaxed) => return Counted::default(),
+                    Ok(plan) => {
+                        counted.note_plan(path, &plan);
+                        counted.items.push(Item {
+                            path: path.clone(),
+                            name,
+                            kind: Kind::Folder,
+                            target: plan.target,
+                            steps: plan.steps,
+                        });
+                    }
+                    Err(error) => counted.failed.push((name, reason(&error))),
                 }
-                Err(error) => counted.failed.push((name, reason(&error))),
-            },
+            }
             Ok(metadata) => {
                 let kind = if ImageFormat::from_path(path).is_some() {
                     Kind::Photo
@@ -452,7 +462,7 @@ mod tests {
             PathBuf::from("/"),
         ];
 
-        let counted = count(&paths, &into, false);
+        let counted = count(&paths, &into, false, &AtomicBool::new(false));
 
         let kinds: Vec<(String, Kind)> = counted
             .items
@@ -472,8 +482,11 @@ mod tests {
         assert_eq!(counted.left_out, ["/"]);
         assert_eq!(counted.items[2].target, into.join("Trip"));
         // Copied home, it's a copy.
-        let counted = count(&[into.join("c.JPG")], &into, true);
+        let counted = count(&[into.join("c.JPG")], &into, true, &AtomicBool::new(false));
         assert_eq!(counted.items.len(), 1);
+        // Cancelled, it stops, having counted nothing.
+        let counted = count(&paths, &into, false, &AtomicBool::new(true));
+        assert_eq!(counted, Counted::default());
     }
 
     #[test]
@@ -492,5 +505,12 @@ mod tests {
             &Step::MakeFolder(PathBuf::from("/Sorted/Trip/Day 2")),
             folder
         ));
+        // Nor is a folder removed whose contents had nowhere to go.
+        let emptied = |to: &str| Step::RemoveEmptied {
+            from: PathBuf::from("/Card/Trip/Empty"),
+            to: PathBuf::from(to),
+        };
+        assert!(goes_into(&emptied("/Sorted/Trip/Empty"), folder));
+        assert!(!goes_into(&emptied("/Sorted/Other"), folder));
     }
 }

@@ -708,6 +708,7 @@ impl Browser {
                         deleted.recycled.push(Change::Recycled {
                             from: path.clone(),
                             bin,
+                            restored: None,
                         });
                         deleted.gone.push(path.clone());
                     }
@@ -862,8 +863,17 @@ impl Browser {
     }
 
     /// Opens Move by Format on the photos selected, with `selected`, or else on all the folder's.
-    /// Folders selected with photos stay where they are.
+    /// Folders selected with photos stay where they are. Its keys do nothing while its menu item
+    /// is greyed out, as while a job runs.
     fn move_by_format(&mut self, selected: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let available = if selected {
+            self.available::<MoveSelectedByFormat>(cx)
+        } else {
+            self.available::<MoveAllByFormat>(cx)
+        };
+        if !available {
+            return;
+        }
         let state = self.state.read(cx);
         let Some(folder) = state.location().map(Path::to_path_buf) else {
             return;
@@ -7709,5 +7719,184 @@ mod tests {
         act(window, cx, |window, cx| window.press("escape", cx));
         assert!(!editing(&browser, cx));
         assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_save_that_fails_leaves_the_edit_open_and_unsaved(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Sepia", window, cx);
+
+        // Close Photo asks; Enter there saves, but another program takes the name first.
+        act(window, cx, |window, cx| window.click("viewer-close", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        let taken = dir.path().join("a edit.jpg");
+        fs::write(&taken, "made meanwhile").unwrap();
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        let notice = says("file-notice", window, cx);
+        assert!(notice.starts_with("Couldn't save a edit.jpg"), "{notice}");
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "made meanwhile");
+        // The edit stays open, still unsaved: leaving asks again.
+        assert!(viewing(&browser, cx) && editing(&browser, cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(
+            says("unsaved-question", window, cx),
+            "Save your edit of a.png?"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_looks_thumbnails_follow_the_format_edited(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, browser) = open_side_by_side(dir.path(), 0, size(px(1000.), px(700.)), cx);
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        let thumbnails_of = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+                viewer.read(cx).look_thumbnails_of(cx)
+            })
+        };
+        assert_eq!(thumbnails_of(cx), Some(dir.path().join("DSC00001.jpg")));
+
+        // The PNG edited alone, from its cell's menu: the looks show the PNG.
+        let over_png = bounds_of(("viewer-cell", 1_usize), window, cx).center();
+        right_click_at(over_png, window, cx);
+        choose("Edit Photo", window, cx);
+
+        assert_eq!(open_photo(&browser, cx), dir.path().join("DSC00001.png"));
+        assert_eq!(thumbnails_of(cx), Some(dir.path().join("DSC00001.png")));
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_save_where_there_is_no_recycle_bin_deletes_the_jpeg_and_says_so(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = to_edit();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let saved = dir.path().join("a edit.jpg");
+        assert!(saved.exists());
+        act(window, cx, |window, cx| window.press("escape", cx));
+        doubles.bin.without_recycle_bin();
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Delete a edit.jpg permanently?"
+        );
+        assert_eq!(
+            label("delete-note", window, cx),
+            "This drive has no Recycle Bin, so it can't be restored. The photo it was made from \
+             stays as it is."
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!saved.exists());
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Removed a edit.jpg: from {}", dir.path().display())
+        );
+        assert!(!names(&browser, cx).contains(&"a edit.jpg".to_owned()));
+        assert_eq!(menu("Edit", cx)[..2], ["(Undo)", "(Redo)"]);
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_copy_never_deletes_one_whose_original_is_gone(cx: &mut TestAppContext) {
+        let (dir, elsewhere, window, _browser, doubles) = pasted_copies(cx);
+        doubles.bin.without_recycle_bin();
+        // Deleted since: the copy of it is the only one left.
+        fs::remove_file(elsewhere.path().join("DSC00001.ARW")).unwrap();
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert_eq!(
+            label("delete-question", window, cx),
+            "Delete the copy DSC00002.ARW permanently?"
+        );
+        assert_eq!(
+            label("delete-note", window, cx),
+            format!(
+                "This drive has no Recycle Bin, so it can't be restored. The original stays in {}. \
+                 1 other copy stays, as its original has gone or changed.",
+                elsewhere.path().display()
+            )
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(
+            dir.path().join("DSC00001.ARW").exists(),
+            "the last one stays"
+        );
+        assert!(!dir.path().join("DSC00002.ARW").exists());
+        let notice = says("file-notice", window, cx);
+        assert!(
+            notice.contains("DSC00001.ARW couldn't be undone: its original is no longer in"),
+            "{notice}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn undoing_a_folder_copied_from_inside_it_goes_up_past_every_folder_it_made(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let trip = elsewhere.path().join("Trip");
+        fs::create_dir_all(trip.join("Day 2")).unwrap();
+        png(&trip.join("a.png"), 30, 20);
+        png(&trip.join("Day 2").join("b.png"), 30, 20);
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        doubles
+            .clipboard
+            .put_from_elsewhere(std::slice::from_ref(&trip), false);
+        cx.update(|cx| browser.update(cx, |browser, cx| browser.clipboard_may_have_changed(cx)));
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+        let day_2 = dir.path().join("Trip").join("Day 2");
+        assert!(day_2.join("b.png").exists());
+        cx.update(|cx| browser.update(cx, |browser, cx| browser.navigate(day_2.clone(), cx)));
+        settle(window, cx);
+        assert_eq!(location(&browser, cx), Some(day_2));
+
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+
+        assert!(!dir.path().join("Trip").exists());
+        assert_eq!(location(&browser, cx), Some(dir.path().to_path_buf()));
+    }
+
+    #[gpui_kit::test]
+    fn nothing_moves_the_files_while_a_job_runs(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, _browser, doubles) = open_doubled(dir.path(), cx);
+        select_tiles(&[1, 2], window, cx);
+        // Started, before any JPEG is made.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-shift-c", cx))
+            .expect("press in the window");
+
+        // Move by Format's keys wait, as its menu items do.
+        cx.update_window(window, |_, window, cx| {
+            window.press("ctrl-m", cx);
+            window.press("ctrl-shift-m", cx);
+        })
+        .expect("press in the window");
+        assert!(!dialog_open(window, cx));
+        // Nor do the files drag out, to a program that could move them meanwhile.
+        press_and_move(over_tile(1, window, cx), window, cx);
+        assert!(doubles.drag.started().is_empty());
+
+        // Once it's done, they do.
+        settle(window, cx);
+        press_and_move(over_tile(1, window, cx), window, cx);
+        assert_eq!(doubles.drag.started().len(), 1);
     }
 }

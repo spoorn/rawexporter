@@ -10,9 +10,9 @@ use image::metadata::Orientation;
 use image::{DynamicImage, GrayImage, ImageDecoder as _, RgbImage, RgbaImage, imageops};
 use jpeg_decoder::{CodingProcess, Decoder, PixelFormat};
 
-use crate::arw;
 use crate::format::{ImageFormat, open_image};
 use crate::heif::{self, Picture};
+use crate::{arw, jpeg};
 
 /// A thumbnail, and the size of the image it shows.
 #[derive(Debug, Clone)]
@@ -83,8 +83,8 @@ fn make(path: &Path, request: Request, max_tile_threads: usize) -> Result<Option
     }
 }
 
-fn jpeg_picture<R: Read>(reader: R, request: Request) -> Result<Option<Thumbnail>> {
-    let mut decoder = Decoder::new(reader);
+fn jpeg_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Option<Thumbnail>> {
+    let mut decoder = Decoder::new(&mut reader);
     decoder.read_info()?;
     let info = decoder.info().context("missing JPEG frame header")?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
@@ -95,11 +95,13 @@ fn jpeg_picture<R: Read>(reader: R, request: Request) -> Result<Option<Thumbnail
         Request::Preview(_) => 1,
         Request::Fit(side) => side,
     };
-    let image = jpeg_pixels(&mut decoder, decode_side)?;
+    let decoded = jpeg_pixels(&mut decoder, decode_side)?;
     let orientation = decoder
         .exif_data()
         .and_then(Orientation::from_exif_chunk)
         .unwrap_or(Orientation::NoTransforms);
+    drop(decoder);
+    let image = decoded.into_image(|| sample_bits(&mut reader, 0..u64::MAX))?;
     Ok(Some(finish(
         image,
         width,
@@ -109,8 +111,29 @@ fn jpeg_picture<R: Read>(reader: R, request: Request) -> Result<Option<Thumbnail
     )))
 }
 
+/// A JPEG's pixels as the decoder gives them.
+struct Decoded {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+}
+
+impl Decoded {
+    /// The pixels as an image. `bits` reads how many bits a sample has from the frame header,
+    /// which the decoder doesn't say, for one of more than 8.
+    fn into_image(self, bits: impl FnOnce() -> u8) -> Result<DynamicImage> {
+        let bits = if self.format == PixelFormat::L16 {
+            bits()
+        } else {
+            8
+        };
+        to_image(self.pixels, self.width, self.height, self.format, bits)
+    }
+}
+
 /// Decodes at the smallest supported scale covering `side`, before orientation or resizing.
-fn jpeg_pixels<R: Read>(decoder: &mut Decoder<R>, side: u32) -> Result<DynamicImage> {
+fn jpeg_pixels<R: Read>(decoder: &mut Decoder<R>, side: u32) -> Result<Decoded> {
     decoder.read_info()?;
     let info = decoder.info().context("missing JPEG frame header")?;
     let (scaled_width, scaled_height) = if info.coding_process == CodingProcess::Lossless {
@@ -122,12 +145,18 @@ fn jpeg_pixels<R: Read>(decoder: &mut Decoder<R>, side: u32) -> Result<DynamicIm
         decoder.scale(side, side)?
     };
     let pixels = decoder.decode()?;
-    to_image(
+    Ok(Decoded {
         pixels,
-        u32::from(scaled_width),
-        u32::from(scaled_height),
-        info.pixel_format,
-    )
+        width: u32::from(scaled_width),
+        height: u32::from(scaled_height),
+        format: info.pixel_format,
+    })
+}
+
+/// How many bits a sample of the JPEG at `range` in `reader` has, from its frame header: up to 16
+/// for a lossless JPEG. A header that can't be read is taken as 16.
+fn sample_bits<R: Read + Seek>(reader: &mut R, range: std::ops::Range<u64>) -> u8 {
+    jpeg::frame_at(reader, range).map_or(16, |frame| frame.precision)
 }
 
 fn png_thumbnail<R: std::io::BufRead + Seek>(reader: R, max_side: u32) -> Result<Thumbnail> {
@@ -150,9 +179,12 @@ fn arw_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Option
         return Ok(None);
     };
     reader.seek(SeekFrom::Start(picture.range.start))?;
-    let mut decoder = Decoder::new(reader.take(picture.range.end - picture.range.start));
     let max_side = request.max_side();
-    let image = jpeg_pixels(&mut decoder, max_side)?;
+    let decoded = {
+        let mut decoder = Decoder::new((&mut reader).take(picture.range.end - picture.range.start));
+        jpeg_pixels(&mut decoder, max_side)?
+    };
+    let image = decoded.into_image(|| sample_bits(&mut reader, picture.range.clone()))?;
     let orientation = u8::try_from(contents.orientation)
         .ok()
         .and_then(Orientation::from_exif)
@@ -229,14 +261,27 @@ fn choose_picture<'a, T>(
 }
 
 /// Wraps decoded JPEG pixels as an image. CMYK, which the decoder has already un-inverted, is
-/// converted to RGB.
-fn to_image(pixels: Vec<u8>, width: u32, height: u32, format: PixelFormat) -> Result<DynamicImage> {
+/// converted to RGB. A 16-bit sample, as a lossless JPEG has, holds `bits` bits, and is made 8.
+fn to_image(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    bits: u8,
+) -> Result<DynamicImage> {
     let image = match format {
         PixelFormat::RGB24 => RgbImage::from_raw(width, height, pixels).map(DynamicImage::from),
         PixelFormat::L8 => GrayImage::from_raw(width, height, pixels).map(DynamicImage::from),
         PixelFormat::L16 => {
-            // Big-endian samples; the high byte is enough for a thumbnail.
-            let gray = pixels.chunks_exact(2).map(|sample| sample[0]).collect();
+            // The decoder gives the samples in the machine's byte order, each of `bits` bits.
+            let largest = (1_u32 << bits.clamp(1, 16)) - 1;
+            let gray = pixels
+                .chunks_exact(2)
+                .map(|sample| {
+                    let sample = u32::from(u16::from_ne_bytes([sample[0], sample[1]]));
+                    ((sample.min(largest) * 255 + largest / 2) / largest) as u8
+                })
+                .collect();
             GrayImage::from_raw(width, height, gray).map(DynamicImage::from)
         }
         PixelFormat::CMYK32 => {
@@ -345,6 +390,29 @@ mod tests {
             .write_image(&pixels, width, height, ExtendedColorType::Rgba8)
             .unwrap();
         bytes
+    }
+
+    /// The grey levels of a lossless JPEG's samples of `bits` bits, as the decoder gives them.
+    fn grey_of(samples: &[u16], bits: u8) -> Vec<u8> {
+        let pixels = samples
+            .iter()
+            .flat_map(|sample| sample.to_ne_bytes())
+            .collect();
+        let width = samples.len() as u32;
+        to_image(pixels, width, 1, PixelFormat::L16, bits)
+            .unwrap()
+            .to_luma8()
+            .into_raw()
+    }
+
+    #[test]
+    fn reads_the_samples_of_a_lossless_jpeg_as_the_decoder_gives_them() {
+        // In the machine's byte order, and as many bits as the frame header says.
+        assert_eq!(grey_of(&[0, 2048, 4095], 12), [0, 128, 255]);
+        assert_eq!(grey_of(&[0, 0x0100, 0x8000, 0xffff], 16), [0, 1, 128, 255]);
+        // A smooth ramp stays smooth: no level comes out darker than the one before.
+        let ramp: Vec<u16> = (0..=4095).step_by(7).collect();
+        assert!(grey_of(&ramp, 12).windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     /// A JPEG with EXIF holding only an orientation tag.

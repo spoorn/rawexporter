@@ -120,6 +120,33 @@ pub(super) fn drive_kind(path: &Path) -> RootKind {
     kind_of(unsafe { GetDriveTypeW(root.as_ptr()) })
 }
 
+/// The serial number of the volume at `root`, a drive's root as `E:\` or a share's, which ends
+/// in a backslash. `None` when the drive doesn't answer.
+pub(super) fn volume_serial(root: &Path) -> Option<u32> {
+    let _no_dialogs = CriticalErrorDialogsOff::new();
+    let wide_root: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(iter::once(0))
+        .collect();
+    let mut serial = 0_u32;
+    // SAFETY: `wide_root` is NUL-terminated and outlives the call. Only the serial number is
+    // asked for: the other outputs are null, with no length.
+    let answered = unsafe {
+        GetVolumeInformationW(
+            wide_root.as_ptr(),
+            ptr::null_mut(),
+            0,
+            &mut serial,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    (answered != 0).then_some(serial)
+}
+
 /// The kind of drive `GetDriveTypeW` says a root is.
 fn kind_of(drive_type: u32) -> RootKind {
     match drive_type {

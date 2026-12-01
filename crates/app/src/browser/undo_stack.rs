@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use imangoe_core::format::ImageFormat;
-use imangoe_core::undo::{Change, Effects, Ran};
+use imangoe_core::undo::{Change, Effects, Ran, Volume};
 
 use crate::move_by_format::{count, reasons};
 
@@ -78,6 +78,22 @@ impl ActionKind {
 pub struct Action {
     pub kind: ActionKind,
     pub changes: Vec<Change>,
+    /// The cards and drives its changes were on, by their serial numbers, once read: an undo
+    /// tells another card in the same reader by them.
+    pub volumes: Vec<Volume>,
+    /// Which action it is, given as it's kept: the parts it splits into have it too.
+    pub id: u64,
+}
+
+impl Action {
+    pub fn new(kind: ActionKind, changes: Vec<Change>) -> Self {
+        Self {
+            kind,
+            changes,
+            volumes: Vec::new(),
+            id: 0,
+        }
+    }
 }
 
 /// The actions to undo, and those undone, to redo.
@@ -85,17 +101,35 @@ pub struct Action {
 pub struct UndoStack {
     undo: Vec<Action>,
     redo: Vec<Action>,
+    /// The id the last action kept was given.
+    last_id: u64,
 }
 
 impl UndoStack {
-    /// Keeps `action`, which changed something, to undo next. What was undone can't be redone
-    /// after it.
-    pub fn record(&mut self, action: Action) {
+    /// Keeps `action`, which changed something, to undo next, and gives it an id, which it
+    /// returns. What was undone can't be redone after it.
+    pub fn record(&mut self, mut action: Action) -> Option<u64> {
         if action.changes.is_empty() {
-            return;
+            return None;
         }
+        self.last_id += 1;
+        action.id = self.last_id;
         self.redo.clear();
         push(&mut self.undo, action);
+        Some(self.last_id)
+    }
+
+    /// Keeps `volumes`, the cards and drives the action with the id `id` was on, read after it
+    /// was kept, with it, or the parts it split into, wherever they are.
+    pub fn note_volumes(&mut self, id: u64, volumes: &[Volume]) {
+        for action in self
+            .undo
+            .iter_mut()
+            .chain(self.redo.iter_mut())
+            .filter(|action| action.id == id)
+        {
+            action.volumes = volumes.to_vec();
+        }
     }
 
     /// Forgets what was undone, as once files changed in a way the history doesn't keep, such as
@@ -125,13 +159,12 @@ impl UndoStack {
         }
     }
 
-    /// Takes back an action of `kind` that was taken to undo, or redo: the changes that `went`
-    /// can go the other way now, and those `left` can be tried again. Those that failed are in
-    /// neither.
+    /// Takes back `taken`, an action taken to undo, or redo: the changes that `went` can go the
+    /// other way now, and those `left` can be tried again. Those that failed are in neither.
     pub fn put_back(
         &mut self,
         direction: Direction,
-        kind: ActionKind,
+        taken: &Action,
         went: Vec<Change>,
         left: Vec<Change>,
     ) {
@@ -139,23 +172,17 @@ impl UndoStack {
             Direction::Undo => (&mut self.undo, &mut self.redo),
             Direction::Redo => (&mut self.redo, &mut self.undo),
         };
+        let part = |changes| Action {
+            kind: taken.kind,
+            changes,
+            volumes: taken.volumes.clone(),
+            id: taken.id,
+        };
         if !went.is_empty() {
-            push(
-                other,
-                Action {
-                    kind,
-                    changes: went,
-                },
-            );
+            push(other, part(went));
         }
         if !left.is_empty() {
-            push(
-                this,
-                Action {
-                    kind,
-                    changes: left,
-                },
-            );
+            push(this, part(left));
         }
     }
 
@@ -179,6 +206,9 @@ fn push(stack: &mut Vec<Action>, action: Action) {
 pub struct Settled {
     /// The changes that went, as kept to go the other way, in the order the action made them.
     pub went: Vec<Change>,
+    /// The changes that went but can't go the other way, as a copy deleted for good, in the
+    /// order the action made them.
+    pub went_for_good: Vec<Change>,
     /// The changes the job didn't get to, or held back for the user to decide on, to try again.
     pub left: Vec<Change>,
     /// The files and folders that couldn't be undone, or redone, by name, with why.
@@ -220,6 +250,13 @@ pub fn settle(direction: Direction, action: &Action, results: Vec<Option<Ran>>) 
                     settled.notes.push((name, note));
                 }
             }
+            Some(Ran::Final(done)) => {
+                settled.done += 1;
+                settled
+                    .effects
+                    .add(done.effects(direction == Direction::Undo));
+                settled.went_for_good.push(done);
+            }
             Some(Ran::Failed(reason)) => settled.failed.push((name, reason)),
             Some(Ran::Refused) => {
                 settled.refused = true;
@@ -249,7 +286,14 @@ pub fn notice(
     action: &Action,
     settled: &Settled,
 ) -> Option<(Tone, String, Option<String>)> {
-    if settled.refused && settled.went.is_empty() && settled.failed.is_empty() {
+    // What went, whether it can go the other way or not.
+    let went: Vec<Change> = settled
+        .went
+        .iter()
+        .chain(&settled.went_for_good)
+        .cloned()
+        .collect();
+    if settled.refused && went.is_empty() && settled.failed.is_empty() {
         return None;
     }
     let undone = direction == Direction::Undo;
@@ -279,7 +323,7 @@ pub fn notice(
         ];
         return Some((Tone::Info, format!("{label} cancelled"), join(detail)));
     }
-    let Some(title) = title(direction, action.kind, &settled.went) else {
+    let Some(title) = title(direction, action.kind, &went) else {
         let verb = if undone { "undo" } else { "redo" };
         let title = format!("Couldn't {verb} {}", action.kind.name());
         let detail = match settled.failed.as_slice() {
@@ -293,7 +337,7 @@ pub fn notice(
     } else {
         Tone::Success
     };
-    let place = place(direction, action.kind, &settled.went);
+    let place = place(direction, action.kind, &went);
     Some((tone, title, join([place, failures, notes])))
 }
 
@@ -479,7 +523,7 @@ mod tests {
     }
 
     fn action(kind: ActionKind, changes: Vec<Change>) -> Action {
-        Action { kind, changes }
+        Action::new(kind, changes)
     }
 
     fn done(change: &Change) -> Option<Ran> {
@@ -500,7 +544,7 @@ mod tests {
 
         assert_eq!(stack.label(Direction::Undo), Some("Undo Move"));
         let taken = stack.take(Direction::Undo).unwrap();
-        stack.put_back(Direction::Undo, taken.kind, taken.changes, Vec::new());
+        stack.put_back(Direction::Undo, &taken, taken.changes.clone(), Vec::new());
         assert_eq!(stack.label(Direction::Undo), Some("Undo Rename"));
         assert_eq!(stack.label(Direction::Redo), Some("Redo Move"));
 
@@ -546,7 +590,7 @@ mod tests {
         assert!(settled.cancelled);
         assert_eq!(settled.effects.appeared, [path("/DCIM/c.ARW")]);
         let mut stack = UndoStack::default();
-        stack.put_back(Direction::Undo, move_.kind, settled.went, settled.left);
+        stack.put_back(Direction::Undo, &move_, settled.went, settled.left);
         assert_eq!(
             stack.next(Direction::Undo).unwrap().changes,
             [changes[0].clone()]
@@ -624,6 +668,7 @@ mod tests {
             vec![Change::Recycled {
                 from: path("/DCIM/a.ARW"),
                 bin: None,
+                restored: None,
             }],
         );
         let settled = Settled {
@@ -697,6 +742,76 @@ mod tests {
             notice(Direction::Undo, &shot, &settled).unwrap().1,
             "Removed 2 JPEGs"
         );
+    }
+
+    #[test]
+    fn a_jpeg_deleted_for_good_is_said_to_be_removed_and_leaves_nothing_to_redo() {
+        let jpeg = Change::MadeFile {
+            path: path("/DCIM/DSC00273 edit.jpg"),
+            stamp: Stamp {
+                size: 9,
+                modified: None,
+            },
+            bin: None,
+        };
+        let saved = action(ActionKind::SaveAsJpeg, vec![jpeg.clone()]);
+
+        let settled = settle(
+            Direction::Undo,
+            &saved,
+            vec![Some(Ran::Final(jpeg.clone()))],
+        );
+
+        assert!(settled.went.is_empty(), "nothing to redo");
+        assert_eq!(settled.went_for_good, [jpeg]);
+        assert_eq!(settled.effects.gone, [path("/DCIM/DSC00273 edit.jpg")]);
+        assert_eq!(
+            notice(Direction::Undo, &saved, &settled),
+            Some((
+                Tone::Success,
+                "Removed DSC00273 edit.jpg".to_owned(),
+                Some(format!("from {}", Path::new("/DCIM").display()))
+            ))
+        );
+        let mut stack = UndoStack::default();
+        stack.put_back(Direction::Undo, &saved, settled.went, settled.left);
+        assert_eq!(stack.label(Direction::Redo), None);
+    }
+
+    #[test]
+    fn the_volumes_read_after_an_action_is_kept_stay_with_its_parts() {
+        let mut stack = UndoStack::default();
+        let id = stack
+            .record(action(
+                ActionKind::Move,
+                vec![moved("a.ARW"), moved("b.ARW")],
+            ))
+            .unwrap();
+        assert_eq!(stack.record(action(ActionKind::Copy, Vec::new())), None);
+        let card = [Volume {
+            root: path("/"),
+            serial: 0x1234_5678,
+        }];
+
+        stack.note_volumes(id, &card);
+
+        let taken = stack.take(Direction::Undo).unwrap();
+        assert_eq!(taken.volumes, card);
+        // Half undone: each part keeps them.
+        stack.put_back(
+            Direction::Undo,
+            &taken,
+            vec![taken.changes[1].clone()],
+            vec![taken.changes[0].clone()],
+        );
+        for direction in [Direction::Undo, Direction::Redo] {
+            let part = stack.next(direction).unwrap();
+            assert_eq!((part.id, part.volumes.as_slice()), (id, card.as_slice()));
+        }
+        let next = stack
+            .record(action(ActionKind::Rename, vec![moved("c.ARW")]))
+            .unwrap();
+        assert_ne!(next, id);
     }
 
     #[test]

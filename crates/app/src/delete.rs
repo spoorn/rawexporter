@@ -97,15 +97,30 @@ const LISTED: usize = 8;
 /// Deletes the photos ticked, the way the dialog said.
 type OnConfirm = Rc<dyn Fn(Vec<PathBuf>, Way, &mut Window, &mut App)>;
 
+/// What the files an undo deletes for good are of, as the dialog says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopiesOf {
+    /// Copies of files whose originals are in this folder, or in folders in it, as they were.
+    Originals(PathBuf),
+    /// JPEGs Save as JPEG made of photos, which stay as they are.
+    Photos,
+}
+
+/// The copies an undo deletes for good, which the dialog asks about.
+struct Copies {
+    of: CopiesOf,
+    /// How many others stay, as their originals have gone or changed since.
+    kept: usize,
+}
+
 /// What the dialog holds: the photos offered, each ticked or not.
 struct DeleteDialog {
     photos: Vec<(Offered, bool)>,
     way: Way,
     /// How many folders were selected with the photos; they stay.
     folders: usize,
-    /// For the copies an undo of a copy removes, the folder their originals stay in. They're
-    /// offered all or none.
-    originals: Option<PathBuf>,
+    /// For the copies an undo removes, what they're of. They're offered all or none.
+    copies: Option<Copies>,
     on_confirm: OnConfirm,
     /// The photos ticked were handed over, by Enter or the button; the dialog is closing.
     confirmed: bool,
@@ -113,11 +128,13 @@ struct DeleteDialog {
 
 impl DeleteDialog {
     fn question(&self) -> String {
-        let what = match (self.photos.as_slice(), self.originals.is_some()) {
-            ([(photo, _)], false) => photo.name.clone(),
-            ([(photo, _)], true) => format!("the copy {}", photo.name),
-            (photos, true) => format!("these {} copies", photos.len()),
-            (photos, false) if photos.len() > LISTED => format!("these {} photos", photos.len()),
+        let of = self.copies.as_ref().map(|copies| &copies.of);
+        let what = match (self.photos.as_slice(), of) {
+            ([(photo, _)], None | Some(CopiesOf::Photos)) => photo.name.clone(),
+            ([(photo, _)], Some(CopiesOf::Originals(_))) => format!("the copy {}", photo.name),
+            (photos, Some(CopiesOf::Originals(_))) => format!("these {} copies", photos.len()),
+            (photos, Some(CopiesOf::Photos)) => format!("these {} JPEGs", photos.len()),
+            (photos, None) if photos.len() > LISTED => format!("these {} photos", photos.len()),
             _ => "these photos".to_owned(),
         };
         if self.way.is_permanent() {
@@ -134,22 +151,39 @@ impl DeleteDialog {
             .iter()
             .filter_map(|(photo, _)| photo.bytes)
             .sum();
-        let what = if self.originals.is_some() {
-            "copies"
-        } else {
-            "photos"
+        let what = match self.copies.as_ref().map(|copies| &copies.of) {
+            Some(CopiesOf::Originals(_)) => "copies",
+            Some(CopiesOf::Photos) => "JPEGs",
+            None => "photos",
         };
         format!("{} {what}, {}", self.photos.len(), format_size(bytes))
     }
 
-    /// Where the originals of the copies stay, for an undo of a copy.
-    fn originals_note(&self) -> Option<String> {
-        let folder = self.originals.as_ref()?.display();
-        Some(if self.photos.len() == 1 {
-            format!("The original stays in {folder}.")
-        } else {
-            format!("The originals stay in {folder}.")
-        })
+    /// For the copies an undo removes, what stays: where their originals are, or the photos a
+    /// JPEG was made of, and the copies left as their originals have gone or changed.
+    fn copies_note(&self) -> Option<String> {
+        let copies = self.copies.as_ref()?;
+        let one = self.photos.len() == 1;
+        let mut note = match (&copies.of, one) {
+            (CopiesOf::Originals(folder), true) => {
+                format!("The original stays in {}.", folder.display())
+            }
+            (CopiesOf::Originals(folder), false) => {
+                format!("The originals stay in {}.", folder.display())
+            }
+            (CopiesOf::Photos, true) => "The photo it was made from stays as it is.".to_owned(),
+            (CopiesOf::Photos, false) => {
+                "The photos they were made from stay as they are.".to_owned()
+            }
+        };
+        match copies.kept {
+            0 => {}
+            1 => note.push_str(" 1 other copy stays, as its original has gone or changed."),
+            kept => note.push_str(&format!(
+                " {kept} other copies stay, as their originals have gone or changed."
+            )),
+        }
+        Some(note)
     }
 
     /// What it says of the folders selected with the photos.
@@ -209,14 +243,14 @@ impl Render for DeleteDialog {
         let note = [
             self.folders_note(),
             Some(self.note().to_owned()),
-            self.originals_note(),
+            self.copies_note(),
         ]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
         .join(" ");
         let note = SharedString::from(note);
-        let copies = self.originals.is_some();
+        let copies = self.copies.is_some();
         // Many are summed up: a list of hundreds of ticks would help no one keep a few. An undo's
         // copies go all or none, so they're summed up too.
         let summed_up = self.photos.len() > LISTED || (copies && self.photos.len() > 1);
@@ -307,21 +341,23 @@ pub fn open_dialog(
         photos: photos.into_iter().map(|photo| (photo, true)).collect(),
         way,
         folders,
-        originals: None,
+        copies: None,
         on_confirm: Rc::new(on_confirm),
         confirmed: false,
     };
     open(dialog, window, cx);
 }
 
-/// Opens the dialog that asks before deleting `copies` for good, the copies an undo of a copy
-/// removes, as their drive has no Recycle Bin or Windows wouldn't take them into it, as `way`
-/// says. They go all or none, and their originals stay in `originals`. Enter or its button runs
-/// `on_confirm`; Esc or Cancel closes it.
+/// Opens the dialog that asks before deleting `copies` for good, the copies an undo removes, as
+/// their drive has no Recycle Bin or Windows wouldn't take them into it, as `way` says: copies
+/// whose originals are there as they were, or JPEGs Save as JPEG made, as `of` says. They go all
+/// or none; it says that `kept` others stay. Enter or its button runs `on_confirm`; Esc or
+/// Cancel closes it.
 pub fn open_copies_dialog(
     copies: Vec<Offered>,
     way: Way,
-    originals: PathBuf,
+    of: CopiesOf,
+    kept: usize,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -330,7 +366,7 @@ pub fn open_copies_dialog(
         photos: copies.into_iter().map(|copy| (copy, true)).collect(),
         way,
         folders: 0,
-        originals: Some(originals),
+        copies: Some(Copies { of, kept }),
         on_confirm: Rc::new(move |_, _, window, cx| on_confirm(window, cx)),
         confirmed: false,
     };

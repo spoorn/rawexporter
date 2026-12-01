@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use image::RgbaImage;
+use image::RgbImage;
 use image::codecs::jpeg::JpegEncoder;
 
 use super::{ChannelOrder, Edit, Pipeline};
@@ -53,10 +53,10 @@ pub fn edit_name_in(folder: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 /// A JPEG of the photo at `path` as `edit` grades it: its full picture, the right way up, each
-/// pixel's color worked out exactly, then the vignette and grain, at `quality`. It has the
-/// photo's standard EXIF, GPS included, with Orientation 1 and the JPEG's size, when that can be
-/// read; without, it has none. Reads and grades the whole photo, a second or more for a
-/// full-size one, so call it off the UI thread.
+/// pixel's color worked out exactly, then the vignette and grain, at `quality`, over white where
+/// it's transparent, as a PNG can be. It has the photo's standard EXIF, GPS included, with
+/// Orientation 1 and the JPEG's size, when that can be read; without, it has none. Reads and
+/// grades the whole photo, a second or more for a full-size one, so call it off the UI thread.
 pub fn edited_jpeg(path: &Path, edit: &Edit, quality: u8) -> Result<Vec<u8>> {
     let picture = thumbnail(path, u32::MAX)?.image;
     let (width, height) = picture.dimensions();
@@ -70,7 +70,7 @@ pub fn edited_jpeg(path: &Path, edit: &Edit, quality: u8) -> Result<Vec<u8>> {
         ChannelOrder::Rgba,
         1.0,
     );
-    let graded = RgbaImage::from_raw(width, height, pixels)
+    let graded = RgbImage::from_raw(width, height, over_white(pixels))
         .ok_or_else(|| anyhow!("the picture of {} came out the wrong size", path.display()))?;
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, quality)
@@ -81,6 +81,22 @@ pub fn edited_jpeg(path: &Path, edit: &Edit, quality: u8) -> Result<Vec<u8>> {
         Some(tiff) => jpeg::inject_exif(&jpeg, &tiff)?,
         None => jpeg,
     })
+}
+
+/// `pixels`, RGBA with straight alpha, as RGB over white, in the same memory: a JPEG has no
+/// transparency, and the colors a PNG hides under it aren't to show.
+fn over_white(mut pixels: Vec<u8>) -> Vec<u8> {
+    let count = pixels.len() / 4;
+    // Each pixel's three bytes go before its four were, once those are read.
+    for at in 0..count {
+        let alpha = u16::from(pixels[at * 4 + 3]);
+        for channel in 0..3 {
+            let value = u16::from(pixels[at * 4 + channel]);
+            pixels[at * 3 + channel] = ((value * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        }
+    }
+    pixels.truncate(count * 3);
+    pixels
 }
 
 /// The standard EXIF of the photo at `path`, for a JPEG of its picture that's `width` by
@@ -248,5 +264,40 @@ mod tests {
         assert_eq!(saved.dimensions(), (20, 10));
         let [r, _, b] = saved.get_pixel(10, 5).0;
         assert!(r > 200 && b < 50, "warmer: {r} {b}");
+    }
+
+    #[test]
+    fn what_a_png_hides_under_its_transparency_stays_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cutout.png");
+        // Red under no opacity at the left, black half seen through at the right.
+        let picture = ImageBuffer::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                image::Rgba([255_u8, 0, 0, 0])
+            } else {
+                image::Rgba([0, 0, 0, 128])
+            }
+        });
+        picture.save(&path).unwrap();
+
+        let jpeg = edited_jpeg(&path, &Edit::default(), SAVE_QUALITY).unwrap();
+
+        let saved = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let [r, g, b] = saved.get_pixel(4, 8).0;
+        assert!(r > 245 && g > 245 && b > 245, "white, not red: {r} {g} {b}");
+        let [r, g, b] = saved.get_pixel(28, 8).0;
+        for channel in [r, g, b] {
+            assert!(channel.abs_diff(127) <= 6, "grey: {r} {g} {b}");
+        }
+    }
+
+    #[test]
+    fn puts_pixels_over_white_in_place() {
+        let pixels = vec![10, 20, 30, 255, 255, 0, 0, 0, 0, 0, 0, 128];
+
+        assert_eq!(
+            over_white(pixels),
+            [10, 20, 30, 255, 255, 255, 127, 127, 127]
+        );
     }
 }

@@ -5,8 +5,10 @@
 //! and what went, in whichever folder is open: the browser stays where it is.
 //!
 //! Before it starts, the browser looks for the drives the action is on, so one taken out, as a
-//! card, keeps the action for when it's back, and for copies an undo removes, whether their drive
-//! has a Recycle Bin: where it hasn't, the user is asked before they're deleted for good.
+//! card, keeps the action for when it's back, as does another card in the same reader, told by
+//! its serial number, read as the action was kept. For copies an undo removes, it looks whether
+//! their drive has a Recycle Bin: where it hasn't, the user is asked before they're deleted for
+//! good, and only those whose originals are there as they were are.
 
 use std::path::{Path, PathBuf};
 
@@ -15,26 +17,37 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 use imangoe_core::fileops;
 use imangoe_core::format::ImageFormat;
-use imangoe_core::undo::{self, Change, Effects, Ran, RecycleBin};
+use imangoe_core::undo::{self, Change, DriveProblem, Effects, Ran, RecycleBin, Stamp};
 
 use super::Browser;
 use super::file_commands::tell;
 use super::job::{Job, JobKind};
 use super::undo_stack::{self, Action, ActionKind, Direction, Tone, name_of};
 use crate::browser::format_size;
-use crate::delete::{self, Offered, Way};
+use crate::delete::{self, CopiesOf, Offered, Way};
 
 impl Browser {
-    /// Keeps what an action of `kind` changed, for Undo. Nothing is kept of an action that
-    /// changed nothing.
+    /// Keeps what an action of `kind` changed, for Undo, then reads in the background which card
+    /// or drive each change is on, for an undo to tell another in its place. Nothing is kept of
+    /// an action that changed nothing.
     pub(super) fn record(
         &mut self,
         kind: ActionKind,
         changes: Vec<Change>,
         cx: &mut Context<Self>,
     ) {
-        self.history.record(Action { kind, changes });
+        let on = changes.clone();
+        let id = self.history.record(Action::new(kind, changes));
         self.update_menus(cx);
+        let Some(id) = id else {
+            return;
+        };
+        let read = cx.background_spawn(async move { undo::volumes(&on) });
+        cx.spawn(async move |browser, cx| {
+            let volumes = read.await;
+            let _ = browser.update(cx, |browser, _| browser.history.note_volumes(id, &volumes));
+        })
+        .detach();
     }
 
     /// Files changed in a way the history doesn't keep, as by a delete for good: what was undone
@@ -52,8 +65,9 @@ impl Browser {
         self.take_back(Direction::Redo, window, cx);
     }
 
-    /// Undoes, or redoes, the next action, once it's known that its drives are there, and for
-    /// the copies an undo removes, whether they'd go to the Recycle Bin.
+    /// Undoes, or redoes, the next action, once it's known that its drives are there, the same
+    /// cards and drives it was on, and for the copies an undo removes, whether they'd go to the
+    /// Recycle Bin.
     fn take_back(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
@@ -63,73 +77,83 @@ impl Browser {
         };
         let bin = self.system.bin.clone();
         let check = cx.background_spawn(async move {
-            let missing = undo::missing_drive(&action.changes);
+            let problem = undo::drive_problem(&action.changes, &action.volumes);
             let no_bin = direction == Direction::Undo
-                && missing.is_none()
+                && problem.is_none()
                 && copies_folder(&action).is_some_and(|folder| !bin.has_recycle_bin(&folder));
-            (action, missing, no_bin)
+            (action, problem, no_bin)
         });
         self.undoing = Some(cx.spawn_in(window, async move |browser, cx| {
-            let (action, missing, no_bin) = check.await;
+            let (action, problem, no_bin) = check.await;
+            let _ =
+                browser.update_in(cx, |browser, window, cx| {
+                    browser.undoing = None;
+                    if let Some(problem) = problem {
+                        let label = action.kind.label(direction);
+                        let (title, detail) = match problem {
+                        DriveProblem::Missing(drive) => (
+                            format!("{label} needs {}", drive.display()),
+                            "Put the card or drive back, then try again".to_owned(),
+                        ),
+                        DriveProblem::Other(drive) => (
+                            format!("{label} needs the card or drive that was {}", drive.display()),
+                            "Another one has its letter now. Put back the one the files were on, \
+                             then try again"
+                                .to_owned(),
+                        ),
+                    };
+                        tell(NotificationType::Warning, title, Some(detail), window, cx);
+                    } else if no_bin {
+                        browser.ask_to_delete_copies(Way::NoRecycleBin, window, cx);
+                    } else {
+                        browser.run_history(direction, false, window, cx);
+                    }
+                    browser.update_menus(cx);
+                });
+        }));
+        self.update_menus(cx);
+    }
+
+    /// Asks before the copies that the next undo removes are deleted for good, as their drive has
+    /// no Recycle Bin, or Windows wouldn't take them into it, as `way` says: once it has looked
+    /// which can be, those whose originals are where they were, as they were. A copy whose
+    /// original has gone or changed is the only one left: the undo leaves it, and says so. Yes
+    /// undoes the copy, deleting them; Cancel leaves it to undo.
+    fn ask_to_delete_copies(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.history.next(Direction::Undo).cloned() else {
+            return;
+        };
+        let look = cx.background_spawn(async move { to_delete(&action.changes) });
+        self.undoing = Some(cx.spawn_in(window, async move |browser, cx| {
+            let found = look.await;
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.undoing = None;
-                if let Some(drive) = missing {
-                    tell(
-                        NotificationType::Warning,
-                        format!("{} needs {}", action.kind.label(direction), drive.display()),
-                        Some("Put the card or drive back, then try again".to_owned()),
-                        window,
-                        cx,
-                    );
-                } else if no_bin {
-                    browser.ask_to_delete_copies(Way::NoRecycleBin, window, cx);
-                } else {
-                    browser.run_history(direction, false, window, cx);
-                }
+                browser.offer_copies(way, found, window, cx);
                 browser.update_menus(cx);
             });
         }));
         self.update_menus(cx);
     }
 
-    /// Asks before the copies that the next undo removes are deleted for good, as their drive has
-    /// no Recycle Bin, or Windows wouldn't take them into it, as `way` says. Yes undoes the copy,
-    /// deleting them; Cancel leaves it to undo.
-    fn ask_to_delete_copies(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = self.history.next(Direction::Undo) else {
-            return;
-        };
-        // A JPEG Save as JPEG made goes as a copy does, its photo staying beside it.
-        let copies: Vec<Offered> = action
-            .changes
-            .iter()
-            .filter_map(|change| match change {
-                Change::Copied { to, stamp, .. }
-                | Change::MadeFile {
-                    path: to, stamp, ..
-                } => Some(Offered {
-                    path: to.clone(),
-                    name: name_of(to),
-                    size: Some(format_size(stamp.size)),
-                    bytes: Some(stamp.size),
-                }),
-                _ => None,
-            })
-            .collect();
-        let originals = action.changes.iter().find_map(|change| match change {
-            Change::Copied { from, .. } | Change::MadeFile { path: from, .. } => {
-                from.parent().map(Path::to_path_buf)
-            }
-            _ => None,
-        });
-        let Some(originals) = originals else {
+    /// Asks about deleting for good the copies `found` offers, then undoes. With none to offer,
+    /// it undoes at once: the copies left say why they stayed.
+    fn offer_copies(
+        &mut self,
+        way: Way,
+        found: ToDelete,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(of) = found.of.filter(|_| !found.offered.is_empty()) else {
+            self.run_history(Direction::Undo, true, window, cx);
             return;
         };
         let browser = cx.weak_entity();
         delete::open_copies_dialog(
-            copies,
+            found.offered,
             way,
-            originals,
+            of,
+            found.kept,
             move |window, cx| {
                 let _ = browser.update(cx, |browser, cx| {
                     browser.run_history(Direction::Undo, true, window, cx);
@@ -235,7 +259,7 @@ impl Browser {
         let settled = undo_stack::settle(direction, &action, results);
         self.history.put_back(
             direction,
-            action.kind,
+            &action,
             settled.went.clone(),
             settled.left.clone(),
         );
@@ -273,13 +297,16 @@ impl Browser {
         let Some(location) = self.shown_location.clone().filter(|_| !followed) else {
             return;
         };
-        // The open folder went, as a new folder undone: up to the folder it was in.
-        if effects
-            .gone
-            .iter()
-            .any(|gone| fileops::is_within(&location, gone))
-        {
-            if let Some(above) = location.parent() {
+        // The open folder went, as a new folder undone: up to the nearest folder above it that
+        // didn't go with it.
+        let went = |folder: &Path| {
+            effects
+                .gone
+                .iter()
+                .any(|gone| fileops::is_within(folder, gone))
+        };
+        if went(&location) {
+            if let Some(above) = location.ancestors().skip(1).find(|folder| !went(folder)) {
                 self.navigate(above.to_path_buf(), cx);
             }
             return;
@@ -327,4 +354,93 @@ fn copies_folder(action: &Action) -> Option<PathBuf> {
         }
         _ => None,
     })
+}
+
+/// The copies an undo would delete for good, once looked at.
+struct ToDelete {
+    /// Those that can be: copies whose originals are there as they were, and JPEGs Save as JPEG
+    /// made.
+    offered: Vec<Offered>,
+    /// What they're of, as the dialog says.
+    of: Option<CopiesOf>,
+    /// How many copies stay, as their originals have gone or changed since.
+    kept: usize,
+}
+
+/// Looks at which of the copies `changes` made can be deleted for good: a JPEG Save as JPEG made
+/// can, as its photo stays, and a copy can while its original is where it was, as it was. Asks
+/// the drive, so call it off the UI thread.
+fn to_delete(changes: &[Change]) -> ToDelete {
+    let offer = |path: &Path, stamp: &Stamp| Offered {
+        path: path.to_path_buf(),
+        name: name_of(path),
+        size: Some(format_size(stamp.size)),
+        bytes: Some(stamp.size),
+    };
+    let mut offered = Vec::new();
+    let mut originals: Vec<PathBuf> = Vec::new();
+    let mut kept = 0;
+    let mut made = false;
+    for change in changes {
+        match change {
+            Change::Copied {
+                from, to, stamp, ..
+            } => {
+                if undo::original_is_there(change) == Some(true) {
+                    offered.push(offer(to, stamp));
+                    originals.extend(from.parent().map(Path::to_path_buf));
+                } else {
+                    kept += 1;
+                }
+            }
+            Change::MadeFile { path, stamp, .. } => {
+                offered.push(offer(path, stamp));
+                made = true;
+            }
+            _ => {}
+        }
+    }
+    let of = if made {
+        Some(CopiesOf::Photos)
+    } else {
+        common_folder(&originals).map(CopiesOf::Originals)
+    };
+    ToDelete { offered, of, kept }
+}
+
+/// The deepest folder all of `folders` are, or are in.
+fn common_folder(folders: &[PathBuf]) -> Option<PathBuf> {
+    let (first, rest) = folders.split_first()?;
+    let mut common = first.clone();
+    for folder in rest {
+        while !folder.starts_with(&common) {
+            if !common.pop() {
+                return None;
+            }
+        }
+    }
+    Some(common)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_folder_all_the_originals_are_in() {
+        let path = PathBuf::from;
+        assert_eq!(common_folder(&[]), None);
+        assert_eq!(
+            common_folder(&[path("/Trip/Day 1"), path("/Trip/Day 1")]),
+            Some(path("/Trip/Day 1"))
+        );
+        assert_eq!(
+            common_folder(&[
+                path("/Trip/Day 1"),
+                path("/Trip/Day 2/Selects"),
+                path("/Trip")
+            ]),
+            Some(path("/Trip"))
+        );
+    }
 }

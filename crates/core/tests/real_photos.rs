@@ -106,7 +106,7 @@ fn export(source: &Path, output: &Path) -> Exported {
         source: source.to_path_buf(),
         output: output.to_path_buf(),
     };
-    match export_embedded_jpeg(&job, false, true).unwrap() {
+    match export_embedded_jpeg(&job, true).unwrap() {
         Outcome::Exported(exported) => exported,
         Outcome::Skipped => panic!("{} already exists", output.display()),
     }

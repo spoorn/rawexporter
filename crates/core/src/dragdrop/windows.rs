@@ -452,9 +452,11 @@ fn bitmap_of(picture: &RgbaImage) -> Result<HBITMAP> {
         let _ = unsafe { DeleteObject(bitmap.into()) };
         bail!("unable to make the drag's picture");
     }
-    // SAFETY: a top-down 32-bit bitmap of this size has 4 bytes a pixel at `bits`, as many as the
-    // picture has, which nothing else uses until it's handed over.
-    let pixels = unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), picture.as_raw().len()) };
+    // The bitmap's size, not the picture's buffer's, which can be longer than its pixels.
+    let length = width as usize * height as usize * 4;
+    // SAFETY: a top-down 32-bit bitmap of this size has `length` bytes, 4 a pixel, at `bits`,
+    // which nothing else uses until it's handed over.
+    let pixels = unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), length) };
     for (out, pixel) in pixels.chunks_exact_mut(4).zip(picture.pixels()) {
         let [red, green, blue, alpha] = pixel.0;
         let times_alpha = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;

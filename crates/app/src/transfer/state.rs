@@ -226,7 +226,7 @@ impl TransferState {
         };
         let path = match step {
             Step::File { from, .. } | Step::MoveFolder { from, .. } => from,
-            Step::MakeFolder(_) | Step::RemoveEmptied(_) => return,
+            Step::MakeFolder(_) | Step::RemoveEmptied { .. } => return,
         };
         run.current = Some(name_of(path));
     }
@@ -248,7 +248,7 @@ impl TransferState {
                 let path = match step {
                     Step::MakeFolder(folder) => folder,
                     Step::MoveFolder { from, .. } | Step::File { from, .. } => from,
-                    Step::RemoveEmptied(folder) => folder,
+                    Step::RemoveEmptied { from: folder, .. } => folder,
                 };
                 // A folder that can't be made where it goes is named as the folder taken.
                 let name = match step {
@@ -313,10 +313,10 @@ impl TransferState {
                     return;
                 }
             },
-            (Step::RemoveEmptied(folder), Ok(Done::Removed)) if *folder == item => {
+            (Step::RemoveEmptied { from: folder, .. }, Ok(Done::Removed)) if *folder == item => {
                 run.taken[at].gone = true;
             }
-            (Step::RemoveEmptied(folder), Ok(Done::NotEmpty)) => {
+            (Step::RemoveEmptied { from: folder, .. }, Ok(Done::NotEmpty)) => {
                 run.stayed.push(label(folder));
                 trouble = true;
             }
@@ -601,7 +601,7 @@ fn work_of(step: &Step) -> Option<u64> {
     match step {
         Step::File { size, .. } => Some(*size),
         Step::MoveFolder { .. } => Some(0),
-        Step::MakeFolder(_) | Step::RemoveEmptied(_) => None,
+        Step::MakeFolder(_) | Step::RemoveEmptied { .. } => None,
     }
 }
 
@@ -837,7 +837,10 @@ mod tests {
                 file("/Card/Trip/a.ARW", "/Sorted/Trip", 30),
                 file("/Card/Trip/b.ARW", "/Sorted/Trip", 30),
                 file("/Card/Trip/c.ARW", "/Sorted/Trip", 30),
-                Step::RemoveEmptied(trip.clone()),
+                Step::RemoveEmptied {
+                    from: trip.clone(),
+                    to: PathBuf::from("/Sorted/Trip"),
+                },
             ],
             links: vec![PathBuf::from("/Card/Trip/Latest")],
             unreadable: Vec::new(),
@@ -854,6 +857,7 @@ mod tests {
             Ok(Done::File(Outcome::CopiedOnly {
                 to: PathBuf::from("/Sorted/Trip/c.ARW"),
                 reason: "it's read-only".to_owned(),
+                replaced: false,
             })),
             Ok(Done::NotEmpty),
         ];

@@ -9,7 +9,7 @@ mod sort;
 mod windows;
 
 pub use listing::{Entry, EntryKind, ListOptions, Listing, list_folder};
-pub use roots::{Root, RootKind, drive_kind, drives_changed, roots};
+pub use roots::{Root, RootKind, drive_kind, drives_changed, roots, volume_serial};
 pub use shot::shot_key;
 pub use sort::{SortDirection, SortKey, SortOrder, compare_names, sort_entries};
 /// Moving files to and from a card uses it too.

@@ -232,7 +232,7 @@ impl Browser {
 
     /// Whether the command whose action is `A` can run now, as its menu item says: a key does
     /// nothing when its item is greyed out.
-    fn available<A: 'static>(&self, cx: &App) -> bool {
+    pub(super) fn available<A: 'static>(&self, cx: &App) -> bool {
         let availability = self.availability(cx);
         commands::commands()
             .iter()
@@ -692,6 +692,7 @@ impl Browser {
         let mut job = Job::new(JobKind::SavingJpeg, saves.len());
         job.start_on(name_of(first));
         let edit = save.edit();
+        let save = save.clone();
         let task = cx.spawn_in(window, async move |browser, cx| {
             let mut saved = Vec::new();
             for (photo, output) in &saves {
@@ -717,21 +718,21 @@ impl Browser {
             let outputs: Vec<PathBuf> = saves.into_iter().map(|(_, output)| output).collect();
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.end_job(cx);
-                browser.finish_saving(&outputs, saved, window, cx);
+                browser.finish_saving(&outputs, saved, &save, window, cx);
             });
         });
         self.start_job(job, task, cx);
-        if let Some(viewer) = self.viewer.clone() {
-            viewer.update(cx, |viewer, cx| viewer.saving(save, window, cx));
-        }
     }
 
-    /// Takes what became of the JPEGs at `outputs`, as saving got to them: those made join the
-    /// folder and the history, as one action, and a notification says how it went.
+    /// Takes what became of the JPEGs at `outputs` of the edit `save` asked to save, as saving
+    /// got to them: those made join the folder and the history, as one action, and a
+    /// notification says how it went. Once every one is saved, the edit counts as saved, and the
+    /// viewer goes on as `save` said; otherwise it stays open, still to be saved.
     fn finish_saving(
         &mut self,
         outputs: &[PathBuf],
         saved: Vec<anyhow::Result<(Option<Change>, PathBuf)>>,
+        save: &SaveEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -794,6 +795,10 @@ impl Browser {
             (NotificationType::Warning, title, Some(failed.join("; ")))
         };
         tell(kind, title, detail, window, cx);
+        let all_saved = saved.len() == outputs.len() && failed.is_empty();
+        if all_saved && let Some(viewer) = self.viewer.clone() {
+            viewer.update(cx, |viewer, cx| viewer.saved(save, window, cx));
+        }
         self.update_menus(cx);
     }
 

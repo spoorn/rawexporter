@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
@@ -33,6 +33,9 @@ use crate::delete;
 
 /// How many numbers a folder's name tries before giving up.
 const MAX_NUMBERS: u32 = 10_000;
+
+/// Why a plan wasn't made: Cancel was pressed while it was.
+pub const CANCELLED: &str = "it was cancelled";
 
 /// A step of a move or a copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +53,10 @@ pub enum Step {
         into: PathBuf,
         size: u64,
     },
-    /// Removes the folder at this path, which the move has emptied, if nothing's left in it.
-    RemoveEmptied(PathBuf),
+    /// Removes the folder `from`, which the move has emptied into the folder `to`, if nothing's
+    /// left in it. Only once `to` is there: a folder that couldn't be made keeps the one it was
+    /// to take the place of.
+    RemoveEmptied { from: PathBuf, to: PathBuf },
 }
 
 /// What moving or copying a folder takes.
@@ -101,9 +106,10 @@ pub enum Done {
 /// with all that's in it. A move on the same drive, to a name that's free, is a step of its own;
 /// otherwise the plan makes its folders, moves or copies each of its files, and for a move,
 /// removes the folders it emptied. Looks at the drive, so call it off the UI thread. Fails for a
-/// folder that isn't there or can't be read, for one going into itself or a folder in it, and
-/// for a move into the folder it's in, which would do nothing.
-pub fn plan_folder(source: &Path, into: &Path, copies: bool) -> Result<Plan> {
+/// folder that isn't there or can't be read, for one going into itself or a folder in it, for
+/// a move into the folder it's in, which would do nothing, and once `cancel` is set, as it
+/// stops looking through the folder then ([`CANCELLED`]).
+pub fn plan_folder(source: &Path, into: &Path, copies: bool, cancel: &AtomicBool) -> Result<Plan> {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
     let name = source
@@ -145,9 +151,28 @@ pub fn plan_folder(source: &Path, into: &Path, copies: bool) -> Result<Plan> {
                 return Err(error).with_context(|| format!("unable to read {}", source.display()));
             }
         };
-        plan_contents(source, &target, &mut entries, copies, whole, &mut plan);
+        let way = Way {
+            copies,
+            whole,
+            cancel,
+        };
+        plan_contents(source, &target, &mut entries, way, &mut plan);
+        if cancel.load(Ordering::Relaxed) {
+            bail!(CANCELLED);
+        }
     }
     Ok(plan)
+}
+
+/// How a plan brings what's in a folder where it goes.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    /// It copies, rather than moves.
+    copies: bool,
+    /// A folder whose name is free where it goes moves in one rename.
+    whole: bool,
+    /// Once set, the plan stops looking through the folders.
+    cancel: &'a AtomicBool,
 }
 
 /// Runs `step`, a step of a move, or with `copies`, of a copy. A copy to another drive stops once
@@ -161,7 +186,7 @@ pub fn run_step(step: &Step, copies: bool, cancel: &AtomicBool) -> Result<Done> 
 fn run_step_with(rename: Rename, step: &Step, copies: bool, cancel: &AtomicBool) -> Result<Done> {
     match step {
         Step::MakeFolder(folder) => make(folder).map(|new| Done::Made { new }),
-        Step::MoveFolder { from, to } => move_whole(rename, from, to),
+        Step::MoveFolder { from, to } => move_whole(rename, from, to, cancel),
         Step::File { from, into, .. } => {
             // A copy into the folder the file's in is a copy that's asked for: it takes a number.
             let on_conflict = if is_in(from, into) {
@@ -180,25 +205,31 @@ fn run_step_with(rename: Rename, step: &Step, copies: bool, cancel: &AtomicBool)
             };
             mover.run(from, into).map(Done::File)
         }
-        Step::RemoveEmptied(folder) => remove_emptied(folder),
+        Step::RemoveEmptied { from, to } => {
+            if !fs::metadata(to).is_ok_and(|there| there.is_dir()) {
+                bail!("the folder it was to go into isn't there");
+            }
+            remove_emptied(from)
+        }
     }
 }
 
 /// Adds to `plan` the steps that bring the folder at `source`, whose `entries` these are, to
-/// `target`: makes the folder, then each file and folder in it, and for a move, removes the
-/// folder once it's empty. With `whole`, a folder in it whose name is free where it goes moves in
-/// one rename.
+/// `target`, as `way` says: makes the folder, then each file and folder in it, and for a move,
+/// removes the folder once it's empty. Stops once Cancel is pressed.
 fn plan_contents(
     source: &Path,
     target: &Path,
     entries: &mut [fs::DirEntry],
-    copies: bool,
-    whole: bool,
+    way: Way,
     plan: &mut Plan,
 ) {
     plan.steps.push(Step::MakeFolder(target.to_path_buf()));
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries.iter() {
+        if way.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let path = entry.path();
         let kind = match entry.file_type() {
             Ok(kind) => kind,
@@ -210,7 +241,7 @@ fn plan_contents(
         if kind.is_symlink() {
             plan.links.push(path);
         } else if kind.is_dir() {
-            plan_folder_in(&path, &entry.file_name(), target, copies, whole, plan);
+            plan_folder_in(&path, &entry.file_name(), target, way, plan);
         } else {
             let size = entry.metadata().map_or(0, |metadata| metadata.len());
             plan.steps.push(Step::File {
@@ -220,20 +251,16 @@ fn plan_contents(
             });
         }
     }
-    if !copies {
-        plan.steps.push(Step::RemoveEmptied(source.to_path_buf()));
+    if !way.copies {
+        plan.steps.push(Step::RemoveEmptied {
+            from: source.to_path_buf(),
+            to: target.to_path_buf(),
+        });
     }
 }
 
 /// Adds to `plan` the steps that bring the folder at `source`, called `name`, into `target`.
-fn plan_folder_in(
-    source: &Path,
-    name: &OsStr,
-    target: &Path,
-    copies: bool,
-    whole: bool,
-    plan: &mut Plan,
-) {
+fn plan_folder_in(source: &Path, name: &OsStr, target: &Path, way: Way, plan: &mut Plan) {
     let goes_to = match folder_target(target, name, false) {
         Ok(goes_to) => goes_to,
         Err(error) => {
@@ -241,7 +268,7 @@ fn plan_folder_in(
             return;
         }
     };
-    if whole && !is_taken(&goes_to) {
+    if way.whole && !is_taken(&goes_to) {
         plan.steps.push(Step::MoveFolder {
             from: source.to_path_buf(),
             to: goes_to,
@@ -249,7 +276,7 @@ fn plan_folder_in(
         return;
     }
     match entries_of(source) {
-        Ok(mut entries) => plan_contents(source, &goes_to, &mut entries, copies, whole, plan),
+        Ok(mut entries) => plan_contents(source, &goes_to, &mut entries, way, plan),
         // Nothing is made for it, and a move leaves it where it is.
         Err(error) => plan
             .unreadable
@@ -335,8 +362,9 @@ fn make(folder: &Path) -> Result<bool> {
 }
 
 /// Moves the folder `from` to `to` in one rename. Going to another drive, or to a name another
-/// folder has taken meanwhile, it can't: what's in it is planned file by file instead.
-fn move_whole(rename: Rename, from: &Path, to: &Path) -> Result<Done> {
+/// folder has taken meanwhile, it can't: what's in it is planned file by file instead, unless
+/// `cancel` is set while it's planned, which plans nothing.
+fn move_whole(rename: Rename, from: &Path, to: &Path, cancel: &AtomicBool) -> Result<Done> {
     let error = match rename(from, to) {
         Ok(()) => return Ok(Done::Moved),
         Err(error) => error,
@@ -350,9 +378,16 @@ fn move_whole(rename: Rename, from: &Path, to: &Path) -> Result<Done> {
             target: to.to_path_buf(),
             ..Plan::default()
         };
-        // Each folder in it is on the other drive too.
-        let whole = merges && same_drive(from, to);
-        plan_contents(from, to, &mut entries, false, whole, &mut plan);
+        let way = Way {
+            copies: false,
+            // Each folder in it is on the other drive too.
+            whole: merges && same_drive(from, to),
+            cancel,
+        };
+        plan_contents(from, to, &mut entries, way, &mut plan);
+        if cancel.load(Ordering::Relaxed) {
+            plan.steps.clear();
+        }
         return Ok(Done::Planned(plan));
     }
     if !is_taken(from) {
@@ -470,6 +505,11 @@ mod tests {
         }
     }
 
+    /// A Cancel that's never pressed.
+    fn go_on() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     /// Runs every step of `plan`, and those of the plans steps hand back, in order, with
     /// `rename`, and returns what each did.
     fn run_all(rename: Rename, plan: Plan, copies: bool) -> Vec<Done> {
@@ -507,7 +547,13 @@ mod tests {
     fn copies_a_folder_with_everything_in_it() {
         let fixture = Fixture::new();
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), true).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            true,
+            &go_on(),
+        )
+        .unwrap();
 
         assert_eq!(plan.target, fixture.path("Sorted").join("Trip"));
         assert_eq!(plan.files(), (4, 9 + 6 + 6 + 7));
@@ -521,7 +567,13 @@ mod tests {
     fn moves_a_folder_on_the_same_drive_in_one_rename() {
         let fixture = Fixture::new();
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), false).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            false,
+            &go_on(),
+        )
+        .unwrap();
 
         assert_eq!(
             plan.steps,
@@ -539,7 +591,13 @@ mod tests {
     fn moves_a_folder_to_another_drive_file_by_file_and_removes_the_folders_it_empties() {
         let fixture = Fixture::new();
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), false).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            false,
+            &go_on(),
+        )
+        .unwrap();
         let done = run_all(across_drives, plan, false);
 
         assert!(matches!(done[0], Done::Planned(_)), "{done:?}");
@@ -557,7 +615,13 @@ mod tests {
         let protected = fixture.path("Trip/Day 2/DSC00002.HIF");
         set_read_only(&protected, true);
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), false).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            false,
+            &go_on(),
+        )
+        .unwrap();
         let done = run_all(across_drives, plan, false);
 
         assert_eq!(fixture.tree("Trip"), ["Day 2/", "Day 2/DSC00002.HIF"]);
@@ -589,7 +653,13 @@ mod tests {
         fs::write(there.join("notes.txt"), "another note").unwrap();
         fs::write(there.join("kept.txt"), "already there").unwrap();
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), true).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            true,
+            &go_on(),
+        )
+        .unwrap();
         assert_eq!(plan.target, there);
         let done = run_all(rename_no_replace, plan, true);
 
@@ -628,7 +698,13 @@ mod tests {
             .unwrap();
         set_modified(&there.join("notes.txt"), modified);
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), false).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            false,
+            &go_on(),
+        )
+        .unwrap();
         // `Day 2` isn't there yet, so it moves in one rename.
         assert!(plan.steps.contains(&Step::MoveFolder {
             from: fixture.path("Trip/Day 2"),
@@ -648,7 +724,13 @@ mod tests {
         fs::write(fixture.path("Sorted/Trip"), "a file called Trip").unwrap();
         fs::create_dir(fixture.path("Sorted/Trip.2026")).unwrap();
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), false).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            false,
+            &go_on(),
+        )
+        .unwrap();
 
         assert_eq!(plan.target, fixture.path("Sorted/Trip (2)"));
         assert_eq!(
@@ -662,13 +744,14 @@ mod tests {
         let fixture = Fixture::new();
         fs::create_dir(fixture.path("Trip (2)")).unwrap();
 
-        let plan = plan_folder(&fixture.path("Trip"), fixture.dir.path(), true).unwrap();
+        let plan = plan_folder(&fixture.path("Trip"), fixture.dir.path(), true, &go_on()).unwrap();
         run_all(rename_no_replace, plan, true);
 
         assert_eq!(fixture.tree("Trip (3)"), trip());
         assert!(fixture.tree("Trip (2)").is_empty());
         // Moved there, it would stay where it is.
-        let error = plan_folder(&fixture.path("Trip"), fixture.dir.path(), false).unwrap_err();
+        let error =
+            plan_folder(&fixture.path("Trip"), fixture.dir.path(), false, &go_on()).unwrap_err();
         assert_eq!(error.to_string(), "it's in that folder already");
     }
 
@@ -678,9 +761,10 @@ mod tests {
 
         for into in ["Trip", "Trip/Day 2"] {
             for copies in [false, true] {
-                let error = plan_folder(&fixture.path("Trip"), &fixture.path(into), copies)
-                    .unwrap_err()
-                    .to_string();
+                let error =
+                    plan_folder(&fixture.path("Trip"), &fixture.path(into), copies, &go_on())
+                        .unwrap_err()
+                        .to_string();
                 assert!(error.contains("can't go into itself"), "{into}: {error}");
             }
         }
@@ -705,9 +789,66 @@ mod tests {
     }
 
     #[test]
+    fn a_move_removes_no_folder_whose_contents_had_nowhere_to_go() {
+        let fixture = Fixture::new();
+        let cancel = go_on();
+        let empty = fixture.path("Trip/Day 2/Empty");
+        let step = Step::RemoveEmptied {
+            from: empty.clone(),
+            to: fixture.path("Sorted/Trip/Day 2/Empty"),
+        };
+
+        let error = run_step_with(rename_no_replace, &step, false, &cancel).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the folder it was to go into isn't there"
+        );
+        assert!(empty.is_dir());
+        // Once that folder is made, it goes.
+        fs::create_dir_all(fixture.path("Sorted/Trip/Day 2/Empty")).unwrap();
+        let done = run_step_with(rename_no_replace, &step, false, &cancel).unwrap();
+        assert_eq!(done, Done::Removed);
+        assert!(!empty.exists());
+    }
+
+    #[test]
+    fn planning_stops_once_cancelled() {
+        let fixture = Fixture::new();
+        let cancelled = AtomicBool::new(true);
+
+        let error = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            true,
+            &cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), CANCELLED);
+
+        // A folder that can't move whole plans nothing once cancelled.
+        let step = Step::MoveFolder {
+            from: fixture.path("Trip"),
+            to: fixture.path("Sorted/Trip"),
+        };
+        let done = run_step_with(across_drives, &step, false, &cancelled).unwrap();
+        let Done::Planned(plan) = done else {
+            panic!("planned: {done:?}");
+        };
+        assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+        assert_eq!(fixture.tree("Trip"), trip(), "nothing moved");
+    }
+
+    #[test]
     fn says_why_a_folder_it_moves_whole_cannot_go() {
         let fixture = Fixture::new();
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), false).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            false,
+            &go_on(),
+        )
+        .unwrap();
         fs::remove_dir_all(fixture.path("Trip")).unwrap();
         let cancel = AtomicBool::new(false);
 
@@ -723,7 +864,13 @@ mod tests {
         let link = fixture.path("Trip/Latest");
         std::os::unix::fs::symlink(fixture.path("Sorted"), &link).unwrap();
 
-        let plan = plan_folder(&fixture.path("Trip"), &fixture.path("Sorted"), true).unwrap();
+        let plan = plan_folder(
+            &fixture.path("Trip"),
+            &fixture.path("Sorted"),
+            true,
+            &go_on(),
+        )
+        .unwrap();
 
         assert_eq!(plan.links, [link]);
         run_all(rename_no_replace, plan, true);

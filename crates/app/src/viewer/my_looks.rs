@@ -12,7 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{App, SharedString, TestSupportExt as _, Window, div};
 use imangoe_core::grade::{Grade, looks};
 
-use crate::settings::{AppSettings, SavedLook};
+use crate::settings::{AppSettings, SavedLook, Settings};
 
 /// What a new look is called at first, numbered while another has the name.
 const FIRST_NAME: &str = "My look";
@@ -47,20 +47,21 @@ pub fn offered_name(taken: &[String]) -> String {
         .unwrap_or_else(|| FIRST_NAME.to_owned())
 }
 
-/// Saves `grades` as one of My looks called `name`, after the others, with an id none has.
+/// Saves `grades` as one of My looks called `name`, after the others, with an id no look has had.
 /// Returns the id.
 pub fn save(name: String, grades: Vec<Grade>, cx: &mut App) -> u64 {
     let mut id = 0;
-    AppSettings::update(cx, |settings| {
-        id = settings
-            .my_looks
-            .iter()
-            .map(|look| look.id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        settings.my_looks.push(SavedLook { id, name, grades });
-    });
+    AppSettings::update(cx, |settings| id = add(settings, name, grades));
+    id
+}
+
+/// Adds a look of `grades` called `name` to `settings`' My looks, with an id no look has had: a
+/// look deleted may still be picked in an edit, its history or Previous, by its id. Returns it.
+fn add(settings: &mut Settings, name: String, grades: Vec<Grade>) -> u64 {
+    let highest = settings.my_looks.iter().map(|look| look.id).max();
+    let id = settings.last_look_id.max(highest.unwrap_or(0)) + 1;
+    settings.last_look_id = id;
+    settings.my_looks.push(SavedLook { id, name, grades });
     id
 }
 
@@ -174,5 +175,23 @@ mod tests {
         assert_eq!(offered_name(&[]), "My look");
         let taken = ["my LOOK".to_owned(), "My look 2".to_owned()];
         assert_eq!(offered_name(&taken), "My look 3");
+    }
+
+    #[test]
+    fn a_new_look_never_takes_the_id_of_one_deleted() {
+        let mut settings = Settings::default();
+        let first = add(&mut settings, "Warm skin".to_owned(), Vec::new());
+        let second = add(&mut settings, "Night".to_owned(), Vec::new());
+        assert_ne!(first, second);
+
+        // The newest deleted, as an edit may still have picked it.
+        settings.my_looks.retain(|look| look.id != second);
+        let third = add(&mut settings, "Dusk".to_owned(), Vec::new());
+
+        assert!(
+            third != first && third != second,
+            "{first} {second} {third}"
+        );
+        assert_eq!(settings.last_look_id, third);
     }
 }

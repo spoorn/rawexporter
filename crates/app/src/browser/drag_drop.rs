@@ -241,6 +241,17 @@ impl Browser {
             };
             window.dispatch_event(nowhere.to_platform_input(), cx);
         });
+        // Whatever the files are dropped on could move them while a job works on them.
+        if self.busy() {
+            file_commands::tell(
+                NotificationType::Info,
+                "Dragging waits for the job under way".to_owned(),
+                Some("try again once it's done".to_owned()),
+                window,
+                cx,
+            );
+            return;
+        }
         let paths: Vec<PathBuf> = self
             .state
             .read(cx)

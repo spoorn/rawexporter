@@ -62,6 +62,20 @@ pub fn drive_kind(_path: &Path) -> RootKind {
     RootKind::Fixed
 }
 
+/// The serial number of the volume at `root`, as `E:\`, which a card gets when it's formatted:
+/// another card in the same reader has another. `None` when the drive doesn't answer. Asks the
+/// drive, so call it off the UI thread.
+#[cfg(windows)]
+pub fn volume_serial(root: &Path) -> Option<u32> {
+    super::windows::volume_serial(root)
+}
+
+/// Elsewhere, for the tests, no volume has one.
+#[cfg(not(windows))]
+pub fn volume_serial(_root: &Path) -> Option<u32> {
+    None
+}
+
 /// The file system root. The app targets Windows; this exists so `core` builds and tests
 /// elsewhere.
 #[cfg(not(windows))]

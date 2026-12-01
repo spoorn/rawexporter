@@ -3,7 +3,7 @@
 //! The JPEG is copied byte-for-byte, optionally with the ARW's standard EXIF fields added. It is
 //! written to a temporary file in the destination folder and renamed into place with the rename
 //! that never replaces, so a failed export never leaves a partial file behind, and a file that
-//! takes the name meanwhile stays.
+//! has the name, even one that takes it meanwhile, stays.
 
 use std::fs;
 use std::path::PathBuf;
@@ -37,7 +37,7 @@ pub struct Exported {
 #[derive(Debug)]
 pub enum Outcome {
     Exported(Exported),
-    /// The output already existed and `overwrite` was off.
+    /// Something has the output's name, and stays: nothing was written.
     Skipped,
 }
 
@@ -45,14 +45,10 @@ pub enum Outcome {
 ///
 /// With `preserve_metadata`, the ARW's standard EXIF fields (orientation, capture time, exposure,
 /// lens, GPS and so on) are added to the JPEG; Sony MakerNotes are not. Without it, the output is
-/// exactly the bytes stored in the ARW. The output gets the source's modified time. An existing
-/// output is replaced only when `overwrite` is set, and never one made while the JPEG is written.
-pub fn export_embedded_jpeg(
-    job: &Job,
-    overwrite: bool,
-    preserve_metadata: bool,
-) -> Result<Outcome> {
-    if job.output.exists() && !overwrite {
+/// exactly the bytes stored in the ARW. The output gets the source's modified time. Nothing is
+/// ever written over: an output that's there, or one made while the JPEG is written, skips it.
+pub fn export_embedded_jpeg(job: &Job, preserve_metadata: bool) -> Result<Outcome> {
+    if fs::symlink_metadata(&job.output).is_ok() {
         return Ok(Outcome::Skipped);
     }
 
@@ -84,18 +80,13 @@ pub fn export_embedded_jpeg(
         bail!("output path is a directory: {}", job.output.display());
     }
 
-    if overwrite && fs::symlink_metadata(&job.output).is_ok() {
-        fs::remove_file(&job.output)
-            .with_context(|| format!("unable to replace {}", job.output.display()))?;
-    }
     let modified = fs::metadata(&job.source)
         .and_then(|metadata| metadata.modified())
         .ok();
     match fileops::write_new(&job.output, &output_bytes, modified)? {
         Written::New => {}
         // Made while the JPEG was written: it stays.
-        Written::NameTaken if !overwrite => return Ok(Outcome::Skipped),
-        Written::NameTaken => bail!("{} was made meanwhile", job.output.display()),
+        Written::NameTaken => return Ok(Outcome::Skipped),
     }
 
     Ok(Outcome::Exported(Exported {
@@ -152,8 +143,7 @@ mod tests {
             .set_times(FileTimes::new().set_modified(modified))
             .unwrap();
 
-        let Outcome::Exported(exported) = export_embedded_jpeg(&fixture.job, false, true).unwrap()
-        else {
+        let Outcome::Exported(exported) = export_embedded_jpeg(&fixture.job, true).unwrap() else {
             panic!("expected the JPEG to be exported");
         };
 
@@ -177,22 +167,21 @@ mod tests {
     fn writes_the_exact_embedded_bytes_without_metadata() {
         let fixture = fixture();
 
-        export_embedded_jpeg(&fixture.job, false, false).unwrap();
+        export_embedded_jpeg(&fixture.job, false).unwrap();
 
         assert_eq!(fs::read(&fixture.job.output).unwrap(), fixture.full_jpeg);
     }
 
     #[test]
-    fn replaces_an_existing_output_only_when_asked() {
+    fn never_writes_over_an_existing_output() {
         let fixture = fixture();
         fs::write(&fixture.job.output, b"existing").unwrap();
 
-        let skipped = export_embedded_jpeg(&fixture.job, false, false).unwrap();
+        let skipped = export_embedded_jpeg(&fixture.job, false).unwrap();
+
         assert!(matches!(skipped, Outcome::Skipped));
         assert_eq!(fs::read(&fixture.job.output).unwrap(), b"existing");
-
-        let replaced = export_embedded_jpeg(&fixture.job, true, false).unwrap();
-        assert!(matches!(replaced, Outcome::Exported(_)));
-        assert_eq!(fs::read(&fixture.job.output).unwrap(), fixture.full_jpeg);
+        // Nothing else was left behind.
+        assert_eq!(fs::read_dir(fixture.dir.path()).unwrap().count(), 2);
     }
 }
