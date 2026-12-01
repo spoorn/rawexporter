@@ -81,11 +81,10 @@ on the selection in the folder and on the photo shown in the viewer:
   an email at their own size, or paste them into another folder here with
   Paste (Ctrl+V). One photo copied on its own goes with its picture too, so
   it pastes into Paint or an editor as well; the picture is only made when
-  one of them asks for it, so copying stays instant. A paste copies them, or
-  moves them once they were cut, and a name that's taken gets a number, as
-  `DSC00001 (2).ARW`; only photos are pasted. Photos cut show faded until
-  they're pasted, or something else is copied. Paste also takes photos
-  copied or cut in Explorer.
+  one of them asks for it, so copying stays instant. Photos cut show faded
+  until they're pasted, or something else is copied. Paste takes what was
+  copied or cut in Explorer too: files of every kind, and folders with
+  everything in them, as described below.
 - Copy as JPEG (Ctrl+Shift+C) puts a JPEG of each photo selected on the
   clipboard, for sharing in a chat, where a raw file can't be shown and is
   often too large: the camera's own full-size JPEG of an ARW, and one made of
@@ -107,6 +106,41 @@ on the selection in the folder and on the photo shown in the viewer:
   Photo Details… (Ctrl+I) the camera, lens and exposure settings, with the
   file's size and dates.
 - New Folder… (Ctrl+Shift+N) makes a folder in the one shown.
+
+A paste copies what's on the clipboard into the folder shown, or moves it once
+it was cut, as Explorer does: files of every kind, not only photos, and
+folders with everything in them. What's there already is merged with, and
+nothing is replaced. A file the same as one there, by its size and date, is
+left as it is; a different file of the same name stays, and the new one goes
+beside it with a number, as `DSC00001 (2).ARW`; a folder of the same name takes
+in what the new one holds. So pasting a card's folder a second time copies
+only the photos that are new. A folder moved on the same drive moves at once.
+Otherwise its files are copied and checked, and for a move, removed from where
+they were along with the folders that end up empty; a folder that still has
+something in it stays. Links aren't followed. The paste runs with a progress
+bar and a Cancel button. If all went well it closes and says so; otherwise its
+report says what didn't go as asked.
+
+Drag photos or folders out of the window, onto Explorer, the desktop, a chat
+or an editor, as from Explorer: a press on something selected drags the whole
+selection, and on anything else drags it alone. The photo's thumbnail goes
+under the pointer, with the number of items when there are several. Where
+they're dropped decides what happens: Explorer moves them on the same drive
+and copies them to another, with Ctrl and Shift choosing as they do there.
+Nothing is deleted for a drag. A program that copies the files and asks for
+the originals to be removed is left with them where they were, and a
+notification says so. Once the drop is done, the folder is listed again.
+
+Files and folders dragged into the window, from Explorer or from the app
+itself, go where they're dropped: onto a folder's thumbnail or row, or a drive
+or folder in the folder tree, which lights up, or anywhere else in the folder,
+into the folder shown. As in Explorer, they move when they're on the same
+drive and are copied from another, such as a card; Ctrl copies, Shift moves,
+and the pointer says which, as `Move to Selects`. A folder can't go into
+itself, and photos dropped on their own folder stay where they are. Hold a
+drag near the top or bottom of the thumbnails, the list or the folder tree to
+scroll it, or over a folder in the tree for a second to expand it. A drop runs
+as a paste does.
 
 Copy as JPEG and Delete show in the status bar while they work, in the viewer
 too, as `Making JPEGs: 3 of 12 · DSC00274.HIF`, with a bar and a Cancel

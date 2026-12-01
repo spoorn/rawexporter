@@ -3674,11 +3674,13 @@ name = "imangoe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "dirs 6.0.0",
  "gpui-kit",
  "image",
  "imangoe-core",
  "jiff",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",

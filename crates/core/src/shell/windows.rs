@@ -335,7 +335,7 @@ fn properties_together(folder: &Path, paths: &[PathBuf]) -> Result<()> {
 }
 
 /// Each item's ID in its folder: the last part of its full ID, which it points into.
-fn children(items: &[Pidl]) -> Vec<*const ITEMIDLIST> {
+pub(crate) fn children(items: &[Pidl]) -> Vec<*const ITEMIDLIST> {
     items
         .iter()
         // SAFETY: each is a full ID from the shell. The part found is inside it, so it lasts as
@@ -402,11 +402,11 @@ fn plain(path: &Path) -> PathBuf {
 }
 
 /// A full item ID, the shell's name for a file or folder, freed when dropped.
-struct Pidl(NonNull<ITEMIDLIST>);
+pub(crate) struct Pidl(NonNull<ITEMIDLIST>);
 
 impl Pidl {
     /// The shell's ID for the file or folder at `path`.
-    fn parse(path: &Path) -> Result<Self> {
+    pub(crate) fn parse(path: &Path) -> Result<Self> {
         let name = wide(path);
         let mut id = ptr::null_mut();
         // SAFETY: `name` is a NUL-terminated UTF-16 path that outlives the call, and `id` takes
@@ -418,7 +418,7 @@ impl Pidl {
             .ok_or_else(|| anyhow!("unable to look at {}", path.display()))
     }
 
-    fn as_ptr(&self) -> *const ITEMIDLIST {
+    pub(crate) fn as_ptr(&self) -> *const ITEMIDLIST {
         self.0.as_ptr()
     }
 }

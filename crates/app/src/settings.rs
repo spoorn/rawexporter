@@ -155,7 +155,9 @@ impl SavedConflict {
     pub fn of(choice: OnConflict) -> Self {
         match choice {
             OnConflict::Skip => Self::Skip,
-            OnConflict::KeepBoth => Self::KeepBoth,
+            // A merge is a paste's or a drop's, never offered here; it keeps both when it can't
+            // tell the files are the same.
+            OnConflict::KeepBoth | OnConflict::Merge => Self::KeepBoth,
             OnConflict::Replace => Self::Replace,
         }
     }

@@ -38,9 +38,10 @@ use imangoe_core::browse::{Entry, EntryKind};
 use imangoe_core::thumbnail::{Job, ThumbnailCache, ThumbnailQueue, ThumbnailRequest};
 use serde::{Deserialize, Serialize};
 
+use super::drag_drop::{DraggedEntry, NoPicture, SharedZones, Zone, mark};
 use super::selection::{Click, InView, Layout};
 use super::state::BrowserState;
-use super::{BuildMenu, OpenEntry};
+use super::{BuildMenu, OpenEntry, StartDrag};
 use crate::commands::{ContextMenu, GRID_KEY_CONTEXT};
 use crate::settings::{DEFAULT_THUMBNAIL_SIZE, THUMBNAIL_SIZES};
 use crate::thumbnails::{self, FileVersion, MEMORY_BUDGET, Made, ThumbnailStore};
@@ -106,8 +107,12 @@ pub enum ThumbnailGridEvent {
 pub struct ThumbnailGrid {
     state: Entity<BrowserState>,
     open_entry: OpenEntry,
+    /// Drags the selection out of the window, for a press on a tile that moves.
+    start_drag: StartDrag,
     /// Builds the right-click menu.
     build_menu: BuildMenu,
+    /// Where files can be dropped: the folders' tiles are marked there as they're drawn.
+    zones: SharedZones,
     /// Which menu the last right-click opens: the folder's, unless it was on a tile.
     menu: Rc<Cell<ContextMenu>>,
     focus_handle: FocusHandle,
@@ -140,14 +145,18 @@ impl ThumbnailGrid {
     pub fn new(
         state: Entity<BrowserState>,
         open_entry: OpenEntry,
+        start_drag: StartDrag,
         build_menu: BuildMenu,
+        zones: SharedZones,
         cache: Option<Arc<ThumbnailCache>>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             state,
             open_entry,
+            start_drag,
             build_menu,
+            zones,
             menu: Rc::new(Cell::new(ContextMenu::Folder)),
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
@@ -500,9 +509,17 @@ impl ThumbnailGrid {
         let browser_state = self.state.clone();
         let right_clicked = self.state.clone();
         let open_entry = self.open_entry.clone();
+        let start_drag = self.start_drag.clone();
         let menu = self.menu.clone();
+        // A folder takes files dropped on it, and shows it while they're dragged over it.
+        let zone = entry
+            .is_folder()
+            .then(|| mark(&self.zones, Some(Zone::Folder(entry.path.clone())), None));
+        let drop_target = self.zones.borrow().is_target(&entry.path);
+        let drop_color = theme.drop_target;
         div()
             .id(("tile", index))
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -535,6 +552,11 @@ impl ThumbnailGrid {
                     cx.notify();
                 });
             })
+            // A press that moves drags it out, with the others selected; no click follows.
+            .on_drag(DraggedEntry(index), move |dragged, _, window, cx| {
+                start_drag(dragged.0, window, cx);
+                cx.new(|_| NoPicture)
+            })
             .child(
                 v_flex()
                     // With an id, so GPUI draws the tile again as the pointer comes and goes.
@@ -552,6 +574,9 @@ impl ThumbnailGrid {
                         transparent_black()
                     })
                     .when(looks.selected, |tile| tile.bg(selected_color))
+                    .when(drop_target, |tile| {
+                        tile.bg(drop_color).border_color(focus_color)
+                    })
                     .when(!looks.selected, |tile| {
                         tile.hover(|tile| tile.bg(hover_color))
                     })
@@ -576,7 +601,19 @@ impl ThumbnailGrid {
                             .child(name),
                     ),
             )
+            .children(zone)
             .into_any_element()
+    }
+
+    /// The thumbnail the grid has of the photo at `path`, if it has one, for the picture under
+    /// the pointer as it's dragged.
+    pub fn picture_of(&self, path: &std::path::Path) -> Option<Arc<RenderImage>> {
+        self.store.picture(path)
+    }
+
+    /// The grid's scroll, for a drag near its top or bottom to scroll it.
+    pub fn scroll_handle(&self) -> UniformListScrollHandle {
+        self.scroll.clone()
     }
 
     /// How far down the grid is scrolled, for a test.
@@ -589,12 +626,6 @@ impl ThumbnailGrid {
     #[cfg(test)]
     pub fn set_memory_budget(&mut self, budget: usize) {
         self.store = ThumbnailStore::new(budget);
-    }
-
-    /// The picture the store has for the file at `path`, for a test.
-    #[cfg(test)]
-    pub fn thumbnail_of(&self, path: &std::path::Path) -> Option<Arc<RenderImage>> {
-        self.store.picture(path)
     }
 }
 
@@ -637,6 +668,7 @@ impl Render for ThumbnailGrid {
         let cleared = self.state.clone();
         div()
             .id("thumbnail-grid")
+            .test_support()
             .key_context(GRID_KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()

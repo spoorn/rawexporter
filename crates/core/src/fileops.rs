@@ -12,18 +12,24 @@
 //! stays where it was, or moves in under a name with a number, or takes its place, with the file
 //! that was there sent to the Recycle Bin. Where the drive has no Recycle Bin, as a card in a
 //! reader hasn't, nothing is replaced. Moving to another drive, the file there goes only once the
-//! copy is in the folder, ready to take its name.
+//! copy is in the folder, ready to take its name. A paste or a drop merges instead: the same file
+//! there already, by its size and modified time, stays as it is, and a different one is kept
+//! beside the new one, which takes a number.
+//!
+//! Folders move and copy with all that's in them through [`folders`].
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::delete;
 
+pub mod folders;
 #[cfg(windows)]
 mod windows;
 
@@ -37,6 +43,10 @@ const MAX_ATTEMPTS: u32 = 10_000;
 /// Why a read-only original isn't removed after it's copied.
 pub const READ_ONLY: &str = "it's read-only, as photos protected in the camera are";
 
+/// How far apart two files' modified times can be for them to count as the same file: a card's
+/// FAT keeps times to two seconds.
+const SAME_TIME: Duration = Duration::from_secs(2);
+
 /// What to do with a file of the same name in the folder a file moves to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnConflict {
@@ -47,6 +57,11 @@ pub enum OnConflict {
     KeepBoth,
     /// Send the file that's there to the Recycle Bin, and move the new one in under its name.
     Replace,
+    /// Leave the file that's there when it's the same one, by its size and modified time, as a
+    /// paste of it before put it there: both stay where they are. A different file of that name
+    /// stays too, and the new one moves in beside it with a number, as with `KeepBoth`. A paste
+    /// or a drop moves and copies this way, as Explorer merges a folder into one of its name.
+    Merge,
 }
 
 /// What became of a file to be moved.
@@ -78,6 +93,9 @@ pub enum Outcome {
     Missing,
     /// The move was cancelled while it was copied. It's where it was, and the copy is gone.
     Cancelled,
+    /// The same file, by its size and modified time, is there already at `existing`, as when it
+    /// was pasted there before. Both stay where they are: a move leaves the original too.
+    AlreadyThere { existing: PathBuf },
 }
 
 /// Moves the file at `source` into `folder`, which has to be there, under its own name unless
@@ -306,6 +324,14 @@ pub fn what_is_at(path: &Path) -> Found {
     }
 }
 
+/// What's at `path`, a file, a folder or a link, which isn't followed. Windows asks for no disk
+/// that isn't in its drive, as for a card taken out: the call fails instead.
+pub fn look_at(path: &Path) -> io::Result<Metadata> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    fs::symlink_metadata(path)
+}
+
 /// A rename that fails rather than replace a file at its destination: with
 /// [`ErrorKind::AlreadyExists`] when one is there, and with [`ErrorKind::CrossesDevices`], or on
 /// Windows `ERROR_NOT_SAME_DEVICE`, when the destination is on another drive.
@@ -332,6 +358,18 @@ impl Mover<'_> {
         let mut replaced = false;
         for _ in 0..MAX_ATTEMPTS {
             let target = numbered(folder, name, number);
+            // A merge passes over the names other files have before any copy is made, and leaves
+            // the same file where it is.
+            if self.on_conflict == OnConflict::Merge && copy.is_none() {
+                match taken_by(source, &target) {
+                    Taken::Free => {}
+                    Taken::Same => return Ok(Outcome::AlreadyThere { existing: target }),
+                    Taken::Other => {
+                        number += 1;
+                        continue;
+                    }
+                }
+            }
             if self.keep_source && copy.is_none() {
                 if !is_taken(source) {
                     return Ok(Outcome::Missing);
@@ -381,6 +419,11 @@ impl Mover<'_> {
             match self.on_conflict {
                 OnConflict::Skip => return Ok(Outcome::Skipped { existing: target }),
                 OnConflict::KeepBoth => number += 1,
+                // The name was taken meanwhile; a copy made for it goes again if it's no use.
+                OnConflict::Merge => match taken_by(source, &target) {
+                    Taken::Same => return Ok(Outcome::AlreadyThere { existing: target }),
+                    Taken::Free | Taken::Other => number += 1,
+                },
                 OnConflict::Replace if replaced => {
                     bail!("another file of that name keeps appearing in the folder")
                 }
@@ -636,6 +679,110 @@ fn numbered(folder: &Path, name: &OsStr, number: u32) -> PathBuf {
 /// Whether there's anything at `path`, a file, a folder or a link.
 fn is_taken(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// What has the name a file is to take, for a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// Nothing.
+    Free,
+    /// The same file as the one moving there, by its size and modified time.
+    Same,
+    /// Something else: another file, a folder or a link, the file itself as when it's copied
+    /// into its own folder, or something that can't be looked at.
+    Other,
+}
+
+/// What's at `target`, the name the file at `source` is to take.
+fn taken_by(source: &Path, target: &Path) -> Taken {
+    let there = match fs::symlink_metadata(target) {
+        Ok(there) => there,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Taken::Free,
+        Err(_) => return Taken::Other,
+    };
+    // Copied into its own folder, the file finds itself there: a copy is what's asked for.
+    if let (Ok(source), Ok(target)) = (fs::canonicalize(source), fs::canonicalize(target))
+        && source == target
+    {
+        return Taken::Other;
+    }
+    match fs::metadata(source) {
+        Ok(original) if there.is_file() && same_file(&original, &there) => Taken::Same,
+        _ => Taken::Other,
+    }
+}
+
+/// Whether two files are the same, as far as their size and modified time say. The times may be
+/// two seconds apart, as a card's FAT keeps them to two seconds.
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    let (Ok(a_time), Ok(b_time)) = (a.modified(), b.modified()) else {
+        return false;
+    };
+    a.len() == b.len() && apart(a_time, b_time) <= SAME_TIME
+}
+
+/// How far apart two times are, either way round.
+fn apart(a: SystemTime, b: SystemTime) -> Duration {
+    a.duration_since(b)
+        .unwrap_or_else(|earlier| earlier.duration())
+}
+
+/// Whether two full paths are on the same drive, as far as the paths say: the same drive letter,
+/// or the same share of the same server, ignoring case as Windows does. A folder of one that
+/// another drive is mounted on, or a link to another drive, can't be told this way: moving
+/// there finds out. Elsewhere than on Windows, every full path is on the one drive.
+pub fn same_drive(a: &Path, b: &Path) -> bool {
+    match (drive_of(a), drive_of(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The drive a full path is on, as `C:` or `\\server\share` in lower case; `None` for a path that
+/// isn't full.
+fn drive_of(path: &Path) -> Option<String> {
+    let drive = match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                format!("{}:", char::from(letter))
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            ),
+            Prefix::Verbatim(name) | Prefix::DeviceNS(name) => name.to_string_lossy().into_owned(),
+        },
+        Component::RootDir => "/".to_owned(),
+        _ => return None,
+    };
+    Some(drive.to_lowercase())
+}
+
+/// Whether two paths name the same file or folder, as far as their paths say, ignoring case as
+/// Windows does.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
+/// Whether `path` is `folder` or inside it, as far as their paths say, ignoring case as Windows
+/// does.
+pub fn is_within(path: &Path, folder: &Path) -> bool {
+    path_key(path).starts_with(&path_key(folder))
+}
+
+/// A path's parts in lower case, so that `c:\users` matches `C:\Users` as it does on Windows. A
+/// drive's letter or share is taken as [`drive_of`] has it, so `\\?\C:\` matches `C:\`.
+fn path_key(path: &Path) -> Vec<String> {
+    let mut key = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => key.extend(drive_of(path)),
+            Component::CurDir => {}
+            other => key.push(other.as_os_str().to_string_lossy().to_lowercase()),
+        }
+    }
+    key
 }
 
 /// Whether a rename failed because its destination is on another drive.
@@ -1380,5 +1527,140 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&existing).unwrap(), "another photo");
         assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "the photo");
+    }
+
+    #[test]
+    fn a_merge_leaves_the_same_file_there_and_numbers_a_different_one() {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for (rename, keep_source) in [
+            (rename_no_replace as Rename, false),
+            (across_drives, false),
+            (rename_no_replace, true),
+            (across_drives, true),
+        ] {
+            let fixture = Fixture::new();
+            set_modified(&fixture.photo, modified);
+            // Pasted before: the same size, and a second off, as a card's FAT keeps times.
+            let same = fixture.existing("DSC00001.ARW", "the photo");
+            set_modified(&same, modified + Duration::from_secs(1));
+
+            let outcome = fixture.run(rename, OnConflict::Merge, false, keep_source);
+
+            assert_eq!(
+                outcome,
+                Outcome::AlreadyThere {
+                    existing: same.clone()
+                }
+            );
+            assert!(fixture.photo.exists(), "the original stays, moving too");
+            assert_eq!(
+                fixture.names("ARW"),
+                ["DSC00001.ARW"],
+                "no copy left behind"
+            );
+
+            // Another photo of that name: the new one takes a number, and nothing is replaced.
+            fs::write(&same, "another photo").unwrap();
+            let outcome = fixture.run(rename, OnConflict::Merge, false, keep_source);
+            let numbered = fixture.folder("ARW").join("DSC00001 (2).ARW");
+            assert!(
+                matches!(&outcome, Outcome::Moved { to, .. } | Outcome::Copied { to, .. } if *to == numbered),
+                "{outcome:?}"
+            );
+            assert_eq!(fs::read_to_string(&same).unwrap(), "another photo");
+            assert_eq!(fs::read_to_string(&numbered).unwrap(), "the photo");
+            if keep_source {
+                // Once more: the numbered one is the same, so it's there already.
+                let outcome = fixture.run(rename, OnConflict::Merge, false, true);
+                assert_eq!(outcome, Outcome::AlreadyThere { existing: numbered });
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_into_its_own_folder_makes_a_copy() {
+        let fixture = Fixture::new();
+        let recycle = |_: &Path| -> delete::Outcome { panic!("nothing is replaced") };
+        let cancel = AtomicBool::new(false);
+
+        let outcome = Mover {
+            rename: rename_no_replace,
+            on_conflict: OnConflict::Merge,
+            recycle: &recycle,
+            cancel: &cancel,
+            keep_source: true,
+        }
+        .run(&fixture.photo, &fixture.folder("DCIM"))
+        .unwrap();
+
+        let copy = fixture.folder("DCIM").join("DSC00001 (2).ARW");
+        assert_eq!(
+            outcome,
+            Outcome::Copied {
+                to: copy.clone(),
+                replaced: false
+            }
+        );
+        assert_eq!(fs::read_to_string(copy).unwrap(), "the photo");
+    }
+
+    #[test]
+    fn tells_paths_on_the_same_drive_and_in_a_folder() {
+        assert!(same_path(
+            Path::new("/Photos/Trip"),
+            Path::new("/photos/trip/")
+        ));
+        assert!(is_within(
+            Path::new("/Photos/Trip/Day 2"),
+            Path::new("/photos/trip")
+        ));
+        assert!(is_within(
+            Path::new("/Photos/Trip"),
+            Path::new("/Photos/Trip")
+        ));
+        assert!(!is_within(
+            Path::new("/Photos/Trip 2"),
+            Path::new("/Photos/Trip")
+        ));
+        assert!(same_drive(Path::new("/Photos"), Path::new("/Sorted")));
+        assert!(!same_drive(Path::new("Photos"), Path::new("/Sorted")));
+        #[cfg(windows)]
+        {
+            assert!(same_drive(Path::new(r"C:\Photos"), Path::new(r"c:\Sorted")));
+            assert!(same_drive(Path::new(r"\\?\C:\Photos"), Path::new(r"C:\")));
+            assert!(!same_drive(Path::new(r"C:\Photos"), Path::new(r"E:\DCIM")));
+            assert!(same_drive(
+                Path::new(r"\\NAS\Photos\2026"),
+                Path::new(r"\\nas\photos\2025")
+            ));
+            assert!(!same_drive(
+                Path::new(r"\\nas\photos\2026"),
+                Path::new(r"\\nas\backup")
+            ));
+            assert!(same_path(
+                Path::new(r"\\?\C:\Photos"),
+                Path::new(r"c:\photos")
+            ));
+        }
+    }
+
+    /// A folder past Windows' 260 characters: the rename takes it all the same.
+    #[cfg(windows)]
+    #[test]
+    fn renames_in_a_folder_past_260_characters() {
+        let fixture = Fixture::new();
+        let mut deep = fixture.folder("ARW");
+        while deep.as_os_str().len() < 300 {
+            deep.push("a folder with a long name to get past the limit");
+        }
+        fs::create_dir_all(&deep).unwrap();
+
+        rename_no_replace(&fixture.photo, &deep.join("DSC00001.ARW")).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(deep.join("DSC00001.ARW")).unwrap(),
+            "the photo"
+        );
+        fs::remove_dir_all(fixture.folder("ARW")).unwrap();
     }
 }

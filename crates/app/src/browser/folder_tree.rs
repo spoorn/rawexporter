@@ -21,6 +21,8 @@ use gpui_kit::{
 };
 use imangoe_core::browse::{self, Entry, EntryKind, ListOptions, Root, RootKind, compare_names};
 
+use super::drag_drop::{Scroller, SharedZones, Zone, mark};
+
 pub type NodeId = usize;
 
 /// How often the drives are checked for a card put in or taken out.
@@ -495,6 +497,9 @@ pub struct FolderTree {
     /// again meanwhile.
     relisting: HashMap<NodeId, bool>,
     scroll: UniformListScrollHandle,
+    /// Where files can be dropped: the drives' and folders' rows are marked there as they're
+    /// drawn, and the list, which scrolls for a drag near its top or bottom.
+    zones: SharedZones,
     /// Checks the drives every few seconds, for as long as the tree is there.
     _drive_check: Task<()>,
 }
@@ -502,7 +507,7 @@ pub struct FolderTree {
 impl EventEmitter<FolderTreeEvent> for FolderTree {}
 
 impl FolderTree {
-    pub fn new(options: ListOptions, cx: &mut Context<Self>) -> Self {
+    pub fn new(options: ListOptions, zones: SharedZones, cx: &mut Context<Self>) -> Self {
         let roots = cx.background_spawn(async { browse::roots() });
         cx.spawn(async move |tree, cx| {
             let roots = roots.await;
@@ -549,8 +554,31 @@ impl FolderTree {
             highlighted: None,
             relisting: HashMap::new(),
             scroll: UniformListScrollHandle::new(),
+            zones,
             _drive_check: drive_check,
         }
+    }
+
+    /// The tree's scroll, for a drag near its top or bottom to scroll it.
+    pub fn scroll_handle(&self) -> UniformListScrollHandle {
+        self.scroll.clone()
+    }
+
+    /// Expands the drive or folder at `path`, if the tree shows it collapsed, as a click on its
+    /// arrow does, for a drag that stays over it.
+    pub fn expand_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(id) = self.model.find_shown(path) else {
+            return;
+        };
+        let node = self.model.node(id);
+        if node.expanded || !node.can_expand() {
+            return;
+        }
+        if let Some(id) = self.model.expand(id) {
+            self.load(id, cx);
+        }
+        self.highlight();
+        cx.notify();
     }
 
     /// Shows the drives as they are now, and tells the browser which changed: its folder may be
@@ -859,8 +887,14 @@ impl FolderTree {
         };
 
         let name = SharedString::from(node.name.clone());
+        // A drive or folder takes files dropped on it, and shows it while they're dragged over it.
+        let takes_files = matches!(node.kind, NodeKind::Drive(_) | NodeKind::Folder) && node.ready;
+        let zone =
+            takes_files.then(|| mark(&self.zones, Some(Zone::TreeFolder(node.path.clone())), None));
+        let drop_target = takes_files && self.zones.borrow().is_target(&node.path);
         h_flex()
             .id(("folder-tree-row", id))
+            .relative()
             .w_full()
             .h(px(ROW_HEIGHT))
             .pl(px(4. + node.depth as f32 * INDENT))
@@ -873,10 +907,12 @@ impl FolderTree {
             .aria_selected(selected)
             .when(selected, |row| row.bg(theme.list_active))
             .when(!selected, |row| row.hover(|row| row.bg(theme.list_hover)))
+            .when(drop_target, |row| row.bg(theme.drop_target))
             .when(!node.ready, |row| row.text_color(theme.muted_foreground))
             .child(chevron)
             .child(icon.size_4().flex_none().text_color(theme.muted_foreground))
             .child(div().truncate().child(name))
+            .children(zone)
             // Each click of a double-click is a click too: the first highlights the row.
             .on_click(cx.listener(move |tree, event: &ClickEvent, _, cx| {
                 tree.click(id, cx);
@@ -903,6 +939,8 @@ impl Render for FolderTree {
                 div()
                     .relative()
                     .size_full()
+                    // The list scrolls for a drag near its top or bottom.
+                    .child(mark(&self.zones, None, Some(Scroller::Tree)))
                     .child(
                         uniform_list(
                             "folder-tree-rows",
@@ -1329,7 +1367,7 @@ mod tests {
         fs::create_dir_all(dcim.join("100MSDCF")).unwrap();
         fs::write(dcim.join("DSC00001.ARW"), "a raw").unwrap();
         fs::write(dcim.join("notes.txt"), "a note").unwrap();
-        let tree = cx.new(|cx| FolderTree::new(ListOptions::default(), cx));
+        let tree = cx.new(|cx| FolderTree::new(ListOptions::default(), SharedZones::default(), cx));
         let events = Rc::new(RefCell::new(Vec::new()));
         cx.update(|cx| {
             let (events, root) = (events.clone(), root.clone());

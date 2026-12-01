@@ -19,13 +19,22 @@ jpeg-decoder.workspace = true
 [target.'cfg(windows)'.dependencies]
 # The shell's IFileOperation, which moves files to the Recycle Bin, is a COM interface, and so
 # are the item lists Explorer and the Properties window are given. ShellExecuteExW, which opens
-# them, takes a registry key, and the shell's thread wakes by its id.
+# them, takes a registry key, and the shell's thread wakes by its id. Dragging files in and out
+# is OLE: data objects in blocks of memory, drop targets given the keys held, the drag's picture
+# a GDI bitmap, and a window of the UI thread's that drags start from.
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+async-channel.workspace = true
 dirs.workspace = true
 gpui-kit.workspace = true
 # GPUI draws pictures from `image` frames and doesn't re-export the crate. Cargo unifies this with
@@ -15,6 +16,7 @@ gpui-kit.workspace = true
 image.workspace = true
 jiff.workspace = true
 imangoe-core.workspace = true
+raw-window-handle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -5,6 +5,7 @@
 //! [`file_commands`].
 
 mod details_table;
+mod drag_drop;
 mod file_commands;
 mod folder_tree;
 mod job;
@@ -28,7 +29,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
     ActiveTheme as _, FocusableExt as _, GlobalState, Icon, IconName, ResizablePanelEvent,
-    ResizableState, Sizable as _, h_resizable, resizable_panel, v_flex,
+    ResizableState, Sizable as _, WindowExt as _, h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -37,6 +38,7 @@ use gpui_kit::{
 };
 use imangoe_core::browse::{Entry, EntryKind, ListOptions, SortDirection, SortKey, list_folder};
 use imangoe_core::delete::Outcome;
+use imangoe_core::fileops;
 use imangoe_core::thumbnail::ThumbnailCache;
 
 use crate::commands::{
@@ -55,11 +57,14 @@ use crate::dialogs;
 use crate::move_by_format::{self, MoveByFormat, MoveEvent, Scope};
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::system::System;
+use crate::transfer::{Transfer, TransferEvent};
 use crate::viewer::{AvailabilityOf, Step, Viewer, ViewerEvent, ViewerState};
 use details_table::{DetailsTable, NO_ROW};
 /// Move by Format counts its photos' sizes as the Details table does, and Photo Details gives
 /// sizes and times as it does too.
 pub(crate) use details_table::{format_modified, format_size, format_taken};
+/// The window takes files dropped on it as the browser says.
+pub use drag_drop::take_drops;
 use folder_tree::{FolderTree, FolderTreeEvent};
 /// The viewer shows the job under way in its status bar, as the browser does.
 pub(crate) use job::Job;
@@ -76,6 +81,10 @@ use thumbnail_grid::{
 
 /// Opens the entry at an index in the open folder, for a double-click in either view.
 type OpenEntry = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Drags the entries selected out of the window, for a press on the entry at an index that moved,
+/// in either view: that one alone if it isn't selected.
+type StartDrag = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 /// Builds a right-click menu of the folder, for either view: for the selection, or for the
 /// folder itself.
@@ -177,8 +186,16 @@ pub struct Browser {
     cut_on_clipboard: Option<file_commands::CutOnClipboard>,
     /// The paste under way.
     pasting: Option<file_commands::Pasting>,
-    /// Hears the last Move by Format dialog say photos were moved, or a folder is to be opened.
+    /// Hears the last Move by Format dialog, or a paste's or drop's, say photos were moved, or a
+    /// folder is to be opened.
     move_events: Option<Subscription>,
+    /// Where files dragged over the window can be dropped, as the views drew them, and the folder
+    /// a drag is over.
+    drop_zones: drag_drop::SharedZones,
+    /// Waits for a drag out of the window to end.
+    dragging: Option<Task<()>>,
+    /// What the browser keeps of a drag over the window: a list scrolling, a folder expanding.
+    drag_over: drag_drop::DragOver,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -203,11 +220,16 @@ impl Browser {
             state.set_sort(settings.sort.order());
             state
         });
-        let tree = cx.new(|cx| FolderTree::new(list_options(&settings), cx));
+        let drop_zones = drag_drop::SharedZones::default();
+        let tree = cx.new(|cx| FolderTree::new(list_options(&settings), drop_zones.clone(), cx));
         let path_bar = cx.new(|cx| PathBar::new(window, cx));
         let browser = cx.weak_entity();
         let open_entry: OpenEntry = Rc::new(move |index, window, cx| {
             let _ = browser.update(cx, |browser, cx| browser.open_entry(index, window, cx));
+        });
+        let browser = cx.weak_entity();
+        let start_drag: StartDrag = Rc::new(move |index, window, cx| {
+            let _ = browser.update(cx, |browser, cx| browser.start_drag(index, window, cx));
         });
         let browser = cx.weak_entity();
         let build_menu: BuildMenu = Rc::new(move |which, menu, _, cx| match browser.upgrade() {
@@ -221,8 +243,10 @@ impl Browser {
             let delegate = DetailsTable::new(
                 state.clone(),
                 open_entry.clone(),
+                start_drag.clone(),
                 build_menu.clone(),
                 table_menu.clone(),
+                drop_zones.clone(),
             );
             TableState::new(delegate, window, cx)
                 .row_selectable(false)
@@ -230,8 +254,15 @@ impl Browser {
         });
         let (tile_size, shape) = (settings.thumbnail_size as f32, settings.thumbnail_shape);
         let grid = cx.new(|cx| {
-            let mut grid =
-                ThumbnailGrid::new(state.clone(), open_entry, build_menu, thumbnail_cache, cx);
+            let mut grid = ThumbnailGrid::new(
+                state.clone(),
+                open_entry,
+                start_drag,
+                build_menu,
+                drop_zones.clone(),
+                thumbnail_cache,
+                cx,
+            );
             grid.set_tile_size(tile_size, cx);
             grid.set_shape(shape, cx);
             grid
@@ -310,6 +341,9 @@ impl Browser {
             cut_on_clipboard: None,
             pasting: None,
             move_events: None,
+            drop_zones,
+            dragging: None,
+            drag_over: drag_drop::DragOver::default(),
             _subscriptions: subscriptions,
         };
         browser.update_menus(cx);
@@ -828,16 +862,10 @@ impl Browser {
             // The photos moved leave the folder, and the folders made for them join it, in the
             // tree too. Nothing else lists it again: the browser doesn't watch the folder. The
             // viewer moves on from photos moved away, as from those deleted.
-            MoveEvent::Finished {
-                folders,
-                gone,
-                cancelled,
-                troubles,
-            } => {
+            MoveEvent::Finished { folders, gone } => {
                 self.forget_deleted(gone, cx);
                 self.refresh(cx);
                 self.tree.update(cx, |tree, cx| tree.show_made(folders, cx));
-                self.finish_paste(*cancelled, *troubles, window, cx);
             }
             MoveEvent::Open(folder) => {
                 self.close_viewer(window, cx);
@@ -845,6 +873,65 @@ impl Browser {
                 self.focus_contents(window, cx);
             }
         }
+    }
+
+    fn on_transfer_event(
+        &mut self,
+        _: &Entity<Transfer>,
+        event: &TransferEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            // What moved away leaves the folder, and what came joins it, in the tree too. A paste
+            // or a drop that went well closes, and says so.
+            TransferEvent::Finished {
+                folders,
+                gone,
+                moved,
+                cancelled,
+                troubles,
+                notice,
+            } => {
+                self.forget_deleted(gone, cx);
+                if !self.follow_moved(moved, cx) {
+                    self.refresh(cx);
+                }
+                self.tree.update(cx, |tree, cx| tree.show_made(folders, cx));
+                self.finish_paste(*cancelled, cx);
+                if !cancelled && !troubles {
+                    window.close_dialog(cx);
+                    let (title, detail) = notice.clone();
+                    file_commands::tell(NotificationType::Success, title, detail, window, cx);
+                }
+                self.update_menus(cx);
+            }
+            TransferEvent::Open(folder) => {
+                self.close_viewer(window, cx);
+                self.navigate(folder.clone(), cx);
+                self.focus_contents(window, cx);
+            }
+        }
+    }
+
+    /// Goes with the open folder to where it is now, if it's one of the folders `moved`, from
+    /// where to where, or in one. Says whether it did.
+    fn follow_moved(&mut self, moved: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) -> bool {
+        let Some(location) = self.shown_location.clone() else {
+            return false;
+        };
+        let Some((from, to)) = moved
+            .iter()
+            .find(|(from, _)| fileops::is_within(&location, from))
+        else {
+            return false;
+        };
+        let inside: PathBuf = location
+            .components()
+            .skip(from.components().count())
+            .collect();
+        self.navigate(to.join(inside), cx);
+        true
     }
 
     fn move_selection(&mut self, movement: Movement, extend: bool, cx: &mut Context<Self>) {
@@ -1370,10 +1457,17 @@ impl Browser {
         .top_0()
         .left_0()
         .size_full();
+        // Files dropped anywhere in the pane but on a folder go into the open folder.
+        let zone = drag_drop::mark(
+            &self.drop_zones,
+            Some(drag_drop::Zone::Open),
+            Some(drag_drop::Scroller::Contents),
+        );
         div()
             .relative()
             .size_full()
             .child(measure)
+            .child(zone)
             .child(view)
             .children(
                 notice.map(|notice| div().absolute().top_0().left_0().size_full().child(notice)),
@@ -1571,6 +1665,8 @@ impl Browser {
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The views mark where files can be dropped as they're drawn, after this.
+        self.drop_zones.borrow_mut().new_frame();
         let theme = cx.theme();
         let (background, foreground) = (theme.background, theme.foreground);
         // A photo in full screen is shown alone, without the menu bar.
@@ -1627,6 +1723,9 @@ mod tests {
     use imangoe_core::shell::Opener;
     use imangoe_core::thumbnail::ThumbnailCache;
 
+    use imangoe_core::dragdrop::{self, Answer, Drag, DragEnd, Keys};
+
+    use super::drag_drop;
     use super::folder_tree::FolderTreeEvent;
     use super::state::ViewMode;
     use super::{Browser, ThumbnailShape};
@@ -1637,7 +1736,7 @@ mod tests {
     use crate::delete::tests::TestBin;
     use crate::settings::{AppSettings, SavedConflict, SavedSort, SortBy};
     use crate::system::System;
-    use crate::system::tests::{Shown, TestClipboard, TestShell};
+    use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
 
@@ -1690,6 +1789,7 @@ mod tests {
             bin,
             clipboard: TestClipboard::new(),
             shell: TestShell::new(),
+            drag: TestDrag::new(),
         };
         open_window_on(start, cache, system, window_size, cx)
     }
@@ -2393,7 +2493,7 @@ mod tests {
                 let grid = grid.read(cx);
                 photos_in(folder)
                     .iter()
-                    .map(|path| grid.thumbnail_of(path))
+                    .map(|path| grid.picture_of(path))
                     .collect()
             })
         };
@@ -2431,7 +2531,7 @@ mod tests {
         let (window, browser) = open(dir.path(), cx);
         let a_png = cx.read(|cx| {
             let grid = browser.read(cx).grid.read(cx);
-            grid.thumbnail_of(&dir.path().join("a.png"))
+            grid.picture_of(&dir.path().join("a.png"))
                 .expect("a.png's thumbnail")
         });
         let on_gpu = |cx: &mut TestAppContext| {
@@ -2487,7 +2587,7 @@ mod tests {
             .unwrap();
         act(second, cx, |window, cx| window.press("f5", cx));
 
-        let thumbnail = cx.read(|cx| browser.read(cx).grid.read(cx).thumbnail_of(&b));
+        let thumbnail = cx.read(|cx| browser.read(cx).grid.read(cx).picture_of(&b));
         let size = thumbnail.expect("b.png's new thumbnail").size(0);
         assert_eq!((size.width.0, size.height.0), (40, 10));
     }
@@ -4640,11 +4740,13 @@ mod tests {
         assert_eq!(names(&browser, cx), ["DSC00001.HIF"]);
     }
 
-    /// The Recycle Bin, clipboard and Explorer a test's browser asks, for the test to look at.
+    /// The Recycle Bin, clipboard, Explorer and drags a test's browser asks, for the test to look
+    /// at.
     struct Doubles {
         bin: Arc<TestBin>,
         clipboard: Arc<TestClipboard>,
         shell: Arc<TestShell>,
+        drag: Arc<TestDrag>,
     }
 
     /// Opens a browser on `start` as [`open`] does, with a Recycle Bin, clipboard and Explorer of
@@ -4658,11 +4760,13 @@ mod tests {
             bin: TestBin::new(),
             clipboard: TestClipboard::new(),
             shell: TestShell::new(),
+            drag: TestDrag::new(),
         };
         let system = System {
             bin: doubles.bin.clone(),
             clipboard: doubles.clipboard.clone(),
             shell: doubles.shell.clone(),
+            drag: doubles.drag.clone(),
         };
         let window_size = size(px(1000.), px(700.));
         let (window, browser) = open_window_on(start, None, system, window_size, cx);
@@ -5414,6 +5518,7 @@ mod tests {
             bin: TestBin::new(),
             clipboard: clipboard.clone(),
             shell: TestShell::new(),
+            drag: TestDrag::new(),
         };
         cx.update(|cx| AppSettings::update(cx, |settings| settings.side_by_side = true));
         let (window, _) = open_window_on(dir.path(), None, system, size(px(1000.), px(700.)), cx);
@@ -5562,7 +5667,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn pastes_the_photos_copied_elsewhere_and_says_what_it_left_out(cx: &mut TestAppContext) {
+    fn pastes_everything_copied_elsewhere_folders_too_and_merges_a_second_time(
+        cx: &mut TestAppContext,
+    ) {
         let dir = photos();
         let elsewhere = shoot();
         let (window, browser, doubles) = open_doubled(dir.path(), cx);
@@ -5572,6 +5679,7 @@ mod tests {
             elsewhere.path().join("notes.txt"),
         ];
         fs::write(&copied[2], "not a photo").unwrap();
+        fs::write(copied[1].join("pick.JPG"), "a pick").unwrap();
         assert_eq!(menu("Edit", cx)[3], "(Paste)", "nothing to paste yet");
         doubles.clipboard.put_from_elsewhere(&copied, false);
         cx.update(|cx| browser.update(cx, |browser, cx| browser.clipboard_may_have_changed(cx)));
@@ -5579,21 +5687,34 @@ mod tests {
 
         act(window, cx, |window, cx| window.press("ctrl-v", cx));
 
-        // Something left out: the report stays.
-        assert_eq!(says("move-title", window, cx), "Pasting Photos");
-        assert_eq!(says("move-summary", window, cx), "Copied the photo.");
+        // All went well: no report. `Selects` was there already, and took the pick.
+        assert!(!dialog_open(window, cx));
         assert_eq!(
-            says(("move-trouble", 0_usize), window, cx),
-            "2 left out, as only photos are pasted\nSelects, notes.txt"
+            says("file-notice", window, cx),
+            "Pasted 1 photo, 1 other file and 1 folder here"
         );
-        act(window, cx, |window, cx| window.click("move-close", cx));
-        assert!(dir.path().join("DSC00002.ARW").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("Selects").join("pick.JPG")).unwrap(),
+            "a pick"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "not a photo"
+        );
         assert!(copied[0].exists(), "a copy leaves the original");
         assert!(names(&browser, cx).contains(&"DSC00002.ARW".to_owned()));
         assert!(
             doubles.clipboard.held().is_some(),
             "a copy stays on the clipboard"
         );
+
+        // Again: the same files are there, so nothing new is.
+        act(window, cx, |window, cx| window.press("ctrl-v", cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Nothing was pasted: 3 files were there already, the same."
+        );
+        assert!(!dir.path().join("DSC00002 (2).ARW").exists());
     }
 
     #[gpui_kit::test]
@@ -5642,5 +5763,415 @@ mod tests {
         assert_eq!(doubles.clipboard.held(), None, "Explorer empties it too");
         assert!(!is_cut(&browser, &arw, cx));
         assert_eq!(menu("Edit", cx)[3], "(Paste)");
+    }
+
+    /// Presses the left button on `from` and moves it a little, as a drag starts. Windows takes
+    /// the mouse then, so GPUI never hears the button go up.
+    fn press_and_move(from: Point<Pixels>, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        act(window, cx, |window, cx| {
+            let modifiers = Modifiers::default();
+            let to = from + point(px(12.), px(4.));
+            let events = [
+                MouseMoveEvent {
+                    position: from,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: from,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                MouseMoveEvent {
+                    position: to,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers,
+                }
+                .to_platform_input(),
+            ];
+            for event in events {
+                window.dispatch_event(event, cx);
+            }
+        });
+    }
+
+    /// Drags the files at `paths` over the window to `position`, holding `keys`, as Windows'
+    /// drop target hears of them, and with `drop`, drops them there. Returns what the browser
+    /// answered last.
+    fn drag_to(
+        position: Point<Pixels>,
+        paths: &[PathBuf],
+        keys: Keys,
+        drop: bool,
+        window: AnyWindowHandle,
+        browser: &Entity<Browser>,
+        cx: &mut TestAppContext,
+    ) -> Answer {
+        let answer = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let scale = window.scale_factor();
+                let drag = Drag {
+                    paths,
+                    keys,
+                    allowed: dragdrop::COPY | dragdrop::MOVE | dragdrop::LINK,
+                    x: (position.x.as_f32() * scale) as i32,
+                    y: (position.y.as_f32() * scale) as i32,
+                    entered: true,
+                };
+                let answer = drag_drop::over_window(browser, &drag, window, cx);
+                if !drop {
+                    return answer;
+                }
+                let drag = Drag {
+                    entered: false,
+                    ..drag
+                };
+                drag_drop::dropped_on_window(browser, &drag, window, cx)
+            })
+            .expect("drag over the window");
+        settle(window, cx);
+        answer
+    }
+
+    /// The folder files dragged over the window would go into, which it highlights.
+    fn drop_target(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<PathBuf> {
+        cx.read(|cx| browser.read(cx).drop_zones.borrow().target())
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    fn ctrl_key() -> Keys {
+        Keys {
+            control: true,
+            ..Keys::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_press_that_moves_drags_the_selection_out_with_a_picture(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
+        act(window, cx, |window, cx| {
+            window.click_with_modifiers(("tile", 2_usize), shift(), cx)
+        });
+
+        press_and_move(over_tile(2, window, cx), window, cx);
+
+        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        let dragged = doubles.drag.started();
+        assert_eq!(dragged.len(), 1);
+        assert_eq!(dragged[0].paths, [a.clone(), b.clone()]);
+        // b.png's thumbnail, 20 by 30, with a badge saying 2 half over its corner.
+        assert_eq!(dragged[0].picture, Some((20 + 11, 30 + 11)));
+        // The press clicked nothing: the selection is as it was, and stays so through a
+        // right-click, which GPUI would take for the click of that press.
+        assert_eq!(selected(&browser, cx), ["a.png", "b.png"]);
+        act(window, cx, |window, cx| {
+            window.right_click(("tile", 1_usize), cx)
+        });
+        assert_eq!(selected(&browser, cx), ["a.png", "b.png"]);
+        act(window, cx, |window, cx| window.press("escape", cx));
+
+        // A drag of an entry not selected takes it alone, folders too, once the last is over.
+        doubles.drag.end(Ok(DragEnd::default()));
+        settle(window, cx);
+        press_and_move(over_tile(0, window, cx), window, cx);
+        assert_eq!(selected(&browser, cx), ["Selects"]);
+        let dragged = doubles.drag.started();
+        assert_eq!(
+            dragged[1],
+            Dragged {
+                paths: vec![dir.path().join("Selects")],
+                picture: None,
+            }
+        );
+
+        // The program they were dropped on copied them, asking for the originals to go.
+        doubles.drag.end(Ok(DragEnd {
+            originals_kept: true,
+        }));
+        settle(window, cx);
+        assert!(
+            says("file-notice", window, cx).starts_with("The originals stay"),
+            "{}",
+            says("file-notice", window, cx)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_row_of_details_drags_too(cx: &mut TestAppContext) {
+        let dir = photos();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| window.press("ctrl-2", cx));
+
+        let row = bounds_of(("row", 2_usize), window, cx).center();
+        press_and_move(row, window, cx);
+
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+        let dragged = doubles.drag.started();
+        assert_eq!(dragged[0].paths, [dir.path().join("b.png")]);
+    }
+
+    #[gpui_kit::test]
+    fn files_dropped_on_a_folder_move_into_it_and_with_ctrl_are_copied(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let card = shoot();
+        let (window, browser, _) = open_doubled(dir.path(), cx);
+        let from_card = [
+            card.path().join("DSC00002.ARW"),
+            card.path().join("IMG_0001.JPG"),
+        ];
+        let selects = dir.path().join("Selects");
+
+        // Over the folder's tile: it's highlighted, and a drop moves them there, as they're on
+        // the same drive.
+        let answer = drag_to(
+            over_tile(0, window, cx),
+            &from_card,
+            Keys::default(),
+            false,
+            window,
+            &browser,
+            cx,
+        );
+        assert_eq!(answer.effect, Some(dragdrop::Effect::Move));
+        assert_eq!(answer.description.message, "Move to %1");
+        assert_eq!(answer.description.insert, "Selects");
+        assert_eq!(drop_target(&browser, cx), Some(selects.clone()));
+        drag_to(
+            over_tile(0, window, cx),
+            &from_card,
+            Keys::default(),
+            true,
+            window,
+            &browser,
+            cx,
+        );
+
+        assert!(!dialog_open(window, cx), "it went well: no report");
+        assert_eq!(drop_target(&browser, cx), None);
+        assert_eq!(says("file-notice", window, cx), "Moved 2 photos to Selects");
+        assert_eq!(names_in(&selects), ["DSC00002.ARW", "IMG_0001.JPG"]);
+        assert!(!from_card[0].exists());
+
+        // Elsewhere in the folder, with Ctrl: copied into the open folder.
+        let more = [card.path().join("IMG_0002.JPG")];
+        fs::write(&more[0], "another IMG_0002").unwrap();
+        let below = below_the_tiles(5, window, cx);
+        let answer = drag_to(below, &more, ctrl_key(), true, window, &browser, cx);
+        assert_eq!(answer.effect, Some(dragdrop::Effect::Copy));
+        assert!(more[0].exists());
+        // The name is taken by another file there: the copy takes a number beside it.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("IMG_0002 (2).JPG")).unwrap(),
+            "another IMG_0002"
+        );
+        assert!(names(&browser, cx).contains(&"IMG_0002 (2).JPG".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn a_drop_that_would_do_nothing_is_refused(cx: &mut TestAppContext) {
+        let dir = shoot();
+        let (window, browser, _) = open_doubled(dir.path(), cx);
+        let selects = dir.path().join("Selects");
+        let here = [dir.path().join("DSC00001.ARW")];
+
+        // A folder onto itself.
+        let answer = drag_to(
+            over_tile(0, window, cx),
+            slice::from_ref(&selects),
+            Keys::default(),
+            true,
+            window,
+            &browser,
+            cx,
+        );
+        assert_eq!(answer.effect, None);
+        assert_eq!(answer.description.message, "A folder can't go into itself");
+        assert!(selects.is_dir());
+        // Photos moved onto their own folder: nothing happens.
+        let below = below_the_tiles(5, window, cx);
+        let answer = drag_to(below, &here, Keys::default(), true, window, &browser, cx);
+        assert_eq!(answer.effect, None);
+        assert!(!dialog_open(window, cx));
+        // Over the viewer: nothing is taken.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        assert!(viewing(&browser, cx));
+        let card = shoot();
+        let elsewhere = [card.path().join("DSC00002.ARW")];
+        let answer = drag_to(
+            point(px(500.), px(400.)),
+            &elsewhere,
+            Keys::default(),
+            true,
+            window,
+            &browser,
+            cx,
+        );
+        assert_eq!(answer, Answer::none());
+        assert!(elsewhere[0].exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_dropped_on_the_tree_moves_with_all_in_it_and_the_tree_shows_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = files();
+        let card = shoot();
+        fs::write(card.path().join("Selects").join("pick.JPG"), "a pick").unwrap();
+        let (window, browser, _) = open_with_card(dir.path(), cx);
+        click_arrow("Card", window, &browser, cx);
+        let row = |name: &str, cx: &mut TestAppContext| {
+            let id = cx.read(|cx| browser.read(cx).tree.read(cx).row_named(name));
+            bounds_of(("folder-tree-row", id), window, cx).center()
+        };
+        let trip = [card.path().join("Selects")];
+
+        // Over a file in the tree: nothing is taken.
+        let over_file = row("notes.txt", cx);
+        let answer = drag_to(
+            over_file,
+            &trip,
+            Keys::default(),
+            false,
+            window,
+            &browser,
+            cx,
+        );
+        assert_eq!(answer.effect, None);
+        // Over the tree's Selects, which a drag that stays expands.
+        let over_selects = row("Selects", cx);
+        let answer = drag_to(
+            over_selects,
+            &trip,
+            Keys::default(),
+            false,
+            window,
+            &browser,
+            cx,
+        );
+        assert_eq!(answer.effect, Some(dragdrop::Effect::Move));
+        assert_eq!(drop_target(&browser, cx), Some(dir.path().join("Selects")));
+        cx.executor().advance_clock(drag_drop::EXPAND_DELAY);
+        settle(window, cx);
+        assert!(tree_rows(&browser, cx).contains(&"pick.png".to_owned()));
+
+        let answer = drag_to(
+            over_selects,
+            &trip,
+            Keys::default(),
+            true,
+            window,
+            &browser,
+            cx,
+        );
+
+        assert_eq!(answer.effect, Some(dragdrop::Effect::Move));
+        assert_eq!(says("file-notice", window, cx), "Moved 1 folder to Selects");
+        let moved = dir.path().join("Selects").join("Selects");
+        assert_eq!(
+            fs::read_to_string(moved.join("pick.JPG")).unwrap(),
+            "a pick"
+        );
+        assert!(!trip[0].exists());
+        // The tree lists Selects again, with the folder in it.
+        let rows = tree_rows(&browser, cx);
+        let at = rows.iter().position(|row| row == "Selects").unwrap();
+        assert_eq!(rows[at + 1], "Selects", "{rows:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_near_the_bottom_of_the_grid_scrolls_it(cx: &mut TestAppContext) {
+        let dir = many_photos();
+        let (window, browser, _) = open_doubled(dir.path(), cx);
+        let card = shoot();
+        let dragged = [card.path().join("DSC00002.ARW")];
+        let grid = cx.read(|cx| browser.read(cx).grid.clone());
+        let pane = bounds_of("thumbnail-grid", window, cx);
+        assert_eq!(cx.read(|cx| grid.read(cx).scrolled()), px(0.));
+
+        let near_bottom = point(pane.center().x, pane.bottom() - px(4.));
+        drag_to(
+            near_bottom,
+            &dragged,
+            Keys::default(),
+            false,
+            window,
+            &browser,
+            cx,
+        );
+        let wait = |cx: &mut TestAppContext| {
+            // A tick at a time: each step's timer is set once the last has fired.
+            for _ in 0..10 {
+                cx.executor().advance_clock(Duration::from_millis(30));
+                cx.run_until_parked();
+            }
+        };
+        wait(cx);
+
+        let scrolled = cx.read(|cx| grid.read(cx).scrolled());
+        assert!(scrolled > px(50.), "{scrolled:?}");
+        // Away from the edge it stops; once the drag leaves, nothing's highlighted.
+        drag_to(
+            pane.center(),
+            &dragged,
+            Keys::default(),
+            false,
+            window,
+            &browser,
+            cx,
+        );
+        let stopped = cx.read(|cx| grid.read(cx).scrolled());
+        wait(cx);
+        assert_eq!(cx.read(|cx| grid.read(cx).scrolled()), stopped);
+        act(window, cx, |window, cx| {
+            drag_drop::left_window(&browser, window, cx);
+        });
+        assert_eq!(drop_target(&browser, cx), None);
+        assert!(card.path().join("DSC00002.ARW").exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_browser_goes_with_its_folder_when_a_drop_moves_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (trip, sorted) = (dir.path().join("Trip"), dir.path().join("Sorted"));
+        fs::create_dir(&trip).unwrap();
+        fs::create_dir(&sorted).unwrap();
+        png(&trip.join("a.png"), 30, 20);
+        let (window, browser, _) = open_with_card(dir.path(), cx);
+        click_arrow("Card", window, &browser, cx);
+        click_row("Trip", true, window, &browser, cx);
+        assert_eq!(location(&browser, cx), Some(trip.clone()));
+        let id = cx.read(|cx| browser.read(cx).tree.read(cx).row_named("Sorted"));
+        let over_sorted = bounds_of(("folder-tree-row", id), window, cx).center();
+
+        // Dropped from Explorer, say, onto Sorted in the tree.
+        let dragged = [trip.clone()];
+        drag_to(
+            over_sorted,
+            &dragged,
+            Keys::default(),
+            true,
+            window,
+            &browser,
+            cx,
+        );
+
+        assert!(!trip.exists());
+        assert_eq!(location(&browser, cx), Some(sorted.join("Trip")));
+        assert_eq!(names(&browser, cx), ["a.png"]);
     }
 }

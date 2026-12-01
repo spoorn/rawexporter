@@ -32,10 +32,11 @@ use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use super::drag_drop::{DraggedEntry, NoPicture, SharedZones, Zone, mark};
 use super::selection::Click;
 use super::state::BrowserState;
 use super::thumbnail_grid::CUT_OPACITY;
-use super::{BuildMenu, OpenEntry};
+use super::{BuildMenu, OpenEntry, StartDrag};
 use crate::commands::ContextMenu;
 use crate::settings::{AppSettings, SavedSort};
 use crate::thumbnails::FileVersion;
@@ -60,10 +61,14 @@ const TAKEN: usize = 5;
 pub struct DetailsTable {
     state: Entity<BrowserState>,
     open_entry: OpenEntry,
+    /// Drags the selection out of the window, for a press on a row that moves.
+    start_drag: StartDrag,
     /// Builds the right-click menu.
     build_menu: BuildMenu,
     /// Which menu the last right press opens: the folder's, unless it was on a row.
     menu: Rc<Cell<ContextMenu>>,
+    /// Where files can be dropped: the folders' rows are marked there as they're drawn.
+    zones: SharedZones,
     /// The images' details read so far, as of the file's version then.
     details: HashMap<PathBuf, Details>,
     /// The images whose details are being read, or will be once the frame is drawn.
@@ -84,14 +89,18 @@ impl DetailsTable {
     pub fn new(
         state: Entity<BrowserState>,
         open_entry: OpenEntry,
+        start_drag: StartDrag,
         build_menu: BuildMenu,
         menu: Rc<Cell<ContextMenu>>,
+        zones: SharedZones,
     ) -> Self {
         Self {
             state,
             open_entry,
+            start_drag,
             build_menu,
             menu,
+            zones,
             details: HashMap::new(),
             reading: HashSet::new(),
             to_read: Vec::new(),
@@ -251,9 +260,8 @@ impl TableDelegate for DetailsTable {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let state = self.state.read(cx);
-        let (selected, focused) = state
-            .entries()
-            .get(row_ix)
+        let entry = state.entries().get(row_ix);
+        let (selected, focused) = entry
             .map(|entry| {
                 let selection = state.selection();
                 (
@@ -262,12 +270,22 @@ impl TableDelegate for DetailsTable {
                 )
             })
             .unwrap_or_default();
+        // A folder takes files dropped on it, and shows it while they're dragged over it.
+        let folder = entry
+            .filter(|entry| entry.is_folder())
+            .map(|entry| entry.path.clone());
+        let drop_target = folder
+            .as_deref()
+            .is_some_and(|folder| self.zones.borrow().is_target(folder));
+        let zone = folder.map(|folder| mark(&self.zones, Some(Zone::Folder(folder)), None));
         let theme = cx.theme();
         let (selected_color, focus_color) = (theme.table_active, theme.table_active_border);
+        let drop_color = theme.drop_target;
 
         let browser_state = self.state.clone();
         let right_clicked = self.state.clone();
         let open_entry = self.open_entry.clone();
+        let start_drag = self.start_drag.clone();
         let menu = self.menu.clone();
         // The selection is painted as overlays, under the cells but above the row background,
         // so the table's hover color can't hide it.
@@ -295,6 +313,19 @@ impl TableDelegate for DetailsTable {
                         .border_color(focus_color),
                 )
             })
+            .when(drop_target, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(drop_color)
+                        .border_1()
+                        .border_color(focus_color),
+                )
+            })
+            .children(zone)
             .on_click(move |event: &ClickEvent, window, cx| {
                 let modifiers = event.modifiers();
                 let click = Click::from_modifiers(modifiers.secondary(cx), modifiers.shift);
@@ -313,6 +344,11 @@ impl TableDelegate for DetailsTable {
                     state.right_click(row_ix);
                     cx.notify();
                 });
+            })
+            // A press that moves drags it out, with the others selected; no click follows.
+            .on_drag(DraggedEntry(row_ix), move |dragged, _, window, cx| {
+                start_drag(dragged.0, window, cx);
+                cx.new(|_| NoPicture)
             })
     }
 

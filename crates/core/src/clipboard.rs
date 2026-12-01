@@ -519,7 +519,7 @@ fn last_written(metadata: &fs::Metadata) -> Option<SystemTime> {
 /// `paths` as `CF_HDROP` holds them: a `DROPFILES`, saying the names follow it in UTF-16, then
 /// each path ending in a NUL, and one more NUL to end the list. An empty path or one with a NUL
 /// in it would end the list early, so they're refused.
-fn file_list<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<u8>> {
+pub(crate) fn file_list<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<u8>> {
     if paths.is_empty() {
         bail!("no files were given");
     }
@@ -576,7 +576,7 @@ fn files_in(list: &[u8], effect: Option<&[u8]>) -> Result<Option<ClipboardFiles>
 /// names in the ANSI code page, which some old programs write, are read as UTF-8, any other byte
 /// becoming U+FFFD.
 #[cfg(any(windows, test))]
-fn paths_in(list: &[u8]) -> Result<Vec<PathBuf>> {
+pub(crate) fn paths_in(list: &[u8]) -> Result<Vec<PathBuf>> {
     let cut_short = || anyhow!("the clipboard's list of files is cut short");
     let start = dword_at(list, 0).ok_or_else(cut_short)?;
     let is_wide = dword_at(list, 16).ok_or_else(cut_short)? != 0;

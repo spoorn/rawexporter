@@ -34,6 +34,8 @@ use crate::delete::Bin;
 use crate::settings::{AppSettings, SavedConflict};
 use state::{Batch, CONFLICTS, COPY_TO_KEY, Check, MOVE_TO_KEY, MoveState, Stage};
 pub use state::{Kind, Scope};
+/// A paste's or a drop's report says what didn't go as asked as this one does.
+pub(crate) use state::{Trouble, count, names, reasons};
 
 /// The width of the column of formats, before each row's destination.
 const FORMAT_WIDTH: f32 = 140.;
@@ -56,13 +58,10 @@ const CONFLICT_NOTE: &str = "Keep both adds a number to the name, as DSC00001 (2
 pub enum MoveEvent {
     /// The move has stopped, done or cancelled, having put photos in these `folders`, or made
     /// them: the folder needs listing again, and the folder tree may show new folders. The photos
-    /// at `gone` left the folder; a copy leaves none. `troubles` says whether the report has
-    /// anything that didn't go as asked, for a paste that went well to close at once.
+    /// at `gone` left the folder; a copy leaves none.
     Finished {
         folders: Vec<PathBuf>,
         gone: Vec<PathBuf>,
-        cancelled: bool,
-        troubles: bool,
     },
     /// Open a folder photos went to.
     Open(PathBuf),
@@ -131,25 +130,6 @@ pub fn open_dialog_to(
         "Move Photos to a Folder"
     };
     open(state, title, bin, window, cx)
-}
-
-/// Opens the dialog that pastes `photos` from the clipboard into `destination`, the folder open,
-/// copying them, or moving them as `kind` says once they were cut, and starts at once. A name
-/// that's taken there takes a number. The report names `left_out`, what the clipboard held that
-/// isn't a photo. Returns the dialog, to subscribe to.
-pub fn open_paste(
-    photos: &[Entry],
-    left_out: Vec<String>,
-    kind: Kind,
-    destination: &Path,
-    bin: Arc<dyn Bin>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<MoveByFormat> {
-    let state = MoveState::pasting(photos, left_out, kind, destination);
-    let dialog = open(state, "Pasting Photos", bin, window, cx);
-    dialog.update(cx, |dialog, cx| dialog.start(cx));
-    dialog
 }
 
 fn open(
@@ -330,15 +310,11 @@ impl MoveByFormat {
         };
         let keep = self.state.destinations_to_keep();
         let on_conflict = self.state.on_conflict();
-        let paste = self.state.is_paste();
-        // A paste keeps both, always: that's no choice to remember.
-        if !paste {
-            AppSettings::update(cx, |settings| {
-                let remembered = &mut settings.move_by_format;
-                remembered.destinations.extend(keep);
-                remembered.on_conflict = SavedConflict::of(on_conflict);
-            });
-        }
+        AppSettings::update(cx, |settings| {
+            let remembered = &mut settings.move_by_format;
+            remembered.destinations.extend(keep);
+            remembered.on_conflict = SavedConflict::of(on_conflict);
+        });
         let from = self.state.folder().to_path_buf();
         let copies = self.state.kind().copies();
         let (bin, cancel) = (self.bin.clone(), self.cancel.clone());
@@ -346,7 +322,6 @@ impl MoveByFormat {
             let how = How {
                 on_conflict,
                 copies,
-                paste,
                 bin,
                 cancel,
             };
@@ -546,8 +521,7 @@ impl MoveByFormat {
     }
 
     fn render_done(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (muted, warning) = (theme.muted_foreground, theme.warning);
+        let muted = cx.theme().muted_foreground;
         let summary = SharedString::from(self.state.summary().unwrap_or_default());
         let reports = self.state.reports().into_iter().map(|report| {
             let at = report.row;
@@ -592,34 +566,7 @@ impl MoveByFormat {
                         }))
                 }))
         });
-        let troubles = self
-            .state
-            .troubles()
-            .into_iter()
-            .enumerate()
-            .map(|(at, trouble)| {
-                let label = std::iter::once(trouble.title.clone())
-                    .chain(trouble.lines.iter().cloned())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                v_flex()
-                    .id(("move-trouble", at))
-                    .test_support()
-                    .aria_label(SharedString::from(label))
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(warning)
-                            .child(SharedString::from(trouble.title)),
-                    )
-                    .children(trouble.lines.into_iter().map(|line| {
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(line))
-                    }))
-            });
+        let troubles = render_troubles(self.state.troubles(), cx);
         v_flex()
             .gap_4()
             .child(
@@ -665,8 +612,6 @@ impl Drop for MoveByFormat {
 struct How {
     on_conflict: OnConflict,
     copies: bool,
-    /// It's a paste into the folder open, which is there, and may be the photos' own.
-    paste: bool,
     bin: Arc<dyn Bin>,
     cancel: Arc<AtomicBool>,
 }
@@ -683,7 +628,6 @@ async fn run(
     let How {
         on_conflict,
         copies,
-        paste,
         bin,
         cancel,
     } = how;
@@ -693,10 +637,7 @@ async fn run(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // A paste's folder is the one open, which needs no making, and can be the photos' own.
-        let folder_made = if paste {
-            Ok(())
-        } else {
+        let folder_made = {
             let (folder, from) = (batch.folder.clone(), from.clone());
             cx.background_executor()
                 .spawn(async move { fileops::make_folder(&folder, &from) })
@@ -715,9 +656,7 @@ async fn run(
         if folder_made.is_err() {
             continue;
         }
-        if !paste {
-            made.push(batch.folder.clone());
-        }
+        made.push(batch.folder.clone());
         for photo in &batch.photos {
             if cancel.load(Ordering::Relaxed) {
                 break 'batches;
@@ -761,11 +700,44 @@ async fn run(
         cx.emit(MoveEvent::Finished {
             folders: made,
             gone,
-            cancelled: dialog.state.was_cancelled(),
-            troubles: !dialog.state.troubles().is_empty(),
         });
         cx.notify();
     });
+}
+
+/// The report's notes on what didn't go as asked, each a title over the files it's about, which a
+/// test reads as lines.
+pub(crate) fn render_troubles(troubles: Vec<Trouble>, cx: &App) -> Vec<AnyElement> {
+    let theme = cx.theme();
+    let (muted, warning) = (theme.muted_foreground, theme.warning);
+    troubles
+        .into_iter()
+        .enumerate()
+        .map(|(at, trouble)| {
+            let label = std::iter::once(trouble.title.clone())
+                .chain(trouble.lines.iter().cloned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            v_flex()
+                .id(("move-trouble", at))
+                .test_support()
+                .aria_label(SharedString::from(label))
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(warning)
+                        .child(SharedString::from(trouble.title)),
+                )
+                .children(trouble.lines.into_iter().map(|line| {
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(SharedString::from(line))
+                }))
+                .into_any_element()
+        })
+        .collect()
 }
 
 /// Sends a file a photo replaces to `bin`'s Recycle Bin, which leaves it where it is when the
@@ -779,7 +751,7 @@ fn recycle(bin: &dyn Bin, path: &Path) -> delete::Outcome {
 
 /// Why something failed, as the report says it: the words of what went wrong first, without
 /// Windows' error number or the full stop.
-fn reason(error: &anyhow::Error) -> String {
+pub(crate) fn reason(error: &anyhow::Error) -> String {
     let text = error.root_cause().to_string();
     let text = match text.find(" (os error ") {
         Some(at) => text[..at].to_owned(),

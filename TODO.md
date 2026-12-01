@@ -24,7 +24,8 @@ Ways to do it:
 ## Listing the folder again when Explorer moves its photos
 
 Photos cut here and pasted in Explorer stay listed here until F5: nothing
-watches the folder.
+watches the folder. A drag out lists the folder again once the drop is done,
+Explorer's work in the background included, but a cut has no such end.
 
 Ways to do it:
 
@@ -80,8 +81,10 @@ Not in the menus yet, each a command of its own in `commands.rs`:
 - Recent folders under Move to… and Copy to…, as Explorer's Move to has.
 - Export as JPEG for ARWs, from `core::export`, the camera's own full-size
   JPEG with its EXIF.
-- Moving, copying and deleting folders: the commands act on the photos
-  selected, and the folders selected with them stay, as their dialogs say.
+- Moving, copying and deleting folders with Move to…, Copy to… and Delete…:
+  they act on the photos selected, and the folders selected with them stay,
+  as their dialogs say. Paste and drops move and copy folders already,
+  through `core::fileops::folders`, which these could use too.
 - Sidecar files, such as an `.xmp` beside a photo, which the browser doesn't
   list, don't move or get renamed with it.
 
@@ -119,21 +122,44 @@ the old entries stay until the cache trims them.
 
 Ways to do it:
 
-1. Have Move by Format, Move to…, Copy to… and Rename… move or copy each
-   photo's cache entries along: the cache can rename an entry to the new
-   path's hash, rewriting the path in its header, since the size and modified
-   time stay the same.
+1. Have Move by Format, Move to…, Copy to…, Rename…, Paste and drops move or
+   copy each photo's cache entries along: the cache can rename an entry to
+   the new path's hash, rewriting the path in its header, since the size and
+   modified time stay the same. A folder moved whole by a rename would need
+   its photos' entries found by path.
 
-## The rename that never replaces, for exports and long paths
+## The rename that never replaces, for exports
 
-- `export_embedded_jpeg` (`crates/core/src/export.rs`) checks whether its
-  output is there, then removes it and renames over it: a file that appears
-  in between is replaced unasked. `core::fileops` has a rename that fails
-  instead (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`); the export
-  can use it when it becomes the ARW → JPEG action.
-- That rename takes paths of up to 260 characters, as Windows takes them
-  without their `\\?\` form. std's own calls add that form; the rename could
-  too, from `std::path::absolute`, for longer paths.
+`export_embedded_jpeg` (`crates/core/src/export.rs`) checks whether its
+output is there, then removes it and renames over it: a file that appears in
+between is replaced unasked. `core::fileops` has a rename that fails instead
+(`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, at any length); the
+export can use it when it becomes the ARW → JPEG action.
+
+## More of drag and drop
+
+What a drag does now is in `AGENTS.md`. Not done yet:
+
+- A drag with the right button acts as one with the left. Explorer then asks,
+  on its drop, with a menu: Copy here, Move here, Create shortcuts here.
+  The drop target knows the button (`MK_RBUTTON`), and the menu would be a
+  `PopupMenu` at the drop's point.
+- Dragging a photo out of the viewer: there, a drag pans the photo. A drag
+  from a cell's name, or with a key held, could start one.
+- Dragging as JPEGs, for a chat app: an ARW dropped on Discord goes as the
+  30 MB raw, which it can't show. A drag that offers what Copy as JPEG makes
+  needs the JPEGs before the drop, which takes a moment for a HIF; a data
+  object can promise files (`CFSTR_FILEDESCRIPTOR` and
+  `CFSTR_FILECONTENTS`) and make them when asked.
+- Files that aren't files yet: a drop without `CF_HDROP`, as from a camera
+  over USB (MTP), a zip file's contents or an email's attachment, is
+  refused. Those come as `CFSTR_FILEDESCRIPTOR` and `CFSTR_FILECONTENTS`,
+  read as streams.
+- The path bar's folders could take drops, as Explorer's do.
+- GPUI starts a drag once the pointer moves 2 pixels; Windows' own distance
+  (`SM_CXDRAG`, `SM_CYDRAG`) is 4. A click that wobbles becomes a drag sooner
+  than in Explorer. Should it show, the tiles and rows can notice the drag
+  themselves, at Windows' distance, in place of `on_drag`.
 
 ## Crisp pixels when zoomed in past 100%
 

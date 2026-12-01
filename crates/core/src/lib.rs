@@ -6,6 +6,7 @@ pub mod browse;
 pub mod clipboard;
 pub mod delete;
 pub mod details;
+pub mod dragdrop;
 pub mod export;
 pub mod fileops;
 pub mod format;

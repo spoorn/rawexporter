@@ -1,13 +1,14 @@
 //! What the app asks of Windows besides its window: the Recycle Bin, the clipboard's files, with
-//! a picture of one, Explorer's own windows, and the apps that open files. The app's are the
-//! system's. Tests have their own, which touch nothing outside the test and remember what they
-//! were asked.
+//! a picture of one, Explorer's own windows, the apps that open files, and dragging files out of
+//! the window. The app's are the system's. Tests have their own, which touch nothing outside the
+//! test and remember what they were asked.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
 use imangoe_core::clipboard::{self, ClipboardFiles};
+use imangoe_core::dragdrop::{self, DragRequest, Ended};
 use imangoe_core::shell::{self, Opener};
 
 use crate::delete::{Bin, SystemBin};
@@ -55,6 +56,14 @@ pub trait Shell: Send + Sync {
     fn opener(&self, path: &Path) -> Result<Opener>;
     /// Opens the file at `path` in the app Windows has for it, as a double-click in Explorer does.
     fn open(&self, path: &Path) -> Result<()>;
+}
+
+/// Drags files out of the window, for another program to take.
+pub trait Drag: Send + Sync {
+    /// Starts dragging the files of `request` out of its window: Windows takes the mouse until
+    /// they're dropped, from the UI thread's next message. `ended` is called on the UI thread once
+    /// the program they were dropped on is done with them. Call it on the UI thread.
+    fn start(&self, request: DragRequest, ended: Ended) -> Result<()>;
 }
 
 /// The clipboard and Explorer of the system.
@@ -106,12 +115,21 @@ impl Shell for SystemShell {
     }
 }
 
+pub struct SystemDrag;
+
+impl Drag for SystemDrag {
+    fn start(&self, request: DragRequest, ended: Ended) -> Result<()> {
+        dragdrop::start_drag(request, ended)
+    }
+}
+
 /// Everything the browser asks of the system.
 #[derive(Clone)]
 pub struct System {
     pub bin: Arc<dyn Bin>,
     pub clipboard: Arc<dyn Clipboard>,
     pub shell: Arc<dyn Shell>,
+    pub drag: Arc<dyn Drag>,
 }
 
 impl System {
@@ -121,6 +139,7 @@ impl System {
             bin: Arc::new(SystemBin),
             clipboard: Arc::new(SystemClipboard),
             shell: Arc::new(SystemShell),
+            drag: Arc::new(SystemDrag),
         }
     }
 }
@@ -130,7 +149,55 @@ pub mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use imangoe_core::dragdrop::DragEnd;
+
     use super::*;
+
+    /// Dragging for tests: it takes no mouse, and remembers what it was asked to drag, until a
+    /// test ends the drag as the program the files were dropped on would.
+    #[derive(Default)]
+    pub struct TestDrag {
+        started: Mutex<Vec<Dragged>>,
+        ended: Mutex<Option<Ended>>,
+    }
+
+    /// What a [`TestDrag`] was asked to drag.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Dragged {
+        pub paths: Vec<PathBuf>,
+        /// The picture under the pointer's size, if it has one.
+        pub picture: Option<(u32, u32)>,
+    }
+
+    impl TestDrag {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        /// What it was asked to drag, in order.
+        pub fn started(&self) -> Vec<Dragged> {
+            self.started.lock().unwrap().clone()
+        }
+
+        /// Ends the drag under way as `end` says, as the program the files were dropped on does
+        /// once it's done with them.
+        pub fn end(&self, end: Result<DragEnd, String>) {
+            if let Some(ended) = self.ended.lock().unwrap().take() {
+                ended(end);
+            }
+        }
+    }
+
+    impl Drag for TestDrag {
+        fn start(&self, request: DragRequest, ended: Ended) -> Result<()> {
+            self.started.lock().unwrap().push(Dragged {
+                paths: request.paths,
+                picture: request.picture.map(|picture| picture.dimensions()),
+            });
+            *self.ended.lock().unwrap() = Some(ended);
+            Ok(())
+        }
+    }
 
     /// A clipboard for tests: it holds files as the system's would, with the photo whose picture
     /// was promised, and remembers the photos asked for as JPEGs, which it gives as they are.

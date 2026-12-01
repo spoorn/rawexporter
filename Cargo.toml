@@ -9,6 +9,9 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0.100"
+# Brings the end of a drag out of the window, which Windows reports on the UI thread, to a GPUI
+# task. GPUI builds the same version.
+async-channel = "2.5.0"
 # Checks a photo copied to another drive before the original is removed. The image crate's PNG
 # support builds it already.
 crc32fast = "1.5.6"
@@ -21,6 +24,8 @@ hpvcd = "=0.3.6"
 image = { version = "0.25.10", default-features = false }
 jiff = "1.0.3"
 jpeg-decoder = { version = "0.3.2", default-features = false }
+# The window's handle, for Windows' drag and drop. GPUI builds the same version.
+raw-window-handle = "0.6.2"
 imangoe-core = { path = "crates/core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

@@ -16,6 +16,7 @@ mod photo_details;
 mod settings;
 mod system;
 mod thumbnails;
+mod transfer;
 mod viewer;
 
 use std::sync::Arc;
@@ -83,7 +84,10 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
     let thumbnail_cache = thumbnails::cache_dir()
         .map(|dir| Arc::new(ThumbnailCache::new(dir, thumbnails::DISK_CACHE_LIMIT)));
     gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Browser::new(start, thumbnail_cache, System::real(), window, cx))
+        let browser = cx.new(|cx| Browser::new(start, thumbnail_cache, System::real(), window, cx));
+        // Files dropped on the window go where the browser says, as in Explorer.
+        browser::take_drops(&browser, window, cx);
+        browser
     })?;
     Ok(())
 }

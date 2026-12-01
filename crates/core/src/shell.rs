@@ -13,7 +13,7 @@ use anyhow::Result;
 use anyhow::bail;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 /// What opening a file does, as a double-click in Explorer would, for the app to say before it
 /// asks Windows to.

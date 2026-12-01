@@ -48,7 +48,12 @@ Cut, Copy and Paste of files as in Explorer, Copy as JPEG, Copy Path, Rename…
 Explorer, Windows' Properties and Photo Details…, and for the folder New
 Folder… and Delete All Photos…. Copy as JPEG and Delete run as a job, shown
 in the status bar, the viewer's too, with its progress and a Cancel button,
-while the commands that change files or the clipboard wait. The View menu
+while the commands that change files or the clipboard wait. Paste takes files
+of every kind and folders with everything in them, merging with what's
+there, as Explorer does. Files and folders drag in and out as in Explorer:
+the selection drags out to Explorer, a chat or an editor, and what's dragged
+in, from those or from the app itself, moves or is copied into the folder,
+tile, row or tree folder it's dropped on, as a paste does. The View menu
 sorts, and makes the thumbnails' tiles 3:2, the camera's shape, or square.
 
 The repo started as `rawexporter`, a command-line tool that extracted the
@@ -86,17 +91,37 @@ For the explorer, `core` also has:
   folder's drive has a Recycle Bin: fixed drives only.
 - `crates/core/src/fileops.rs`: moving files. `move_file` moves one into a
   folder with a rename that never replaces a file (`MoveFileExW` without
-  `MOVEFILE_REPLACE_EXISTING`, in `fileops/windows.rs`; a hard link
-  elsewhere, for the tests). To another drive it copies, reads the copy back
-  to check its CRC-32, and only then removes the original. A file of the same
-  name is skipped, kept beside it with a number, or replaced (`OnConflict`),
-  sent to the Recycle Bin through the recycle step it's given, which in the
-  app is `delete::recycle`. `make_folder` makes a destination, and
+  `MOVEFILE_REPLACE_EXISTING`, in `fileops/windows.rs`, given both paths in
+  their `\\?\` form so a path of any length goes; a hard link elsewhere, for
+  the tests). To another drive it copies, reads the copy back to check its
+  CRC-32, and only then removes the original. A file of the same name is
+  skipped, kept beside it with a number, or replaced (`OnConflict`), sent to
+  the Recycle Bin through the recycle step it's given, which in the app is
+  `delete::recycle`. A paste or a drop merges instead (`OnConflict::Merge`):
+  the same file there, by its size and a modified time at most two seconds
+  apart, as a card's FAT keeps times, stays, and so does the original, moving
+  too (`Outcome::AlreadyThere`); a different one stays, and the new one takes
+  the first number free, or that of the same file; one copied into its own
+  folder always takes a number. `make_folder` makes a destination, and
   `what_is_at` says what's at one, for the dialog's hints. `copy_file`
   copies the same way on any drive, keeping the original. `rename` and
   `rename_all` (a shot's formats, all or none, undone if one fails) and
   `new_folder` never replace anything, and `name_problem` says why Windows
-  wouldn't take a name.
+  wouldn't take a name. `same_drive`, `same_path` and `is_within` compare
+  paths as Windows does, by their text alone, and `look_at` says what's at a
+  path without Windows asking for a disk that isn't in its drive.
+- `crates/core/src/fileops/folders.rs`: moving and copying folders with
+  everything in them, for a paste or a drop. `plan_folder` plans one as
+  `Step`s. A move on the same drive to a name that's free is one rename
+  (`MoveFolder`); otherwise the folders are made (`MakeFolder`, which merges
+  into one of the same name), each file is moved or copied, merging (`File`),
+  and for a move, each folder it emptied is removed once nothing is left in
+  it, the deepest first (`RemoveEmptied`; never a recursive delete). A file of
+  the folder's name in the way, or a copy into the folder it's in, gives it a
+  number at the end of its name, as `2026.11.29 (2)`. Links and junctions
+  aren't followed: they stay. `run_step` runs one step; a `MoveFolder` that
+  meets another drive hands back the steps that take its place
+  (`Done::Planned`), as the drive can't be told from the paths for certain.
 - `crates/core/src/clipboard.rs`: the clipboard's files, and a photo's
   picture. `put_files` puts files there as Explorer's Copy does
   (`CF_HDROP`), or as its Cut, with "Preferred DropEffect" saying move, and
@@ -142,6 +167,35 @@ For the explorer, `core` also has:
   one thread kept for the app's life, COM as an STA, pumping messages between
   calls: the Properties window runs on a shell thread and may call back into
   the one that opened it.
+- `crates/core/src/dragdrop.rs`: dragging files out of the window and
+  dropping files in. `verdict` is Explorer's rule for a drop, from the paths
+  alone, so it's quick at every move of the pointer: Ctrl copies, Shift
+  moves, neither moves on the same drive and copies from another; Alt or
+  Ctrl with Shift (shortcuts), and effects the source doesn't allow, are
+  refused, as are a folder into itself or one in it, a move of files all in
+  the folder already, and a whole drive. `Verdict::description` is what the
+  pointer says, as `Move to %1` with the folder's name to put in.
+  `drag_picture` makes the picture under the pointer: the thumbnail shrunk to
+  `PICTURE_SIDE`, with the number of items in a badge, digits of a 5×7 font
+  of its own. In `dragdrop/windows.rs`, `start_drag` leaves the drag to a
+  hidden window of the UI thread's own, woken by a posted message, whose
+  handler runs `SHDoDragDrop` once GPUI's handler that started the drag has
+  returned: the drag's loop takes the thread's messages, which GPUI can't do
+  from inside its own handling of an event. The files go as the shell's data
+  object for them (`SHCreateDataObject` with the items' IDs, from
+  `shell::windows::Pidl`, and `CF_HDROP` if it lacks it), wrapped
+  (`Outgoing`) to answer `IDataObjectAsyncCapability`, so Explorer moves or
+  copies them in the background and says when it's done; `ended` is called
+  then, or once the drag returns. The picture goes through
+  `IDragSourceHelper2` with drop descriptions allowed. `register_drop_target`
+  puts the app's drop target on the window in place of GPUI's
+  (`RevokeDragDrop`, then `RegisterDragDrop`): it reads the paths
+  (`clipboard::paths_in`), asks the app's `DropHandler` at each move, sets
+  the effect and the drop description, has `IDropTargetHelper` draw the
+  drag's picture over the window, and once the app takes a move, tells the
+  source `DROPEFFECT_NONE` and a "Performed DropEffect" of none, with a
+  "Logical Performed DropEffect" of move, as Explorer does after a move of
+  its own, so the source removes nothing.
 - `crates/core/src/details.rs`: `photo_details`, for Photo Details…: the
   file's size, times and read-only attribute, `image_info`, and labelled EXIF
   lines (camera, lens, exposure, flash, time zone, GPS). An ARW's EXIF is
@@ -187,6 +241,32 @@ in `crates/app/src/browser/`:
   notches writes the settings once.
 - `details_table.rs`: Details mode, a `DataTable` delegate. It reads the
   dimensions and date taken of the rows it draws in the background.
+- `drag_drop.rs`: dragging files out and dropping files in. A press on a tile
+  or row that moves starts GPUI's drag (`on_drag`, `DraggedEntry`), whose
+  constructor calls the browser's `start_drag` (`StartDrag`): it selects the
+  entry alone unless it's selected, as a right-click does, and hands the
+  selection, with `drag_picture` of the thumbnail pressed on if the grid has
+  it, to `System::drag`. The end comes back through a channel
+  (`async-channel`) to a task, which lists the folder again. Each view marks
+  where files can be dropped as it draws (`mark`, a `canvas` inserting a
+  `Normal` hitbox): folders' tiles and rows (`Zone::Folder`), drives and
+  folders in the tree (`Zone::TreeFolder`) and the folder's pane
+  (`Zone::Open`), and the lists that scroll for a drag (`Scroller`).
+  `DropZones` keeps those of the frame being drawn and the one before, which
+  the browser's render rotates (`new_frame`), and `at` finds the one under
+  the pointer with `Hitbox::is_hovered_at`, which hit-tests the frame last
+  drawn whatever the input modality, so what's in front, as a dialog, keeps
+  it. The browser's `drag_over` decides with `dragdrop::verdict`,
+  highlights the folder (`DropZones::target`), scrolls a list while the
+  pointer is within `SCROLL_EDGE` of its top or bottom, a step every
+  `SCROLL_TICK`, and expands a tree folder the drag stays over for
+  `EXPAND_DELAY`; `dropped` hands the files to the transfer dialog
+  (`take_dropped`). Nothing is taken while a photo is open, a dialog is, or a
+  job runs. `over_window`, `left_window` and `dropped_on_window` send GPUI a
+  `FileDropEvent`, so nothing shows as hovered meanwhile, then ask the
+  browser; `BrowserDrops`, the `DropHandler` that `take_drops` registers from
+  `main.rs`, calls them in an update of the window, and tests call them
+  directly.
 - `file_commands.rs`: the file commands, run on the selection or on the
   photos the viewer names (`file_command`, `viewer_command`), and the
   right-click menus of the folder (`context_menu`), which both views build
@@ -282,12 +362,33 @@ Around the explorer and the viewer, in `crates/app/src/`:
   viewer's menu, which runs them on a photo of its choosing.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
-  JPEG makes, and a `Shell` for Explorer's windows and the apps that open
-  files. The app's call core; tests have `TestClipboard` and `TestShell`,
-  which remember what they were asked and touch nothing. `TestClipboard`
-  holds files as the system's would, and takes some as if from Explorer
-  (`put_from_elsewhere`). `TestShell` gives a kind of file no app, unless a
-  test gives it one (`opens_with`).
+  JPEG makes, a `Shell` for Explorer's windows and the apps that open files,
+  and `Drag`, which drags files out of the window. The app's call core; tests
+  have `TestClipboard`, `TestShell` and `TestDrag`, which remember what they
+  were asked and touch nothing. `TestClipboard` holds files as the system's
+  would, and takes some as if from Explorer (`put_from_elsewhere`).
+  `TestShell` gives a kind of file no app, unless a test gives it one
+  (`opens_with`). `TestDrag` keeps the drag it was given until a test ends it
+  (`end`).
+- `transfer.rs`: the dialog that moves or copies files and folders into a
+  folder, for a paste or a drop (`open`, with an `Origin`). It starts at
+  once: it counts what it's given in the background (`count`: each file is a
+  `Step::File`, each folder `folders::plan_folder`'s steps; links and whole
+  drives are left out, and a move of what's in the folder already is
+  dropped), then runs the steps one at a time in the background, with a
+  progress bar by bytes and Cancel between steps, putting the steps a
+  `MoveFolder` hands back before the next, and skipping what goes into a
+  folder that couldn't be made. It tells the browser through
+  `TransferEvent`: `Finished { folders, gone, moved, cancelled, troubles,
+  notice }`, so the folder is listed again, the tree lists the folders that
+  changed, the viewer steps on from what's gone, the browser follows its open
+  folder if it moved (`follow_moved`), and one that went well closes with the
+  notice; `Open(folder)` from the report. Its model is `transfer/state.rs`,
+  UI-free and unit-tested: what was counted (`Counted`), how each item and
+  step went, what went (`summary`, `notice`: photos, other files and folders
+  every step of which went, files there already, files numbered beside
+  another), and what didn't (`troubles`, shown as Move by Format shows its,
+  through `render_troubles`).
 - `open_file.rs`: the dialog that asks before opening a file that isn't a
   photo, double-clicked in the tree, saying what `core::shell::opener` said:
   the app's name, that a program runs, or that Windows will ask for an app.
@@ -318,14 +419,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   a time in the background through `core::fileops`, files replaced going to
   the browser's `Bin`. Move to… and Copy to… are the same dialog with one row
   for all the photos (`open_dialog_to`, `Kind::MoveTo` and `Kind::CopyTo`),
-  remembering their folders under keys of their own. Paste is too
-  (`open_paste`): it starts at once into the folder open, which may be the
-  photos' own, keeping both of a name that's taken, and its report lists what
-  the clipboard held that isn't a photo. It tells the browser through
-  `MoveEvent`: `Finished { folders, gone, cancelled, troubles }`, so the
-  folder is listed again, the tree shows the folders made, the viewer steps
-  on from the photos moved away and a paste that went well closes, and
-  `Open(folder)` from the report. Its model is
+  remembering their folders under keys of their own. It tells the browser
+  through `MoveEvent`: `Finished { folders, gone }`, so the folder is listed
+  again, the tree shows the folders made and the viewer steps on from the
+  photos moved away, and `Open(folder)` from the report. Its model is
   `move_by_format/state.rs`, UI-free and unit-tested: the rows, one per
   format, where each goes (`resolve`, which checks the text typed), the hint
   under each row, and the run, then the report.
@@ -338,7 +435,8 @@ Update this section as code moves:
 
 - `crates/core` (package `imangoe-core`): everything that isn't UI. Format
   detection, decoding, embedded previews, metadata, thumbnail cache, file
-  operations, conversions. No GUI dependencies, so it builds and tests in WSL.
+  operations, Windows' drag and drop, conversions. No GUI dependencies, so it
+  builds and tests in WSL.
 - `crates/app` (package `imangoe`): the desktop app. Views, UI state,
   actions and keybindings. All decoding and file I/O goes through `core`.
 
@@ -548,6 +646,37 @@ mean rewriting `crates/app`.
   its own `notice`: scope it with `window.within(("viewer-cell", n))`.
 - Test windows have a display scale of 2.0, so a test's 1000x700 window is
   2000x1400 screen pixels.
+- Drag and drop on Windows: GPUI's own drop target (`gpui-pre-windows`'
+  `window.rs`) answers every drag with `DROPEFFECT_COPY`, ignores the keys
+  and can't refuse one, and GPUI drags nothing out of a window on Windows
+  (`external_drag_payload` works only on Wayland). So the app puts its own
+  drop target on the window (`core::dragdrop`), and GPUI removes it with the
+  window (`RevokeDragDrop` on close). Its `FileDropEvent`s are still the way
+  to tell GPUI of a drag: `Entered` sets an `ExternalPaths` drag, which turns
+  hover styles off, `Pending` moves the pointer, and `Exited` ends it. Never
+  `Submit`, which calls `cx.activate(true)` and brings the window to the
+  front, as Explorer's drops don't.
+- Calling into GPUI from outside its handlers, as a drop target does: an
+  `AsyncWindowContext::update` returns an error, rather than panicking, if
+  the app is borrowed already, as it is inside a handler. GPUI's own input
+  callback is that call with `Window::dispatch_event`. A modal loop, as
+  `DoDragDrop`'s, run inside a handler would have GPUI's messages come in
+  while it's borrowed: run it from a message of a window of its own.
+- GPUI's `on_drag` starts after 2 pixels, and its constructor runs inside the
+  mouse move's dispatch: anything that takes the mouse waits for a posted
+  message. GPUI fires a click on any release that follows a pending press,
+  even while it drags, and a right press doesn't replace a left one, so a
+  press that became a drag Windows took would make the next right-click a
+  click. A release outside every element (`MouseUpEvent` far off the window,
+  dispatched once the handler has returned, through `Window::defer`) has GPUI
+  forget its pending presses without a click.
+- `Hitbox::is_hovered_at(position, window)` hit-tests the frame last drawn at
+  any point, whatever the last input was, as an element in front with
+  `occlude` allows; the drop zones go by it. `Window::on_next_frame`'s
+  callbacks run before the next frame is drawn, not after.
+- `Window::window_handle` is GPUI's own (`AnyWindowHandle`), and shadows
+  `raw_window_handle::HasWindowHandle::window_handle`, which gives the HWND:
+  call the trait's by its path.
 
 ## Browsing and viewing
 
@@ -646,11 +775,12 @@ mean rewriting `crates/app`.
   as Explorer does, Cut marked to move; those cut show faded, their picture
   or icon, until they're pasted, another copy or cut, or the clipboard
   changes, which the browser looks at when its window gets the keyboard
-  back. Paste (Ctrl+V) takes the photos on the clipboard, from the app or
-  Explorer, into the folder open, through the move dialog, at once: copied,
-  or moved once cut, a name that's taken getting a number, folders and other
-  files left out. It closes when all went well, and says so; otherwise its
-  report stays. A cut pasted back into its own folder does nothing, and
+  back. Paste (Ctrl+V) takes what's on the clipboard, from the app or
+  Explorer, into the folder open, through the transfer dialog, at once: files
+  of every kind and folders with everything in them, copied, or moved once
+  cut, merging with what's there (see Paste and drops). It closes when all
+  went well, and says so, as `Pasted 3 photos and 1 folder here`; otherwise
+  its report stays. A cut pasted back into its own folder does nothing, and
   once a cut is pasted the clipboard is emptied, as Explorer does. One photo
   copied alone goes with its picture, promised and made only once a program
   such as Paint asks for it; several, or a folder, go as files alone. Copying
@@ -676,6 +806,48 @@ mean rewriting `crates/app`.
   lists. The keys work in either view of the folder and in the viewer, not
   in the folder tree or the path bar. What became of a command shows in a
   notification.
+- Paste and drops: a paste, or files dropped on the window, move into a
+  folder, or are copied there, as Explorer does: files of every kind, and
+  folders with all that's in them. It merges and never replaces: the same
+  file there already, by its size and a modified time two seconds apart at
+  most, stays as it is, and so does the original, moved or not; a different
+  file of the name stays, and the new one takes a number, as
+  `DSC00001 (2).ARW`, unless a numbered one is the same; a folder of the
+  name takes in what the new one holds; a file in the way of a folder gives
+  it a number, as `Trip (2)`. A copy into the folder it's in always makes a
+  numbered copy, of a folder too. Pasting a card's folder again copies only
+  the new photos. A folder moved on the same drive to a name that's free
+  moves in one rename, all or nothing, as when a file in it is open;
+  otherwise its folders are made, its files moved or copied one by one, and
+  the folders a move emptied removed, those with something left staying,
+  named in the report. Links and junctions, and whole drives, are left out
+  and named; what's moved into the folder it's in already is skipped. The
+  dialog counts the files first ("Counting files…"), then shows its progress
+  by bytes, with Cancel between files, or at once during a copy; the report
+  says what went, what was there already and what took a number, and what
+  didn't go as asked. If the open folder, or one above it, moved, the browser
+  goes with it.
+- Drag and drop: a press on a tile or row that moves drags out the selection,
+  folders too, or the entry pressed alone, selected first, if it isn't
+  selected. The pointer carries the thumbnail of the photo pressed on, if
+  the grid has it, with the number of items in a blue badge for several;
+  without one, Windows draws its own. The program it's dropped on decides:
+  Explorer moves on the same drive and copies to another, the keys choosing.
+  The app removes nothing for a drag: a program that copies and asks for the
+  originals to go is told no, and a notification says they stayed. Once the
+  drop is done, in the background too for Explorer, the folder is listed
+  again. Files dragged over the window, from Explorer, another program or
+  the app itself, go where they're dropped: a folder's tile or row, a drive
+  or folder in the tree, highlighted while the drag is over it, or anywhere
+  else in the folder's pane, into the open folder once it's listed. A file
+  in the tree, the toolbars, the status bar, the viewer and a dialog take
+  nothing, and nothing is taken while a job runs. With no keys files on the
+  folder's drive move and others are copied; Ctrl copies and Shift moves;
+  Alt and Ctrl+Shift, which make shortcuts in Explorer, do nothing. The
+  pointer says it, as `Move to Selects`, or `A folder can't go into itself`.
+  A drag within 28 pixels of the top or bottom of the grid, the table or the
+  tree scrolls it, faster nearer the edge, and one that stays a second over a
+  collapsed folder in the tree expands it. A drop runs as a paste does.
 - Jobs: Copy as JPEG and Delete run in the background, one job at a time and
   a photo at a time. The status bar shows the job in place of the folder's
   counts, as `Making JPEGs: 3 of 12 · DSC00274.HIF` or `Deleting: 1 of 150 ·
@@ -964,17 +1136,28 @@ These are original photos. Every action follows these rules:
   formats are renamed all or none: every new name is looked at first, and if
   a rename fails even so, those done get their old names back. New Folder
   makes the folder with `create_dir`, which fails on a name that's taken.
-- Paste copies as Copy to… does, or after a Cut moves as Move to… does, and
-  never replaces: a name that's taken gets a number, as Explorer's paste into
-  the same folder does. Copy and Cut only put paths on the clipboard; they
-  change no file.
+- Paste, and a drop, copy as Copy to… does, or move as Move to… does, and
+  never replace: they merge (`OnConflict::Merge`). The same file there, by
+  size and modified time, is left, and so is the original, even moving, as
+  the two can't be told apart byte for byte without reading them; a
+  different file of the name takes a number. Copy and Cut only put paths on
+  the clipboard; they change no file.
+- Folders move and copy through `fileops::folders`. A move never deletes a
+  folder with anything in it: each folder it emptied is removed with
+  `remove_dir`, which fails on one that isn't empty, and there's no recursive
+  delete. Links and junctions are never followed, neither copied nor moved
+  file by file; a folder moved whole by a rename takes them along as they
+  are. A folder never goes into itself or a folder in it.
+- A drag out never removes the files: whatever they're dropped on moves or
+  copies them. A program that copies and asks the source to remove the
+  originals is told no, and they stay.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. Delete and Copy as JPEG are
   jobs, with both in the status bar: a photo at a time, Cancel checked
   between photos, and the commands that change files or the clipboard
-  greyed out until they're done. Move by Format, Move to…, Copy to… and
-  Paste have both in their dialog.
+  greyed out until they're done. Move by Format, Move to…, Copy to…, Paste
+  and drops have both in their dialog.
 - ARW → JPEG stays lossless: the embedded JPEG byte-for-byte plus standard
   EXIF, GPS included, with an option to strip metadata. Re-encoding
   conversions copy EXIF too, and reset orientation if they rotate pixels.
@@ -986,11 +1169,12 @@ These are original photos. Every action follows these rules:
   `unwrap` or `expect` on data read from files.
 - Parsers never panic on malformed or truncated files. Bounds-check every
   offset (see `Tiff::read_at` in `arw.rs`) and return an error.
-- `unsafe` is only for Win32 calls, through `windows-sys`, and COM, through
-  `windows` for the shell's file operations and windows, kept in platform
-  modules such as `core/src/browse/windows.rs`, `core/src/delete/windows.rs`,
-  `core/src/fileops/windows.rs`, `core/src/clipboard/windows.rs` and
-  `core/src/shell/windows.rs`, each with a `// SAFETY:` comment.
+- `unsafe` is only for Win32 calls, through `windows-sys`, and COM and OLE,
+  through `windows` for the shell's file operations and windows and for drag
+  and drop, kept in platform modules such as `core/src/browse/windows.rs`,
+  `core/src/delete/windows.rs`, `core/src/fileops/windows.rs`,
+  `core/src/clipboard/windows.rs`, `core/src/shell/windows.rs` and
+  `core/src/dragdrop/windows.rs`, each with a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -1159,6 +1343,19 @@ entries stay until trimmed; say so, or clean up only what the check added.
   scrolls back to the entries in view as its tile size changes, so a test
   that checks Ctrl kept it from scrolling turns down at the smallest size,
   as `ctrl_and_the_wheel_make_the_thumbnails_larger_or_smaller` does.
+- Drag and drop: a test starts a drag out with `press_and_move`, which
+  presses on a point and moves 12 pixels, with no release, as Windows takes
+  the mouse; `TestDrag` (`Doubles::drag`) keeps what it was given
+  (`started`) until the test ends it (`end`), as the program the files went
+  to would. A drop is `drag_to`, which calls `drag_drop::over_window`, and
+  with `drop`, `dropped_on_window`, as the drop target does, at a point in
+  logical pixels, with the keys held, and returns the browser's `Answer`;
+  `drop_target` reads the folder highlighted. Timers that repeat, as the
+  scroll for a drag, fire once per `advance_clock`, so a test steps the clock
+  a tick at a time. In core, `dragdrop/windows.rs`'s tests make the data
+  object a drag offers and call the drop target as OLE does, with OLE set up
+  on the test's thread and no window, so they run with every
+  `cargo test`; a real drag needs the mouse, and is checked by hand.
 - The clipboard and Explorer: `#[ignore]` tests in
   `core/src/clipboard/windows.rs` and `core/src/shell/windows.rs` try the
   real ones on Windows. The first replace what's on the clipboard, files

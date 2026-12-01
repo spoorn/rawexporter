@@ -7,7 +7,6 @@
 //! shows in a notification, which takes the place of the last one, in the viewer too.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::WindowExt as _;
@@ -15,7 +14,7 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, ClipboardItem, Context, SharedString, TestSupportExt as _, Window, div};
-use imangoe_core::browse::{Entry, EntryKind, SortDirection, SortKey, SortOrder, shot_key};
+use imangoe_core::browse::{Entry, SortDirection, SortKey, SortOrder, shot_key};
 use imangoe_core::clipboard::ClipboardFiles;
 use imangoe_core::format::ImageFormat;
 use imangoe_core::{details, fileops};
@@ -30,6 +29,7 @@ use crate::name_dialog::{self, Named, Request};
 use crate::open_file;
 use crate::photo_details;
 use crate::settings::{AppSettings, SavedSort};
+use crate::transfer::{self, Origin};
 
 /// Names the notification that says how a file command went.
 struct FileNotice;
@@ -40,34 +40,9 @@ pub(super) struct CutOnClipboard {
     sequence: u32,
 }
 
-/// A paste under way: what it took from the clipboard, and how many photos.
+/// A paste under way: what it took from the clipboard.
 pub(super) struct Pasting {
     files: ClipboardFiles,
-    photos: usize,
-}
-
-/// The photos among `paths`, from the clipboard, as entries to paste, and the names of the rest,
-/// which are left out: folders, and files the browser doesn't list. A photo no longer there is
-/// kept, for the paste to say so.
-fn photos_among(paths: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
-    let mut photos = Vec::new();
-    let mut left_out = Vec::new();
-    for path in paths {
-        let format = ImageFormat::from_path(path);
-        let metadata = fs::metadata(path).ok();
-        let is_folder = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
-        match format {
-            Some(format) if !is_folder => photos.push(Entry {
-                path: path.clone(),
-                name: name_of(path),
-                kind: EntryKind::Image(format),
-                size: metadata.as_ref().map(fs::Metadata::len),
-                modified: metadata.and_then(|metadata| metadata.modified().ok()),
-            }),
-            _ => left_out.push(name_of(path)),
-        }
-    }
-    (photos, left_out)
 }
 
 impl Browser {
@@ -353,28 +328,20 @@ impl Browser {
         self.update_menus(cx);
     }
 
-    /// Pastes the photos on the clipboard into the open folder: copies them, or moves them once
-    /// they were cut. Folders, and files that aren't photos, are left out, and a cut pasted back
-    /// into its own folder does nothing.
+    /// Pastes what's on the clipboard into the open folder, as Explorer does: files of every
+    /// kind, and folders with all that's in them, copied, or moved once they were cut, merging
+    /// with what's there. A cut pasted back into its own folder does nothing.
     pub(super) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let can_paste = self.available::<PasteFiles>(cx);
         let Some(folder) = self.location(cx).filter(|_| can_paste) else {
             return;
         };
         let clipboard = self.system.clipboard.clone();
-        let read = cx.background_spawn(async move {
-            let files = clipboard.files()?;
-            anyhow::Ok(files.map(|files| {
-                let (photos, left_out) = photos_among(&files.paths);
-                (files, photos, left_out)
-            }))
-        });
+        let read = cx.background_spawn(async move { clipboard.files() });
         self.asking = Some(cx.spawn_in(window, async move |browser, cx| {
             let result = read.await;
             let _ = browser.update_in(cx, |browser, window, cx| match result {
-                Ok(Some((files, photos, left_out))) => {
-                    browser.start_paste(files, photos, left_out, &folder, window, cx);
-                }
+                Ok(Some(files)) => browser.start_paste(files, &folder, window, cx),
                 Ok(None) => {}
                 Err(error) => tell(
                     NotificationType::Error,
@@ -390,56 +357,46 @@ impl Browser {
     fn start_paste(
         &mut self,
         files: ClipboardFiles,
-        mut photos: Vec<Entry>,
-        left_out: Vec<String>,
         folder: &Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Cut photos in this folder already stay as they are, as Explorer leaves them: moved
-        // onto themselves, they'd take a number.
-        let all = photos.len();
+        // What was cut from this folder stays as it is, as Explorer leaves it: moved onto itself,
+        // it would go nowhere.
+        let mut paths = files.paths.clone();
         if files.cut {
-            photos.retain(|photo| photo.path.parent() != Some(folder));
-            if photos.is_empty() && all > 0 {
-                return;
-            }
+            paths.retain(|path| {
+                !path
+                    .parent()
+                    .is_some_and(|parent| fileops::same_path(parent, folder))
+            });
         }
-        if photos.is_empty() {
-            if !left_out.is_empty() {
-                tell(
-                    NotificationType::Info,
-                    "Nothing to paste".to_owned(),
-                    Some(format!("Only photos are pasted: {}", left_out.join(", "))),
-                    window,
-                    cx,
-                );
-            }
+        if paths.is_empty() {
             return;
         }
-        let kind = if files.cut {
-            Kind::MoveTo
-        } else {
-            Kind::CopyTo
-        };
-        let bin = self.system.bin.clone();
-        let dialog = move_by_format::open_paste(&photos, left_out, kind, folder, bin, window, cx);
-        self.move_events = Some(cx.subscribe_in(&dialog, window, Self::on_move_event));
-        self.pasting = Some(Pasting {
-            files,
-            photos: photos.len(),
-        });
+        let copies = !files.cut;
+        let into = folder.to_path_buf();
+        let dialog = transfer::open(paths, into, copies, Origin::Paste, window, cx);
+        self.move_events = Some(cx.subscribe_in(&dialog, window, Self::on_transfer_event));
+        self.pasting = Some(Pasting { files });
     }
 
-    /// A paste has stopped. Photos cut and pasted leave the clipboard, as Explorer has them
-    /// do, and a paste that went well closes and says so.
-    pub(super) fn finish_paste(
+    /// Moves the files and folders at `paths` into the folder `into`, or with `copies`, copies
+    /// them there, as dropped on it: in the dialog, which starts at once.
+    pub(super) fn take_dropped(
         &mut self,
-        cancelled: bool,
-        troubles: bool,
+        paths: Vec<PathBuf>,
+        into: PathBuf,
+        copies: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let dialog = transfer::open(paths, into, copies, Origin::Drop, window, cx);
+        self.move_events = Some(cx.subscribe_in(&dialog, window, Self::on_transfer_event));
+    }
+
+    /// A paste has stopped. What was cut and pasted leaves the clipboard, as Explorer has it.
+    pub(super) fn finish_paste(&mut self, cancelled: bool, cx: &mut Context<Self>) {
         let Some(pasting) = self.pasting.take() else {
             return;
         };
@@ -453,21 +410,6 @@ impl Browser {
                 let _ = browser.update(cx, |browser, cx| browser.update_menus(cx));
             })
             .detach();
-        }
-        if !cancelled && !troubles {
-            window.close_dialog(cx);
-            let photos = match pasting.photos {
-                1 => "1 photo".to_owned(),
-                count => format!("{count} photos"),
-            };
-            let verb = if pasting.files.cut { "Moved" } else { "Pasted" };
-            tell(
-                NotificationType::Success,
-                format!("{verb} {photos} here"),
-                None,
-                window,
-                cx,
-            );
         }
     }
 

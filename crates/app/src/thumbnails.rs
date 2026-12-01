@@ -205,8 +205,8 @@ impl ThumbnailStore {
         self.used
     }
 
-    /// The picture the store has for the file at `path`, whatever its version or size.
-    #[cfg(test)]
+    /// The picture the store has for the file at `path`, whatever its version or size, as for
+    /// the picture under the pointer when it's dragged.
     pub fn picture(&self, path: &Path) -> Option<Arc<RenderImage>> {
         match &self.slots.get(path)?.content {
             Content::Picture { image, .. } => Some(image.clone()),
