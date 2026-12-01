@@ -44,6 +44,17 @@ impl Default for Histogram {
 }
 
 impl Histogram {
+    /// How many of `pixels`, in `order`, have each level: of a picture as it is, where
+    /// [`Lut::apply`] counts a graded one. A few milliseconds for a picture fitted to a screen.
+    pub fn of(pixels: &[u8], order: ChannelOrder) -> Self {
+        let offsets = order.offsets();
+        let mut histogram = Self::default();
+        for pixel in pixels.chunks_exact(4) {
+            histogram.count(offsets.map(|offset| pixel[offset]));
+        }
+        histogram
+    }
+
     fn count(&mut self, [r, g, b]: [u8; 3]) {
         self.red[usize::from(r)] += 1;
         self.green[usize::from(g)] += 1;

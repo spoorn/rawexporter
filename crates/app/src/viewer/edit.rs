@@ -1,13 +1,121 @@
-//! Edit mode's model: the look picked and its Amount, the Light and Color sliders, the edit's own
-//! history, which Undo and Redo go through while editing, whether the edit has been saved, and
-//! whether the original shows in its place. It has no UI code: the panel shows it, and the viewer
-//! grades the photo as it says.
+//! Edit mode's model: the look picked and its Amount, and the panel's own settings, from Light and
+//! Color to the color mixer, the palette, color grading, the gradient map and curves; the edit's
+//! own history, which Undo and Redo go through while editing, whether the edit has been saved,
+//! and whether the original shows in its place. It has no UI code: the panel shows it, and the
+//! viewer grades the photo as it says.
 //!
-//! A slider dragged changes the edit at once, so the photo follows, and the edit's history takes a
-//! step once it's let go ([`EditState::commit`]). Picking a look, Previous and Reset are steps of
-//! their own.
+//! A slider or a curve dragged changes the edit at once, so the photo follows, and the edit's
+//! history takes a step once it's let go ([`EditState::commit`]). Picking a look, Previous, Reset,
+//! and adding or removing a color of the palette or the gradient map are steps of their own.
 
-use imangoe_core::grade::{Edit, Grade, looks};
+use imangoe_core::grade::{Band, Edit, Grade, Pipeline, Stop, Tint, looks};
+
+/// The most colors a palette has.
+pub const PALETTE_COLORS: usize = 3;
+/// The fewest and the most colors a gradient map has.
+pub const MIN_GRADIENT_COLORS: usize = 2;
+pub const MAX_GRADIENT_COLORS: usize = 4;
+/// The colors a gradient map starts with, from dark to light: deep blue to cream.
+pub const GRADIENT_START: [[u8; 3]; 2] = [[0x1b, 0x1b, 0x3a], [0xff, 0xe8, 0xc8]];
+/// The hues a palette's colors start at, in turn, each far from those before: orange, then
+/// blue, green, magenta, yellow and purple, skipping one near a color the palette has.
+const PALETTE_HUES: [f32; 6] = [30.0, 210.0, 120.0, 300.0, 60.0, 270.0];
+/// How strongly a palette's first color pulls, so it shows as it's added.
+const FIRST_PULL: f32 = 50.0;
+
+/// What a slider of a color mixer band moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixSetting {
+    Hue,
+    Saturation,
+    Luminance,
+}
+
+impl MixSetting {
+    pub const ALL: [Self; 3] = [Self::Hue, Self::Saturation, Self::Luminance];
+}
+
+/// A range of tones color grading tints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneRange {
+    Shadows,
+    Midtones,
+    Highlights,
+}
+
+impl ToneRange {
+    pub const ALL: [Self; 3] = [Self::Shadows, Self::Midtones, Self::Highlights];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shadows => "Shadows",
+            Self::Midtones => "Midtones",
+            Self::Highlights => "Highlights",
+        }
+    }
+}
+
+/// What a slider of a color grading tint moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TintSetting {
+    Hue,
+    Strength,
+}
+
+/// A channel of the Curves section: the three together, or one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Rgb,
+    Red,
+    Green,
+    Blue,
+}
+
+impl Channel {
+    pub const ALL: [Self; 4] = [Self::Rgb, Self::Red, Self::Green, Self::Blue];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rgb => "RGB",
+            Self::Red => "Red",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+        }
+    }
+}
+
+/// A section of the panel whose settings make one step of the history together, as the Edit
+/// menu names it: a slider of the color mixer is `Undo Color Mixer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    ColorMixer,
+    Palette,
+    ColorGrading,
+    GradientMap,
+    Curves,
+}
+
+impl Section {
+    fn undo_label(self) -> &'static str {
+        match self {
+            Self::ColorMixer => "Undo Color Mixer",
+            Self::Palette => "Undo Palette",
+            Self::ColorGrading => "Undo Color Grading",
+            Self::GradientMap => "Undo Gradient Map",
+            Self::Curves => "Undo Curves",
+        }
+    }
+
+    fn redo_label(self) -> &'static str {
+        match self {
+            Self::ColorMixer => "Redo Color Mixer",
+            Self::Palette => "Redo Palette",
+            Self::ColorGrading => "Redo Color Grading",
+            Self::GradientMap => "Redo Gradient Map",
+            Self::Curves => "Redo Curves",
+        }
+    }
+}
 
 /// A slider of the edit panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,21 +133,23 @@ pub enum Control {
     Tint,
     Vibrance,
     Saturation,
+    /// A band of the color mixer: its hue, saturation or luminance.
+    Mix(Band, MixSetting),
+    /// The hue of the palette's color at this place, 0 to 360.
+    PaletteHue(usize),
+    /// How hard the palette pulls each color toward the nearest of its own.
+    PalettePull,
+    /// How much it mutes the colors far from all of its own.
+    PaletteMute,
+    /// A tone range's tint of color grading: its hue, 0 to 360, or its strength.
+    Grading(ToneRange, TintSetting),
+    /// Moves color grading's split between shadows and highlights.
+    Balance,
+    /// How much the photo takes the gradient map's colors.
+    GradientAmount,
 }
 
 impl Control {
-    pub const ALL: [Self; 10] = [
-        Self::Amount,
-        Self::Exposure,
-        Self::Contrast,
-        Self::Highlights,
-        Self::Shadows,
-        Self::Fade,
-        Self::Temperature,
-        Self::Tint,
-        Self::Vibrance,
-        Self::Saturation,
-    ];
     /// The Light section's sliders, in order.
     pub const LIGHT: [Self; 5] = [
         Self::Exposure,
@@ -56,19 +166,93 @@ impl Control {
         Self::Saturation,
     ];
 
+    /// Every slider, in the panel's order, each at its place: see [`Control::index`].
+    pub fn all() -> Vec<Self> {
+        let mut all = vec![Self::Amount];
+        all.extend(Self::LIGHT);
+        all.extend(Self::COLOR);
+        for band in Band::ALL {
+            all.extend(MixSetting::ALL.map(|setting| Self::Mix(band, setting)));
+        }
+        all.extend((0..PALETTE_COLORS).map(Self::PaletteHue));
+        all.extend([Self::PalettePull, Self::PaletteMute]);
+        for range in ToneRange::ALL {
+            all.extend(
+                [TintSetting::Hue, TintSetting::Strength].map(|it| Self::Grading(range, it)),
+            );
+        }
+        all.extend([Self::Balance, Self::GradientAmount]);
+        all
+    }
+
+    /// Its place among [`Control::all`], to tell its slider by.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Amount => 0,
+            Self::Exposure => 1,
+            Self::Contrast => 2,
+            Self::Highlights => 3,
+            Self::Shadows => 4,
+            Self::Fade => 5,
+            Self::Temperature => 6,
+            Self::Tint => 7,
+            Self::Vibrance => 8,
+            Self::Saturation => 9,
+            Self::Mix(band, setting) => 10 + band as usize * 3 + setting as usize,
+            Self::PaletteHue(at) => 34 + at.min(PALETTE_COLORS - 1),
+            Self::PalettePull => 37,
+            Self::PaletteMute => 38,
+            Self::Grading(range, setting) => 39 + range as usize * 2 + setting as usize,
+            Self::Balance => 45,
+            Self::GradientAmount => 46,
+        }
+    }
+
     pub fn label(self) -> &'static str {
-        self.spec().label
+        match self {
+            Self::Amount | Self::GradientAmount => "Amount",
+            Self::Exposure => "Exposure",
+            Self::Contrast => "Contrast",
+            Self::Highlights => "Highlights",
+            Self::Shadows => "Shadows",
+            Self::Fade => "Fade",
+            Self::Temperature => "Temperature",
+            Self::Tint => "Tint",
+            Self::Vibrance => "Vibrance",
+            Self::Saturation | Self::Mix(_, MixSetting::Saturation) => "Saturation",
+            Self::Mix(_, MixSetting::Hue) | Self::Grading(_, TintSetting::Hue) => "Hue",
+            Self::Mix(_, MixSetting::Luminance) => "Luminance",
+            Self::PaletteHue(0) => "Color 1",
+            Self::PaletteHue(1) => "Color 2",
+            Self::PaletteHue(_) => "Color 3",
+            Self::PalettePull => "Pull",
+            Self::PaletteMute => "Mute",
+            Self::Grading(_, TintSetting::Strength) => "Strength",
+            Self::Balance => "Balance",
+        }
     }
 
     /// The lowest and highest it goes.
     pub fn range(self) -> (f32, f32) {
-        let spec = self.spec();
-        (spec.min, spec.max)
+        match self {
+            Self::Amount => (0.0, 150.0),
+            Self::Exposure => (-3.0, 3.0),
+            Self::PaletteHue(_) | Self::Grading(_, TintSetting::Hue) => (0.0, 360.0),
+            Self::Fade
+            | Self::PalettePull
+            | Self::PaletteMute
+            | Self::Grading(_, TintSetting::Strength)
+            | Self::GradientAmount => (0.0, 100.0),
+            _ => (-100.0, 100.0),
+        }
     }
 
     /// How far a step of the slider goes.
     pub fn step(self) -> f32 {
-        self.spec().step
+        match self {
+            Self::Exposure => 0.05,
+            _ => 1.0,
+        }
     }
 
     /// Where it starts, and goes back to when it's reset: where it changes nothing, or for
@@ -80,11 +264,35 @@ impl Control {
         }
     }
 
-    /// Its value as the panel shows it: `100%` for Amount, `+0.40` for Exposure, `−15` for the
-    /// others, with a minus sign rather than a hyphen.
+    /// Whether a hue on a color wheel, which has no value where it changes nothing: a
+    /// double-click leaves it as it is.
+    pub fn is_hue(self) -> bool {
+        matches!(
+            self,
+            Self::PaletteHue(_) | Self::Grading(_, TintSetting::Hue)
+        )
+    }
+
+    /// The section it's of, whose settings make one step of the history together; `None` for
+    /// Amount and the Light and Color sliders, each a step of its own.
+    pub fn section(self) -> Option<Section> {
+        match self {
+            Self::Mix(..) => Some(Section::ColorMixer),
+            Self::PaletteHue(_) | Self::PalettePull | Self::PaletteMute => Some(Section::Palette),
+            Self::Grading(..) | Self::Balance => Some(Section::ColorGrading),
+            Self::GradientAmount => Some(Section::GradientMap),
+            _ => None,
+        }
+    }
+
+    /// Its value as the panel shows it: `100%` for Amount, `+0.40` for Exposure, `210°` for a
+    /// hue, `50` for a slider from 0, and `−15` for the others, with a minus sign rather than a
+    /// hyphen.
     pub fn format(self, value: f32) -> String {
         let text = match self {
             Self::Amount => return format!("{value:.0}%"),
+            _ if self.is_hue() => return format!("{value:.0}°"),
+            _ if self.range().0 >= 0.0 => return format!("{value:.0}"),
             Self::Exposure => format!("{:.2}", value.abs()),
             _ => format!("{:.0}", value.abs()),
         };
@@ -98,57 +306,37 @@ impl Control {
         }
     }
 
-    fn spec(self) -> Spec {
-        let spec = |label, min, max, step, undo, redo| Spec {
-            label,
-            min,
-            max,
-            step,
-            undo,
-            redo,
-        };
-        let both = |label, undo, redo| spec(label, -100.0, 100.0, 1.0, undo, redo);
+    /// Its Edit menu items, as `Undo Exposure`, for one outside a section.
+    fn labels(self) -> (&'static str, &'static str) {
         match self {
-            Self::Amount => spec("Amount", 0.0, 150.0, 1.0, "Undo Amount", "Redo Amount"),
-            Self::Exposure => spec(
-                "Exposure",
-                -3.0,
-                3.0,
-                0.05,
-                "Undo Exposure",
-                "Redo Exposure",
-            ),
-            Self::Contrast => both("Contrast", "Undo Contrast", "Redo Contrast"),
-            Self::Highlights => both("Highlights", "Undo Highlights", "Redo Highlights"),
-            Self::Shadows => both("Shadows", "Undo Shadows", "Redo Shadows"),
-            Self::Fade => spec("Fade", 0.0, 100.0, 1.0, "Undo Fade", "Redo Fade"),
-            Self::Temperature => both("Temperature", "Undo Temperature", "Redo Temperature"),
-            Self::Tint => both("Tint", "Undo Tint", "Redo Tint"),
-            Self::Vibrance => both("Vibrance", "Undo Vibrance", "Redo Vibrance"),
-            Self::Saturation => both("Saturation", "Undo Saturation", "Redo Saturation"),
+            Self::Amount => ("Undo Amount", "Redo Amount"),
+            Self::Exposure => ("Undo Exposure", "Redo Exposure"),
+            Self::Contrast => ("Undo Contrast", "Redo Contrast"),
+            Self::Highlights => ("Undo Highlights", "Redo Highlights"),
+            Self::Shadows => ("Undo Shadows", "Redo Shadows"),
+            Self::Fade => ("Undo Fade", "Redo Fade"),
+            Self::Temperature => ("Undo Temperature", "Redo Temperature"),
+            Self::Tint => ("Undo Tint", "Redo Tint"),
+            Self::Vibrance => ("Undo Vibrance", "Redo Vibrance"),
+            Self::Saturation => ("Undo Saturation", "Redo Saturation"),
+            other => other
+                .section()
+                .map_or(("Undo Edit", "Redo Edit"), |section| {
+                    (section.undo_label(), section.redo_label())
+                }),
         }
     }
 }
 
-/// What a control is: its label, its range and step, and its Edit menu items.
-struct Spec {
-    label: &'static str,
-    min: f32,
-    max: f32,
-    step: f32,
-    undo: &'static str,
-    redo: &'static str,
-}
-
-/// Everything the panel says: the look picked, its Amount, and the panel's own sliders. A step of
-/// the edit's history.
+/// Everything the panel says: the look picked, its Amount, and the panel's own settings. A step
+/// of the edit's history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adjustments {
     /// The built-in look picked, by its place among [`looks`].
     pub look: Option<usize>,
     /// How strong the look is, in percent: 100 as it's made, from 0 to 150.
     pub amount: f32,
-    /// The Light and Color sliders.
+    /// The panel's own settings.
     pub grade: Grade,
 }
 
@@ -175,64 +363,229 @@ impl Adjustments {
         }
     }
 
-    /// Whether it changes anything: a look at more than 0%, or a slider moved.
+    /// Whether it changes the photo: a look at more than 0%, or a setting that changes colors,
+    /// as a palette with a color and a pull does, not one with colors alone.
     pub fn changes_anything(&self) -> bool {
-        (self.look.is_some() && self.amount > 0.0) || self.grade != Grade::default()
+        let mut edit = self.edit();
+        if self.amount == 0.0 {
+            edit.look = None;
+        }
+        Pipeline::new(&edit).changes_anything()
     }
 
     pub fn value(&self, control: Control) -> f32 {
+        let grade = &self.grade;
         match control {
             Control::Amount => self.amount,
-            Control::Exposure => self.grade.exposure,
-            Control::Contrast => self.grade.contrast,
-            Control::Highlights => self.grade.highlights,
-            Control::Shadows => self.grade.shadows,
-            Control::Fade => self.grade.fade,
-            Control::Temperature => self.grade.temperature,
-            Control::Tint => self.grade.tint,
-            Control::Vibrance => self.grade.vibrance,
-            Control::Saturation => self.grade.saturation,
+            Control::Exposure => grade.exposure,
+            Control::Contrast => grade.contrast,
+            Control::Highlights => grade.highlights,
+            Control::Shadows => grade.shadows,
+            Control::Fade => grade.fade,
+            Control::Temperature => grade.temperature,
+            Control::Tint => grade.tint,
+            Control::Vibrance => grade.vibrance,
+            Control::Saturation => grade.saturation,
+            Control::Mix(band, setting) => {
+                let mix = &grade.mixer[band as usize];
+                match setting {
+                    MixSetting::Hue => mix.hue,
+                    MixSetting::Saturation => mix.saturation,
+                    MixSetting::Luminance => mix.luminance,
+                }
+            }
+            Control::PaletteHue(at) => grade.palette.hues.get(at).copied().unwrap_or(0.0),
+            Control::PalettePull => grade.palette.pull,
+            Control::PaletteMute => grade.palette.mute,
+            Control::Grading(range, setting) => {
+                let tint = self.tint(range);
+                match setting {
+                    TintSetting::Hue => tint.hue,
+                    TintSetting::Strength => tint.strength,
+                }
+            }
+            Control::Balance => grade.grading.balance,
+            Control::GradientAmount => grade.gradient.amount,
         }
     }
 
-    fn slot(&mut self, control: Control) -> &mut f32 {
-        match control {
-            Control::Amount => &mut self.amount,
-            Control::Exposure => &mut self.grade.exposure,
-            Control::Contrast => &mut self.grade.contrast,
-            Control::Highlights => &mut self.grade.highlights,
-            Control::Shadows => &mut self.grade.shadows,
-            Control::Fade => &mut self.grade.fade,
-            Control::Temperature => &mut self.grade.temperature,
-            Control::Tint => &mut self.grade.tint,
-            Control::Vibrance => &mut self.grade.vibrance,
-            Control::Saturation => &mut self.grade.saturation,
+    /// Color grading's tint of `range`.
+    pub fn tint(&self, range: ToneRange) -> Tint {
+        let grading = &self.grade.grading;
+        match range {
+            ToneRange::Shadows => grading.shadows,
+            ToneRange::Midtones => grading.midtones,
+            ToneRange::Highlights => grading.highlights,
         }
     }
+
+    /// The gradient map's colors as the panel shows them, from dark to light: its own, or the
+    /// ones it starts with while it has none.
+    pub fn gradient_colors(&self) -> Vec<[u8; 3]> {
+        let stops = &self.grade.gradient.stops;
+        if stops.len() >= MIN_GRADIENT_COLORS {
+            stops.iter().map(|stop| stop.color).collect()
+        } else {
+            GRADIENT_START.to_vec()
+        }
+    }
+
+    /// The points of the curve of `channel`; none for a straight line.
+    pub fn curve(&self, channel: Channel) -> &[[f32; 2]] {
+        let curves = &self.grade.curves;
+        match channel {
+            Channel::Rgb => &curves.rgb,
+            Channel::Red => &curves.red,
+            Channel::Green => &curves.green,
+            Channel::Blue => &curves.blue,
+        }
+    }
+
+    fn slot(&mut self, control: Control) -> Option<&mut f32> {
+        let grade = &mut self.grade;
+        Some(match control {
+            Control::Amount => &mut self.amount,
+            Control::Exposure => &mut grade.exposure,
+            Control::Contrast => &mut grade.contrast,
+            Control::Highlights => &mut grade.highlights,
+            Control::Shadows => &mut grade.shadows,
+            Control::Fade => &mut grade.fade,
+            Control::Temperature => &mut grade.temperature,
+            Control::Tint => &mut grade.tint,
+            Control::Vibrance => &mut grade.vibrance,
+            Control::Saturation => &mut grade.saturation,
+            Control::Mix(band, setting) => {
+                let mix = &mut grade.mixer[band as usize];
+                match setting {
+                    MixSetting::Hue => &mut mix.hue,
+                    MixSetting::Saturation => &mut mix.saturation,
+                    MixSetting::Luminance => &mut mix.luminance,
+                }
+            }
+            Control::PaletteHue(at) => grade.palette.hues.get_mut(at)?,
+            Control::PalettePull => &mut grade.palette.pull,
+            Control::PaletteMute => &mut grade.palette.mute,
+            Control::Grading(range, setting) => {
+                let grading = &mut grade.grading;
+                let tint = match range {
+                    ToneRange::Shadows => &mut grading.shadows,
+                    ToneRange::Midtones => &mut grading.midtones,
+                    ToneRange::Highlights => &mut grading.highlights,
+                };
+                match setting {
+                    TintSetting::Hue => &mut tint.hue,
+                    TintSetting::Strength => &mut tint.strength,
+                }
+            }
+            Control::Balance => &mut grade.grading.balance,
+            Control::GradientAmount => &mut grade.gradient.amount,
+        })
+    }
+
+    fn curve_mut(&mut self, channel: Channel) -> &mut Vec<[f32; 2]> {
+        let curves = &mut self.grade.curves;
+        match channel {
+            Channel::Rgb => &mut curves.rgb,
+            Channel::Red => &mut curves.red,
+            Channel::Green => &mut curves.green,
+            Channel::Blue => &mut curves.blue,
+        }
+    }
+
+    /// Gives the gradient map the colors it starts with, if it has none, spaced from dark to
+    /// light. Says whether it did.
+    fn start_gradient(&mut self) -> bool {
+        let stops = &mut self.grade.gradient.stops;
+        if stops.len() >= MIN_GRADIENT_COLORS {
+            return false;
+        }
+        *stops = spaced(&GRADIENT_START);
+        true
+    }
+}
+
+/// `colors` as a gradient map's stops, evenly spaced from dark, 0, to light, 100.
+fn spaced(colors: &[[u8; 3]]) -> Vec<Stop> {
+    let last = colors.len().saturating_sub(1).max(1) as f32;
+    colors
+        .iter()
+        .enumerate()
+        .map(|(at, &color)| Stop {
+            at: at as f32 * 100.0 / last,
+            color,
+        })
+        .collect()
+}
+
+/// How far apart two hues are on the color wheel, 0 to 180.
+fn hue_distance(a: f32, b: f32) -> f32 {
+    let apart = (a - b).rem_euclid(360.0);
+    apart.min(360.0 - apart)
+}
+
+/// Whether a curve through `points` is the straight line: none is off it by half a level.
+fn is_straight(points: &[[f32; 2]]) -> bool {
+    points.iter().all(|&[x, y]| (x - y).abs() < 0.5)
 }
 
 /// What a step of the history changed, for the Edit menu's Undo and Redo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Changed {
     Look,
+    /// A slider outside the sections, as Exposure.
     Control(Control),
+    /// Settings of one section, as the color mixer's.
+    Section(Section),
     /// Reset put everything back where it changes nothing.
     Reset,
-    /// Several sliders at once, as Previous moves them.
+    /// Several things at once, as Previous moves them.
     Several,
 }
 
+/// One thing a step can have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Control(Control),
+    Section(Section),
+}
+
 impl Changed {
-    /// What changed from `before` to `after`: the look, if it's another, or the slider moved.
+    /// What changed from `before` to `after`: the look, if it's another, else the slider moved
+    /// or the section changed, or several.
     fn between(before: &Adjustments, after: &Adjustments) -> Self {
         if before.look != after.look {
             return Self::Look;
         }
-        let mut moved = Control::ALL
+        let mut parts: Vec<Part> = Control::all()
             .into_iter()
-            .filter(|&control| before.value(control) != after.value(control));
-        match (moved.next(), moved.next()) {
-            (Some(control), None) => Self::Control(control),
+            .filter(|&control| before.value(control) != after.value(control))
+            .map(|control| {
+                control
+                    .section()
+                    .map_or(Part::Control(control), Part::Section)
+            })
+            .collect();
+        let (was, is) = (&before.grade, &after.grade);
+        if was.palette.hues.len() != is.palette.hues.len() {
+            parts.push(Part::Section(Section::Palette));
+        }
+        if was.gradient.stops != is.gradient.stops
+            || was.gradient.keep_light != is.gradient.keep_light
+        {
+            parts.push(Part::Section(Section::GradientMap));
+        }
+        if was.curves != is.curves {
+            parts.push(Part::Section(Section::Curves));
+        }
+        let mut different: Vec<Part> = Vec::new();
+        for part in parts {
+            if !different.contains(&part) {
+                different.push(part);
+            }
+        }
+        match different.as_slice() {
+            [Part::Control(control)] => Self::Control(*control),
+            [Part::Section(section)] => Self::Section(*section),
             _ => Self::Several,
         }
     }
@@ -240,7 +593,8 @@ impl Changed {
     fn undo_label(self) -> &'static str {
         match self {
             Self::Look => "Undo Look",
-            Self::Control(control) => control.spec().undo,
+            Self::Control(control) => control.labels().0,
+            Self::Section(section) => section.undo_label(),
             Self::Reset => "Undo Reset",
             Self::Several => "Undo Edit",
         }
@@ -249,7 +603,8 @@ impl Changed {
     fn redo_label(self) -> &'static str {
         match self {
             Self::Look => "Redo Look",
-            Self::Control(control) => control.spec().redo,
+            Self::Control(control) => control.labels().1,
+            Self::Section(section) => section.redo_label(),
             Self::Reset => "Redo Reset",
             Self::Several => "Redo Edit",
         }
@@ -279,6 +634,8 @@ pub struct EditState {
     /// Goes up at every change, so a picture graded for an older edit can be told from one
     /// graded for this one.
     version: u64,
+    /// Whether the edit changes the photo, worked out at every change.
+    changes: bool,
 }
 
 impl Default for EditState {
@@ -293,6 +650,7 @@ impl Default for EditState {
             saved: None,
             original: false,
             version: 0,
+            changes: false,
         }
     }
 }
@@ -311,8 +669,9 @@ impl EditState {
         self.version
     }
 
+    /// Whether the edit changes the photo.
     pub fn changes_anything(&self) -> bool {
-        self.now.changes_anything()
+        self.changes
     }
 
     pub fn value(&self, control: Control) -> f32 {
@@ -323,20 +682,33 @@ impl EditState {
         self.now.look
     }
 
+    /// The edit changed: its version goes up, and whether it changes the photo is worked out
+    /// again.
+    fn changed(&mut self) {
+        self.version += 1;
+        self.changes = self.now.changes_anything();
+    }
+
     /// Moves a slider to `value`, as a drag does, on its step and within its range. Undo goes
-    /// back to before it once it's committed. Says whether anything changed.
+    /// back to before it once it's committed. Says whether anything changed. Raised from 0, the
+    /// gradient map's Amount gives it the colors it starts with, while it has none.
     pub fn set(&mut self, control: Control, value: f32) -> bool {
         let (min, max) = control.range();
         let step = control.step();
         // On the slider's steps counted from zero, so a value is the same however it was come to.
         let value = ((value.clamp(min, max) / step).round() * step).clamp(min, max);
         let value = if value == 0.0 { 0.0 } else { value };
-        let slot = self.now.slot(control);
+        let Some(slot) = self.now.slot(control) else {
+            return false;
+        };
         if *slot == value {
             return false;
         }
         *slot = value;
-        self.version += 1;
+        if control == Control::GradientAmount && value > 0.0 {
+            self.now.start_gradient();
+        }
+        self.changed();
         true
     }
 
@@ -374,7 +746,7 @@ impl EditState {
         self.commit();
         self.now.look = look;
         self.now.amount = Control::Amount.default_value();
-        self.version += 1;
+        self.changed();
         self.push(Changed::Look);
     }
 
@@ -383,20 +755,154 @@ impl EditState {
         self.commit();
         if self.now != *adjustments {
             self.now = adjustments.clone();
-            self.version += 1;
+            self.changed();
             self.commit();
         }
     }
 
-    /// Back to the photo as it is: no look, and every slider where it changes nothing. A step of
+    /// Back to the photo as it is: no look, and every setting where it changes nothing. A step of
     /// its own.
     pub fn reset(&mut self) {
         self.commit();
         if self.now != Adjustments::default() {
             self.now = Adjustments::default();
-            self.version += 1;
+            self.changed();
             self.push(Changed::Reset);
         }
+    }
+
+    /// Adds a color to the palette, up to [`PALETTE_COLORS`], at a hue far from those it has.
+    /// The first pulls at 50, so it shows. A step of its own. Says whether it added one.
+    pub fn add_palette_color(&mut self) -> bool {
+        let palette = &self.now.grade.palette;
+        if palette.hues.len() >= PALETTE_COLORS {
+            return false;
+        }
+        let hue = PALETTE_HUES
+            .into_iter()
+            .find(|&hue| {
+                palette
+                    .hues
+                    .iter()
+                    .all(|&taken| hue_distance(hue, taken) >= 45.0)
+            })
+            .unwrap_or(PALETTE_HUES[0]);
+        self.commit();
+        let palette = &mut self.now.grade.palette;
+        palette.hues.push(hue);
+        if palette.pull == 0.0 && palette.mute == 0.0 {
+            palette.pull = FIRST_PULL;
+        }
+        self.changed();
+        self.push(Changed::Section(Section::Palette));
+        true
+    }
+
+    /// Takes the palette's color at `at` away. A step of its own. Says whether it did.
+    pub fn remove_palette_color(&mut self, at: usize) -> bool {
+        if at >= self.now.grade.palette.hues.len() {
+            return false;
+        }
+        self.commit();
+        self.now.grade.palette.hues.remove(at);
+        self.changed();
+        self.push(Changed::Section(Section::Palette));
+        true
+    }
+
+    /// Sets the gradient map's color at `at`, from dark to light, as the color picker does: a
+    /// gradient map without colors takes those it starts with first, and shows at 100%. The
+    /// edit changes at once; commit once the color is picked. Says whether anything changed.
+    pub fn set_gradient_color(&mut self, at: usize, color: [u8; 3]) -> bool {
+        let started = self.now.start_gradient();
+        let gradient = &mut self.now.grade.gradient;
+        if started && gradient.amount == 0.0 {
+            gradient.amount = 100.0;
+        }
+        let changed = match gradient.stops.get_mut(at) {
+            Some(stop) if stop.color != color => {
+                stop.color = color;
+                true
+            }
+            _ => false,
+        };
+        if started || changed {
+            self.changed();
+        }
+        changed
+    }
+
+    /// Adds a color to the gradient map, up to [`MAX_GRADIENT_COLORS`], before its lightest:
+    /// midway between that and the one before it. The colors stay evenly spaced. A step of its
+    /// own. Says whether it added one.
+    pub fn add_gradient_color(&mut self) -> bool {
+        let mut colors = self.now.gradient_colors();
+        if colors.len() >= MAX_GRADIENT_COLORS {
+            return false;
+        }
+        self.commit();
+        let last = colors.len() - 1;
+        let between = [0, 1, 2].map(|channel| {
+            let sum = u16::from(colors[last - 1][channel]) + u16::from(colors[last][channel]);
+            (sum / 2) as u8
+        });
+        colors.insert(last, between);
+        self.take_gradient(&colors);
+        true
+    }
+
+    /// Takes the gradient map's color at `at` away, down to [`MIN_GRADIENT_COLORS`]. The rest
+    /// stay evenly spaced. A step of its own. Says whether it did.
+    pub fn remove_gradient_color(&mut self, at: usize) -> bool {
+        let mut colors = self.now.gradient_colors();
+        if colors.len() <= MIN_GRADIENT_COLORS || at >= colors.len() {
+            return false;
+        }
+        self.commit();
+        colors.remove(at);
+        self.take_gradient(&colors);
+        true
+    }
+
+    /// Makes `colors` the gradient map's, evenly spaced, as a step of the history.
+    fn take_gradient(&mut self, colors: &[[u8; 3]]) {
+        let gradient = &mut self.now.grade.gradient;
+        gradient.stops = spaced(colors);
+        if gradient.amount == 0.0 {
+            gradient.amount = 100.0;
+        }
+        self.changed();
+        self.push(Changed::Section(Section::GradientMap));
+    }
+
+    /// Has the gradient map keep the photo's light, taking only its colors' hue and saturation,
+    /// or not. A step of its own.
+    pub fn set_keep_light(&mut self, keep_light: bool) {
+        if self.now.grade.gradient.keep_light == keep_light {
+            return;
+        }
+        self.commit();
+        self.now.grade.gradient.keep_light = keep_light;
+        self.changed();
+        self.push(Changed::Section(Section::GradientMap));
+    }
+
+    /// Makes the curve of `channel` go through `points`, from 0 to 255 each way, as a drag in
+    /// the curve editor does: a straight line is kept as none. The edit changes at once; commit
+    /// once the drag ends. Says whether anything changed.
+    pub fn set_curve(&mut self, channel: Channel, points: Vec<[f32; 2]>) -> bool {
+        let points = if is_straight(&points) {
+            Vec::new()
+        } else {
+            points
+        };
+        let curve = self.now.curve_mut(channel);
+        if *curve == points {
+            return false;
+        }
+        *curve = points;
+        self.changed();
+        true
     }
 
     pub fn can_redo(&self) -> bool {
@@ -411,7 +917,7 @@ impl EditState {
         }
         self.at -= 1;
         self.now = self.history[self.at].adjustments.clone();
-        self.version += 1;
+        self.changed();
         true
     }
 
@@ -422,7 +928,7 @@ impl EditState {
         }
         self.at += 1;
         self.now = self.history[self.at].adjustments.clone();
-        self.version += 1;
+        self.changed();
         true
     }
 
@@ -708,11 +1214,196 @@ mod tests {
         assert_eq!(Control::Contrast.format(15.0), "+15");
         assert_eq!(Control::Contrast.format(-15.0), "−15");
         assert_eq!(Control::Contrast.format(0.0), "0");
-        assert_eq!(Control::Fade.format(8.0), "+8");
+        // A slider from 0 has no sign, and a hue is in degrees.
+        assert_eq!(Control::Fade.format(8.0), "8");
+        assert_eq!(Control::PalettePull.format(50.0), "50");
+        assert_eq!(Control::PaletteHue(0).format(210.0), "210°");
+        assert_eq!(
+            Control::Grading(ToneRange::Shadows, TintSetting::Hue).format(30.0),
+            "30°"
+        );
+        assert_eq!(
+            Control::Mix(Band::Green, MixSetting::Hue).format(-20.0),
+            "−20"
+        );
     }
 
     #[test]
     fn every_look_has_a_place_in_a_group() {
         assert!(looks().iter().all(|look| GROUPS.contains(&look.group)));
+    }
+
+    #[test]
+    fn every_slider_has_a_place_of_its_own() {
+        let all = Control::all();
+        assert_eq!(all.len(), 47);
+        for (at, control) in all.iter().enumerate() {
+            assert_eq!(control.index(), at, "{control:?}");
+        }
+    }
+
+    #[test]
+    fn the_color_mixer_moves_a_band_as_one_step_of_its_section() {
+        let mut state = EditState::default();
+        let green_hue = Control::Mix(Band::Green, MixSetting::Hue);
+
+        assert!(state.set(green_hue, 40.0));
+        assert!(state.set(Control::Mix(Band::Green, MixSetting::Luminance), -10.0));
+        state.commit();
+
+        let mix = state.adjustments().grade.mixer[Band::Green as usize];
+        assert_eq!((mix.hue, mix.luminance), (40.0, -10.0));
+        assert!(state.changes_anything());
+        // Two sliders of one section are one step, named after it.
+        assert_eq!(state.undo_label(), Some("Undo Color Mixer"));
+        state.undo();
+        assert_eq!(state.value(green_hue), 0.0);
+        assert!(!state.changes_anything());
+    }
+
+    #[test]
+    fn a_palette_takes_up_to_three_colors_far_apart_and_the_first_pulls() {
+        let mut state = EditState::default();
+        assert!(state.add_palette_color());
+        let palette = &state.adjustments().grade.palette;
+        assert_eq!(
+            (palette.hues.as_slice(), palette.pull),
+            ([30.0].as_slice(), 50.0)
+        );
+        assert!(state.changes_anything());
+        assert_eq!(state.undo_label(), Some("Undo Palette"));
+
+        // The next go far from those it has.
+        state.set(Control::PaletteHue(0), 200.0);
+        state.commit();
+        assert!(state.add_palette_color());
+        assert!(state.add_palette_color());
+        assert!(!state.add_palette_color(), "three at most");
+        assert_eq!(state.adjustments().grade.palette.hues, [200.0, 30.0, 120.0]);
+        assert!(!state.set(Control::PaletteHue(5), 10.0), "no such color");
+
+        assert!(state.remove_palette_color(0));
+        assert_eq!(state.adjustments().grade.palette.hues, [30.0, 120.0]);
+        assert_eq!(state.undo_label(), Some("Undo Palette"));
+        state.undo();
+        assert_eq!(state.adjustments().grade.palette.hues, [200.0, 30.0, 120.0]);
+
+        // Colors without a pull or a mute change nothing.
+        state.set(Control::PalettePull, 0.0);
+        assert!(!state.changes_anything());
+    }
+
+    #[test]
+    fn color_grading_tints_a_range_as_a_step_of_its_section() {
+        let mut state = EditState::default();
+        let shadows = |setting| Control::Grading(ToneRange::Shadows, setting);
+
+        // A hue alone tints nothing.
+        state.set(shadows(TintSetting::Hue), 200.0);
+        assert!(!state.changes_anything());
+        state.set(shadows(TintSetting::Strength), 40.0);
+        state.commit();
+
+        let tint = state.adjustments().tint(ToneRange::Shadows);
+        assert_eq!((tint.hue, tint.strength), (200.0, 40.0));
+        assert!(state.changes_anything());
+        assert_eq!(state.undo_label(), Some("Undo Color Grading"));
+        assert_eq!(
+            shadows(TintSetting::Hue).section(),
+            Some(Section::ColorGrading)
+        );
+        assert!(shadows(TintSetting::Hue).is_hue());
+    }
+
+    #[test]
+    fn a_gradient_map_starts_from_two_colors_and_takes_up_to_four() {
+        let mut state = EditState::default();
+        assert_eq!(state.adjustments().gradient_colors(), GRADIENT_START);
+        assert!(state.adjustments().grade.gradient.stops.is_empty());
+
+        // Raising its Amount gives it the colors it starts with.
+        state.set(Control::GradientAmount, 60.0);
+        state.commit();
+        let gradient = &state.adjustments().grade.gradient;
+        assert_eq!(gradient.stops.len(), 2);
+        assert_eq!((gradient.stops[0].at, gradient.stops[1].at), (0.0, 100.0));
+        assert!(state.changes_anything());
+        assert_eq!(state.undo_label(), Some("Undo Gradient Map"));
+
+        // Another goes before the lightest, midway, and they stay evenly spaced.
+        assert!(state.add_gradient_color());
+        let stops = &state.adjustments().grade.gradient.stops;
+        let ats: Vec<f32> = stops.iter().map(|stop| stop.at).collect();
+        assert_eq!(ats, [0.0, 50.0, 100.0]);
+        assert_eq!(stops[1].color, [0x8d, 0x81, 0x81]);
+        assert!(state.add_gradient_color());
+        assert!(!state.add_gradient_color(), "four at most");
+        assert!(state.remove_gradient_color(1));
+        assert!(state.remove_gradient_color(1));
+        assert!(!state.remove_gradient_color(0), "two at least");
+
+        // A color picked changes it at once, and is a step once committed.
+        assert!(state.set_gradient_color(1, [255, 0, 0]));
+        state.commit();
+        assert_eq!(state.adjustments().gradient_colors()[1], [255, 0, 0]);
+        state.set_keep_light(true);
+        assert!(state.adjustments().grade.gradient.keep_light);
+        assert_eq!(state.undo_label(), Some("Undo Gradient Map"));
+
+        // At 0% it changes nothing.
+        state.set(Control::GradientAmount, 0.0);
+        assert!(!state.changes_anything());
+    }
+
+    #[test]
+    fn picking_a_color_starts_a_gradient_map_at_full_amount() {
+        let mut state = EditState::default();
+
+        assert!(state.set_gradient_color(0, [0, 0, 80]));
+
+        let gradient = &state.adjustments().grade.gradient;
+        assert_eq!(gradient.amount, 100.0);
+        assert_eq!(gradient.stops[0].color, [0, 0, 80]);
+        assert_eq!(gradient.stops[1].color, GRADIENT_START[1]);
+        assert!(state.commit());
+        assert_eq!(state.undo_label(), Some("Undo Gradient Map"));
+    }
+
+    #[test]
+    fn curves_are_steps_of_their_own_and_a_straight_one_is_none() {
+        let mut state = EditState::default();
+        let s_curve = vec![[0.0, 0.0], [64.0, 52.0], [192.0, 204.0], [255.0, 255.0]];
+
+        assert!(state.set_curve(Channel::Rgb, s_curve.clone()));
+        assert!(state.set_curve(Channel::Blue, vec![[0.0, 28.0], [255.0, 222.0]]));
+        state.commit();
+
+        assert_eq!(state.adjustments().curve(Channel::Rgb), s_curve.as_slice());
+        assert!(state.changes_anything());
+        assert_eq!(state.undo_label(), Some("Undo Curves"));
+
+        // A curve back on the straight line is none.
+        assert!(state.set_curve(
+            Channel::Rgb,
+            vec![[0.0, 0.0], [128.0, 128.2], [255.0, 255.0]]
+        ));
+        assert!(state.adjustments().curve(Channel::Rgb).is_empty());
+        assert!(!state.set_curve(Channel::Red, vec![[0.0, 0.0], [255.0, 255.0]]));
+    }
+
+    #[test]
+    fn a_look_at_nothing_changes_nothing_even_with_curves() {
+        let mut state = EditState::default();
+        let dramatic = looks()
+            .iter()
+            .position(|look| look.name == "Dramatic")
+            .unwrap();
+        state.pick_look(Some(dramatic));
+        assert!(state.changes_anything());
+
+        state.set(Control::Amount, 0.0);
+
+        assert!(!state.changes_anything());
+        assert!(!state.is_unsaved());
     }
 }

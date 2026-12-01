@@ -202,6 +202,12 @@ Left out of it, for later:
 - A double-click on a slider's track moves it with the first click, a step of
   the edit's history, before the second puts it back. A double-click on the
   thumb or the name takes no step on the way.
+- Color grading's tints are a hue slider and a strength slider each, where
+  Lightroom has a color wheel to drag across: a `canvas` like the curve
+  editor's, hue round it and strength out from its middle.
+- A gradient map's colors are evenly spaced from dark to light; the looks'
+  own put theirs anywhere. Dragging a color along the strip would place it.
+- The curve editor takes the mouse alone: no keys to nudge a point.
 
 ## Crisp pixels when zoomed in past 100%
 

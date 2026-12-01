@@ -61,8 +61,10 @@ did, renames, new folders, deletes, moves, copies, pastes and drops, as a job,
 never over anything, naming what couldn't be undone. The View menu sorts, and
 makes the thumbnails' tiles 3:2, the camera's shape, or square. Edit Photo (E)
 opens an edit panel beside the photo in the viewer: 38 built-in looks, shown
-as thumbnails of the photo, with an Amount, and the Light and Color sliders,
-which the photo follows as they move; the edit's own Undo and Redo, Show
+as thumbnails of the photo, with an Amount, the Light and Color sliders, the
+color mixer, a palette of colors to pull toward, color grading, a gradient map
+of colors picked, and curves over the histogram, which the photo follows as
+they move; the edit's own Undo and Redo, Show
 Original and Reset; Save as JPEG… beside the photo, which Undo takes back, and
 Copy of the edit as a JPEG. Esc leaves, asking about an edit not yet saved.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
@@ -257,9 +259,9 @@ For the explorer, `core` also has:
   changed file is a new request. `preview` reads a quick first picture for
   the viewer without using this cache.
 - `crates/core/src/grade/`: color grading, for the viewer's edit mode, whose
-  panel has the looks, Light and Color so far (the edit milestone's plan adds
-  the rest). A `Grade` holds every setting of the edit panel, and its default
-  changes nothing;
+  panel has every setting but vignette and grain so far (the edit milestone's
+  plan adds those). A `Grade` holds every setting of the edit panel, and its
+  default changes nothing;
   `Grade::scaled` is a look at an amount, each setting moved from neutral as
   far as its slider goes. An `Edit` is a look at its amount, with the panel's
   settings on top. `Pipeline` works out what each color becomes, each grade a
@@ -269,9 +271,11 @@ For the explorer, `core` also has:
   fade. Through `Pipeline::lut`, a 33×33×33 `Lut` applied by tetrahedral
   interpolation to RGBA or BGRA pixels in place, counting a `Histogram`, it
   grades the picture on screen; `grade_pixels` grades each pixel exactly, for
-  a JPEG. `add_effects` adds the vignette, measured from the frame, and grain,
-  as faint as it would look shrunk on a picture smaller than the photo. All
-  three use up to eight threads (`in_parallel`). `looks` are the 38 built-in
+  a JPEG. `Histogram::of` counts a picture as it is, and `Curve` works out a
+  curve of `Curves` as grading does, for the panel to draw. `add_effects`
+  adds the vignette, measured from the frame, and grain, as faint as it would
+  look shrunk on a picture smaller than the photo. All three use up to eight
+  threads (`in_parallel`). `looks` are the 38 built-in
   looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
   anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
   photo, with its EXIF, Orientation 1 and its modified time. The engine is a
@@ -428,30 +432,69 @@ in `crates/app/src/viewer/`:
   quick picture, or one decoded to fit), the full one once zoomed in past
   Fit, and below 50% a copy of the full one shrunk to the zoom (`shrink`).
   `graded` makes a copy of a picture as an edit grades it, through its table,
-  with its vignette and grain, and `look_grades` works out each built-in look
-  with its table once a session, for the looks' thumbnails.
+  with its vignette and grain, and the histogram the table counted;
+  `histogram` counts a picture as it is, and `look_grades` works out each
+  built-in look with its table once a session, for the looks' thumbnails.
 - `edit.rs`: `EditState`, edit mode's model, UI-free and unit-tested: the
   `Adjustments` the panel says (the look picked by its place in `looks()`,
-  its Amount in percent, and the sliders' `Grade`), each slider a `Control`
-  with its range, step and how its value reads, as `+0.40`. A slider moved
-  changes it at once (`set`), on the slider's steps, and `commit` takes a step
-  of the edit's own history once it's let go; picking a look, Previous
-  (`apply`) and `reset` are steps of their own. `undo` and `redo` go through
-  them, `undo_label` names the step, as `Undo Exposure`, and `version` goes
-  up at every change, for the graded pictures. `is_unsaved` says whether
-  leaving would lose an edit that changes the photo and isn't what was last
-  saved (`mark_saved`).
+  its Amount in percent, and the panel's own `Grade`), each slider a
+  `Control` with its range, step and how its value reads, as `+0.40` or
+  `210°`: Amount, Light and Color, a band's `Mix` of the color mixer, a
+  palette color's hue, Pull and Mute, a `ToneRange`'s tint of color grading
+  and Balance, and the gradient map's Amount (`Control::all`, each at its
+  `index`, which the panel's ids use). A slider moved changes the edit at
+  once (`set`), on the slider's steps, as does a curve dragged (`set_curve`,
+  by `Channel`, a straight line kept as none) and a gradient map's color
+  picked (`set_gradient_color`), and `commit` takes a step of the edit's own
+  history once it's let go. Picking a look, Previous (`apply`), `reset`,
+  adding or taking away a palette's color (`add_palette_color`, up to three,
+  far apart on the wheel, the first pulling at 50) or a gradient map's
+  (`add_gradient_color`, two to four, evenly spaced, starting from
+  `GRADIENT_START` at 100%), and Keep the photo's light are steps of their
+  own. `undo` and `redo` go through them, and `undo_label` names the step,
+  as `Undo Exposure`, or for a section's settings the section, as `Undo Color
+  Mixer`. `version` goes up at every change, for the graded pictures, and
+  `changes_anything`, worked out with it through a `Pipeline`, says whether
+  the edit changes the photo: a palette without a pull or a mute, a gradient
+  map at 0%, or a look at 0% don't. `is_unsaved` says whether leaving would
+  lose an edit that changes the photo and isn't what was last saved
+  (`mark_saved`).
+- `curves.rs`: the curve editor's rules, UI-free and unit-tested: the points
+  a curve is edited as, its ends among them (`editable`), the point a press
+  is on (`point_at`), adding one where pressed (`added`, not too close
+  across to another), dragging one between its neighbors, an end only up and
+  down (`moved`), and taking one away, never an end (`removed`).
 - `edit_panel.rs`: `EditPanel`, the panel beside the photo in edit mode,
   `PANEL_WIDTH` wide, which keeps the `EditState`: a header naming what it
   edits (`Subject`, which the viewer sets: the file's name, or the shot's
   with its formats), with Whole shot where the photo has other formats, Show
-  Original and Reset, an `Accordion` of Looks (None, Previous, the groups as
-  buttons, the group's looks as tiles of 128 by 85, and Amount), Light and
-  Color, each a `Slider` row with its name and value, and Done, Copy and
-  Save as JPEG… at the bottom. A slider's `SliderEvent::Change` sets the
-  edit, and `Release` commits it. A double-click on a row is caught in the
-  capture phase (`pressed`), before the slider's track hears the press, and
-  puts the slider back; the Change that press makes is undone (`resetting`).
+  Original and Reset, an `Accordion` of its `PanelSection`s: Looks (None,
+  Previous, the groups as buttons, the group's looks as tiles of 124 by 83,
+  and Amount), Light, Color, the color mixer (a swatch for each band, the one
+  picked outlined, a band moved dotted, and its three sliders), the palette
+  (each color a hue slider over the colors of the wheel, with a swatch and a
+  button to take it away, Add color, Pull and Mute), color grading (a hue and
+  a strength for each range under a swatch of its tint, and Balance), the
+  gradient map (a strip of its colors, GPUI Kit's `ColorPicker` for each,
+  opening to the left, Add color, Amount, and a `Checkbox` to keep the
+  photo's light) and curves (the channel, Reset, and the editor), and Done,
+  Copy and Save as JPEG… at the bottom. A closed section draws nothing.
+  Which are open, the look group, the band and the channel are kept for the
+  session in the `PanelLayout` global. A slider's `SliderEvent::Change` sets
+  the edit, and `Release` commits it. A double-click on a row is caught in
+  the capture phase (`pressed`), before the slider's track hears the press,
+  and puts the slider back, but for a hue; the Change that press makes is
+  undone (`resetting`). A picker's `ColorPickerEvent::Change` sets its color
+  at once (`picked`): one picked from its swatches, which close it, is a step
+  of the history then, and one dragged in its sliders once it closes, which
+  the panel observes it for (`picking`). The curve editor is a `canvas`
+  `CURVE_SIDE` square, drawn with `PathBuilder` and quads (`paint_curve`):
+  a grid, the histogram of its channel the viewer gives it
+  (`set_histogram`), luma for RGB, the straight line, the curve as `Curve`
+  works it out, and its points. It takes presses through a hitbox a point's
+  reach wider than itself and `Window::on_mouse_event` (`curve_pressed`,
+  `curve_dragged`, `curve_released`), and draws the points a drag has
+  (`CurveDrag`), so one on the straight line doesn't vanish while dragged.
   The looks' thumbnails are made in the background of the fitted picture
   shrunk to 288 pixels (`set_source`), each look alone through its table;
   `take_images` hands them over as edit mode ends, for their copies on the
@@ -499,7 +542,10 @@ graded for the edit as it is, or else its newest graded, so the last grade
 stays on screen; the original while it shows or the edit changes nothing.
 Graded pictures of photos no longer shown go, and of pictures a photo no
 longer has once one it has is graded (`prune_graded`), and everything graded
-once the edit changes nothing. `done_editing` leaves at once, or asks first
+once the edit changes nothing. The histogram the grade of the photo open's
+fitted picture counts goes to the panel, for Curves, the newest version's
+(`histogram_of`); while the edit changes nothing, that picture is counted as
+it is (`count_histogram`). `done_editing` leaves at once, or asks first
 (`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
 close the photo. `SaveEdit` asks the browser for the name dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
@@ -717,6 +763,21 @@ mean rewriting `crates/app`.
   A press on its track sets the value at once and emits `Change`, which is
   delivered after the listeners have run; `Release` comes with the button's
   release, with the value then. `SliderState::set_value` emits nothing.
+  `Slider::bg` colors its bar: transparent, it shows what's drawn behind, as
+  the edit panel's hue strip, at the track's middle, 9 pixels down.
+- `overflow_y_scrollbar` (`ScrollableElement`) lays its scrollbar over the
+  content's right 16 pixels, taking presses there, once the content
+  overflows: pad the content clear of it, as the edit panel does.
+- GPUI Kit's `ColorPicker` draws a swatch button that opens a popover of
+  swatches, HSLA sliders and a hex field, its `ColorPickerState` emitting
+  `ColorPickerEvent::Change` for each: a swatch picked closes it first, the
+  sliders keep it open. `set_value` emits nothing. `anchor(Anchor::TopRight)`
+  opens it to the left, for a panel at the window's right.
+- A canvas paints lines and shapes with `PathBuilder` (`stroke` or `fill`,
+  `move_to`, `line_to`, `add_polygon`), then `Window::paint_path`, and boxes
+  with `quad` and `fill`. A hitbox's `Bounds::contains` leaves out its right
+  and bottom edges, so the curve editor's hitbox is a point's reach wider
+  than itself, for the points drawn on its edges.
 - Dialogs open with `window.open_dialog`. Their builder can run again, so
   create any entities before opening. A dialog binds Enter to its OK handler
   and Esc to Cancel; a checkbox in it toggles on Space, and Enter still runs
@@ -1178,6 +1239,27 @@ mean rewriting `crates/app`.
   Save as JPEG… (Enter), Discard, or Keep Editing (Esc). Close Photo asks the
   same, then closes. An edit isn't kept with its photo: it lasts while edit
   mode is open, and Previous carries the last one to the next photo.
+- Edit mode's other sections, closed at first, each staying open or closed
+  for the session once clicked: the color mixer (a swatch for each of eight
+  bands, red to magenta, and the band picked's Hue, Saturation and Luminance,
+  −100 to 100); the palette (Add color, up to three, each a hue from 0 to
+  360° on a slider over the colors of the wheel, the first at 30° and the
+  others far from those there, with a button to take it away, then Pull, the
+  first color starting it at 50, and Mute); color grading (a hue and a
+  strength, 0 to 100, for each of shadows, midtones and highlights, under a
+  swatch of the tint, and Balance); the gradient map (its colors, two to
+  four, evenly spaced from dark to light, as a strip and a color picker each,
+  starting from deep blue and cream, Add color before the lightest, Amount,
+  0 to 100, and Keep the photo's light); and curves (RGB, Red, Green or
+  Blue, each a curve of its own over the photo's histogram as edited, luma
+  for RGB: a press adds a point there and drags it, a point dragged stays
+  between its neighbors and the ends move only up and down, a point dragged
+  off the editor or double-clicked goes, and Reset makes the curve straight).
+  The settings of a section make one step of the edit's history together, as
+  `Undo Color Mixer`; adding or taking away a color, a color picked, and Keep
+  the photo's light are steps of their own. A double-click on a hue leaves
+  it. Raising the gradient map's Amount starts it from its two colors; a
+  color picked first starts it at 100%.
 - The formats of a shot in edit mode: Edit Photo edits one photo alone, the
   one open, or from a cell's right-click menu, side by side, the one in that
   cell, which becomes the photo open and is selected in the folder; the
@@ -1617,6 +1699,12 @@ entries stay until trimmed; say so, or clean up only what the check added.
   edit's Copy goes to `TestClipboard`, which records it (`edited`). A shot of
   two formats is a JPEG and a PNG of one name (`two_formats`), so nothing
   decodes a full-size photo; `drawn_shown` gives each photo shown's picture.
+  `open_editing` opens only the sections a test names (`open_sections`, which
+  sets the panel's layout for the session). The curve editor is driven by
+  mouse events: `on_curve` gives the point at levels, and `drag_between`
+  presses, moves with the button held, and lets go. A gradient map's color is
+  picked through its picker's state (`gradient_picker`, `select_color`), as
+  a swatch of the popover does.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

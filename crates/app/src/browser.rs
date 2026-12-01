@@ -1824,7 +1824,8 @@ mod tests {
     use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell};
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
-    use crate::viewer::{Adjustments, Control};
+    use crate::viewer::{Adjustments, Control, MixSetting, TintSetting, ToneRange, open_sections};
+    use imangoe_core::grade::Band;
 
     /// Sets up what the app sets up before its window opens. The settings are kept in memory, so
     /// the test never touches the real settings file.
@@ -6772,7 +6773,7 @@ mod tests {
         window: AnyWindowHandle,
         cx: &mut TestAppContext,
     ) -> Point<Pixels> {
-        let row = bounds_of(("edit-slider", control as usize), window, cx);
+        let row = bounds_of(("edit-slider", control.index()), window, cx);
         let x = if high {
             row.right() - px(4.)
         } else {
@@ -6912,7 +6913,7 @@ mod tests {
     fn a_slider_moves_the_edit_and_a_double_click_puts_it_back(cx: &mut TestAppContext) {
         let (_dir, window, browser) = open_to_edit(cx);
         let original = viewer_picture(&browser, cx);
-        let contrast = ("edit-slider", Control::Contrast as usize);
+        let contrast = ("edit-slider", Control::Contrast.index());
         // Amount has no look to scale: its slider doesn't move.
         click_at(on_slider(Control::Amount, false, window, cx), 1, window, cx);
         assert_eq!(adjustments(&browser, cx), Adjustments::default());
@@ -7076,6 +7077,292 @@ mod tests {
         act(window, cx, |window, cx| window.press("ctrl-shift-c", cx));
         act(window, cx, |window, cx| window.click("edit-copy", cx));
         assert_eq!(doubles.clipboard.edited().len(), 3);
+    }
+
+    /// Opens the first photo of `to_edit` in the edit panel, as [`open_to_edit`] does, with only
+    /// `sections` of the panel open.
+    fn open_editing(
+        sections: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (TempDir, AnyWindowHandle, Entity<Browser>) {
+        let dir = to_edit();
+        init(cx);
+        cx.update(|cx| open_sections(sections, cx));
+        let (window, browser) = open_window_sized(dir.path(), None, size(px(1000.), px(1500.)), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        (dir, window, browser)
+    }
+
+    /// How far apart the strongest and weakest channels of a color are: 0 for a grey.
+    fn spread([r, g, b]: [u8; 3]) -> u8 {
+        r.max(g).max(b) - r.min(g).min(b)
+    }
+
+    /// The point of the curve editor, in the window, at the levels `[x, y]`.
+    fn on_curve(
+        [x, y]: [f32; 2],
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        let editor = bounds_of("edit-curves", window, cx);
+        let side = editor.size.width;
+        point(
+            editor.left() + side * (x / 255.),
+            editor.top() + side * (1. - y / 255.),
+        )
+    }
+
+    /// Presses the left button at `from`, moves to `to` with it held, and lets it go there.
+    fn drag_between(
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        act(window, cx, |window, cx| {
+            window.render_frame(cx);
+            let modifiers = Modifiers::default();
+            let moved = |position, pressed_button| MouseMoveEvent {
+                position,
+                pressed_button,
+                modifiers,
+            };
+            window.dispatch_event(moved(from, None).to_platform_input(), cx);
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            window.render_frame(cx);
+            let dragged = moved(to, Some(MouseButton::Left));
+            window.dispatch_event(dragged.to_platform_input(), cx);
+            window.render_frame(cx);
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position: to,
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_color_mixer_moves_the_band_picked(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Color mixer"], cx);
+        let original = drawn(&browser, cx);
+        assert_eq!(says(("edit-band", 0_usize), window, cx), "Red (picked)");
+
+        act(window, cx, |window, cx| {
+            window.click(("edit-band", 3_usize), cx)
+        });
+        assert_eq!(says(("edit-band", 3_usize), window, cx), "Green (picked)");
+        act(window, cx, |window, cx| {
+            window.click(("edit-band", 0_usize), cx)
+        });
+        let red = |setting| Control::Mix(Band::Red, setting);
+        // The photo is a red-orange, which the red band turns grey.
+        click_at(
+            on_slider(red(MixSetting::Saturation), false, window, cx),
+            1,
+            window,
+            cx,
+        );
+
+        let mix = adjustments(&browser, cx).grade.mixer[Band::Red as usize];
+        assert!(mix.saturation < -90.0, "{}", mix.saturation);
+        let graded = drawn(&browser, cx);
+        assert_ne!(graded.id, original.id);
+        assert!(spread(middle(&graded)) < spread(middle(&original)));
+        assert_eq!(menu("Edit", cx)[0], "Undo Color Mixer");
+        // Another band picked, the red one shows it was moved.
+        act(window, cx, |window, cx| {
+            window.click(("edit-band", 5_usize), cx)
+        });
+        assert_eq!(says(("edit-band", 0_usize), window, cx), "Red (changed)");
+        assert!(
+            !shows(("edit-slider", red(MixSetting::Hue).index()), window, cx),
+            "only the band picked has its sliders"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_palette_pulls_the_photo_toward_the_colors_added_to_it(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Palette"], cx);
+        let original = drawn(&browser, cx);
+
+        act(window, cx, |window, cx| {
+            window.click("edit-palette-add", cx)
+        });
+
+        let palette = adjustments(&browser, cx).grade.palette;
+        assert_eq!((palette.hues, palette.pull), (vec![30.0], 50.0));
+        assert_ne!(middle(&drawn(&browser, cx)), middle(&original));
+        assert_eq!(
+            says(("edit-slider", Control::PaletteHue(0).index()), window, cx),
+            "Color 1 30°"
+        );
+        assert_eq!(menu("Edit", cx)[0], "Undo Palette");
+        act(window, cx, |window, cx| {
+            window.click("edit-palette-add", cx)
+        });
+        act(window, cx, |window, cx| {
+            window.click("edit-palette-add", cx)
+        });
+        assert!(disabled("edit-palette-add", window, cx), "three at most");
+
+        act(window, cx, |window, cx| {
+            window.click(("edit-palette-remove", 0_usize), cx)
+        });
+        assert_eq!(adjustments(&browser, cx).grade.palette.hues, [210.0, 120.0]);
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(
+            adjustments(&browser, cx).grade.palette.hues,
+            [30.0, 210.0, 120.0]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn color_grading_tints_a_range_and_a_hue_stays_on_a_double_click(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Color grading"], cx);
+        let original = drawn(&browser, cx);
+        let shadows = |setting| Control::Grading(ToneRange::Shadows, setting);
+
+        click_at(
+            on_slider(shadows(TintSetting::Hue), true, window, cx),
+            1,
+            window,
+            cx,
+        );
+        // A hue alone tints nothing.
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        click_at(
+            on_slider(shadows(TintSetting::Strength), true, window, cx),
+            1,
+            window,
+            cx,
+        );
+
+        let tint = adjustments(&browser, cx).tint(ToneRange::Shadows);
+        assert!(tint.hue > 340.0 && tint.strength > 90.0, "{tint:?}");
+        assert_ne!(middle(&drawn(&browser, cx)), middle(&original));
+        assert_eq!(menu("Edit", cx)[0], "Undo Color Grading");
+
+        // A hue has no place where it changes nothing: a double-click on its name leaves it.
+        let row = bounds_of(
+            ("edit-slider", shadows(TintSetting::Hue).index()),
+            window,
+            cx,
+        );
+        let name = point(row.left() + px(8.), row.top() + px(6.));
+        click_at(name, 1, window, cx);
+        click_at(name, 2, window, cx);
+        assert_eq!(
+            adjustments(&browser, cx).tint(ToneRange::Shadows).hue,
+            tint.hue
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_gradient_map_maps_the_photo_to_the_colors_picked(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Gradient map"], cx);
+        let original = drawn(&browser, cx);
+        let picker = cx
+            .read(|cx| {
+                let viewer = browser.read(cx).viewer.as_ref().unwrap();
+                viewer.read(cx).gradient_picker(0, cx)
+            })
+            .unwrap();
+
+        // Picking a color starts the gradient map, at full amount, from its first two colors.
+        act(window, cx, |window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.select_color(gpui_kit::rgb(0xff0000).into(), window, cx);
+            });
+        });
+
+        let gradient = adjustments(&browser, cx).grade.gradient;
+        assert_eq!(gradient.amount, 100.0);
+        assert_eq!(gradient.stops.len(), 2);
+        assert_eq!(gradient.stops[0].color, [255, 0, 0]);
+        assert_ne!(middle(&drawn(&browser, cx)), middle(&original));
+        assert_eq!(menu("Edit", cx)[0], "Undo Gradient Map");
+
+        act(window, cx, |window, cx| {
+            window.click("edit-gradient-add", cx)
+        });
+        assert_eq!(adjustments(&browser, cx).grade.gradient.stops.len(), 3);
+        act(window, cx, |window, cx| {
+            window.click(("edit-gradient-remove", 1_usize), cx)
+        });
+        assert_eq!(adjustments(&browser, cx).grade.gradient.stops.len(), 2);
+
+        act(window, cx, |window, cx| window.click("edit-keep-light", cx));
+        assert!(adjustments(&browser, cx).grade.gradient.keep_light);
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert!(!adjustments(&browser, cx).grade.gradient.keep_light);
+    }
+
+    #[gpui_kit::test]
+    fn curves_take_points_added_dragged_and_taken_away_with_the_mouse(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Curves"], cx);
+        let original = drawn(&browser, cx);
+        let has_histogram = cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().unwrap();
+            viewer.read(cx).has_histogram(cx)
+        });
+        assert!(has_histogram, "the photo's histogram behind the curve");
+        let curve = |cx: &TestAppContext| adjustments(&browser, cx).grade.curves.rgb;
+
+        // A press on the straight line adds a point there, which follows the drag.
+        let from = on_curve([64.0, 64.0], window, cx);
+        let to = on_curve([64.0, 32.0], window, cx);
+        drag_between(from, to, window, cx);
+
+        let points = curve(cx);
+        assert_eq!(points.len(), 3);
+        assert!((points[1][0] - 64.0).abs() < 1.0 && (points[1][1] - 32.0).abs() < 1.0);
+        assert!(says("edit-curves", window, cx).starts_with("RGB curve: 0→0, 64→32"));
+        let darker = middle(&drawn(&browser, cx));
+        assert!(darker[0] < middle(&original)[0], "{darker:?}");
+        assert_eq!(menu("Edit", cx)[0], "Undo Curves");
+
+        // Dragged off the editor, it goes; Undo brings it back.
+        let below = point(
+            to.x,
+            bounds_of("edit-curves", window, cx).bottom() + px(60.),
+        );
+        drag_between(to, below, window, cx);
+        assert!(curve(cx).is_empty(), "straight again");
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(curve(cx).len(), 3);
+
+        // A double-click on it takes it away too.
+        click_at(to, 1, window, cx);
+        click_at(to, 2, window, cx);
+        assert!(curve(cx).is_empty());
+
+        // Each channel has a curve of its own; an end goes only up and down.
+        act(window, cx, |window, cx| {
+            window.click(("edit-curve-channel", 3_usize), cx)
+        });
+        let top = on_curve([255.0, 255.0], window, cx);
+        drag_between(top, on_curve([200.0, 200.0], window, cx), window, cx);
+        let blue = adjustments(&browser, cx).grade.curves.blue;
+        assert_eq!(blue.len(), 2);
+        assert_eq!(blue[1][0], 255.0);
+        assert!((blue[1][1] - 200.0).abs() < 1.0, "{blue:?}");
+        assert!(curve(cx).is_empty(), "RGB stays straight");
+        act(window, cx, |window, cx| {
+            window.click("edit-curve-reset", cx)
+        });
+        assert!(adjustments(&browser, cx).grade.curves.blue.is_empty());
     }
 
     /// A folder with a shot of two formats, a JPEG and a PNG of one name, large enough to edit,

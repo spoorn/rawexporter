@@ -133,6 +133,26 @@ pub struct Curves {
     pub blue: Vec<[f32; 2]>,
 }
 
+/// A curve of [`Curves`] worked out as grading works it out, for drawing: a monotone cubic
+/// through its points, flat past the first and last.
+pub struct Curve(Option<color::Spline>);
+
+impl Curve {
+    /// The curve through `points`, from 0 to 255 each way, in any order; the straight line for
+    /// fewer than two.
+    pub fn new(points: &[[f32; 2]]) -> Self {
+        Self(stage::curve_spline(points))
+    }
+
+    /// What the curve makes of the level `x`, both from 0 to 255.
+    pub fn at(&self, x: f32) -> f32 {
+        match &self.0 {
+            Some(spline) => (spline.at(f64::from(x) / 255.0).clamp(0.0, 1.0) * 255.0) as f32,
+            None => x.clamp(0.0, 255.0),
+        }
+    }
+}
+
 /// Every setting of the edit panel. The default changes nothing; each slider's 0 is where it
 /// changes nothing.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -416,6 +436,22 @@ mod tests {
         assert_eq!(grades[0].contrast, 10.0);
         assert_eq!(grades[1].exposure, 1.0);
         assert_eq!(Edit::default().grades(), [Grade::default()]);
+    }
+
+    #[test]
+    fn a_curve_draws_as_it_grades() {
+        let points = [[255.0, 255.0], [64.0, 52.0], [0.0, 0.0], [192.0, 204.0]];
+        let curve = Curve::new(&points);
+        assert!((curve.at(64.0) - 52.0).abs() < 1e-3);
+        assert!((curve.at(192.0) - 204.0).abs() < 1e-3);
+        // Rising points make a curve that never falls.
+        let levels: Vec<f32> = (0..=255).map(|x| curve.at(x as f32)).collect();
+        assert!(levels.windows(2).all(|pair| pair[1] >= pair[0]));
+        // Past its ends it's flat; with fewer than two points it's the straight line.
+        let lifted = Curve::new(&[[20.0, 40.0], [255.0, 255.0]]);
+        assert_eq!(lifted.at(0.0), 40.0);
+        assert_eq!(Curve::new(&[]).at(100.0), 100.0);
+        assert_eq!(Curve::new(&[[0.0, 30.0]]).at(100.0), 100.0);
     }
 
     #[test]

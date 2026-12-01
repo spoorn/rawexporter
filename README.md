@@ -66,6 +66,22 @@ Backslash shows the original until pressed again, and Reset Edit clears
 everything. While editing, Ctrl+Z and Ctrl+Y step back and forth through the
 edit's own changes.
 
+More sections below open with a click, and stay open for the next photo:
+
+- Color mixer: pick one of eight colors, red to magenta, and shift its hue,
+  saturation and luminance, as to make skies a deeper blue or greens softer.
+- Palette: add up to three colors, and the photo's colors are pulled toward
+  the nearest of them, by Pull; Mute takes the color out of what's far from
+  all of them.
+- Color grading: tint the shadows, midtones and highlights each with a hue
+  and a strength, and move the split between them with Balance.
+- Gradient map: two to four colors picked, dark to light, that the photo's
+  light is mapped to, by Amount; Keep the photo's light takes only their
+  color.
+- Curves: drag the curve of all three channels, or of red, green or blue, over
+  the photo's histogram. Click to add a point, drag it, and drag it off or
+  double-click it to remove it.
+
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the
 whole photo at full size, with its camera details, and never over a file

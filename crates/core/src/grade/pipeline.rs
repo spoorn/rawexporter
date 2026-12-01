@@ -140,7 +140,7 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grade::looks;
+    use crate::grade::{Histogram, looks};
 
     /// A few thousand colors, the same every time.
     fn colors(count: usize) -> Vec<u8> {
@@ -166,6 +166,13 @@ mod tests {
         let histogram = lut.apply(&mut through_table, ChannelOrder::Rgba);
         assert_eq!(through_table, original);
         assert_eq!(histogram.red.iter().sum::<u32>(), 4000);
+        // Counted as it is, the picture has the levels the table counts it with.
+        assert_eq!(Histogram::of(&original, ChannelOrder::Rgba), histogram);
+        let bgra: Vec<u8> = original
+            .chunks_exact(4)
+            .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], pixel[3]])
+            .collect();
+        assert_eq!(Histogram::of(&bgra, ChannelOrder::Bgra), histogram);
         let mut graded = original.clone();
         pipeline.grade_pixels(&mut graded, ChannelOrder::Rgba);
         assert_eq!(graded, original);

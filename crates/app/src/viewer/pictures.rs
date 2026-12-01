@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{RenderImage, SharedString};
 use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
-use imangoe_core::grade::{ChannelOrder, Lut, Pipeline, looks};
+use imangoe_core::grade::{ChannelOrder, Histogram, Lut, Pipeline, looks};
 use imangoe_core::info::image_info;
 use imangoe_core::thumbnail::{preview, thumbnail};
 
@@ -196,13 +196,19 @@ pub fn shrink(source: &Picture, side: u32) -> Option<Picture> {
 
 /// A copy of `source` as `pipeline` grades it, through its `table`, for the screen: its vignette
 /// and grain as they look on a picture `scale` of the photo's full size. Its pixels are BGRA, as
-/// the source's are. About 10 ms for a picture fitted to a 1440p screen, on a few threads.
-pub fn graded(source: &Picture, pipeline: &Pipeline, table: &Lut, scale: f64) -> Option<Picture> {
+/// the source's are. Comes with how many of its pixels have each level, before the vignette and
+/// grain. About 10 ms for a picture fitted to a 1440p screen, on a few threads.
+pub fn graded(
+    source: &Picture,
+    pipeline: &Pipeline,
+    table: &Lut,
+    scale: f64,
+) -> Option<(Picture, Histogram)> {
     let size = source.image.size(0);
     let width = u32::try_from(size.width.0).ok()?;
     let height = u32::try_from(size.height.0).ok()?;
     let mut pixels = source.image.as_bytes(0)?.to_vec();
-    table.apply(&mut pixels, ChannelOrder::Bgra);
+    let histogram = table.apply(&mut pixels, ChannelOrder::Bgra);
     pipeline.add_effects(
         &mut pixels,
         width as usize,
@@ -211,10 +217,19 @@ pub fn graded(source: &Picture, pipeline: &Pipeline, table: &Lut, scale: f64) ->
         scale,
     );
     let graded = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
-    Some(Picture {
+    let picture = Picture {
         side: width.max(height),
         image: Arc::new(RenderImage::new([Frame::new(graded)])),
-    })
+    };
+    Some((picture, histogram))
+}
+
+/// How many of `picture`'s pixels have each level, as it is.
+pub fn histogram(picture: &Picture) -> Option<Histogram> {
+    Some(Histogram::of(
+        picture.image.as_bytes(0)?,
+        ChannelOrder::Bgra,
+    ))
 }
 
 /// Each built-in look worked out, with its table, in the order of [`looks`]. They're the same for

@@ -450,26 +450,32 @@ impl Ramp {
     }
 }
 
+/// The curve through `points`, from 0 to 255 each way, as a spline over 0 to 1; `None` for a
+/// straight line, by having fewer than two points.
+pub(super) fn curve_spline(points: &[[f32; 2]]) -> Option<Spline> {
+    if points.len() < 2 {
+        return None;
+    }
+    let mut points: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&[x, y]| (f64::from(x) / 255.0, f64::from(y) / 255.0))
+        .collect();
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Two points at the same x would make an infinite slope: the later one stays.
+    points.dedup_by(|later, earlier| {
+        let same = later.0 == earlier.0;
+        if same {
+            *earlier = *later;
+        }
+        same
+    });
+    Some(Spline::new(&points))
+}
+
 /// Curves as tables, `None` when every curve is a straight line by having fewer than two points.
 fn tables(curves: &Curves) -> Option<Tables> {
     let table = |points: &[[f32; 2]]| -> Option<Vec<f32>> {
-        if points.len() < 2 {
-            return None;
-        }
-        let mut points: Vec<(f64, f64)> = points
-            .iter()
-            .map(|&[x, y]| (f64::from(x) / 255.0, f64::from(y) / 255.0))
-            .collect();
-        points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Two points at the same x would make an infinite slope: the later one stays.
-        points.dedup_by(|later, earlier| {
-            let same = later.0 == earlier.0;
-            if same {
-                *earlier = *later;
-            }
-            same
-        });
-        let curve = Spline::new(&points);
+        let curve = curve_spline(points)?;
         Some(
             (0..CURVE_SIZE)
                 .map(|i| curve.at(i as f64 / (CURVE_SIZE - 1) as f64).clamp(0.0, 1.0) as f32)

@@ -33,6 +33,7 @@
 //! between, and a held key decodes only the photos it stops on. Only the pictures the last frame
 //! drew have copies on the GPU.
 
+mod curves;
 mod edit;
 mod edit_panel;
 mod pictures;
@@ -61,7 +62,7 @@ use gpui_kit::{
     canvas, div, point, px, size, white,
 };
 use imangoe_core::browse::Entry;
-use imangoe_core::grade::{Edit, Lut, Pipeline};
+use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
@@ -74,7 +75,9 @@ use crate::commands::{
 use crate::settings::AppSettings;
 pub use edit::Adjustments;
 #[cfg(test)]
-pub use edit::Control;
+pub use edit::{Control, MixSetting, TintSetting, ToneRange};
+#[cfg(test)]
+pub use edit_panel::open_sections;
 use edit_panel::{EditPanel, PanelEvent, Subject};
 use pictures::{First, Have, Picture, Wanted};
 pub(crate) use state::LINES_PER_NOTCH;
@@ -214,6 +217,12 @@ struct Editing {
     settled: bool,
     /// What the panel last said of the edit.
     seen: Seen,
+    /// The picture the panel's histogram was counted from, by its image's id, with the edit's
+    /// version it was graded for, or `None` for the picture as it is.
+    histogram_of: Option<(ImageId, Option<u64>)>,
+    /// Counts the histogram of the photo open's fitted picture as it is, while the edit changes
+    /// nothing.
+    counting: Option<Task<()>>,
     _subscription: Subscription,
 }
 
@@ -1014,6 +1023,8 @@ impl Viewer {
             settle: None,
             settled: true,
             seen: Seen::default(),
+            histogram_of: None,
+            counting: None,
             _subscription: subscription,
         });
         if side_by_side != shot {
@@ -1321,15 +1332,20 @@ impl Viewer {
             .collect();
         photos.sort_by_key(|photo| photo.path != open);
         let full_side = |photo: &Photo| photo.dimensions.map(|(width, height)| width.max(height));
-        if let Some(photo) = photos.first().filter(|photo| photo.path == open)
-            && let (Some(fitted), Some(full)) = (&photo.fitted, full_side(photo))
-        {
+        let lead = photos.first().copied().filter(|photo| photo.path == open);
+        let fitted = lead.and_then(|photo| photo.fitted.clone());
+        if let (Some(fitted), Some(full)) = (&fitted, lead.and_then(full_side)) {
             editing
                 .panel
                 .update(cx, |panel, cx| panel.set_source(fitted, full, cx));
         }
         let seen = editing.seen;
-        if editing.grading.is_some() || !seen.changes {
+        if !seen.changes {
+            // Curves draw the histogram of the photo as it is.
+            self.count_histogram(fitted, cx);
+            return;
+        }
+        if editing.grading.is_some() {
             return;
         }
         let graded = |picture: &Picture| {
@@ -1390,15 +1406,51 @@ impl Viewer {
         }
     }
 
-    /// Takes the picture graded of a photo's picture, `made` says which and for which version of
-    /// the edit, which was worked out as `worked_out`.
+    /// Counts the histogram of `fitted`, the photo open's fitted picture as it is, for Curves,
+    /// unless the panel has it or it's being counted.
+    fn count_histogram(&mut self, fitted: Option<Picture>, cx: &mut Context<Self>) {
+        let (Some(editing), Some(fitted)) = (&mut self.editing, fitted) else {
+            return;
+        };
+        let id = fitted.image.id;
+        if editing.histogram_of == Some((id, None)) || editing.counting.is_some() {
+            return;
+        }
+        let count = cx.background_spawn(async move { pictures::histogram(&fitted) });
+        editing.counting = Some(cx.spawn(async move |viewer, cx| {
+            let histogram = count.await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                let Some(editing) = &mut viewer.editing else {
+                    return;
+                };
+                editing.counting = None;
+                // An edit begun meanwhile has a histogram of its own.
+                if let Some(histogram) = histogram.filter(|_| !editing.seen.changes) {
+                    editing.histogram_of = Some((id, None));
+                    editing
+                        .panel
+                        .update(cx, |panel, cx| panel.set_histogram(histogram, cx));
+                }
+            });
+        }));
+    }
+
+    /// Takes the picture graded of a photo's picture, with its histogram, `made` says which and
+    /// for which version of the edit, which was worked out as `worked_out`. The histogram of the
+    /// photo open's fitted picture is for Curves.
     fn graded(
         &mut self,
         made: GradeOf,
         worked_out: (Arc<Pipeline>, Arc<Lut>),
-        picture: Option<Picture>,
+        picture: Option<(Picture, Histogram)>,
         cx: &mut Context<Self>,
     ) {
+        let open_fitted = self
+            .shown
+            .iter()
+            .find(|photo| photo.path == self.state.path())
+            .and_then(|photo| photo.fitted.as_ref())
+            .map(|picture| picture.image.id);
         let Some(editing) = &mut self.editing else {
             return;
         };
@@ -1416,20 +1468,30 @@ impl Viewer {
             let (pipeline, table) = worked_out;
             editing.worked_out = Some((version, pipeline, table));
         }
-        // Only the newest grade of each picture is kept.
-        if let Some(picture) = picture
-            && !editing
+        if let Some((picture, histogram)) = picture {
+            let newer = editing
+                .histogram_of
+                .is_none_or(|(_, of)| of.is_none_or(|of| of <= version));
+            if Some(source) == open_fitted && newer {
+                editing.histogram_of = Some((source, Some(version)));
+                editing
+                    .panel
+                    .update(cx, |panel, cx| panel.set_histogram(histogram, cx));
+            }
+            // Only the newest grade of each picture is kept.
+            if !editing
                 .graded
                 .iter()
                 .any(|graded| graded.source == source && graded.version > version)
-        {
-            editing.graded.retain(|graded| graded.source != source);
-            editing.graded.push(Graded {
-                photo,
-                source,
-                version,
-                picture,
-            });
+            {
+                editing.graded.retain(|graded| graded.source != source);
+                editing.graded.push(Graded {
+                    photo,
+                    source,
+                    version,
+                    picture,
+                });
+            }
         }
         self.prune_graded();
         self.update_grading(cx);
@@ -2009,6 +2071,25 @@ impl Viewer {
         self.editing
             .as_ref()
             .is_some_and(|editing| editing.panel.read(cx).has_thumbnails())
+    }
+
+    /// Whether the edit panel has the photo's histogram, for a test.
+    #[cfg(test)]
+    pub fn has_histogram(&self, cx: &App) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.panel.read(cx).has_histogram())
+    }
+
+    /// The edit panel's color picker of the gradient map's color at `at`, for a test.
+    #[cfg(test)]
+    pub fn gradient_picker(
+        &self,
+        at: usize,
+        cx: &App,
+    ) -> Option<Entity<gpui_kit::component::color_picker::ColorPickerState>> {
+        let editing = self.editing.as_ref()?;
+        Some(editing.panel.read(cx).gradient_picker(at))
     }
 
     /// The longer sides of the pictures the viewer has of the photo open, for a test.
