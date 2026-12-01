@@ -76,7 +76,10 @@ fn read(path: &Path) -> Result<PhotoDetails> {
 
 /// A photo's EXIF data, a TIFF structure, from where its format keeps it. A photo without any
 /// gives `None`, and one whose headers can't be read gives an error.
-fn exif_data<R: BufRead + Seek>(format: ImageFormat, reader: &mut R) -> Result<Option<Vec<u8>>> {
+pub(crate) fn exif_data<R: BufRead + Seek>(
+    format: ImageFormat,
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>> {
     Ok(match format {
         ImageFormat::Jpeg => info::jpeg_headers(reader)?.exif,
         ImageFormat::Png => info::png_headers(reader)?.exif,

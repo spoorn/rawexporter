@@ -206,7 +206,7 @@ fn turned(width: u32, height: u32, orientation: u16) -> (u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::io::Cursor;
 
@@ -227,7 +227,7 @@ mod tests {
     };
 
     /// EXIF data with an orientation and a date taken.
-    fn exif(orientation: u16, taken: &[u8]) -> Vec<u8> {
+    pub(crate) fn exif(orientation: u16, taken: &[u8]) -> Vec<u8> {
         let fields = [
             Field {
                 tag: Tag::Orientation,

@@ -72,6 +72,28 @@ printf '\x00\x01\xf0\x00' | dd of=a6700.hif bs=1 seek=1888 conv=notrunc
 printf '\x00\x04\x60\x08' | dd of=a6700.hif bs=1 seek=4088 conv=notrunc
 ```
 
+## grade-reference.txt
+
+What each of the 38 built-in looks (`crates/core/src/grade/looks.rs`) makes of
+150 colors, at full strength and at 150%. A line is a look's name, the amount,
+and the graded colors as `rrggbb`, in the order of `reference_colors` in
+`looks.rs`: a 5×5×5 grid of the levels 0, 64, 128, 191 and 255, red slowest,
+then saturated colors, skin, sky, foliage, brick and greys. No photo went into
+it.
+
+It was made with the JavaScript prototype the looks were tuned with, its
+`grade.js` and `looks.js`, kept outside the repo in
+`~/.opencode/plan/color-grading-prototype/`: each color graded directly, not
+through a table, and rounded to a whole level. The Rust engine has to come
+within half a level of each, which only the rounding allows.
+
+After a change meant to change what the looks make, check the looks on photos,
+then write it again from the engine:
+
+```bash
+IMANGOE_WRITE_GRADE_REFERENCE=1 cargo test -p imangoe-core reference
+```
+
 ## Adding a fixture
 
 - Keep it small: cut the file after the last part the tests read.

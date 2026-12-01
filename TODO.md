@@ -158,14 +158,6 @@ Ways to do it:
    the size and modified time stay the same. A folder moved whole by a rename
    would need its photos' entries found by path.
 
-## The rename that never replaces, for exports
-
-`export_embedded_jpeg` (`crates/core/src/export.rs`) checks whether its
-output is there, then removes it and renames over it: a file that appears in
-between is replaced unasked. `core::fileops` has a rename that fails instead
-(`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, at any length); the
-export can use it when it becomes the ARW → JPEG action.
-
 ## More of drag and drop
 
 What a drag does now is in `AGENTS.md`. Not done yet:

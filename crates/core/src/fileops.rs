@@ -713,6 +713,46 @@ impl Drop for Staged {
     }
 }
 
+/// Whether a new file took its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    New,
+    /// Something had the name, which stays as it is; nothing was written.
+    NameTaken,
+}
+
+/// Writes `bytes` to a new file at `output`, in a folder that's there, through a temp file beside
+/// it that takes the name with the rename that never replaces: a file cut short never has the
+/// name, and anything that has it, even one made a moment before, stays. The file gets `modified`
+/// as its modified time.
+pub(crate) fn write_new(
+    output: &Path,
+    bytes: &[u8],
+    modified: Option<SystemTime>,
+) -> Result<Written> {
+    let (Some(folder), Some(name)) = (output.parent(), output.file_name()) else {
+        bail!("{} isn't the path of a file", output.display());
+    };
+    let (mut staged, mut file) = Staged::create(folder, name)?;
+    let written = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        if let Some(modified) = modified {
+            file.set_times(FileTimes::new().set_modified(modified))?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    written.with_context(|| format!("unable to write {}", output.display()))?;
+    match rename_no_replace(&staged.path, output) {
+        Ok(()) => {
+            staged.placed = true;
+            Ok(Written::New)
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(Written::NameTaken),
+        Err(error) => Err(error).with_context(|| format!("unable to name {}", output.display())),
+    }
+}
+
 /// The name a file called `name` takes in `folder`: its own first, then with a number added, as
 /// `DSC00001 (2).ARW`.
 fn numbered(folder: &Path, name: &OsStr, number: u32) -> PathBuf {
@@ -1634,6 +1674,28 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&existing).unwrap(), "another photo");
         assert_eq!(fs::read_to_string(&fixture.photo).unwrap(), "the photo");
+    }
+
+    #[test]
+    fn writes_a_new_file_and_never_over_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("DSC00001 edit.jpg");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        assert_eq!(
+            write_new(&output, b"the edit", Some(modified)).unwrap(),
+            Written::New
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"the edit");
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), modified);
+
+        assert_eq!(
+            write_new(&output, b"another", None).unwrap(),
+            Written::NameTaken
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"the edit");
+        // No temp file is left behind either time.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

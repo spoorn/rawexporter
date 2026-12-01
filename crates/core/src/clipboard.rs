@@ -16,8 +16,8 @@
 //! or a HIF, and makes a PNG of a picture pasted into it, too large to send for a full-size photo.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{self, BufReader, Read as _, Write as _};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -29,7 +29,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 
 use crate::export::{self, Job, export_embedded_jpeg};
+use crate::fileops::{self, Written};
 use crate::format::{ImageFormat, open_image};
+use crate::grade::{self, Edit};
 use crate::thumbnail::thumbnail;
 use crate::{heif, metadata};
 
@@ -220,6 +222,32 @@ impl JpegBatch {
     }
 }
 
+/// Copy as JPEG's file of the photo at `path` as `edit` grades it, to share: its full picture, the
+/// right way up, graded, at quality 90, with the photo's standard EXIF, GPS included, Orientation
+/// 1 and the JPEG's size, when it can be read. It goes in `folder`, made if it's missing, as
+/// `DSC00273 edit.jpg`, numbered while that's taken, through a temp file renamed into place, with
+/// the photo's modified time. Only the newest [`JPEGS_KEPT`] stay, the new one among them, unless
+/// the photo is in `folder`. Reads and grades the whole photo, which takes a second or more, so
+/// call it off the UI thread.
+pub fn edited_jpeg_for(path: &Path, edit: &Edit, folder: &Path) -> Result<PathBuf> {
+    let made = (|| -> Result<PathBuf> {
+        fs::create_dir_all(folder)
+            .with_context(|| format!("unable to make {}", folder.display()))?;
+        if !is_in(path, folder) {
+            // What can't be removed now goes another time.
+            let _ = keep_newest(folder, JPEGS_KEPT - 1);
+        }
+        let jpeg = grade::edited_jpeg(path, edit, JPEG_QUALITY)?;
+        let output = grade::edit_name_in(folder, path)?;
+        let modified = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        write_new(&output, &jpeg, modified)?;
+        Ok(output)
+    })();
+    made.with_context(|| format!("unable to make a JPEG of {}", name_of(path)))
+}
+
 /// The folder [`jpeg_for`] puts the JPEGs it makes in: `%TEMP%\imangoe\clipboard`.
 pub fn temp_folder() -> PathBuf {
     std::env::temp_dir().join("imangoe").join("clipboard")
@@ -324,59 +352,14 @@ fn heif_exif(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     Some(encoded.tiff)
 }
 
-/// Writes `bytes` to `output`, whose name is free, through a temp file beside it that's renamed
-/// into place, so a file cut short never has the name, as [`export_embedded_jpeg`] does. It gets
-/// `modified` as its modified time.
+/// Writes `bytes` to `output`, whose name is free, through a temp file beside it that takes the
+/// name without replacing anything, so a file cut short never has it, as [`export_embedded_jpeg`]
+/// does. It gets `modified` as its modified time.
 fn write_new(output: &Path, bytes: &[u8], modified: Option<SystemTime>) -> Result<()> {
-    let folder = output
-        .parent()
-        .ok_or_else(|| anyhow!("{} isn't in a folder", output.display()))?;
-    let name = output
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (temporary, mut file) = temp_file(folder, &name)?;
-    let written = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        if let Some(modified) = modified {
-            file.set_times(FileTimes::new().set_modified(modified))?;
-        }
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("unable to write {}", output.display()));
+    match fileops::write_new(output, bytes, modified)? {
+        Written::New => Ok(()),
+        Written::NameTaken => bail!("{} was made meanwhile", output.display()),
     }
-    if fs::symlink_metadata(output).is_ok() {
-        let _ = fs::remove_file(&temporary);
-        bail!("{} was made meanwhile", output.display());
-    }
-    if let Err(error) = fs::rename(&temporary, output) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("unable to name {}", output.display()));
-    }
-    Ok(())
-}
-
-/// A new temp file in `folder` for one to be named `name`. Its name starts with a dot, as the
-/// browser leaves those out.
-fn temp_file(folder: &Path, name: &str) -> Result<(PathBuf, File)> {
-    for attempt in 0..1000 {
-        let path = folder.join(format!(
-            ".{name}.imangoe-{}-{attempt}.tmp",
-            std::process::id()
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("unable to make a file in {}", folder.display()));
-            }
-        }
-    }
-    bail!("no temporary name is free in {}", folder.display())
 }
 
 /// Whether the file at `path` is in `folder` itself, as far as can be told. When either can't be
@@ -744,6 +727,7 @@ fn png(image: &RgbaImage) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::FileTimes;
     use std::io::Cursor;
 
     use exif::{Field, In, Tag, Value};
@@ -1318,6 +1302,44 @@ mod tests {
         assert_eq!(image::image_dimensions(&jpeg).unwrap(), (320, 212));
         assert!(exif_of(&jpeg).is_err());
         assert_eq!(modified(&jpeg), modified(&hif));
+    }
+
+    #[test]
+    fn the_jpeg_of_an_edit_is_the_graded_picture_with_its_exif() {
+        let dir = tempfile::tempdir().unwrap();
+        let arw = arw_in(dir.path(), "DSC00273.ARW");
+        let folder = dir.path().join("clipboard");
+        let mono = grade::looks()
+            .iter()
+            .find(|look| look.name == "Mono")
+            .unwrap();
+        let edit = Edit::look(mono.grade.clone());
+
+        let jpeg = edited_jpeg_for(&arw, &edit, &folder).unwrap();
+        let again = edited_jpeg_for(&arw, &edit, &folder).unwrap();
+
+        assert_eq!(jpeg, folder.join("DSC00273 edit.jpg"));
+        assert_eq!(
+            again,
+            folder.join("DSC00273 edit (2).jpg"),
+            "never over the last"
+        );
+        // The fixture ends before the full-size JPEG, so its preview is the full picture.
+        let made = image::open(&jpeg).unwrap().into_rgb8();
+        assert_eq!(made.dimensions(), (1616, 1080));
+        assert!(
+            made.pixels().all(|pixel| {
+                let [r, g, b] = pixel.0;
+                r.abs_diff(g) <= 4 && g.abs_diff(b) <= 4
+            }),
+            "black and white"
+        );
+        let exif = exif_of(&jpeg).unwrap();
+        assert_eq!(number(&exif, Tag::Orientation), Some(1));
+        assert_eq!(number(&exif, Tag::PixelXDimension), Some(1616));
+        assert_eq!(text(&exif, Tag::Model), "\"ILCE-6700\"");
+        assert_eq!(text(&exif, Tag::DateTimeOriginal), "2026-08-02 16:10:52");
+        assert_eq!(modified(&jpeg), modified(&arw));
     }
 
     #[test]

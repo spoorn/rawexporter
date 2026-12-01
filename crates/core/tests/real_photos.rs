@@ -16,6 +16,9 @@ use imangoe_core::clipboard::jpeg_for;
 use imangoe_core::details::photo_details;
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
+use imangoe_core::grade::{
+    ChannelOrder, Edit, Grade, Pipeline, SAVE_QUALITY, edit_name_in, looks, save_jpeg,
+};
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::thumbnail::{
     Thumbnail, ThumbnailCache, ThumbnailRequest, preview, thumbnail, thumbnail_with_tile_threads,
@@ -388,6 +391,94 @@ fn viewer_pictures(path: &Path, format: ImageFormat, dimensions: (u32, u32)) -> 
     full
 }
 
+/// Times grading the photo at `path`, whose full picture is `full`, with a palette look and a
+/// setting of the panel's on top: the table, a picture fitted to a 2560x1440 screen and the full
+/// picture through it, the full picture graded exactly, vignette and grain on it, and Save as
+/// JPEG, into `dir`. A JPEG saved without an edit has to look like the photo.
+fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
+    let look = looks()
+        .iter()
+        .find(|look| look.name == "Blockbuster")
+        .unwrap();
+    let mut edit = Edit::look(look.grade.clone());
+    edit.settings.temperature = 10.0;
+    let pipeline = Pipeline::new(&edit);
+    let lut = timed(path, "grading: a table", || Ok(pipeline.lut()));
+
+    let (width, height) = size(full);
+    let scale = (2560.0 / f64::from(width)).min(1440.0 / f64::from(height));
+    let fitted = imageops::thumbnail(
+        &full.image,
+        (f64::from(width) * scale).round() as u32,
+        (f64::from(height) * scale).round() as u32,
+    );
+    let label = format!(
+        "grading: a {}x{} picture through the table",
+        fitted.width(),
+        fitted.height()
+    );
+    let mut pixels = fitted.into_raw();
+    timed(path, &label, || {
+        Ok(lut.apply(&mut pixels, ChannelOrder::Bgra))
+    });
+    let mut pixels = full.image.as_raw().clone();
+    timed(path, "grading: the full picture through the table", || {
+        Ok(lut.apply(&mut pixels, ChannelOrder::Rgba))
+    });
+    let mut pixels = full.image.as_raw().clone();
+    timed(path, "grading: the full picture exactly", || {
+        pipeline.grade_pixels(&mut pixels, ChannelOrder::Rgba);
+        Ok(())
+    });
+    let effects = Pipeline::of(&[Grade {
+        vignette: -25.0,
+        grain: 20.0,
+        ..Grade::default()
+    }]);
+    timed(
+        path,
+        "grading: vignette and grain on the full picture",
+        || {
+            effects.add_effects(
+                &mut pixels,
+                width as usize,
+                height as usize,
+                ChannelOrder::Rgba,
+                1.0,
+            );
+            Ok(())
+        },
+    );
+    drop(pixels);
+
+    let output = edit_name_in(dir, path).unwrap();
+    timed(path, "Save as JPEG with Blockbuster", || {
+        save_jpeg(path, &edit, &output, SAVE_QUALITY)
+    });
+    eprintln!("  {} bytes", fs::metadata(&output).unwrap().len());
+    assert_eq!(image::image_dimensions(&output).unwrap(), (width, height));
+    let exif = Reader::new()
+        .read_from_container(&mut BufReader::new(File::open(&output).unwrap()))
+        .unwrap();
+    let orientation = exif
+        .get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0));
+    assert_eq!(orientation, Some(1), "{}", output.display());
+
+    let unedited = edit_name_in(dir, path).unwrap();
+    save_jpeg(path, &Edit::default(), &unedited, SAVE_QUALITY).unwrap();
+    let photo = thumbnail(path, 256).unwrap();
+    let db = psnr(
+        &photo,
+        &sized_like(thumbnail(&unedited, 256).unwrap(), &photo),
+    );
+    assert!(
+        db > SAME_SHOT_PSNR,
+        "{} saved unedited: {db:.1} dB",
+        path.display()
+    );
+}
+
 /// Goes through every photo in `samples/`, which needs at least one ARW:
 ///
 /// - Each photo gets a thumbnail. One with "portrait" in its name has to come out taller than
@@ -401,6 +492,7 @@ fn viewer_pictures(path: &Path, format: ImageFormat, dimensions: (u32, u32)) -> 
 ///   with one and multiple tile threads. Include the exported JPEG and one PNG made in the temp
 ///   folder from its pixels, so the same shot exercises all four formats.
 /// - Time Copy as JPEG of each ARW and HIF, whose JPEG has to look like the photo.
+/// - Time grading each ARW and HIF, and Save as JPEG, as [`timed_grading`] says.
 #[test]
 #[ignore = "needs full-size photos in samples/"]
 fn handles_the_sample_photos() {
@@ -417,7 +509,11 @@ fn handles_the_sample_photos() {
         };
 
         let made = timed_thumbnail(&path);
-        viewer_pictures(&path, format, full_size(&made));
+        let full = viewer_pictures(&path, format, full_size(&made));
+        if matches!(format, ImageFormat::Arw | ImageFormat::Heif) {
+            timed_grading(&path, &full, dir.path());
+        }
+        drop(full);
         if matches!(format, ImageFormat::Arw | ImageFormat::Heif) {
             // A folder of its own, which Copy as JPEG keeps to its newest few.
             let shared = dir.path().join("shared");

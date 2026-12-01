@@ -10,6 +10,7 @@ pub mod dragdrop;
 pub mod export;
 pub mod fileops;
 pub mod format;
+pub mod grade;
 mod heif;
 pub mod info;
 mod jpeg;

@@ -26,6 +26,9 @@ pub const CHANGED: &str = "it has changed since it was copied, so it stays";
 pub const NOT_SAID: &str =
     "Windows didn't say where it went in the Recycle Bin: restore it from there";
 
+/// Why a file a command made isn't removed once it has changed.
+pub const CHANGED_SINCE_MADE: &str = "it has changed since it was made, so it stays";
+
 /// A change a file command made, which can be undone, and redone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -53,6 +56,14 @@ pub enum Change {
         to: PathBuf,
         stamp: Stamp,
         replaced: Option<Replaced>,
+    },
+    /// A file made where nothing had its name, as Save as JPEG writes one, as `stamp` says it was
+    /// then. Undone, it goes to the Recycle Bin, at `bin` there when Windows said where, and a
+    /// redo puts it back from there.
+    MadeFile {
+        path: PathBuf,
+        stamp: Stamp,
+        bin: Option<PathBuf>,
     },
 }
 
@@ -161,6 +172,7 @@ impl Change {
             | Self::Moved { from, .. }
             | Self::MovedFolder { from, .. } => from,
             Self::Copied { to, .. } => to,
+            Self::MadeFile { path, .. } => path,
         }
     }
 
@@ -173,6 +185,7 @@ impl Change {
                 .collect(),
             Self::MadeFolder(folder) | Self::RemovedFolder(folder) => vec![folder.as_path()],
             Self::Recycled { from, .. } => vec![from.as_path()],
+            Self::MadeFile { path, .. } => vec![path.as_path()],
             Self::Moved { from, to, .. }
             | Self::MovedFolder { from, to }
             | Self::Copied { from, to, .. } => vec![from.as_path(), to.as_path()],
@@ -227,6 +240,8 @@ impl Change {
                     effects.appeared.push(to.clone());
                 }
             }
+            Self::MadeFile { path, .. } if undone => effects.gone.push(path.clone()),
+            Self::MadeFile { path, .. } => effects.appeared.push(path.clone()),
         }
         effects
     }
@@ -298,6 +313,20 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
                 note,
             }
         }
+        Change::MadeFile { path, stamp, .. } => match remove_made(path, stamp, permanently, bin) {
+            Unmade::Recycled(item) => kept(&Change::MadeFile {
+                path: path.clone(),
+                stamp: *stamp,
+                bin: item,
+            }),
+            // Gone for good, or already: there's nothing to bring back.
+            Unmade::Gone => Ran::Done {
+                change: None,
+                note: None,
+            },
+            Unmade::Refused => Ran::Refused,
+            Unmade::Failed(reason) => Ran::Failed(reason),
+        },
     }
 }
 
@@ -399,7 +428,34 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
                 Err(error) => failed(reason(&error)),
             }
         }
+        Change::MadeFile {
+            path,
+            stamp,
+            bin: item,
+        } => {
+            let Some(item) = item else {
+                return Ran::Failed(NOT_SAID.to_owned());
+            };
+            match (bin.restore)(item, path) {
+                Ok(()) => kept(&Change::MadeFile {
+                    path: path.clone(),
+                    stamp: Stamp::read(path).unwrap_or(*stamp),
+                    bin: None,
+                }),
+                Err(error) => Ran::Failed(reason(&error)),
+            }
+        }
     }
+}
+
+/// What making a new file at `path` changed, as Save as JPEG does, for undoing it. Reads its size
+/// and modified time, so call it off the UI thread; `None` when it isn't there to read.
+pub fn made_file(path: &Path) -> Option<Change> {
+    Some(Change::MadeFile {
+        path: path.to_path_buf(),
+        stamp: Stamp::read(path)?,
+        bin: None,
+    })
 }
 
 /// What a step of a paste or a drop changed, as `done` says, for undoing it. Reads a copy's size
@@ -626,6 +682,41 @@ fn remove_copy(to: &Path, stamp: &Stamp, permanently: bool, bin: &RecycleBin) ->
         }
         delete::Outcome::NoRecycleBin => Removal::Refused,
         delete::Outcome::Failed(reason) => Removal::Failed(reason),
+    }
+}
+
+/// What became of a file a command made, which an undo removes.
+enum Unmade {
+    /// It went to the Recycle Bin, at this item there when Windows said where.
+    Recycled(Option<PathBuf>),
+    /// It's gone for good, or was already.
+    Gone,
+    /// Windows wouldn't take it into the Recycle Bin.
+    Refused,
+    Failed(String),
+}
+
+/// Removes the file at `path` a command made, unless it has changed since, as `stamp` says it
+/// was: to the Recycle Bin, or with `permanently`, for good.
+fn remove_made(path: &Path, stamp: &Stamp, permanently: bool, bin: &RecycleBin) -> Unmade {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Unmade::Gone,
+        Err(error) => return Unmade::Failed(io_reason(&error)),
+        Ok(metadata) if !stamp.matches(&metadata) => {
+            return Unmade::Failed(CHANGED_SINCE_MADE.to_owned());
+        }
+        Ok(_) => {}
+    }
+    let outcome = if permanently {
+        (bin.delete_permanently)(path)
+    } else {
+        (bin.recycle)(path)
+    };
+    match outcome {
+        delete::Outcome::Recycled { bin } => Unmade::Recycled(bin),
+        delete::Outcome::Deleted | delete::Outcome::Missing => Unmade::Gone,
+        delete::Outcome::NoRecycleBin => Unmade::Refused,
+        delete::Outcome::Failed(reason) => Unmade::Failed(reason),
     }
 }
 
@@ -1019,6 +1110,69 @@ mod tests {
         assert_eq!(kept_by(gone), change);
         assert!(!to.exists());
         assert!(photo.exists());
+    }
+
+    #[test]
+    fn a_saved_file_undone_goes_to_the_recycle_bin_and_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = TestBin::new();
+        let saved = dir.path().join("DSC00001 edit.jpg");
+        assert_eq!(made_file(&saved), None, "nothing saved yet");
+        fs::write(&saved, "the edit").unwrap();
+        let change = made_file(&saved).unwrap();
+
+        let back = kept_by(undone(&change, &bin));
+
+        assert!(!saved.exists());
+        assert_eq!(bin.names(), ["DSC00001 edit.jpg"]);
+        assert!(matches!(&back, Change::MadeFile { bin: Some(_), .. }));
+        assert_eq!(back.effects(true).gone, std::slice::from_ref(&saved));
+        let again = kept_by(redone(&back, &bin));
+        assert_eq!(read(&saved), "the edit");
+        assert!(bin.names().is_empty());
+        assert_eq!(again, change, "as it was saved");
+        assert_eq!(again.effects(false).appeared, std::slice::from_ref(&saved));
+
+        // Changed since, it stays.
+        fs::write(&saved, "edited again, and longer").unwrap();
+        assert_eq!(
+            undone(&again, &bin),
+            Ran::Failed(CHANGED_SINCE_MADE.to_owned())
+        );
+        assert!(saved.exists());
+    }
+
+    #[test]
+    fn a_saved_file_windows_wont_recycle_is_refused_and_can_be_deleted_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = TestBin::new();
+        let saved = dir.path().join("DSC00001 edit.jpg");
+        fs::write(&saved, "the edit").unwrap();
+        let change = made_file(&saved).unwrap();
+        bin.refuses.set(true);
+
+        assert_eq!(undone(&change, &bin), Ran::Refused);
+        assert!(saved.exists());
+        let gone = with(&bin, |recycle_bin| undo(&change, true, recycle_bin));
+        assert_eq!(
+            gone,
+            Ran::Done {
+                change: None,
+                note: None
+            },
+            "nothing to bring back"
+        );
+        assert!(!saved.exists());
+
+        let Change::MadeFile { stamp, .. } = change else {
+            panic!("made");
+        };
+        let unsaid = Change::MadeFile {
+            path: saved,
+            stamp,
+            bin: None,
+        };
+        assert_eq!(redone(&unsaid, &bin), Ran::Failed(NOT_SAID.to_owned()));
     }
 
     #[test]

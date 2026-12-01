@@ -71,7 +71,9 @@ tool has been removed, and its code is the start of `core`:
 - `crates/core/src/metadata.rs` copies the ARW's standard EXIF fields with
   `kamadak-exif`, dropping MakerNotes.
 - `crates/core/src/export.rs` writes an ARW's embedded JPEG to a file of its
-  own. Nothing calls it yet; it becomes the app's ARW → JPEG action.
+  own, through `fileops::write_new`, never over a file made meanwhile. Copy
+  as JPEG makes an ARW's JPEG with it; it becomes the app's ARW → JPEG action
+  too.
 
 For the explorer, `core` also has:
 
@@ -119,9 +121,11 @@ For the explorer, `core` also has:
   anything there, for Undo and Redo. `rename` and
   `rename_all` (a shot's formats, all or none, undone if one fails) and
   `new_folder` never replace anything, and `name_problem` says why Windows
-  wouldn't take a name. `same_drive`, `same_path` and `is_within` compare
-  paths as Windows does, by their text alone, and `look_at` says what's at a
-  path without Windows asking for a disk that isn't in its drive.
+  wouldn't take a name. `write_new` writes a new file through a temp file
+  that takes its name with the rename that never replaces, for Copy as JPEG,
+  the export and Save as JPEG. `same_drive`, `same_path` and `is_within`
+  compare paths as Windows does, by their text alone, and `look_at` says
+  what's at a path without Windows asking for a disk that isn't in its drive.
 - `crates/core/src/fileops/folders.rs`: moving and copying folders with
   everything in them, for a paste or a drop. `plan_folder` plans one as
   `Step`s. A move on the same drive to a name that's free is one rename
@@ -137,8 +141,10 @@ For the explorer, `core` also has:
 - `crates/core/src/undo.rs`: undoing and redoing what the file commands
   changed. A `Change` is one change: files renamed (a shot's formats
   together), a folder made, a folder a move emptied and removed, a file sent
-  to the Recycle Bin, a file moved or a folder moved whole, or a copy made,
-  with its `Stamp` (size and modified time). A move or copy that replaced a
+  to the Recycle Bin, a file moved or a folder moved whole, a copy made, with
+  its `Stamp` (size and modified time), or a file made, as Save as JPEG
+  writes one (`MadeFile`, from `made_file`), which an undo sends to the
+  Recycle Bin and a redo puts back from there. A move or copy that replaced a
   file keeps where it went in the Recycle Bin (`Replaced`). `undo` and `redo`
   run one, against a `RecycleBin` of closures (recycle, delete for good,
   restore), and say what became of it (`Ran`): done, with the change to keep
@@ -168,17 +174,19 @@ For the explorer, `core` also has:
   makes a JPEG of each photo in `temp_folder`, one at a time (`jpegs_for`
   makes them all, `jpeg_for` one alone): an ARW's camera JPEG with its EXIF,
   or one made of a HIF at quality 90, with its EXIF and Orientation 1; a
-  JPEG or PNG is the photo itself. The same photo copied again gets the JPEG
-  made before, by its name and modified time; an ARW and the HIF of its shot
-  have both the same, so the JFIF segment a JPEG encoded here has, and the
-  camera's lacks, tells theirs apart. The newest `JPEGS_KEPT` stay, and all
-  of the last batch, as a chat app may read a file pasted into it only when
-  the message is sent. `remove_old` clears what's a day old at start, going
-  on Windows by when a file was made, as a JPEG has its photo's modified
-  time. GPUI's own clipboard writes only the registered "PNG" format, which
-  many programs don't paste, and no files. A chat app pasting a 77 MB DIB
-  makes a PNG of it, over Discord's 20 MB: with a file there too, it sends
-  the file instead.
+  JPEG or PNG is the photo itself. `edited_jpeg_for` makes one of a photo as
+  an edit grades it, `DSC00273 edit.jpg`, through `grade::edited_jpeg`, at
+  quality 90, numbered while the name is taken. The same photo copied again
+  gets the JPEG made before, by its name and modified time; an ARW and the
+  HIF of its shot have both the same, so the JFIF segment a JPEG encoded here
+  has, and the camera's lacks, tells theirs apart. The newest `JPEGS_KEPT`
+  stay, and all of the last batch, as a chat app may read a file pasted into
+  it only when the message is sent. `remove_old` clears what's a day old at
+  start, going on Windows by when a file was made, as a JPEG has its photo's
+  modified time. GPUI's own clipboard writes only the registered "PNG"
+  format, which many programs don't paste, and no files. A chat app pasting a
+  77 MB DIB makes a PNG of it, over Discord's 20 MB: with a file there too, it
+  sends the file instead.
 - `crates/core/src/shell.rs`: Show in Explorer (`SHOpenFolderAndSelectItems`,
   or the "explore" verb for a folder alone), Windows' Properties window
   (the "properties" verb, `SHMultiFileProperties` for several), and opening
@@ -239,6 +247,26 @@ For the explorer, `core` also has:
   A request names the file with its listed size and modified time, so a
   changed file is a new request. `preview` reads a quick first picture for
   the viewer without using this cache.
+- `crates/core/src/grade/`: color grading, for the viewer's edit mode, which
+  the app doesn't have yet (the plan is the edit milestone's). A `Grade`
+  holds every setting of the edit panel, and its default changes nothing;
+  `Grade::scaled` is a look at an amount, each setting moved from neutral as
+  far as its slider goes. An `Edit` is a look at its amount, with the panel's
+  settings on top. `Pipeline` works out what each color becomes, each grade a
+  `Stage` in turn (`stage.rs`, the math in `color.rs`): white balance,
+  exposure, contrast, highlights and shadows, the color mixer, the palette
+  pull, vibrance, saturation, color grading, the gradient map, curves and
+  fade. Through `Pipeline::lut`, a 33×33×33 `Lut` applied by tetrahedral
+  interpolation to RGBA or BGRA pixels in place, counting a `Histogram`, it
+  grades the picture on screen; `grade_pixels` grades each pixel exactly, for
+  a JPEG. `add_effects` adds the vignette, measured from the frame, and grain,
+  as faint as it would look shrunk on a picture smaller than the photo. All
+  three use up to eight threads (`in_parallel`). `looks` are the 38 built-in
+  looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
+  anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
+  photo, with its EXIF, Orientation 1 and its modified time. The engine is a
+  port of the JavaScript prototype the looks were tuned with, kept outside the
+  repo in `~/.opencode/plan/color-grading-prototype/`.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, and its modules
@@ -503,8 +531,8 @@ Update this section as code moves:
 
 - `crates/core` (package `imangoe-core`): everything that isn't UI. Format
   detection, decoding, embedded previews, metadata, thumbnail cache, file
-  operations, Windows' drag and drop, conversions. No GUI dependencies, so it
-  builds and tests in WSL.
+  operations, Windows' drag and drop, color grading, conversions. No GUI
+  dependencies, so it builds and tests in WSL.
 - `crates/app` (package `imangoe`): the desktop app. Views, UI state,
   actions and keybindings. All decoding and file I/O goes through `core`.
 
@@ -1213,8 +1241,9 @@ These are original photos. Every action follows these rules:
   card, would be deleted for good without a word. Permanent deletion happens
   only on explicit request, in a dialog that says so, and never to a
   read-only file.
-- Write to a temp file in the destination folder and rename it into place, as
-  `export_embedded_jpeg` in `crates/core/src/export.rs` does. A move across
+- Write to a temp file in the destination folder and rename it into place
+  with the rename that never replaces, as `fileops::write_new` does for Copy
+  as JPEG, `export_embedded_jpeg` and Save as JPEG. A move across
   volumes copies, verifies, then removes the source: `core::fileops` copies
   to a temp file named with a dot, reads it back against the CRC-32 taken
   while copying, gives it the source's modified and created times, renames
@@ -1259,7 +1288,11 @@ These are original photos. Every action follows these rules:
   folder is removed only if the action made it and nothing is in it
   (`remove_dir`). A file a move replaced comes back once the photo has gone
   back; a redo replaces it again, to the Recycle Bin, only if it's as the
-  undo left it.
+  undo left it. A JPEG Save as JPEG made goes as a copy does, and comes back
+  from the Recycle Bin on a redo.
+- An edit never changes the photo: Save as JPEG writes a new JPEG beside it
+  (`grade::save_jpeg`), at a name nothing has, and fails rather than go over
+  a file made meanwhile.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. Delete, Copy as JPEG, Undo
@@ -1396,8 +1429,20 @@ entries stay until trimmed; say so, or clean up only what the check added.
   real_photos -- --ignored --nocapture`. It times the quick preview, fit at
   1920x1080 and 2560x1440, and full resolution. It also compares serial and
   parallel HEIF pixels exactly, and times the exported JPEG and a temporary
-  PNG made from it, and Copy as JPEG of each ARW and HIF. Without
+  PNG made from it, and Copy as JPEG of each ARW and HIF. For each ARW and
+  HIF it times grading too: a table, a picture fitted to 2560x1440 and the
+  full one through it, the full one graded exactly, vignette and grain, and
+  Save as JPEG; a JPEG saved unedited has to look like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
+- Color grading: `tests/fixtures/grade-reference.txt` holds what each
+  built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
+  prototype made them; the engine has to match within half a level, which is
+  the fixture's rounding. After a change meant to change what the looks make,
+  write it again from the engine: `IMANGOE_WRITE_GRADE_REFERENCE=1 cargo test
+  -p imangoe-core reference`. The table (`Lut`) is checked against grading
+  each color exactly: random colors are far more saturated than a photo's,
+  and where a palette pull splits between two colors a few of them come out
+  up to 40 levels off through it, at any size of table worth making.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

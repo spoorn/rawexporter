@@ -1,15 +1,16 @@
 //! Writes the camera-rendered JPEG embedded in an ARW to a file of its own.
 //!
 //! The JPEG is copied byte-for-byte, optionally with the ARW's standard EXIF fields added. It is
-//! written to a temporary file in the destination folder and renamed into place, so a failed
-//! export never leaves a partial file behind.
+//! written to a temporary file in the destination folder and renamed into place with the rename
+//! that never replaces, so a failed export never leaves a partial file behind, and a file that
+//! takes the name meanwhile stays.
 
-use std::fs::{self, FileTimes, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
+use crate::fileops::{self, Written};
 use crate::{arw, jpeg, metadata};
 
 /// An ARW to read, and the path to write its embedded JPEG to.
@@ -45,7 +46,7 @@ pub enum Outcome {
 /// With `preserve_metadata`, the ARW's standard EXIF fields (orientation, capture time, exposure,
 /// lens, GPS and so on) are added to the JPEG; Sony MakerNotes are not. Without it, the output is
 /// exactly the bytes stored in the ARW. The output gets the source's modified time. An existing
-/// output is replaced only when `overwrite` is set.
+/// output is replaced only when `overwrite` is set, and never one made while the JPEG is written.
 pub fn export_embedded_jpeg(
     job: &Job,
     overwrite: bool,
@@ -83,53 +84,18 @@ pub fn export_embedded_jpeg(
         bail!("output path is a directory: {}", job.output.display());
     }
 
-    let name = job
-        .output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("imangoe-output");
-    let mut attempt = 0_u32;
-    let (temporary_path, mut temporary) = loop {
-        if attempt == 1000 {
-            bail!("unable to allocate a temporary output name");
-        }
-        let path = parent.join(format!(
-            ".{name}.imangoe-{}-{attempt}.tmp",
-            std::process::id()
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => break (path, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-            Err(error) => return Err(error).context("unable to create temporary output"),
-        }
-    };
-
-    let write_result = (|| -> Result<()> {
-        temporary.write_all(&output_bytes)?;
-        temporary.flush()?;
-        if let Ok(modified) = fs::metadata(&job.source).and_then(|metadata| metadata.modified()) {
-            temporary.set_times(FileTimes::new().set_modified(modified))?;
-        }
-        temporary.sync_all()?;
-        Ok(())
-    })();
-    drop(temporary);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error).context("unable to write temporary output");
-    }
-
-    if job.output.exists() {
-        if !overwrite {
-            let _ = fs::remove_file(&temporary_path);
-            return Ok(Outcome::Skipped);
-        }
+    if overwrite && fs::symlink_metadata(&job.output).is_ok() {
         fs::remove_file(&job.output)
             .with_context(|| format!("unable to replace {}", job.output.display()))?;
     }
-    if let Err(error) = fs::rename(&temporary_path, &job.output) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error).with_context(|| format!("unable to finalize {}", job.output.display()));
+    let modified = fs::metadata(&job.source)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    match fileops::write_new(&job.output, &output_bytes, modified)? {
+        Written::New => {}
+        // Made while the JPEG was written: it stays.
+        Written::NameTaken if !overwrite => return Ok(Outcome::Skipped),
+        Written::NameTaken => bail!("{} was made meanwhile", job.output.display()),
     }
 
     Ok(Outcome::Exported(Exported {
