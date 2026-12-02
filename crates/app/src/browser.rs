@@ -1157,6 +1157,7 @@ impl Browser {
                 editing: edit.is_some(),
                 whole_shot: edit.is_some_and(|edit| edit.whole_shot),
                 original: edit.is_some_and(|edit| edit.original),
+                looks: edit.is_some_and(|edit| edit.looks),
                 edit_changes: edit.is_some_and(|edit| edit.changes),
                 edit_resettable: edit.is_some_and(|edit| edit.resettable),
                 ..Availability::default()
@@ -1836,7 +1837,8 @@ mod tests {
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
     use crate::viewer::{
-        Adjustments, Control, MixSetting, Picked, TintSetting, ToneRange, open_sections,
+        Adjustments, Control, MAX_CURVE_SIDE, MixSetting, PanelSection, Picked, ROWS_FROM,
+        TintSetting, ToneRange, open_sections,
     };
     use imangoe_core::grade::Band;
 
@@ -6849,14 +6851,14 @@ mod tests {
         window: AnyWindowHandle,
         cx: &mut TestAppContext,
     ) -> Point<Pixels> {
-        let row = bounds_of(("edit-slider", control.index()), window, cx);
+        let bar = bounds_of(("edit-slider-bar", control.index()), window, cx);
         let x = if high {
-            row.right() - px(4.)
+            bar.right() - px(4.)
         } else {
-            row.left() + px(4.)
+            bar.left() + px(4.)
         };
-        // The slider is the row's bottom, under its name.
-        point(x, row.bottom() - px(6.))
+        // The track runs along the slider's middle, beside its name or under it.
+        point(x, bar.center().y)
     }
 
     #[gpui_kit::test]
@@ -7508,7 +7510,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn an_edit_saved_as_a_look_is_picked_renamed_and_deleted_in_my_looks(cx: &mut TestAppContext) {
-        let (_dir, window, browser) = open_editing(&["Looks"], cx);
+        let (_dir, window, browser) = open_editing(&[], cx);
         let my_looks = GROUPS.len();
         act(window, cx, |window, cx| {
             window.click(("edit-look-group", my_looks), cx)
@@ -7833,6 +7835,223 @@ mod tests {
 
         assert_eq!(open_photo(&browser, cx), dir.path().join("DSC00001.png"));
         assert_eq!(thumbnails_of(cx), Some(dir.path().join("DSC00001.png")));
+    }
+
+    /// How wide the edit panel was last drawn.
+    fn panel_width(browser: &Entity<Browser>, cx: &TestAppContext) -> f32 {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer
+                .read(cx)
+                .panel_width(cx)
+                .expect("the edit panel open")
+        })
+    }
+
+    /// Lets what moves on screen come to rest, as a section of the edit panel opening, drawing a
+    /// frame at a time.
+    fn let_motion_rest(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        for _ in 0..100 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("draw the window");
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_panels_edge_drags_it_wider_and_a_double_click_gives_its_width_back(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, window, browser) = open_editing(&["Light", "Curves"], cx);
+        let exposure = Control::Exposure.index();
+        let pane = bounds_of("viewer-picture", window, cx);
+        let grip = bounds_of("edit-panel-grip", window, cx).center();
+        assert_eq!(panel_width(&browser, cx), 340.);
+        // A slider is on one line with its name and value.
+        let row = bounds_of(("edit-slider", exposure), window, cx);
+        let bar = bounds_of(("edit-slider-bar", exposure), window, cx);
+        assert!(bar.left() > row.left() + px(80.), "{bar:?} in {row:?}");
+
+        // Dragged left, the panel is wider and the photo narrower; let go, the width is kept.
+        act(window, cx, |window, cx| {
+            window.drag(grip, point(grip.x - px(200.), grip.y), cx);
+        });
+        assert_eq!(panel_width(&browser, cx), 540.);
+        assert_eq!(cx.read(|cx| AppSettings::get(cx).edit_panel_width), 540);
+        assert_eq!(
+            bounds_of("viewer-picture", window, cx).size.width,
+            pane.size.width - px(200.)
+        );
+        // The curve editor is as large as it gets.
+        assert_eq!(
+            bounds_of("edit-curves", window, cx).size.width,
+            px(MAX_CURVE_SIDE)
+        );
+
+        // It goes no wider than 640, nor narrower than 300, where a slider's name is above it.
+        let grip = bounds_of("edit-panel-grip", window, cx).center();
+        act(window, cx, |window, cx| {
+            window.drag(grip, point(px(10.), grip.y), cx);
+        });
+        assert_eq!(panel_width(&browser, cx), 640.);
+        let grip = bounds_of("edit-panel-grip", window, cx).center();
+        act(window, cx, |window, cx| {
+            window.drag(grip, point(px(990.), grip.y), cx);
+        });
+        assert_eq!(panel_width(&browser, cx), 300.);
+        assert!(panel_width(&browser, cx) < ROWS_FROM);
+        let row = bounds_of(("edit-slider", exposure), window, cx);
+        let bar = bounds_of(("edit-slider-bar", exposure), window, cx);
+        assert!(bar.top() > row.top() + px(12.), "{bar:?} in {row:?}");
+        assert_eq!(cx.read(|cx| AppSettings::get(cx).edit_panel_width), 300);
+
+        // A double-click gives it its default width.
+        act(window, cx, |window, cx| {
+            window.double_click("edit-panel-grip", cx);
+        });
+        assert_eq!(panel_width(&browser, cx), 340.);
+        assert_eq!(cx.read(|cx| AppSettings::get(cx).edit_panel_width), 340);
+    }
+
+    #[gpui_kit::test]
+    fn a_sections_header_sums_up_what_it_changes_and_resets_it_alone(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_editing(&["Light", "Color"], cx);
+        let light = ("edit-section", PanelSection::Light.index());
+        let summary = ("edit-section-summary", PanelSection::Light.index());
+        let reset = ("edit-section-reset", PanelSection::Light.index());
+        let exposure = ("edit-slider", Control::Exposure.index());
+        assert_eq!(says(light, window, cx), "Light");
+        assert!(!shows(reset, window, cx), "nothing to reset");
+
+        click_at(
+            on_slider(Control::Exposure, true, window, cx),
+            1,
+            window,
+            cx,
+        );
+        click_at(
+            on_slider(Control::Contrast, false, window, cx),
+            1,
+            window,
+            cx,
+        );
+        let grade = adjustments(&browser, cx).grade;
+        assert_eq!(says(light, window, cx), "Light (changed)");
+        assert!(!shows(summary, window, cx), "open, its sliders say it");
+
+        // Closed, it says what it changes.
+        act(window, cx, |window, cx| window.click(light, cx));
+        assert!(!shows(exposure, window, cx));
+        assert_eq!(
+            says(summary, window, cx),
+            format!(
+                "Exposure {} · Contrast {}",
+                Control::Exposure.format(grade.exposure),
+                Control::Contrast.format(grade.contrast)
+            )
+        );
+
+        // Its reset puts it back, as a step of its own, and the section stays closed.
+        act(window, cx, |window, cx| window.click(reset, cx));
+        assert_eq!(adjustments(&browser, cx), Adjustments::default());
+        assert_eq!(says(light, window, cx), "Light");
+        assert!(!shows(summary, window, cx));
+        assert!(!shows(exposure, window, cx));
+        assert_eq!(menu("Edit", cx)[0], "Undo Reset Light");
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(adjustments(&browser, cx).grade, grade);
+
+        // Its right-click menu opens it alone.
+        act(window, cx, |window, cx| window.right_click(light, cx));
+        assert_eq!(
+            popup(window, cx),
+            [
+                "Open Only This",
+                "Collapse All",
+                "Expand All",
+                "---",
+                "Reset Light"
+            ]
+        );
+        choose("Open Only This", window, cx);
+        let_motion_rest(window, cx);
+        assert!(shows(exposure, window, cx));
+        let tint = ("edit-slider", Control::Tint.index());
+        assert!(!shows(tint, window, cx), "Color closed");
+
+        // So does a click with Alt held.
+        let color = ("edit-section", PanelSection::Color.index());
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        act(window, cx, |window, cx| {
+            window.click_with_modifiers(color, alt, cx);
+        });
+        let_motion_rest(window, cx);
+        assert!(shows(tint, window, cx));
+        assert!(!shows(exposure, window, cx), "Light closed");
+    }
+
+    #[gpui_kit::test]
+    fn the_photo_shows_the_look_the_pointer_is_on_and_the_looks_fold_away(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        let original = drawn(&browser, cx);
+        let mono = ("edit-look", look_at("Mono"));
+        let black_and_white = GROUPS
+            .iter()
+            .position(|group| *group == "Black & white")
+            .unwrap();
+        act(window, cx, |window, cx| {
+            window.click(("edit-look-group", black_and_white), cx);
+        });
+
+        // On a tile, the photo shows its look, the edit staying as it is.
+        act(window, cx, |window, cx| window.hover(mono, cx));
+        assert!(is_grey(middle(&drawn(&browser, cx))));
+        assert_eq!(
+            says("viewer-previewing", window, cx),
+            "Previewing Mono · click to apply"
+        );
+        assert_eq!(adjustments(&browser, cx), Adjustments::default());
+        assert_eq!(menu("Edit", cx)[0], "(Undo)");
+        // Off the tiles, the photo is as it is again.
+        act(window, cx, |window, cx| window.hover("edit-subject", cx));
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        assert!(!shows("viewer-previewing", window, cx));
+
+        // A click picks it, as the look at the panel's top says.
+        act(window, cx, |window, cx| window.click(mono, cx));
+        assert_eq!(
+            adjustments(&browser, cx).look,
+            Some(Picked::BuiltIn(look_at("Mono")))
+        );
+        assert_eq!(says("edit-look-name", window, cx), "Mono");
+        assert!(!shows("viewer-previewing", window, cx));
+        assert!(is_grey(middle(&drawn(&browser, cx))));
+
+        // L folds the looks to their bar, which names the look, giving the photo the room.
+        act(window, cx, |window, cx| {
+            window.click(("edit-look-group", 0_usize), cx);
+        });
+        let pane = bounds_of("viewer-picture", window, cx);
+        assert!(menu("Edit", cx).contains(&"✓ Show Looks".to_owned()));
+        act(window, cx, |window, cx| window.press("l", cx));
+        assert_eq!(says("looks-strip", window, cx), "Looks, folded");
+        assert_eq!(says("looks-picked", window, cx), "Mono");
+        assert!(bounds_of("viewer-picture", window, cx).size.height > pane.size.height);
+        assert!(!cx.read(|cx| AppSettings::get(cx).looks_strip));
+        assert!(menu("Edit", cx).contains(&"Show Looks".to_owned()));
+
+        // Browse shows them again, at the look picked.
+        act(window, cx, |window, cx| {
+            window.click("edit-browse-looks", cx)
+        });
+        assert_eq!(says("looks-strip", window, cx), "Looks");
+        assert!(cx.read(|cx| AppSettings::get(cx).looks_strip));
+        assert_eq!(says(mono, window, cx), "Mono (picked)");
+        assert!(!shows("edit-browse-looks", window, cx));
     }
 
     #[gpui_kit::test]

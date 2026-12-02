@@ -61,14 +61,18 @@ Redo (Ctrl+Y) go back and forth through what the commands that change files
 did, renames, new folders, deletes, moves, copies, pastes and drops, as a job,
 never over anything, naming what couldn't be undone. The View menu sorts, and
 makes the thumbnails' tiles 3:2, the camera's shape, or square. Edit Photo (E)
-opens an edit panel beside the photo in the viewer: 38 built-in looks, shown
-as thumbnails of the photo, with an Amount, the Light and Color sliders, the
-color mixer, a palette of colors to pull toward, color grading, a gradient map
-of colors picked, curves over the histogram, a vignette and grain, which the
-photo follows as they move; My looks, edits saved as looks of the user's own
-with Save as Look…, kept in the settings; the edit's own Undo and Redo, Show
-Original and Reset; Save as JPEG… beside the photo, which Undo takes back, and
-Copy of the edit as a JPEG. Esc leaves, asking about an edit not yet saved.
+opens an edit panel beside the photo in the viewer, and a strip of looks under
+the photo: 38 built-in looks, shown as thumbnails of the photo, which the
+photo shows while the pointer rests on one, and My looks, edits saved as looks
+of the user's own with Save as Look…, kept in the settings. The strip folds to
+a bar (L). The panel, whose edge drags it wider or narrower, has the look
+picked with its Amount at the top, then the Light and Color sliders, the color
+mixer, a palette of colors to pull toward, color grading, a gradient map of
+colors picked, curves over the histogram, a vignette and grain, which the
+photo follows as they move, each section's header saying what it changes and
+resetting it alone; the edit's own Undo and Redo, Show Original and Reset;
+Save as JPEG… beside the photo, which Undo takes back, and Copy of the edit as
+a JPEG. Esc leaves, asking about an edit not yet saved.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
 side, and saves a JPEG of each; a cell's right-click menu edits that format.
 
@@ -539,14 +543,24 @@ in `crates/app/src/viewer/`:
   far apart on the wheel, the first pulling at 50) or a gradient map's
   (`add_gradient_color`, two to four, evenly spaced, starting from
   `GRADIENT_START` at 100%), and Keep the photo's light are steps of their
-  own. `undo` and `redo` go through them, and `undo_label` names the step,
-  as `Undo Exposure`, or for a section's settings the section, as `Undo Color
-  Mixer`. `version` goes up at every change, for the graded pictures, and
+  own, as is a section's reset (`reset_section`, `Undo Reset Light`). `undo`
+  and `redo` go through them, and `undo_label` names the step, as `Undo
+  Exposure`, or for a section's settings the section, as `Undo Color Mixer`.
+  `version` goes up at every change, for the graded pictures, and
   `changes_anything`, worked out with it through a `Pipeline`, says whether
   the edit changes the photo: a palette without a pull or a mute, a gradient
   map at 0%, a vignette's shape without one, or a look at 0% don't.
   `is_unsaved` says whether leaving would lose an edit that changes the photo
-  and isn't what was last saved (`mark_saved`).
+  and isn't what was last saved (`mark_saved`). `preview` shows other
+  `Adjustments` in the edit's place, as a look tried before it's picked
+  (`with_look`, what picking it would make): the version goes up, the photo
+  is graded with `shown_edit` and `shows_changes`, and any change to the edit
+  ends it; saving, copying and the history go by the edit. The panel's
+  sections are `PanelSection`s: `section_changes` says whether one's settings
+  change the photo, as grading goes by them, `section_is_default` whether
+  they're where they start, and `section_summary` what they change, as
+  `SummaryPart`s of `Swatch`es and words (`summary_text`, `Exposure +0.40 ·
+  Contrast +12`), for its header while it's closed.
 - `my_looks.rs`: My looks, kept in the settings (`SavedLook`): `save`, which
   gives a look an id no look has had (`last_look_id`), as a look deleted may
   still be picked in an edit by its id, `rename` and `delete` through
@@ -560,50 +574,92 @@ in `crates/app/src/viewer/`:
   across to another), dragging one between its neighbors, an end only up and
   down (`moved`), and taking one away, never an end (`removed`).
 - `edit_panel.rs`: `EditPanel`, the panel beside the photo in edit mode,
-  `PANEL_WIDTH` wide, which keeps the `EditState`: a header naming what it
-  edits (`Subject`, which the viewer sets: the file's name, or the shot's
-  with its formats), with Whole shot where the photo has other formats, Show
-  Original and Reset, an `Accordion` of its `PanelSection`s: Looks (None,
-  Previous, the groups as buttons, the group's looks as tiles of 124 by 83,
-  and Amount; the last group, My looks, shows the user's newest first, each
-  tile with Rename… and Delete… in its right-click menu, `context_menu` on a
-  div of its own around it, then Save as Look…, `save_as_look`, which asks
-  for a name with the name dialog's `Rules::Look`), Light, Color, the color
-  mixer (a swatch for each band, the one
-  picked outlined, a band moved dotted, and its three sliders), the palette
-  (each color a hue slider over the colors of the wheel, with a swatch and a
-  button to take it away, Add color, Pull and Mute), color grading (a hue and
-  a strength for each range under a swatch of its tint, and Balance), the
-  gradient map (a strip of its colors, GPUI Kit's `ColorPicker` for each,
-  opening to the left, Add color, Amount, and a `Checkbox` to keep the
-  photo's light), curves (the channel, Reset, and the editor) and effects
-  (the vignette's three sliders and the grain's two), and Done, Copy and Save
-  as JPEG… at the bottom. A closed section draws nothing.
-  Which are open, the look group, the band and the channel are kept for the
-  session in the `PanelLayout` global. A slider's `SliderEvent::Change` sets
-  the edit, and `Release` commits it. A double-click on a row is caught in
-  the capture phase (`pressed`), before the slider's track hears the press,
-  and puts the slider back, but for a hue; the Change that press makes is
-  undone (`resetting`). A picker's `ColorPickerEvent::Change` sets its color
-  at once (`picked`): one picked from its swatches, which close it, is a step
-  of the history then, and one dragged in its sliders once it closes, which
-  the panel observes it for (`picking`). The curve editor is a `canvas`
-  `CURVE_SIDE` square, drawn with `PathBuilder` and quads (`paint_curve`):
-  a grid, the histogram of its channel the viewer gives it
-  (`set_histogram`), luma for RGB, the straight line, the curve as `Curve`
-  works it out, and its points. It takes presses through a hitbox a point's
-  reach wider than itself and `Window::on_mouse_event` (`curve_pressed`,
-  `curve_dragged`, `curve_released`), and draws the points a drag has
-  (`CurveDrag`), so one on the straight line doesn't vanish while dragged.
-  The looks' thumbnails are made in the background of the photo edited's
+  which keeps the `EditState`: a header naming what it edits (`Subject`,
+  which the viewer sets: the file's name, or the shot's with its formats),
+  with Whole shot where the photo has other formats, Show Original and Reset;
+  the look picked (`render_look`: its thumbnail, from `LookThumbnails`, its
+  name and group, Browse while the looks strip is folded, and Amount), then
+  an `Accordion` of its `PanelSection`s: Light, Color, the color mixer (a
+  swatch for each band, the one picked outlined, a band moved dotted, and its
+  three sliders), the palette (each color a hue slider over the colors of the
+  wheel, with a swatch and a button to take it away, Add color, Pull and
+  Mute), color grading (a hue and a strength for each range under a swatch
+  of its tint, and Balance), the gradient map (a strip of its colors, GPUI
+  Kit's `ColorPicker` for each, opening to the left, Add color, Amount, and
+  a `Checkbox` to keep the photo's light), curves (the channel, Reset, and
+  the editor) and effects (the vignette's three sliders and the grain's
+  two), and Done, Copy and Save as JPEG… at the bottom. A closed section
+  draws nothing. Each section's header is an element of the panel's
+  (`render_section_title`, `("edit-section", index)`): its title with a dot
+  while it changes the photo, closed, its summary (`render_summary`,
+  `("edit-section-summary", index)`), and while it isn't where it starts, a
+  reset button (`("edit-section-reset", index)`) whose click stops there, so
+  the header doesn't toggle; its right-click menu has Open Only This,
+  Collapse All, Expand All and Reset, and a click with Alt held opens it
+  alone (`toggled`, by `Window::modifiers`). Which are open, the band and the
+  channel are kept for the session in the `PanelLayout` global.
+  The panel is `width` wide, from the settings, drawn within
+  `EDIT_PANEL_WIDTHS` and leaving the photo `MIN_PHOTO_WIDTH`
+  (`drawn_width`). Its left edge is GPUI Kit's `resize_handle`, straddling
+  it, with a pill of its own that always shows (`grip_appearance`): dragging
+  it (`PanelResize`) sets the width from the pointer (`render_resizing`, a
+  `canvas` following the moves and the release), kept in the settings once
+  let go (`end_resize`), and a double-click gives it its default
+  (`reset_width`). From `ROWS_FROM` wide, a slider is on one line with its
+  name and value, `LABEL_WIDTH` and `VALUE_WIDTH` wide, 4 pixels apart
+  (`between`); narrower, they're above it; the slider itself is
+  `("edit-slider-bar", index)`. A value moved from its start shows brighter.
+  A slider's `SliderEvent::Change` sets the edit, and `Release` commits it. A
+  double-click on a row is caught in the capture phase (`pressed`), before
+  the slider's track hears the press, and puts the slider back, but for a
+  hue; the Change that press makes is undone (`resetting`). A picker's
+  `ColorPickerEvent::Change` sets its color at once (`picked`): one picked
+  from its swatches, which close it, is a step of the history then, and one
+  dragged in its sliders once it closes, which the panel observes it for
+  (`picking`). The curve editor is a `canvas` as wide as the sections'
+  content, from `MIN_CURVE_SIDE` to `MAX_CURVE_SIDE` square (`curve_side`),
+  drawn with `PathBuilder` and quads (`paint_curve`): a grid, the histogram
+  of its channel the viewer gives it (`set_histogram`), luma for RGB, the
+  straight line, the curve as `Curve` works it out, and its points. It takes
+  presses through a hitbox a point's reach wider than itself and
+  `Window::on_mouse_event` (`curve_pressed`, `curve_dragged`,
+  `curve_released`), and draws the points a drag has (`CurveDrag`), so one
+  on the straight line doesn't vanish while dragged. The looks strip's tiles
+  reach it through `choose` and `preview`. Save as Look… asks for a name
+  with the name dialog's `Rules::Look` (`save_as_look`). It tells the viewer
+  through `PanelEvent`: `Edited` whenever the edit, its history or the
+  preview changed, `Done`, `Copy`, `Save`, `WholeShot`, `Browse` (the look's
+  thumbnail or Browse) and `LookSaved`.
+- `look_thumbnails.rs`: `LookThumbnails`, the looks' thumbnails, a model the
+  strip and the panel observe: made in the background of the photo edited's
   fitted picture shrunk to 288 pixels (`set_source`; another photo, as
   another format of the shot edited alone, gets its own), each look alone
-  through its table, My
-  looks' among them; that picture is kept, so a look saved later gets its own
-  (`make_thumbnails_of_mine`), and a look deleted lets go of its.
-  `take_images` hands them over as edit mode ends, for their copies on the
-  GPU to go. It tells the viewer through `PanelEvent`: `Edited` whenever the
-  edit or its history changed, `Done`, `Copy`, `Save` and `WholeShot`.
+  through its table, My looks' among them, the photo as it is for None and
+  the last edit left for Previous; that picture is kept, so a look saved
+  later gets its own (`make_mine`), and a look deleted lets go of its
+  (`forget_mine`). Those let go of wait in `take_retired`, which the viewer's
+  picture canvas drops from the GPU as it draws, and `take_images` hands
+  them all over as edit mode ends.
+- `looks_strip.rs`: `LooksStrip`, the strip under the photo in edit mode: a
+  bar (`BAR_HEIGHT`) with the groups as buttons, `("edit-look-group", at)`,
+  My looks last (`MY_LOOKS_GROUP`), the one holding the look picked marked
+  while another shows, and a button that folds the strip (`looks-fold`);
+  folded, the bar names the look picked instead (`looks-picked`). Under it, a
+  row that scrolls sideways (`looks-tiles`, a `ScrollHandle`) of tiles 96 by
+  64 (`edit-look-none`, `edit-look-previous`, `("edit-look", at)`), and for
+  My looks Save as Look… (`edit-save-look`) and the user's newest first
+  (`("edit-my-look", id)`, Rename… and Delete… in the right-click menu of a
+  div of its own around each). A `Tile` is what one gives: `NoLook`,
+  `Previous` or a `Look`. It tells the viewer through `StripEvent`: `Pick`
+  on a click, `Preview` as the pointer comes onto a tile or leaves them all
+  (`hover`, which waits a moment, `App::defer`, before saying it left, as
+  the next tile says it's entered in the same move), `SaveLook` and `Fold`.
+  The viewer gives it the look picked and whether the edit changes anything
+  (`show_edit`). `browse` shows the group of the look picked with its tile in
+  view, and `show_mine` My looks. The group shown is kept for the session in
+  the `LookGroup` global; whether it's folded is the settings' `looks_strip`
+  (`is_open`). `look_name`, `group_of` and `group_name` name looks and
+  groups for it and for the panel.
 - `unsaved.rs`: the dialog that asks before an edit not saved is left: Save
   as JPEG… (Enter), Discard, or Keep Editing (Esc), its `Answer`.
 
@@ -624,12 +680,22 @@ gives the viewer the folder's entries again whenever they change
 steps on from the photos gone, and after a rename through `renamed`, which
 keeps the photo on screen under its new name.
 
-While editing, the viewer holds an `Editing`: the panel, whether it edits the
-whole shot (`shot`), whether side by side was on (`show_side_by_side` turns it
-on or off for the edit and back after, without the setting), and the shown
-photos' pictures graded (`Graded`, by its photo, the picture it was made of
-and the edit's version). The photo open alone is edited with side by side
-off; the whole shot with it on, every photo shown graded alike. `edit_command`
+While editing, the viewer holds an `Editing`: the panel, the looks strip and
+the looks' thumbnails, made together in `start_editing`, the name of the look
+the photo shows while the pointer is on its tile (`previewing`, which
+`render_previewing` says at the photo's top, `viewer-previewing`), whether it
+edits the whole shot (`shot`), whether side by side was on
+(`show_side_by_side` turns it on or off for the edit and back after, without
+the setting), and the shown photos' pictures graded (`Graded`, by its photo,
+the picture it was made of and the edit's version). The photo and the strip
+are a column beside the panel, so the strip is as wide as the photo, and
+folding it (`show_looks`, from Show Looks, L, or the strip's `Fold`) gives the
+photo the room, measured as the pane is. The strip's `Pick` and `Preview` go
+to the panel (`on_strip_event`), `SaveLook` to its `save_as_look`, and the
+panel's `Browse` opens the strip on the look (`browse_looks`); its
+`LookSaved` has the strip show My looks with the new look's thumbnail. The
+photo open alone is edited with side by side off; the whole shot with it on,
+every photo shown graded alike. `edit_command`
 runs Edit Photo and Edit Whole Shot: it starts editing (`start_editing`),
 switches between the two keeping the edit and its history
 (`switch_editing`), or leaves when it edits as asked already. From the
@@ -637,9 +703,11 @@ right-click menu it takes the photo under the pointer, which `open_shown`
 makes the open one first, as the browser selects (`Showing`). `subject`
 names what's edited, in the panel's header (`update_subject`).
 `update_grading`, run with `update_loading`, grades one picture at a time,
-the newest edit winning: the fitted pictures at every change, the photo
-open's first, and once the edit has kept still for `EDIT_SETTLE_DELAY`
-(150 ms), the pictures zoomed in past Fit, where they're others. A photo that
+the newest edit winning, with what the photo shows (`shown_edit`): a look
+tried in the edit's place is graded as an edit is: the fitted pictures at
+every change, the photo open's first, and once the edit has kept still for
+`EDIT_SETTLE_DELAY` (150 ms), the pictures zoomed in past Fit, where they're
+others. A photo that
 can't be shown isn't graded. The edit's `Pipeline` and table are worked out
 once a version (`worked_out`). `graded_picture` draws each photo's sharpest
 graded for the edit as it is, or else its newest graded, so the last grade
@@ -741,9 +809,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `settings.rs`: the settings (theme, hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size and
-  shape, tree width, whether the viewer showed formats side by side, and
-  where Move by Format last moved each format, with its choice for a name
-  that's taken), and My looks (`SavedLook`: an id, a name and grades),
+  shape, tree width, whether the viewer showed formats side by side, the edit
+  panel's width, `edit_panel_width` within `EDIT_PANEL_WIDTHS`, whether the
+  looks strip was open, `looks_strip`, and where Move by Format last moved
+  each format, with its choice for a name that's taken), and My looks
+  (`SavedLook`: an id, a name and grades),
   kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
   whenever they change. A missing or damaged file gives the defaults;
   unknown fields are ignored and sizes out of range are clamped. A look that
@@ -967,6 +1037,43 @@ mean rewriting `crates/app`.
   .with_state(..)`. A panel's `.size()` is only its starting size. The state
   emits `ResizablePanelEvent::Resized` when a drag ends; read the widths from
   `sizes()`.
+- An edge no `ResizablePanelGroup` owns, as the edit panel's, takes
+  `resize_handle(id, Axis::Horizontal)` (`gpui_kit::component`): a band 9
+  pixels wide straddling its container's left edge, or inside it with
+  `.inside(HandleEdge::..)`, that occludes, sets the cursor and tells its
+  appearance how far the pointer has gone (`ResizeHandleState`: Idle,
+  Hovered, Pressed, Dragging); `with_appearance` draws something of one's
+  own, and draws nothing at rest by default. Its `on_drag(payload, ..)`
+  starts GPUI's drag, whose view should draw `Empty`; what the drag resizes
+  is the caller's, from `Window::on_mouse_event` listeners for the moves and
+  the release registered in a `canvas`'s paint closure, as GPUI Kit's own
+  dock does. A move with the button up means it was let go outside the
+  window. `Window::set_window_cursor_style` in paint keeps the cursor while
+  the pointer is off the band. `on_double_click` comes from
+  `InteractiveElementExt`, and a tooltip goes on it as on any element.
+- An `overflow_x_scroll` element that doesn't scroll up and down takes the
+  mouse wheel's turns as scrolls sideways: the looks strip needs nothing of
+  its own for the wheel. A `ScrollHandle` it `track_scroll`s has
+  `scroll_to_item(index)`, which brings a child into view along either axis,
+  and `set_offset`.
+- `on_hover` (an element with an id) is called as the pointer comes onto the
+  element and goes off it, and when the layout moves under a pointer that
+  stays still. Going from one element to the next, the two calls come in
+  either order within the move: the looks strip waits (`App::defer`) before
+  taking the pointer as off them all. `Context::defer` takes
+  `FnOnce(&mut App)`: update the entity through `cx.weak_entity()` there.
+- `AccordionItem::title` takes any element. A left click anywhere in the
+  item's header toggles it; a button inside the header calls
+  `cx.stop_propagation()` in its click, which also keeps the click from the
+  `Accordion`'s `on_toggle_click`. That runs for any click in the accordion,
+  its content's included, with the items open after it, so look for one
+  that changed; `Window::modifiers` says whether Alt was held. An item opens
+  with a spring: a test steps the clock a frame at a time before it looks at
+  what an item opened shows (`let_motion_rest`). Closing removes what the
+  panel draws only when `.when(open, ..)` adds it.
+- `on_click` is for the primary button alone; a right click is `on_aux_click`
+  and leaves a header or a tile as it is. A `Button` doesn't stop a click
+  from going on to the elements around it.
 - `cx.spawn` from a render runs after the frame is drawn. The Details table
   uses this to read the details of every row a frame asked for in one
   background batch.
@@ -1347,22 +1454,36 @@ mean rewriting `crates/app`.
   way it was left.
 - Edit mode: E, Edit > Edit Photo, the toolbar or the right-click menu opens
   the edit panel to the right of the photo, which shows alone and in the
-  window: Edit leaves full screen, and side by side comes back once editing
-  ends, though the setting stays as it was. Looks first: None, Previous (the
-  last edit left this session, whole) and the 38 built-in looks, by group as
-  buttons, each a thumbnail of the photo with that look alone and its words
-  in a tooltip, then the user's own in the last group, My looks (below);
-  picking one sets Amount to 100%, from 0 to 150%. Then Light
-  (Exposure −3 to +3, Contrast, Highlights, Shadows, Fade) and Color
+  window, and the looks strip under the photo: Edit leaves full screen, and
+  side by side comes back once editing ends, though the setting stays as it
+  was. The strip has the groups of looks as buttons, then a row of tiles,
+  None, Previous (the last edit left this session, whole) and the group's
+  looks, each a thumbnail of the photo with that look alone and its words in
+  a tooltip, the user's own in the last group, My looks (below). The row
+  scrolls sideways, with the mouse wheel too. While the pointer rests on a
+  tile, the photo shows what it would give, as `Previewing Mono · click to
+  apply` says at its top, and the edit stays as it is; a click picks it,
+  setting Amount to 100%, from 0 to 150%. L, Edit > Show Looks or the
+  strip's arrow folds it to its bar, which names the look picked, giving the
+  photo the room; Browse in the panel, or a click on the look's thumbnail
+  there, shows it again at that look's group, as it's left for the next time.
+  The panel starts with the look picked, its name, group and Amount. Then
+  Light (Exposure −3 to +3, Contrast, Highlights, Shadows, Fade) and Color
   (Temperature, Tint, Vibrance, Saturation), which apply on top of the look,
-  so switching looks keeps them. The photo follows a slider as it moves, at
-  Fit through the edit's table, and zoomed in past Fit, the sharper picture
-  is graded once the edit has kept still for 150 ms; the last graded picture
-  stays on screen meanwhile. A double-click on a slider or its name puts it
-  back. Backslash, or the eye in the panel's header, shows the original, and
+  so switching looks keeps them. The panel's left edge has a grip: dragged,
+  it makes the panel 300 to 640 pixels wide, keeping the photo 320, the
+  sliders and the curve editor growing with it; a double-click gives it its
+  340, and the width is kept for the next time. From 316 wide a slider is on
+  one line with its name and value, narrower under them. The photo follows a
+  slider as it moves, at Fit through the edit's table, and zoomed in past
+  Fit, the sharper picture is graded once the edit has kept still for 150 ms;
+  the last graded picture stays on screen meanwhile. A double-click on a
+  slider or its name puts it back. Backslash, or the eye in the panel's
+  header, shows the original, and
   Reset Edit (the arrow beside it) clears everything. Ctrl+Z and Ctrl+Y, and
   the Edit menu's items, as `Undo Exposure`, go through the edit's own steps:
-  one per slider let go, per look picked, Previous or Reset. While editing,
+  one per slider let go, per look picked, Previous, Reset or a section's
+  reset. While editing,
   stepping is off, the arrow keys move the slider that has the keyboard, and
   Formats Side by Side, Full Screen, Rename…, Move to…, Copy to… and Delete…
   are greyed out. Save as JPEG… (Ctrl+S, the panel or the File menu) asks for
@@ -1410,9 +1531,18 @@ mean rewriting `crates/app`.
   color picked, and Keep the photo's light are steps of their own. A
   double-click on a hue leaves it. Raising the gradient map's Amount starts
   it from its two colors; a color picked first starts it at 100%.
-- My looks: Save as Look… (the File menu, or the button in the My looks
-  group, after the built-in looks' groups) asks for a name, `My look` first,
-  numbered while taken, and keeps the edit as a look of the user's own in the
+- A section's header, Light and Color's too, has a dot while its settings
+  change the photo; closed, it says what they change under its name, as
+  `Exposure +0.40 · Contrast +12`, `● Orange · ● Blue` for the bands moved,
+  or `Vignette −20 · Grain 25`. While its settings aren't where they start,
+  a round arrow puts them back, the section staying open or closed: a step
+  of its own, `Undo Reset Light`. A right-click on the header offers Open
+  Only This, Collapse All, Expand All and Reset; Alt with a click opens it
+  alone.
+- My looks: Save as Look… (the File menu, or the tile at the start of the My
+  looks group, after the built-in looks' groups) asks for a name, `My look`
+  first, numbered while taken, and keeps the edit as a look of the user's own
+  in the
   settings: the look it started from at its Amount, and the panel's settings,
   in turn, so at 100% it does what the edit did. A name a built-in look or
   another of My looks has, by any case, is refused. The group shows My looks
@@ -1892,11 +2022,20 @@ entries stay until trimmed; say so, or clean up only what the check added.
   included. The browser's UI tests open a PNG of one color (`to_edit`) and
   press E; `open_to_edit` opens it in a window 1500 high, so the panel's
   Light and Color show without scrolling. `pick_look` clicks a look's group
-  and tile, `click_at` presses and lets go at a point with a click count, as
-  a double-click's second press has, and `on_slider` gives a point near
-  either end of a slider. `drawn` is the picture the viewer draws, graded
-  while editing, `middle` its middle pixel, and `adjustments` the edit the
-  panel has. Save as JPEG writes a real JPEG into the test's folder; the
+  and tile in the looks strip, which is open in the test's settings: in a
+  window 1000 wide, the strip beside a panel 340 wide shows a group's first
+  four looks whole and every group's button but the last's right edge.
+  `click_at`
+  presses and lets go at a point with a click count, as a double-click's
+  second press has, and `on_slider` gives a point near either end of a
+  slider's track (`("edit-slider-bar", index)`), which is beside its name or
+  under it. The panel's edge is dragged with `window.drag`, whose eight steps
+  start GPUI's drag and then move it, and `panel_width` reads how wide it was
+  drawn. The pointer rests on a tile with `window.hover`; a section opened
+  by a click springs open, which `let_motion_rest` lets finish, while closing
+  one removes its sliders at once. `drawn` is the picture the viewer draws,
+  graded while editing, `middle` its middle pixel, and `adjustments` the edit
+  the panel has. Save as JPEG writes a real JPEG into the test's folder; the
   edit's Copy goes to `TestClipboard`, which records it (`edited`). A shot of
   two formats is a JPEG and a PNG of one name (`two_formats`), so nothing
   decodes a full-size photo; `drawn_shown` gives each photo shown's picture.

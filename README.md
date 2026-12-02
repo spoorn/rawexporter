@@ -57,18 +57,36 @@ photo is left.
 
 E, or the sliders button on the viewer's toolbar, opens the edit panel beside
 the photo, to change its colors: darker, warmer, greener, or another mood
-altogether. Pick a look from 38, in groups such as Everyday, Cinematic, Moody,
-Film, Black & white and Duotone, each shown as a thumbnail of your photo, and
-set how strong it is with Amount, up to 150%. Previous gives the last edit you
-made again, whole. The Light sliders (Exposure, Contrast, Highlights, Shadows,
-Fade) and the Color sliders (Temperature, Tint, Vibrance, Saturation) work on
-top of the look, so trying another look keeps them. The photo follows each
-slider as it moves. Double-click a slider, or its name, to put it back;
-Backslash shows the original until pressed again, and Reset Edit clears
-everything. While editing, Ctrl+Z and Ctrl+Y step back and forth through the
-edit's own changes.
+altogether, and the looks in a strip under the photo. Pick a look from 38, in
+groups such as Everyday, Cinematic, Moody, Film, Black & white and Duotone, each
+shown as a thumbnail of your photo; rest the pointer on one and the photo shows
+it until the pointer moves off, and click to keep it. The mouse wheel scrolls
+the strip sideways. Previous gives the last edit you made again, whole. The
+look picked is at the top of the panel, where Amount sets how strong it is, up
+to 150%. L, the strip's arrow or Edit > Show Looks folds the strip to a bar
+naming the look, giving the photo more room, and Browse in the panel, or a
+click on the look's thumbnail there, brings it back at that look. The strip
+stays folded or open for the next time.
 
-More sections below open with a click, and stay open for the next photo:
+The Light sliders (Exposure, Contrast, Highlights, Shadows, Fade) and the Color
+sliders (Temperature, Tint, Vibrance, Saturation) work on top of the look, so
+trying another look keeps them. The photo follows each slider as it moves.
+Double-click a slider, or its name, to put it back; Backslash shows the
+original until pressed again, and Reset Edit clears everything. While editing,
+Ctrl+Z and Ctrl+Y step back and forth through the edit's own changes.
+
+Drag the panel's left edge, which has a grip, to make it wider, with longer
+sliders and a larger curve editor, or narrower, giving the photo the room;
+double-click it for its usual width. It stays that wide for the next time. A
+panel at least 316 pixels wide puts each slider on one line with its name and
+value; a narrower one puts them above it.
+
+More sections below open with a click, and stay open for the next photo. A
+dot by a section's name shows it changes the photo, and closed, it says what
+it changes, such as `Exposure +0.40 · Contrast +12`; its round arrow puts that
+section alone back as it was, a step Ctrl+Z takes back. Right-click a section's
+name to open it alone, open them all or close them all; Alt and a click opens
+it alone too.
 
 - Color mixer: pick one of eight colors, red to magenta, and shift its hue,
   saturation and luminance, as to make skies a deeper blue or greens softer.
@@ -88,10 +106,10 @@ More sections below open with a click, and stay open for the next photo:
   coarse. At Fit, grain looks as it will in the saved JPEG shown at that size.
 
 To use an edit again on other photos, save it as a look: Save as Look… in the
-File menu, or under the last group of looks, My looks, asks for a name. Your
-looks show there, newest first, and apply like the built-in ones, Amount
-included. Right-click one to rename or delete it. They're kept with the app's
-settings, so they're there next time.
+File menu, or at the start of the last group of looks, My looks, asks for a
+name. Your looks show there, newest first, and apply like the built-in ones,
+Amount included. Right-click one to rename or delete it. They're kept with the
+app's settings, so they're there next time.
 
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the
@@ -286,9 +304,10 @@ build artifacts, as `cargo clean` does.
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and shape and
 the folder tree's width, so it opens the same way next time, whether the
-viewer shows formats side by side, where Move by Format last moved each
-format, and the folders Move to… and Copy to… last used. The looks you save
-in the edit panel are kept there too. Thumbnails are kept in
+viewer shows formats side by side, the edit panel's width and whether the
+looks show under the photo, where Move by Format last moved each format, and
+the folders Move to… and Copy to… last used. The looks you save in the edit
+panel are kept there too. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys.

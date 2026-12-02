@@ -1,23 +1,33 @@
-//! The edit panel, to the right of the photo in edit mode. Looks come first: None, Previous, and
-//! the looks of the group picked, each a thumbnail of the photo with that look alone, then the
-//! look's Amount. The last group is My looks, the looks the user saved with Save as Look…, each
-//! with Rename… and Delete… in its right-click menu. Light and Color follow, then the color mixer,
-//! by band, the palette, of up to three colors, color grading, a tint for each range of tones,
-//! the gradient map, of two to four colors picked, curves, drawn over the photo's histogram, and
-//! effects: the vignette and grain. Done, Copy and Save as JPEG… stay at the bottom. Which
-//! sections are open, the look group, the band and the curve's channel stay as they were left
-//! this session.
+//! The edit panel, to the right of the photo in edit mode. At the top is the look picked, with
+//! its thumbnail, its group and its Amount: the looks themselves are in the strip under the photo
+//! ([`super::looks_strip`]), which Browse shows. Light and Color follow, then the color mixer, by
+//! band, the palette, of up to three colors, color grading, a tint for each range of tones, the
+//! gradient map, of two to four colors picked, curves, drawn over the photo's histogram, and
+//! effects: the vignette and grain. Done, Copy and Save as JPEG… stay at the bottom.
+//!
+//! A section's header has a dot while its settings change the photo, and closed, says what they
+//! change, as `Exposure +0.40 · Contrast +12`; its reset button puts them back, a step of the
+//! edit's history of its own. Its right-click menu opens it alone or all of them, or closes them
+//! all, and Alt with a click opens it alone. Which sections are open, the band and the curve's
+//! channel stay as they were left this session.
+//!
+//! The panel's left edge has a grip: dragged, it makes the panel wider or narrower, and the photo
+//! with it, and a double-click gives it its default width. The width is kept in the settings once
+//! the drag ends. From [`ROWS_FROM`] wide, each slider is on one line with its name and value,
+//! narrower under them; the curve editor is as wide as the panel lets it be, up to
+//! [`MAX_CURVE_SIDE`].
 //!
 //! The panel keeps the [`EditState`] and says whenever it changed ([`PanelEvent::Edited`]), for the
 //! viewer to grade the photo again and the menus to follow. A slider changes the edit as it's
 //! dragged, and the edit's history takes a step once it's let go. A double-click on a slider, or
 //! on its name, puts it back where it changes nothing, but for a hue. The viewer's keys, Undo and
-//! Redo among them, reach the panel through its methods.
+//! Redo among them, reach the panel through its methods, and the looks strip's tiles through
+//! [`EditPanel::choose`] and [`EditPanel::preview`].
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState};
 use gpui_kit::component::accordion::Accordion;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -27,52 +37,62 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, InteractiveElementExt as _, Selectable as _,
+    Sizable as _, h_flex, resize_handle, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, DispatchPhase, ElementId,
-    Entity, EventEmitter, FontWeight, Global, HitboxBehavior, Hsla, ImageId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point,
-    RenderImage, Rgba, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div,
-    fill, hsla, img, linear_color_stop, linear_gradient, point, px, quad, size,
+    AnyElement, App, Axis, BorderStyle, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase,
+    Empty, Entity, EventEmitter, FontWeight, Global, HitboxBehavior, Hsla, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Rgba,
+    SharedString, Subscription, TestSupportExt as _, Window, canvas, div, fill, hsla, img,
+    linear_color_stop, linear_gradient, point, px, quad, relative, size,
 };
-use imangoe_core::grade::{Band, Curve, GROUPS, Grade, Histogram, Pipeline, looks};
+use imangoe_core::grade::{Band, Curve, Histogram};
 
+use super::curves;
 use super::edit::{
     Adjustments, Channel, Control, EditState, MAX_GRADIENT_COLORS, MIN_GRADIENT_COLORS, MixSetting,
-    PALETTE_COLORS, Picked, TintSetting, ToneRange,
+    PALETTE_COLORS, PanelSection, SummaryPart, Swatch, TintSetting, ToneRange, band_name,
+    summary_text,
 };
-use super::pictures::{self, Picture};
-use super::{curves, my_looks};
+use super::look_thumbnails::LookThumbnails;
+use super::looks_strip::{self, LooksStrip, Tile};
+use super::my_looks;
 use crate::commands;
 use crate::name_dialog::{self, Request, Rules};
+use crate::settings::{AppSettings, DEFAULT_EDIT_PANEL_WIDTH, EDIT_PANEL_WIDTHS};
 
-/// How wide the panel is, in logical pixels.
-pub const PANEL_WIDTH: f32 = 300.;
-/// The longer side of the picture the looks' thumbnails are made of, in pixels: a tile's width at
-/// twice the scale, and some.
-const THUMBNAIL_SIDE: u32 = 288;
-/// A look's tile, in logical pixels: two to a row, 3:2 as the camera's photos.
-const TILE_WIDTH: f32 = 124.;
-const TILE_HEIGHT: f32 = 83.;
-/// The curve editor's side, in logical pixels.
-const CURVE_SIDE: f32 = 240.;
+/// From this width of the panel up, in logical pixels, a slider is on one line with its name and
+/// value; narrower, they're above it.
+pub const ROWS_FROM: f32 = 316.;
+/// The least room the photo keeps beside the panel, in logical pixels: a narrower window draws
+/// the panel narrower, down to its least width.
+const MIN_PHOTO_WIDTH: f32 = 320.;
+/// How much narrower than the panel its sections' content is: their padding, and the room kept
+/// clear of the scrollbar.
+const CONTENT_INSET: f32 = 36.;
+/// A slider's name and its value on its line, in logical pixels.
+const LABEL_WIDTH: f32 = 88.;
+const VALUE_WIDTH: f32 = 44.;
+/// The curve editor's side, in logical pixels: as wide as the sections' content, within these.
+const MIN_CURVE_SIDE: f32 = 200.;
+pub const MAX_CURVE_SIDE: f32 = 360.;
+/// The look's thumbnail at the top, in logical pixels, 3:2 as the camera's photos.
+const LOOK_WIDTH: f32 = 54.;
+const LOOK_HEIGHT: f32 = 36.;
 /// How far from a curve's point, in logical pixels, a press takes it.
 const POINT_REACH: f32 = 9.;
 /// How far outside the curve editor, in logical pixels, a point is dragged off it.
 const DRAGGED_OFF: f32 = 24.;
 /// How many colors a hue slider's strip is drawn with.
 const HUE_STRIP: usize = 36;
-/// The name of the last group of looks: the user's own.
-const MY_LOOKS: &str = "My looks";
-/// The place of My looks among the groups, after the built-in ones.
-const MY_LOOKS_GROUP: usize = GROUPS.len();
 
 /// What the panel tells the viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelEvent {
-    /// The edit changed, or its history did: the photo and the menus follow.
+    /// The edit changed, or its history did, or what the photo shows in its place: the photo
+    /// and the menus follow.
     Edited,
     /// Done was pressed: edit mode ends, once an unsaved edit has been asked about.
     Done,
@@ -83,6 +103,10 @@ pub enum PanelEvent {
     /// The Whole shot button was pressed: the edit goes to every format of the photo's name, or
     /// back to the photo alone.
     WholeShot,
+    /// The look's thumbnail or Browse was clicked: the looks strip opens on the look picked.
+    Browse,
+    /// The edit was saved as one of My looks, which the looks strip shows then.
+    LookSaved,
 }
 
 /// What the panel edits, as the viewer says: its header names it.
@@ -95,56 +119,12 @@ pub struct Subject {
     pub whole_shot: Option<bool>,
 }
 
-/// The sections of the panel, in order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanelSection {
-    Looks,
-    Light,
-    Color,
-    ColorMixer,
-    Palette,
-    ColorGrading,
-    GradientMap,
-    Curves,
-    Effects,
-}
-
-impl PanelSection {
-    pub const ALL: [Self; 9] = [
-        Self::Looks,
-        Self::Light,
-        Self::Color,
-        Self::ColorMixer,
-        Self::Palette,
-        Self::ColorGrading,
-        Self::GradientMap,
-        Self::Curves,
-        Self::Effects,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Looks => "Looks",
-            Self::Light => "Light",
-            Self::Color => "Color",
-            Self::ColorMixer => "Color mixer",
-            Self::Palette => "Palette",
-            Self::ColorGrading => "Color grading",
-            Self::GradientMap => "Gradient map",
-            Self::Curves => "Curves",
-            Self::Effects => "Effects",
-        }
-    }
-}
-
 /// How the panel was left this session, for the next time it opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
-    /// Which of the sections are open, in [`PanelSection::ALL`]'s order: the first three at
+    /// Which of the sections are open, in [`PanelSection::ALL`]'s order: Light and Color at
     /// first.
-    pub open: [bool; 9],
-    /// The group of looks shown, by its place in `GROUPS`, or after them, My looks.
-    pub group: usize,
+    pub open: [bool; 8],
     /// The color mixer's band shown.
     pub band: Band,
     /// The curve shown.
@@ -154,13 +134,8 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            open: PanelSection::ALL.map(|section| {
-                matches!(
-                    section,
-                    PanelSection::Looks | PanelSection::Light | PanelSection::Color
-                )
-            }),
-            group: 0,
+            open: PanelSection::ALL
+                .map(|section| matches!(section, PanelSection::Light | PanelSection::Color)),
             band: Band::Red,
             channel: Channel::Rgb,
         }
@@ -171,88 +146,6 @@ impl Default for Layout {
 pub struct PanelLayout(pub Layout);
 
 impl Global for PanelLayout {}
-
-/// The thumbnails of the looks, made of a picture of the photo.
-#[derive(Default)]
-struct Thumbnails {
-    /// The photo they're made of, and the picture of it, by its image's id, and its longer side.
-    source: Option<(PathBuf, ImageId, u32)>,
-    /// That picture shrunk, which the thumbnails are made of, and its scale of the photo's full
-    /// size: kept for the looks saved later.
-    small: Option<(Picture, f64)>,
-    /// The photo as it is, for None.
-    none: Option<Arc<RenderImage>>,
-    /// The photo with the last edit left, for Previous.
-    previous: Option<Arc<RenderImage>>,
-    /// Each built-in look's, in the order of `looks()`.
-    looks: Vec<Option<Arc<RenderImage>>>,
-    /// My looks', by their ids, `None` for one that couldn't be made.
-    mine: Vec<(u64, Option<Arc<RenderImage>>)>,
-    making: Option<Task<()>>,
-    /// Making the thumbnails of My looks that have none.
-    making_mine: Option<Task<()>>,
-    /// Thumbnails let go of, whose copies on the GPU go as the panel is next drawn.
-    retired: Vec<Arc<RenderImage>>,
-}
-
-impl Thumbnails {
-    /// Every thumbnail it has, which may have a copy on the GPU.
-    fn all(&mut self) -> Vec<Arc<RenderImage>> {
-        let looks = self.looks.drain(..).flatten();
-        let mine = self.mine.drain(..).filter_map(|(_, image)| image);
-        self.none
-            .take()
-            .into_iter()
-            .chain(self.previous.take())
-            .chain(looks)
-            .chain(mine)
-            .collect()
-    }
-
-    /// The thumbnail of the look of My looks with the id `id`, if it's made.
-    fn of_mine(&self, id: u64) -> Option<Arc<RenderImage>> {
-        self.mine
-            .iter()
-            .find(|(made, _)| *made == id)
-            .and_then(|(_, image)| image.clone())
-    }
-}
-
-/// What a thumbnail-making task made.
-struct Made {
-    /// The picture the thumbnails are made of, which None shows, and its scale of the photo's
-    /// full size.
-    none: Picture,
-    scale: f64,
-    previous: Option<Picture>,
-    looks: Vec<Option<Picture>>,
-    mine: Vec<(u64, Option<Picture>)>,
-}
-
-/// The thumbnails of `looks`, each the grades of one of My looks by its id, made of `small`, a
-/// picture at `scale` of the photo's full size.
-fn thumbnails_of_mine(
-    small: &Picture,
-    scale: f64,
-    looks: &[(u64, Vec<Grade>)],
-) -> Vec<(u64, Option<Picture>)> {
-    looks
-        .iter()
-        .map(|(id, grades)| {
-            let pipeline = Pipeline::of(grades);
-            let picture = pictures::graded(small, &pipeline, &pipeline.lut(), scale);
-            (*id, picture.map(|(picture, _)| picture))
-        })
-        .collect()
-}
-
-/// The grades of each of My looks, by its id.
-fn grades_of_mine(cx: &App) -> Vec<(u64, Vec<Grade>)> {
-    my_looks::mine(cx)
-        .iter()
-        .map(|look| (look.id, look.grades.clone()))
-        .collect()
-}
 
 /// A point of a curve being dragged.
 struct CurveDrag {
@@ -265,6 +158,29 @@ struct CurveDrag {
     /// The points as the drag has them now, which the editor draws, the point dragged off
     /// gone.
     now: Vec<[f32; 2]>,
+}
+
+/// What a drag of the panel's edge carries. It draws nothing: the edge is what moves.
+#[derive(Clone)]
+struct PanelResize;
+
+impl Render for PanelResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// The width the panel is drawn at, wanting `width`, in a window `window` wide: within its range,
+/// and leaving the photo [`MIN_PHOTO_WIDTH`], but never narrower than its least.
+pub fn drawn_width(width: f32, window: f32) -> f32 {
+    let (least, most) = (
+        *EDIT_PANEL_WIDTHS.start() as f32,
+        *EDIT_PANEL_WIDTHS.end() as f32,
+    );
+    width
+        .clamp(least, most)
+        .min((window - MIN_PHOTO_WIDTH).max(least))
+        .round()
 }
 
 pub struct EditPanel {
@@ -282,12 +198,19 @@ pub struct EditPanel {
     resetting: Option<Control>,
     /// The last edit left this session, for Previous.
     previous: Option<Adjustments>,
-    thumbnails: Thumbnails,
+    /// The looks' thumbnails, for the look's at the top.
+    thumbnails: Entity<LookThumbnails>,
     /// How many of the photo's pixels have each level, as edited: what Curves draws behind.
     histogram: Option<Histogram>,
     curve_drag: Option<CurveDrag>,
     /// A job is under way, so saving and copying wait.
     busy: bool,
+    /// How wide the panel is to be, in logical pixels, as its edge was left.
+    width: f32,
+    /// How wide it was last drawn: narrower than `width` in a window too narrow for both.
+    drawn: f32,
+    /// Its edge is being dragged.
+    resizing: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -295,16 +218,22 @@ impl EventEmitter<PanelEvent> for EditPanel {}
 
 impl EditPanel {
     /// A panel for an edit that changes nothing yet, offering `previous`, the last edit left, for
-    /// Previous. With `busy`, a job holds back saving and copying.
+    /// Previous, with the look's thumbnail from `thumbnails`. With `busy`, a job holds back
+    /// saving and copying.
     pub fn new(
         previous: Option<Adjustments>,
+        thumbnails: Entity<LookThumbnails>,
         busy: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let state = EditState::default();
         let mut sliders = Vec::new();
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = vec![
+            cx.observe(&thumbnails, |_, _, cx| cx.notify()),
+            // The strip folded or opened, which Browse follows, and My looks renamed.
+            cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
+        ];
         for control in Control::all() {
             let (min, max) = control.range();
             let slider = cx.new(|_| {
@@ -355,6 +284,7 @@ impl EditPanel {
             .try_global::<PanelLayout>()
             .map(|layout| layout.0)
             .unwrap_or_default();
+        let width = AppSettings::get(cx).edit_panel_width as f32;
         Self {
             state,
             subject: Subject::default(),
@@ -364,10 +294,13 @@ impl EditPanel {
             layout,
             resetting: None,
             previous: previous.filter(Adjustments::changes_anything),
-            thumbnails: Thumbnails::default(),
+            thumbnails,
             histogram: None,
             curve_drag: None,
             busy,
+            width,
+            drawn: width,
+            resizing: false,
             _subscriptions: subscriptions,
         }
     }
@@ -422,6 +355,18 @@ impl EditPanel {
         self.edited(window, cx);
     }
 
+    /// Puts the settings of `section` back where they start, as a step of the edit's history.
+    fn reset_section(
+        &mut self,
+        section: PanelSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.reset_section(section) {
+            self.edited(window, cx);
+        }
+    }
+
     /// Shows the original in place of the edit, or the edit again.
     pub fn toggle_original(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_original();
@@ -429,14 +374,37 @@ impl EditPanel {
         cx.notify();
     }
 
-    /// Picks a look, or none.
-    fn pick_look(&mut self, look: Option<Picked>, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.pick_look(look);
+    /// Takes what a tile of the looks strip gives: no look, the last edit left, whole, or a look,
+    /// at 100% with the sliders kept.
+    pub fn choose(&mut self, tile: &Tile, window: &mut Window, cx: &mut Context<Self>) {
+        match tile {
+            Tile::NoLook => self.state.pick_look(None),
+            Tile::Look(look) => self.state.pick_look(Some(look.clone())),
+            Tile::Previous => match &self.previous {
+                Some(previous) => self.state.apply(previous),
+                None => return,
+            },
+        }
         self.edited(window, cx);
     }
 
+    /// Shows the photo with what `tile` would give the edit, while the pointer is on it in the
+    /// looks strip, or the edit again with `None`. The edit stays as it is.
+    pub fn preview(&mut self, tile: Option<&Tile>, cx: &mut Context<Self>) {
+        let now = self.state.adjustments();
+        let preview = match tile {
+            None => None,
+            Some(Tile::NoLook) => Some(now.with_look(None)),
+            Some(Tile::Look(look)) => Some(now.with_look(Some(look.clone()))),
+            Some(Tile::Previous) => self.previous.clone(),
+        };
+        if self.state.preview(preview) {
+            cx.emit(PanelEvent::Edited);
+        }
+    }
+
     /// Asks for a name, then saves the edit as one of My looks, as a look of its own: what it
-    /// does at 100% is what the edit does. The My looks group shows it then.
+    /// does at 100% is what the edit does. The looks strip shows My looks then.
     pub fn save_as_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.changes_anything() {
             return;
@@ -457,87 +425,11 @@ impl EditPanel {
             request,
             move |named, _, cx| {
                 my_looks::save(named.name, grades.clone(), cx);
-                let _ = panel.update(cx, |panel, cx| panel.saved_look(cx));
+                let _ = panel.update(cx, |_, cx| cx.emit(PanelEvent::LookSaved));
             },
             window,
             cx,
         );
-    }
-
-    /// A look of My looks was saved: the Looks section shows My looks, the newest first, with
-    /// its thumbnail once it's made.
-    fn saved_look(&mut self, cx: &mut Context<Self>) {
-        self.layout.group = MY_LOOKS_GROUP;
-        self.layout.open[PanelSection::Looks as usize] = true;
-        self.keep_layout(cx);
-        self.make_thumbnails_of_mine(cx);
-    }
-
-    /// Asks for a new name for the look of My looks with the id `id`.
-    fn rename_look(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let mine = my_looks::mine(cx);
-        let Some(look) = mine.iter().find(|look| look.id == id) else {
-            return;
-        };
-        let request = Request {
-            title: "Rename Look",
-            name: look.name.clone(),
-            extension: None,
-            others: Vec::new(),
-            taken: my_looks::names_taken(mine, Some(id)),
-            confirm: "Rename",
-            rules: Rules::Look,
-        };
-        let panel = cx.weak_entity();
-        name_dialog::open_dialog(
-            request,
-            move |named, _, cx| {
-                my_looks::rename(id, named.name, cx);
-                let _ = panel.update(cx, |_, cx| cx.notify());
-            },
-            window,
-            cx,
-        );
-    }
-
-    /// Asks before deleting the look of My looks with the id `id`.
-    fn delete_look(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = my_looks::mine(cx)
-            .iter()
-            .find(|look| look.id == id)
-            .map(|look| look.name.clone())
-        else {
-            return;
-        };
-        let panel = cx.weak_entity();
-        my_looks::ask_to_delete(
-            &name,
-            move |_, cx| {
-                my_looks::delete(id, cx);
-                let _ = panel.update(cx, |panel, cx| panel.deleted_look(id, cx));
-            },
-            window,
-            cx,
-        );
-    }
-
-    /// The look of My looks with the id `id` was deleted: its thumbnail goes. An edit made with
-    /// it stays as it is.
-    fn deleted_look(&mut self, id: u64, cx: &mut Context<Self>) {
-        let thumbnails = &mut self.thumbnails;
-        if let Some(at) = thumbnails.mine.iter().position(|(made, _)| *made == id) {
-            let (_, image) = thumbnails.mine.remove(at);
-            thumbnails.retired.extend(image);
-        }
-        cx.notify();
-    }
-
-    /// Takes the last edit left, whole.
-    fn apply_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(previous) = self.previous.clone() {
-            self.state.apply(&previous);
-            self.edited(window, cx);
-        }
     }
 
     /// The edit changed other than by a slider: the sliders and the color pickers show it, and
@@ -689,6 +581,112 @@ impl EditPanel {
         cx.notify();
     }
 
+    /// The sections were opened or closed by their headers, `open` being those open now: with
+    /// Alt held, the section clicked is the only one open.
+    fn toggled(&mut self, open: &[usize], window: &Window, cx: &mut Context<Self>) {
+        let before = self.layout.open;
+        let mut now = [false; PanelSection::ALL.len()];
+        for &at in open {
+            if let Some(section) = now.get_mut(at) {
+                *section = true;
+            }
+        }
+        if window.modifiers().alt
+            && let Some(clicked) = (0..now.len()).find(|&at| before[at] != now[at])
+        {
+            now = [false; PanelSection::ALL.len()];
+            now[clicked] = true;
+        }
+        if now != before {
+            self.layout.open = now;
+            self.keep_layout(cx);
+        }
+    }
+
+    /// Opens the section at `at` alone, as its header's right-click menu does.
+    fn open_alone(&mut self, at: usize, cx: &mut Context<Self>) {
+        self.layout.open = std::array::from_fn(|each| each == at);
+        self.keep_layout(cx);
+    }
+
+    /// Opens every section, or closes them all.
+    fn open_all(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.layout.open = [open; PanelSection::ALL.len()];
+        self.keep_layout(cx);
+    }
+
+    /// A drag of the panel's edge began.
+    fn start_resize(&mut self, cx: &mut Context<Self>) {
+        self.resizing = true;
+        cx.notify();
+    }
+
+    /// The pointer moved while the panel's edge is dragged: the panel is `width` wide, from the
+    /// edge to the window's right, within what it may be.
+    fn resize_to(
+        &mut self,
+        width: Pixels,
+        pressed: Option<MouseButton>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Let go of outside the window, the button can come up without an event to say so.
+        if pressed != Some(MouseButton::Left) {
+            self.end_resize(cx);
+            return;
+        }
+        let width = drawn_width(width.as_f32(), window.viewport_size().width.as_f32());
+        if width != self.width {
+            self.width = width;
+            cx.notify();
+        }
+    }
+
+    /// The panel's edge was let go: its width is kept in the settings.
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if !self.resizing {
+            return;
+        }
+        self.resizing = false;
+        self.keep_width(cx);
+        cx.notify();
+    }
+
+    /// Gives the panel its default width, as a double-click on its edge does.
+    fn reset_width(&mut self, cx: &mut Context<Self>) {
+        self.width = DEFAULT_EDIT_PANEL_WIDTH as f32;
+        self.keep_width(cx);
+        cx.notify();
+    }
+
+    /// Keeps the panel's width in the settings, for the next time edit mode opens.
+    fn keep_width(&self, cx: &mut Context<Self>) {
+        let width = self.width.round() as u32;
+        AppSettings::update(cx, |settings| settings.edit_panel_width = width);
+    }
+
+    /// How wide the panel was last drawn, for a test.
+    #[cfg(test)]
+    pub fn drawn_width(&self) -> f32 {
+        self.drawn
+    }
+
+    /// Whether a slider is on one line with its name and value at the width drawn.
+    fn rows(&self) -> bool {
+        self.drawn >= ROWS_FROM
+    }
+
+    /// The room between sliders one under another: a little where each is on one line, or else
+    /// `stacked`, as their names above them take room of their own.
+    fn between(&self, stacked: Pixels) -> Pixels {
+        if self.rows() { px(4.) } else { stacked }
+    }
+
+    /// The curve editor's side at the width drawn.
+    fn curve_side(&self) -> f32 {
+        (self.drawn - CONTENT_INSET).clamp(MIN_CURVE_SIDE, MAX_CURVE_SIDE)
+    }
+
     /// A press in the curve editor, which is at `bounds` in the window: a double-click on a
     /// point takes it away; a press on one drags it, and anywhere else adds one there to drag.
     fn curve_pressed(
@@ -778,154 +776,6 @@ impl EditPanel {
         }
     }
 
-    /// Makes the looks' thumbnails of `source`, a picture of the photo at `photo`, whose full size
-    /// has `full_side` pixels on its longer side, unless they're made of a picture of it as good
-    /// already. Another photo, as another format of the shot, gets thumbnails of its own.
-    pub fn set_source(
-        &mut self,
-        photo: &Path,
-        source: &Picture,
-        full_side: u32,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((made_of, id, side)) = &self.thumbnails.source
-            && made_of == photo
-            && (*id == source.image.id || *side >= THUMBNAIL_SIDE || source.side <= *side)
-        {
-            return;
-        }
-        self.thumbnails.source = Some((photo.to_path_buf(), source.image.id, source.side));
-        let source = source.clone();
-        let previous = self.previous.as_ref().map(Adjustments::edit);
-        let mine = grades_of_mine(cx);
-        let make = cx.background_spawn(async move {
-            let small = pictures::shrink(&source, THUMBNAIL_SIDE)?;
-            let scale = f64::from(small.side) / f64::from(full_side.max(1));
-            let previous = previous.and_then(|edit| {
-                let pipeline = Pipeline::new(&edit);
-                pictures::graded(&small, &pipeline, &pipeline.lut(), scale)
-                    .map(|(picture, _)| picture)
-            });
-            let looks = pictures::look_grades()
-                .iter()
-                .map(|(pipeline, table)| {
-                    pictures::graded(&small, pipeline, table, scale).map(|(picture, _)| picture)
-                })
-                .collect();
-            let mine = thumbnails_of_mine(&small, scale, &mine);
-            Some(Made {
-                none: small,
-                scale,
-                previous,
-                looks,
-                mine,
-            })
-        });
-        // What was being made of the picture before goes with it.
-        self.thumbnails.making_mine = None;
-        self.thumbnails.making = Some(cx.spawn(async move |panel, cx| {
-            let made = make.await;
-            let _ = panel.update(cx, |panel, cx| {
-                panel.thumbnails.making = None;
-                if let Some(made) = made {
-                    panel.take_thumbnails(made);
-                    // Looks saved meanwhile.
-                    panel.make_thumbnails_of_mine(cx);
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    fn take_thumbnails(&mut self, made: Made) {
-        let old = self.thumbnails.all();
-        self.thumbnails.retired.extend(old);
-        self.thumbnails.small = Some((made.none.clone(), made.scale));
-        self.thumbnails.none = Some(made.none.image);
-        self.thumbnails.previous = made.previous.map(|picture| picture.image);
-        self.thumbnails.looks = made
-            .looks
-            .into_iter()
-            .map(|picture| picture.map(|picture| picture.image))
-            .collect();
-        self.thumbnails.mine = made
-            .mine
-            .into_iter()
-            .map(|(id, picture)| (id, picture.map(|picture| picture.image)))
-            .collect();
-    }
-
-    /// Makes the thumbnails of My looks that have none, of the picture the others were made of,
-    /// unless they're being made already.
-    fn make_thumbnails_of_mine(&mut self, cx: &mut Context<Self>) {
-        let thumbnails = &self.thumbnails;
-        if thumbnails.making.is_some() || thumbnails.making_mine.is_some() {
-            return;
-        }
-        let Some((small, scale)) = thumbnails.small.clone() else {
-            return;
-        };
-        let wanted: Vec<(u64, Vec<Grade>)> = grades_of_mine(cx)
-            .into_iter()
-            .filter(|(id, _)| !thumbnails.mine.iter().any(|(made, _)| made == id))
-            .collect();
-        if wanted.is_empty() {
-            return;
-        }
-        let make = cx.background_spawn(async move { thumbnails_of_mine(&small, scale, &wanted) });
-        self.thumbnails.making_mine = Some(cx.spawn(async move |panel, cx| {
-            let made = make.await;
-            let _ = panel.update(cx, |panel, cx| {
-                panel.thumbnails.making_mine = None;
-                let kept: Vec<u64> = my_looks::mine(cx).iter().map(|look| look.id).collect();
-                for (id, picture) in made {
-                    let image = picture.map(|picture| picture.image);
-                    if kept.contains(&id) {
-                        panel.thumbnails.mine.push((id, image));
-                    } else {
-                        // Deleted while it was made.
-                        panel.thumbnails.retired.extend(image);
-                    }
-                }
-                // Looks saved meanwhile.
-                panel.make_thumbnails_of_mine(cx);
-                cx.notify();
-            });
-        }));
-    }
-
-    /// Lets go of every thumbnail, as edit mode ends, and hands them over: their copies on the
-    /// GPU are for the caller to free.
-    pub fn take_images(&mut self) -> Vec<Arc<RenderImage>> {
-        self.thumbnails.making = None;
-        let mut images = std::mem::take(&mut self.thumbnails.retired);
-        images.extend(self.thumbnails.all());
-        images
-    }
-
-    /// Whether the thumbnails of None and every look are made, for a test.
-    #[cfg(test)]
-    pub fn has_thumbnails(&self) -> bool {
-        self.thumbnails.none.is_some()
-            && !self.thumbnails.looks.is_empty()
-            && self.thumbnails.looks.iter().all(Option::is_some)
-    }
-
-    /// Whether the thumbnail of the look of My looks with the id `id` is made, for a test.
-    #[cfg(test)]
-    pub fn has_thumbnail_of_mine(&self, id: u64) -> bool {
-        self.thumbnails.of_mine(id).is_some()
-    }
-
-    /// The photo the looks' thumbnails are made of, for a test.
-    #[cfg(test)]
-    pub fn thumbnails_of(&self) -> Option<&Path> {
-        self.thumbnails
-            .source
-            .as_ref()
-            .map(|(photo, ..)| photo.as_path())
-    }
-
     /// The color picker of the gradient map's color at `at`, for a test to pick with.
     #[cfg(test)]
     pub fn gradient_picker(&self, at: usize) -> Entity<ColorPickerState> {
@@ -1010,238 +860,84 @@ impl EditPanel {
             )
     }
 
-    fn render_looks(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The look picked, at the top: its thumbnail, its name and group, Browse while the looks
+    /// strip is folded, and its Amount. The thumbnail shows the look in the strip too.
+    fn render_look(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         let look = self.state.look();
-        let thumbnails = &self.thumbnails;
-        let fixed = h_flex()
-            .gap_2()
-            .child(self.render_tile(
-                "edit-look-none",
-                "None".into(),
-                thumbnails.none.clone(),
-                look.is_none(),
-                true,
-                Some("The photo as it is, with the sliders".into()),
-                cx.listener(|panel, _: &ClickEvent, window, cx| panel.pick_look(None, window, cx)),
-                cx,
-            ))
-            .child(self.render_tile(
-                "edit-look-previous",
-                "Previous".into(),
-                thumbnails.previous.clone(),
-                false,
-                self.previous.is_some(),
-                Some("The last edit, whole".into()),
-                cx.listener(|panel, _: &ClickEvent, window, cx| panel.apply_previous(window, cx)),
-                cx,
-            ));
-        let names = GROUPS.iter().copied().chain([MY_LOOKS]);
-        let groups = h_flex()
-            .flex_wrap()
-            .gap_1()
-            .children(names.enumerate().map(|(at, group)| {
-                Button::new(("edit-look-group", at))
-                    .label(group)
-                    .ghost()
-                    .xsmall()
-                    .selected(at == self.layout.group)
-                    .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
-                        panel.layout.group = at;
-                        panel.keep_layout(cx);
-                    }))
-            }));
-        let tiles = if self.layout.group == MY_LOOKS_GROUP {
-            self.render_my_looks(cx).into_any_element()
-        } else {
-            let group = GROUPS.get(self.layout.group).copied().unwrap_or(GROUPS[0]);
-            let in_group = looks()
-                .iter()
-                .enumerate()
-                .filter(|(_, each)| each.group == group)
-                .map(|(at, each)| {
-                    let image = thumbnails.looks.get(at).cloned().flatten();
-                    self.render_tile(
-                        ElementId::from(("edit-look", at)),
-                        each.name.into(),
-                        image,
-                        look == Some(&Picked::BuiltIn(at)),
-                        true,
-                        Some(each.does.into()),
-                        cx.listener(move |panel, _: &ClickEvent, window, cx| {
-                            panel.pick_look(Some(Picked::BuiltIn(at)), window, cx);
-                        }),
-                        cx,
-                    )
-                });
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(in_group)
-                .into_any_element()
+        let name = looks_strip::look_name(look, cx);
+        let group = match look.and_then(looks_strip::group_of) {
+            Some(group) => format!("Look · {}", looks_strip::group_name(group)),
+            None => "No look".to_owned(),
         };
+        let image = self.thumbnails.read(cx).of(look);
+        let thumbnail = div()
+            .id("edit-look-thumbnail")
+            .flex_none()
+            .w(px(LOOK_WIDTH))
+            .h(px(LOOK_HEIGHT))
+            .rounded(theme.radius)
+            .bg(theme.muted)
+            .overflow_hidden()
+            .cursor_pointer()
+            .tooltip(|window, cx| Tooltip::new("Show it among the looks").build(window, cx))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PanelEvent::Browse)))
+            .children(image.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)));
+        let browse = (!LooksStrip::is_open(cx)).then(|| {
+            Button::new("edit-browse-looks")
+                .label("Browse")
+                .outline()
+                .xsmall()
+                .tooltip(commands::tooltip("Show Looks"))
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PanelEvent::Browse)))
+        });
         v_flex()
-            .gap_3()
-            .child(fixed)
-            .child(groups)
-            .child(tiles)
+            .flex_none()
+            .gap_1()
+            .px_3()
+            .pt_2p5()
+            .pb_1p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .child(thumbnail)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("edit-look-name")
+                                    .test_support()
+                                    .aria_label(name.clone())
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(group),
+                            ),
+                    )
+                    .children(browse),
+            )
             .child(self.render_slider(Control::Amount, cx))
     }
 
-    /// My looks, the newest first, each with Rename… and Delete… in its right-click menu, or
-    /// while there are none, what they're for; then Save as Look….
-    fn render_my_looks(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let picked = match self.state.look() {
-            Some(Picked::Mine { id, .. }) => Some(*id),
-            _ => None,
-        };
-        let panel = cx.weak_entity();
-        let mine = my_looks::mine(cx);
-        let tiles = mine.iter().rev().map(|look| {
-            let id = look.id;
-            let grades: Arc<[Grade]> = look.grades.clone().into();
-            let name = SharedString::from(look.name.clone());
-            let tile = self.render_tile(
-                ("edit-my-look", id as usize),
-                name.clone(),
-                self.thumbnails.of_mine(id),
-                picked == Some(id),
-                true,
-                Some(name),
-                cx.listener(move |panel, _: &ClickEvent, window, cx| {
-                    let look = Picked::Mine {
-                        id,
-                        grades: grades.clone(),
-                    };
-                    panel.pick_look(Some(look), window, cx);
-                }),
-                cx,
-            );
-            let panel = panel.clone();
-            div()
-                .id(("edit-my-look-menu", id as usize))
-                .child(tile)
-                .context_menu(move |menu, _, _| {
-                    let (rename, delete) = (panel.clone(), panel.clone());
-                    menu.item(
-                        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
-                            let _ =
-                                rename.update(cx, |panel, cx| panel.rename_look(id, window, cx));
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
-                            let _ =
-                                delete.update(cx, |panel, cx| panel.delete_look(id, window, cx));
-                        }),
-                    )
-                })
-        });
-        let tiles = if mine.is_empty() {
-            div()
-                .id("edit-my-looks-none")
-                .test_support()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("Save an edit as a look to use it on other photos.")
-                .into_any_element()
-        } else {
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(tiles)
-                .into_any_element()
-        };
-        let save = Button::new("edit-save-look")
-            .label("Save as Look…")
-            .outline()
-            .xsmall()
-            .tooltip(commands::tooltip("Save as Look…"))
-            .disabled(!self.state.changes_anything())
-            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
-                panel.save_as_look(window, cx);
-            }));
-        v_flex().gap_3().child(tiles).child(h_flex().child(save))
-    }
-
-    /// A tile to pick a look by: its thumbnail, if it's made, and its name under it, outlined
-    /// while it's picked.
-    #[allow(clippy::too_many_arguments)]
-    fn render_tile(
-        &self,
-        id: impl Into<ElementId>,
-        name: SharedString,
-        image: Option<Arc<RenderImage>>,
-        picked: bool,
-        enabled: bool,
-        tooltip: Option<SharedString>,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let border = if picked {
-            theme.primary
-        } else {
-            theme.transparent
-        };
-        let label = name.clone();
-        v_flex()
-            .id(id)
-            .test_support()
-            .aria_label(if picked {
-                SharedString::from(format!("{name} (picked)"))
-            } else {
-                name.clone()
-            })
-            .w(px(TILE_WIDTH))
-            .gap_1()
-            .when(!enabled, |tile| tile.opacity(0.5))
-            .when(enabled, |tile| {
-                tile.cursor_pointer()
-                    .on_click(on_click)
-                    .hover(|tile| tile.text_color(theme.foreground))
-            })
-            .when_some(tooltip.filter(|_| enabled), |tile, tooltip| {
-                tile.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            })
-            .child(
-                div()
-                    .w(px(TILE_WIDTH))
-                    .h(px(TILE_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.radius)
-                    .border_2()
-                    .border_color(border)
-                    .bg(theme.muted)
-                    .overflow_hidden()
-                    .children(
-                        image.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_center()
-                    .truncate()
-                    .text_color(if picked {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .child(label),
-            )
-            .into_any_element()
-    }
-
-    /// A slider with its name and value above it. A double-click on either puts it back.
+    /// A slider with its name and value. A double-click on either puts it back.
     fn render_slider(&self, control: Control, cx: &Context<Self>) -> AnyElement {
         self.render_slider_with(control, None, None, cx)
     }
 
     /// A slider as [`EditPanel::render_slider`] draws it, with `leading` before its name and
-    /// `trailing` after its value, and for a hue, over the colors of the wheel.
+    /// `trailing` after its value, and for a hue, over the colors of the wheel: on one line from
+    /// [`ROWS_FROM`] wide, its name and value above it in a narrower panel.
     fn render_slider_with(
         &self,
         control: Control,
@@ -1253,7 +949,10 @@ impl EditPanel {
             return div().into_any_element();
         };
         let theme = cx.theme();
-        let value = SharedString::from(control.format(self.state.value(control)));
+        let value = self.state.value(control);
+        let text = SharedString::from(control.format(value));
+        // A value moved from where it starts stands out.
+        let moved = !control.is_hue() && value != control.default_value();
         let enabled = self.can_move(control);
         let mut bar = Slider::new(slider)
             .disabled(!enabled)
@@ -1261,10 +960,12 @@ impl EditPanel {
         if control.is_hue() {
             bar = bar.bg(theme.transparent);
         }
-        let bar = if control.is_hue() {
-            div()
-                .relative()
-                .child(
+        let bar = div()
+            .id(("edit-slider-bar", control.index()))
+            .test_support()
+            .relative()
+            .when(control.is_hue(), |bar| {
+                bar.child(
                     hue_strip()
                         .absolute()
                         .left_0()
@@ -1272,36 +973,51 @@ impl EditPanel {
                         .top(px(9.))
                         .h(px(6.)),
                 )
-                .child(bar)
-                .into_any_element()
+            })
+            .child(bar);
+        let value = div()
+            .text_color(if moved {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .child(text.clone());
+        let name = h_flex()
+            .gap_2()
+            .min_w_0()
+            .children(leading)
+            .child(div().truncate().child(control.label()));
+        let row = if self.rows() {
+            h_flex()
+                .gap_2()
+                .min_h(px(30.))
+                .text_sm()
+                .child(name.flex_none().w(px(LABEL_WIDTH)))
+                .child(bar.flex_1().min_w_0())
+                .child(value.flex_none().w(px(VALUE_WIDTH)).text_right())
+                .children(trailing)
         } else {
-            bar.into_any_element()
+            v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_2()
+                        .text_sm()
+                        .child(name)
+                        .child(h_flex().gap_1().child(value).children(trailing)),
+                )
+                .child(bar)
         };
-        v_flex()
-            .id(("edit-slider", control.index()))
+        row.id(("edit-slider", control.index()))
             .test_support()
-            .aria_label(SharedString::from(format!("{} {value}", control.label())))
-            .gap_0p5()
+            .aria_label(SharedString::from(format!("{} {text}", control.label())))
             .when(!enabled, |row| row.opacity(0.5))
             .capture_any_mouse_down(cx.listener(
                 move |panel, event: &MouseDownEvent, window, cx| {
                     panel.pressed(control, event, window, cx);
                 },
             ))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .text_sm()
-                    .child(h_flex().gap_2().children(leading).child(control.label()))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(div().text_color(theme.muted_foreground).child(value))
-                            .children(trailing),
-                    ),
-            )
-            .child(bar)
             .into_any_element()
     }
 
@@ -1310,13 +1026,12 @@ impl EditPanel {
     fn render_mixer(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let picked = self.layout.band;
+        let adjustments = self.state.adjustments();
         let bands =
             h_flex()
                 .gap_1p5()
                 .children(Band::ALL.into_iter().enumerate().map(|(at, band)| {
-                    let moved = MixSetting::ALL
-                        .iter()
-                        .any(|&setting| self.state.value(Control::Mix(band, setting)) != 0.0);
+                    let moved = adjustments.band_moved(band);
                     let name = band_name(band);
                     let label = match (band == picked, moved) {
                         (true, _) => format!("{name} (picked)"),
@@ -1357,9 +1072,15 @@ impl EditPanel {
                                 }),
                         )
                 }));
-        v_flex().gap_3().child(bands).children(
-            MixSetting::ALL.map(|setting| self.render_slider(Control::Mix(picked, setting), cx)),
-        )
+        v_flex()
+            .gap_3()
+            .child(bands)
+            .child(
+                v_flex().gap(self.between(px(12.))).children(
+                    MixSetting::ALL
+                        .map(|setting| self.render_slider(Control::Mix(picked, setting), cx)),
+                ),
+            )
     }
 
     /// The palette: each of its colors, as a hue with a swatch and a button to take it away,
@@ -1380,7 +1101,7 @@ impl EditPanel {
                 }));
             self.render_slider_with(
                 Control::PaletteHue(at),
-                Some(swatch(hsla(hue / 360., 0.8, 0.5, 1.)).into_any_element()),
+                Some(swatch(hue_color(hue)).into_any_element()),
                 Some(remove.into_any_element()),
                 cx,
             )
@@ -1403,7 +1124,7 @@ impl EditPanel {
                 }
             }));
         v_flex()
-            .gap_3()
+            .gap(self.between(px(12.)))
             .children(note)
             .children(colors)
             .child(h_flex().child(add))
@@ -1423,7 +1144,7 @@ impl EditPanel {
                 0.25 + 0.75 * tint.strength / 100.,
             );
             v_flex()
-                .gap_2()
+                .gap(self.between(px(8.)))
                 .child(
                     h_flex()
                         .gap_2()
@@ -1447,18 +1168,10 @@ impl EditPanel {
         let theme = cx.theme();
         let adjustments = self.state.adjustments();
         let colors = adjustments.gradient_colors();
-        let strip = h_flex()
+        let strip = gradient_strip(&colors)
             .id("edit-gradient-strip")
             .h(px(14.))
-            .rounded(theme.radius)
-            .overflow_hidden()
-            .children(colors.windows(2).map(|pair| {
-                div().flex_1().h_full().bg(linear_gradient(
-                    90.,
-                    linear_color_stop(hsla_of(pair[0]), 0.),
-                    linear_color_stop(hsla_of(pair[1]), 1.),
-                ))
-            }));
+            .rounded(theme.radius);
         let removable = colors.len() > MIN_GRADIENT_COLORS;
         let stops = colors.iter().enumerate().map(|(at, _)| {
             let remove = removable.then(|| {
@@ -1479,7 +1192,7 @@ impl EditPanel {
                 .child(
                     ColorPicker::new(&self.pickers[at])
                         .small()
-                        .anchor(Anchor::TopRight)
+                        .anchor(gpui_kit::Anchor::TopRight)
                         .accessibility_label(format!("Gradient color {}", at + 1)),
                 )
                 .children(remove)
@@ -1614,7 +1327,7 @@ impl EditPanel {
             .id("edit-curves")
             .test_support()
             .aria_label(label)
-            .size(px(CURVE_SIDE))
+            .size(px(self.curve_side()))
             .cursor_crosshair()
             .child(editor)
     }
@@ -1624,7 +1337,7 @@ impl EditPanel {
     fn render_effects(&self, cx: &Context<Self>) -> impl IntoElement {
         let part = |title: &'static str, controls: &[Control]| {
             v_flex()
-                .gap_2()
+                .gap(self.between(px(8.)))
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                 .children(
                     controls
@@ -1685,11 +1398,93 @@ impl EditPanel {
             )
     }
 
+    /// A section's header: its title, with a dot while its settings change the photo, what they
+    /// change while it's closed, and a button to reset them while they're not where they start.
+    /// Its right-click menu opens it alone or all of them, closes them all, or resets it.
+    fn render_section_title(&self, section: PanelSection, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let at = section.index();
+        let title = section.title();
+        let adjustments = self.state.adjustments();
+        let changes = adjustments.section_changes(section);
+        let resettable = !adjustments.section_is_default(section);
+        let summary = if self.layout.open[at] {
+            Vec::new()
+        } else {
+            adjustments.section_summary(section)
+        };
+        let name = h_flex().gap_1p5().child(title).when(changes, |name| {
+            name.child(
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.foreground),
+            )
+        });
+        let summary = (!summary.is_empty()).then(|| render_summary(at, &summary, cx));
+        let reset = resettable.then(|| {
+            Button::new(("edit-section-reset", at))
+                .icon(Lucide::RotateCcw)
+                .ghost()
+                .xsmall()
+                .tooltip(format!("Reset {title}"))
+                .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                    // The click is the button's, not the header's: the section stays as it is.
+                    cx.stop_propagation();
+                    panel.reset_section(section, window, cx);
+                }))
+        });
+        let label = if changes {
+            format!("{title} (changed)")
+        } else {
+            title.to_owned()
+        };
+        let panel = cx.weak_entity();
+        h_flex()
+            .id(("edit-section", at))
+            .test_support()
+            .aria_label(SharedString::from(label))
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(v_flex().flex_1().min_w_0().child(name).children(summary))
+            .children(reset)
+            .context_menu(move |menu, _, _| {
+                let (alone, collapse, expand, reset) =
+                    (panel.clone(), panel.clone(), panel.clone(), panel.clone());
+                menu.item(
+                    PopupMenuItem::new("Open Only This").on_click(move |_, _, cx| {
+                        let _ = alone.update(cx, |panel, cx| panel.open_alone(at, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Collapse All").on_click(move |_, _, cx| {
+                        let _ = collapse.update(cx, |panel, cx| panel.open_all(false, cx));
+                    }),
+                )
+                .item(PopupMenuItem::new("Expand All").on_click(move |_, _, cx| {
+                    let _ = expand.update(cx, |panel, cx| panel.open_all(true, cx));
+                }))
+                .separator()
+                .item(
+                    PopupMenuItem::new(format!("Reset {title}"))
+                        .disabled(!resettable)
+                        .on_click(move |_, window, cx| {
+                            let _ = reset.update(cx, |panel, cx| {
+                                panel.reset_section(section, window, cx);
+                            });
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
     /// What a section shows while it's open.
     fn render_section(&self, section: PanelSection, cx: &Context<Self>) -> AnyElement {
         let sliders = |controls: &[Control]| {
             v_flex()
-                .gap_3()
+                .gap(self.between(px(12.)))
                 .children(
                     controls
                         .iter()
@@ -1698,7 +1493,6 @@ impl EditPanel {
                 .into_any_element()
         };
         match section {
-            PanelSection::Looks => self.render_looks(cx).into_any_element(),
             PanelSection::Light => sliders(&Control::LIGHT),
             PanelSection::Color => sliders(&Control::COLOR),
             PanelSection::ColorMixer => self.render_mixer(cx).into_any_element(),
@@ -1709,13 +1503,65 @@ impl EditPanel {
             PanelSection::Effects => self.render_effects(cx).into_any_element(),
         }
     }
+
+    /// The grip on the panel's left edge: dragged, it makes the panel wider or narrower; a
+    /// double-click gives it its default width.
+    fn render_grip(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = cx.weak_entity();
+        resize_handle("edit-panel-grip", Axis::Horizontal)
+            .with_appearance(grip_appearance())
+            .tooltip(|window, cx| {
+                Tooltip::new("Drag to resize, double-click for the default width").build(window, cx)
+            })
+            .on_drag(PanelResize, move |drag, _, _, cx| {
+                cx.stop_propagation();
+                let _ = panel.update(cx, |panel, cx| panel.start_resize(cx));
+                cx.new(|_| drag.clone())
+            })
+            .on_double_click(cx.listener(|panel, _: &ClickEvent, _, cx| panel.reset_width(cx)))
+    }
+
+    /// Follows the pointer while the panel's edge is dragged, wherever it goes, until the button
+    /// is let go, keeping the pointer's shape meanwhile.
+    fn render_resizing(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = cx.entity();
+        let resizing = self.resizing;
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if resizing {
+                    window.set_window_cursor_style(CursorStyle::ResizeColumn);
+                }
+                let moved = panel.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && moved.read(cx).resizing {
+                        moved.update(cx, |panel, cx| {
+                            let width = bounds.right() - event.position.x;
+                            panel.resize_to(width, event.pressed_button, window, cx);
+                        });
+                    }
+                });
+                let released = panel.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble
+                        && event.button == MouseButton::Left
+                        && released.read(cx).resizing
+                    {
+                        released.update(cx, |panel, cx| panel.end_resize(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
 }
 
 impl Render for EditPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for image in self.thumbnails.retired.drain(..) {
-            let _ = window.drop_image(image);
-        }
+        self.drawn = drawn_width(self.width, window.viewport_size().width.as_f32());
         let theme = cx.theme();
         let open = self.layout.open;
         let sections = PanelSection::ALL
@@ -1728,26 +1574,42 @@ impl Render for EditPanel {
                     .h_auto(),
                 |accordion, (section, open)| {
                     accordion.item(|item| {
-                        item.title(section.title())
+                        item.title(self.render_section_title(section, cx))
                             .open(open)
                             .when(open, |item| item.child(self.render_section(section, cx)))
                     })
                 },
             )
-            .on_toggle_click(cx.listener(|panel, open: &[usize], _, cx| {
-                for (at, section) in panel.layout.open.iter_mut().enumerate() {
-                    *section = open.contains(&at);
-                }
-                panel.keep_layout(cx);
+            .on_toggle_click(cx.listener(|panel, open: &[usize], window, cx| {
+                panel.toggled(open, window, cx);
             }));
+        // The width the edge is dragged to, beside it, while it's dragged.
+        let width = self.resizing.then(|| {
+            let text = SharedString::from(format!("{} px", self.drawn));
+            div()
+                .id("edit-panel-width")
+                .test_support()
+                .aria_label(text.clone())
+                .absolute()
+                .left(px(10.))
+                .top(relative(0.5))
+                .px_1p5()
+                .py_0p5()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(text)
+        });
         v_flex()
             .id("edit-panel")
             .test_support()
+            .relative()
             .flex_none()
-            .w(px(PANEL_WIDTH))
+            .w(px(self.drawn))
             .h_full()
-            .border_l_1()
-            .border_color(theme.border)
             .bg(theme.background)
             .child(self.render_header(cx))
             .child(
@@ -1759,10 +1621,86 @@ impl Render for EditPanel {
                     // sections pad it by 12: a slider's end stays within reach.
                     .pr_3()
                     .overflow_y_scrollbar()
-                    .child(sections),
+                    .child(v_flex().child(self.render_look(cx)).child(sections)),
             )
             .child(self.render_footer(cx))
+            .child(self.render_grip(cx))
+            .children(width)
+            .child(self.render_resizing(cx))
     }
+}
+
+/// What a closed section's header says it changes: each part's swatches, then its words, with
+/// ` · ` between the parts.
+fn render_summary(at: usize, parts: &[SummaryPart], cx: &Context<EditPanel>) -> AnyElement {
+    let theme = cx.theme();
+    let text = SharedString::from(summary_text(parts));
+    h_flex()
+        .id(("edit-section-summary", at))
+        .test_support()
+        .aria_label(text)
+        .min_w_0()
+        .gap_1()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_xs()
+        .font_weight(FontWeight::NORMAL)
+        .text_color(theme.muted_foreground)
+        .children(parts.iter().enumerate().map(|(at, part)| {
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .when(at > 0, |row| row.child("·"))
+                .children(part.swatches.iter().map(|swatch| {
+                    match swatch {
+                        Swatch::Band(band) => dot(band_color(*band)).into_any_element(),
+                        Swatch::Hue(hue) => dot(hue_color(*hue)).into_any_element(),
+                        Swatch::Gradient(colors) => gradient_strip(colors)
+                            .flex_none()
+                            .w(px(28.))
+                            .h(px(7.))
+                            .rounded_sm()
+                            .into_any_element(),
+                    }
+                }))
+                .when(!part.text.is_empty(), |row| row.child(part.text.clone()))
+        }))
+        .into_any_element()
+}
+
+/// The grip on the panel's edge: a line, as the border it is, with a pill on it that always
+/// shows, growing as the pointer comes to it, presses it and drags it.
+fn grip_appearance() -> ResizeHandleRenderer {
+    Rc::new(
+        |handle: &ResizeHandleContext, _: &mut Window, cx: &mut App| {
+            let theme = cx.theme();
+            let (length, color) = match handle.state() {
+                ResizeHandleState::Idle => (px(24.), theme.muted_foreground.opacity(0.4)),
+                ResizeHandleState::Hovered => (px(36.), theme.muted_foreground),
+                ResizeHandleState::Pressed => (px(44.), theme.foreground.opacity(0.8)),
+                ResizeHandleState::Dragging => (px(52.), theme.foreground),
+            };
+            Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(theme.border)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(4.))
+                            .h(length)
+                            .ml(px(-1.5))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                    .into_any_element(),
+            )
+        },
+    )
 }
 
 /// The colors the curve editor is drawn with.
@@ -1888,20 +1826,6 @@ fn describe_curve(channel: Channel, points: &[[f32; 2]]) -> String {
     format!("{} curve: {}", channel.label(), points.join(", "))
 }
 
-/// A band's name, as its tooltip says it.
-fn band_name(band: Band) -> &'static str {
-    match band {
-        Band::Red => "Red",
-        Band::Orange => "Orange",
-        Band::Yellow => "Yellow",
-        Band::Green => "Green",
-        Band::Aqua => "Aqua",
-        Band::Blue => "Blue",
-        Band::Purple => "Purple",
-        Band::Magenta => "Magenta",
-    }
-}
-
 /// The color of a band's swatch.
 fn band_color(band: Band) -> Hsla {
     let hue: f32 = match band {
@@ -1917,9 +1841,32 @@ fn band_color(band: Band) -> Hsla {
     hsla(hue / 360., 0.75, 0.5, 1.)
 }
 
+/// A hue of the color wheel, in degrees, at the swatches' strength.
+fn hue_color(hue: f32) -> Hsla {
+    hsla(hue.rem_euclid(360.) / 360., 0.8, 0.5, 1.)
+}
+
 /// A small round swatch of `color`.
 fn swatch(color: Hsla) -> impl IntoElement {
     div().flex_none().size(px(12.)).rounded_full().bg(color)
+}
+
+/// A dot of `color`, as a summary shows a band or a hue.
+fn dot(color: Hsla) -> impl IntoElement {
+    div().flex_none().size(px(8.)).rounded_full().bg(color)
+}
+
+/// `colors` from dark to light, blended from each to the next, as a strip.
+fn gradient_strip(colors: &[[u8; 3]]) -> gpui_kit::Div {
+    h_flex()
+        .overflow_hidden()
+        .children(colors.windows(2).map(|pair| {
+            div().flex_1().h_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(hsla_of(pair[0]), 0.),
+                linear_color_stop(hsla_of(pair[1]), 1.),
+            ))
+        }))
 }
 
 /// The colors of the wheel, red round to red, as a strip to draw a hue slider over.
@@ -1984,5 +1931,18 @@ mod tests {
         assert_eq!(levels_at(bounds, point(px(100.), px(305.))), [0., 0.]);
         assert_eq!(levels_at(bounds, point(px(355.), px(50.))), [255., 255.]);
         assert_eq!(levels_at(bounds, point(px(164.), px(255.))), [64., 50.]);
+    }
+
+    #[test]
+    fn the_panel_keeps_to_its_widths_and_leaves_the_photo_room() {
+        // Within its range in a wide window.
+        assert_eq!(drawn_width(420., 2560.), 420.);
+        assert_eq!(drawn_width(100., 2560.), 300.);
+        assert_eq!(drawn_width(900., 2560.), 640.);
+        assert_eq!(drawn_width(355.4, 2560.), 355.);
+        // A narrow window keeps the photo 320 wide, down to the panel's least.
+        assert_eq!(drawn_width(640., 1000.), 640.);
+        assert_eq!(drawn_width(640., 800.), 480.);
+        assert_eq!(drawn_width(640., 500.), 300.);
     }
 }

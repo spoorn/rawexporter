@@ -212,6 +212,9 @@ simply than it could:
 - My looks are shown newest first and can only be renamed or deleted: not
   put in an order of the user's, changed in place, or shared as a file. A
   look deleted can't be brought back.
+- The looks strip takes the mouse alone: no keys go from look to look, trying
+  each on the photo, nor from group to group. Its row scrolls with the wheel
+  or a touchpad, without a scrollbar to show there's more of it.
 
 ## The colour profile of a HEIF file
 

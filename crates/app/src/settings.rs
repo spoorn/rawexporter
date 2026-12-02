@@ -1,7 +1,8 @@
 //! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
 //! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
-//! shape and the folder tree's width, whether the viewer showed photos side by side, and where
-//! Move by Format last moved each format; and the looks the user saved, My looks. They live in
+//! shape and the folder tree's width, whether the viewer showed photos side by side, how wide the
+//! edit panel was and whether the looks showed under the photo, and where Move by Format last
+//! moved each format; and the looks the user saved, My looks. They live in
 //! `%APPDATA%\imangoe\settings.json` and are saved whenever they change.
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,6 +26,9 @@ pub const THUMBNAIL_SIZES: std::ops::RangeInclusive<u32> = 96..=320;
 /// The folder tree's starting width, in logical pixels, and the range it may have.
 pub const DEFAULT_TREE_WIDTH: u32 = 260;
 pub const TREE_WIDTHS: std::ops::RangeInclusive<u32> = 160..=600;
+/// The edit panel's starting width, in logical pixels, and the range it may have.
+pub const DEFAULT_EDIT_PANEL_WIDTH: u32 = 340;
+pub const EDIT_PANEL_WIDTHS: std::ops::RangeInclusive<u32> = 300..=640;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -236,6 +240,10 @@ pub struct Settings {
     /// Whether the viewer shows a photo with the folder's other photos of the same name, as
     /// Formats Side by Side was left.
     pub side_by_side: bool,
+    /// The width of the edit panel, in logical pixels. Kept to [`EDIT_PANEL_WIDTHS`] when read.
+    pub edit_panel_width: u32,
+    /// Whether edit mode shows the looks under the photo, or only their bar, as it was left.
+    pub looks_strip: bool,
     pub move_by_format: MoveSettings,
     /// The looks the user saved, My looks, in the order they were saved.
     #[serde(deserialize_with = "looks_that_read")]
@@ -258,6 +266,8 @@ impl Default for Settings {
             thumbnail_shape: ThumbnailShape::default(),
             tree_width: DEFAULT_TREE_WIDTH,
             side_by_side: false,
+            edit_panel_width: DEFAULT_EDIT_PANEL_WIDTH,
+            looks_strip: true,
             move_by_format: MoveSettings::default(),
             my_looks: Vec::new(),
             last_look_id: 0,
@@ -281,6 +291,9 @@ impl Settings {
         settings.tree_width = settings
             .tree_width
             .clamp(*TREE_WIDTHS.start(), *TREE_WIDTHS.end());
+        settings.edit_panel_width = settings
+            .edit_panel_width
+            .clamp(*EDIT_PANEL_WIDTHS.start(), *EDIT_PANEL_WIDTHS.end());
         settings.my_looks = tidy_looks(std::mem::take(&mut settings.my_looks));
         let highest = settings.my_looks.iter().map(|look| look.id).max();
         settings.last_look_id = settings.last_look_id.max(highest.unwrap_or(0));
@@ -399,6 +412,8 @@ mod tests {
             thumbnail_shape: ThumbnailShape::Square,
             tree_width: 320,
             side_by_side: true,
+            edit_panel_width: 420,
+            looks_strip: false,
             move_by_format: MoveSettings {
                 destinations: BTreeMap::from([
                     ("arw".to_owned(), "RAW".to_owned()),
@@ -506,6 +521,11 @@ mod tests {
         assert_eq!(settings.thumbnail_shape, ThumbnailShape::ThreeByTwo);
         assert_eq!(settings.tree_width, DEFAULT_TREE_WIDTH);
         assert!(!settings.side_by_side);
+        assert_eq!(settings.edit_panel_width, DEFAULT_EDIT_PANEL_WIDTH);
+        assert!(
+            settings.looks_strip,
+            "the looks show under the photo at first"
+        );
         assert_eq!(settings.move_by_format, MoveSettings::default());
     }
 
@@ -527,12 +547,19 @@ mod tests {
     fn keeps_sizes_from_the_file_in_range() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
-        fs::write(&file, r#"{ "thumbnail_size": 4000, "tree_width": 0 }"#).unwrap();
+        fs::write(
+            &file,
+            r#"{ "thumbnail_size": 4000, "tree_width": 0, "edit_panel_width": 9000 }"#,
+        )
+        .unwrap();
 
         let settings = Settings::load(&file);
 
         assert_eq!(settings.thumbnail_size, 320);
         assert_eq!(settings.tree_width, 160);
+        assert_eq!(settings.edit_panel_width, 640);
+        fs::write(&file, r#"{ "edit_panel_width": 12 }"#).unwrap();
+        assert_eq!(Settings::load(&file).edit_panel_width, 300);
     }
 
     #[test]

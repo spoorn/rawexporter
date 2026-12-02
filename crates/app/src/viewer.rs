@@ -19,9 +19,11 @@
 //! two fingers on a touchpad do. Zoom In, Zoom Out, Fit to Window and 100% are commands too.
 //!
 //! Edit Photo opens the edit panel beside the photo, which is shown alone and in the window while
-//! editing, and doesn't step; Edit Whole Shot edits every format of its name with one edit, side
-//! by side. The photos follow the panel: their pictures are graded again, in the background,
-//! whenever the edit changes, through the edit's table, which is quick. Zoomed in, the sharper
+//! editing, and doesn't step, with the looks strip under it; Edit Whole Shot edits every format
+//! of its name with one edit, side by side. The panel's edge drags to make it wider or narrower.
+//! The photos follow the panel: their pictures are graded again, in the background, whenever the
+//! edit changes, through the edit's table, which is quick, and so they do while the pointer rests
+//! on a look's tile in the strip, which shows that look meanwhile. Zoomed in, the sharper
 //! pictures are graded once the edit keeps still. The last graded picture stays on screen
 //! meanwhile. Ctrl+Z and Ctrl+Y go through the edit's own history, Copy copies the edit as a
 //! JPEG, Save as JPEG… has the browser save it beside the photo, and Save as Look… keeps it as one
@@ -38,6 +40,8 @@
 mod curves;
 mod edit;
 mod edit_panel;
+mod look_thumbnails;
+mod looks_strip;
 mod my_looks;
 mod pictures;
 mod state;
@@ -72,16 +76,19 @@ use crate::commands::{
     self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
     CopyPath, CopyTo, DeletePhoto, DoneEditing, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
     FitToWindow, LastPhoto, MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetEdit, SaveAsJpeg,
-    SaveAsLook, ShowInExplorer, ShowOriginal, ShowPhotoDetails, ShowProperties, ToggleFullScreen,
-    ToggleSideBySide, Undo, VIEWER_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
+    SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties,
+    ToggleFullScreen, ToggleSideBySide, Undo, VIEWER_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn,
+    ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use edit::Adjustments;
 #[cfg(test)]
-pub use edit::{Control, MixSetting, Picked, TintSetting, ToneRange};
-#[cfg(test)]
-pub use edit_panel::open_sections;
+pub use edit::{Control, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
 use edit_panel::{EditPanel, PanelEvent, Subject};
+#[cfg(test)]
+pub use edit_panel::{MAX_CURVE_SIDE, ROWS_FROM, open_sections};
+use look_thumbnails::LookThumbnails;
+use looks_strip::{LooksStrip, StripEvent, Tile};
 use pictures::{First, Have, Picture, Wanted};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
@@ -161,6 +168,8 @@ pub struct EditAvailability {
     pub redo: Option<&'static str>,
     /// The original shows in place of the edit.
     pub original: bool,
+    /// The looks strip shows its looks, rather than only its bar.
+    pub looks: bool,
     /// The edit changes the photo.
     pub changes: bool,
     /// Some setting isn't where it changes nothing.
@@ -207,6 +216,13 @@ struct GradeOf {
 /// Edit mode, while it's on.
 struct Editing {
     panel: Entity<EditPanel>,
+    /// The looks strip, under the photo.
+    strip: Entity<LooksStrip>,
+    /// The looks' thumbnails, which the strip and the panel draw.
+    thumbnails: Entity<LookThumbnails>,
+    /// The name of the look the photo shows while the pointer rests on its tile, which the
+    /// photo's top says.
+    previewing: Option<SharedString>,
     /// The whole shot is edited, every format of the name side by side, rather than the photo
     /// open alone.
     shot: bool,
@@ -229,7 +245,7 @@ struct Editing {
     /// Counts the histogram of the photo open's fitted picture as it is, while the edit changes
     /// nothing.
     counting: Option<Task<()>>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// What the edit panel last said of the edit, for drawing the photo.
@@ -238,7 +254,7 @@ struct Seen {
     version: u64,
     /// The original shows in place of the edit.
     original: bool,
-    /// The edit changes the photo.
+    /// What the photo shows, the edit or a look tried in its place, changes it.
     changes: bool,
 }
 
@@ -550,6 +566,7 @@ impl Viewer {
             undo: state.undo_label(),
             redo: state.redo_label(),
             original: state.shows_original(),
+            looks: LooksStrip::is_open(cx),
             changes: state.changes_anything(),
             resettable: *state.adjustments() != Adjustments::default(),
             whole_shot: editing.shot,
@@ -1015,12 +1032,22 @@ impl Viewer {
         }
         let previous = cx
             .try_global::<PreviousEdit>()
-            .and_then(|previous| previous.0.clone());
+            .and_then(|previous| previous.0.clone())
+            .filter(Adjustments::changes_anything);
         let busy = self.job.is_some();
-        let panel = cx.new(|cx| EditPanel::new(previous, busy, window, cx));
-        let subscription = cx.subscribe_in(&panel, window, Self::on_panel_event);
+        let edit = previous.as_ref().map(Adjustments::edit);
+        let thumbnails = cx.new(|_| LookThumbnails::new(edit));
+        let strip = cx.new(|cx| LooksStrip::new(thumbnails.clone(), previous.is_some(), cx));
+        let panel = cx.new(|cx| EditPanel::new(previous, thumbnails.clone(), busy, window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&panel, window, Self::on_panel_event),
+            cx.subscribe_in(&strip, window, Self::on_strip_event),
+        ];
         self.editing = Some(Editing {
             panel,
+            strip,
+            thumbnails,
+            previewing: None,
             shot,
             side_by_side,
             graded: Vec::new(),
@@ -1031,7 +1058,7 @@ impl Viewer {
             seen: Seen::default(),
             histogram_of: None,
             counting: None,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         });
         if side_by_side != shot {
             self.show_side_by_side(shot, cx);
@@ -1158,10 +1185,11 @@ impl Viewer {
         let Some(editing) = self.editing.take() else {
             return;
         };
-        let adjustments = editing.panel.update(cx, |panel, _| {
-            self.retired.extend(panel.take_images());
-            panel.state().adjustments().clone()
-        });
+        let images = editing
+            .thumbnails
+            .update(cx, |thumbnails, _| thumbnails.take_images());
+        self.retired.extend(images);
+        let adjustments = editing.panel.read(cx).state().adjustments().clone();
         if adjustments.changes_anything() {
             cx.set_global(PreviousEdit(Some(adjustments)));
         }
@@ -1280,6 +1308,88 @@ impl Viewer {
                 let shot = self.editing.as_ref().is_some_and(|editing| editing.shot);
                 self.switch_editing(!shot, None, cx);
             }
+            PanelEvent::Browse => self.browse_looks(cx),
+            PanelEvent::LookSaved => {
+                if let Some(editing) = &self.editing {
+                    editing
+                        .thumbnails
+                        .update(cx, |thumbnails, cx| thumbnails.make_mine(cx));
+                    editing.strip.update(cx, |strip, cx| strip.show_mine(cx));
+                }
+                self.show_looks(true, cx);
+            }
+        }
+    }
+
+    fn on_strip_event(
+        &mut self,
+        _: &Entity<LooksStrip>,
+        event: &StripEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        match event {
+            StripEvent::Pick(tile) => {
+                editing.previewing = None;
+                editing
+                    .panel
+                    .update(cx, |panel, cx| panel.choose(tile, window, cx));
+            }
+            StripEvent::Preview(tile) => {
+                editing
+                    .panel
+                    .update(cx, |panel, cx| panel.preview(tile.as_ref(), cx));
+                // The look picked already, on its tile, shows nothing new.
+                let previewing = editing.panel.read(cx).state().is_previewing();
+                editing.previewing = tile.as_ref().filter(|_| previewing).map(|tile| match tile {
+                    Tile::NoLook => "no look".into(),
+                    Tile::Previous => "the last edit".into(),
+                    Tile::Look(look) => looks_strip::look_name(Some(look), cx),
+                });
+                cx.notify();
+            }
+            StripEvent::SaveLook => {
+                editing
+                    .panel
+                    .update(cx, |panel, cx| panel.save_as_look(window, cx));
+            }
+            StripEvent::Fold => self.toggle_looks(cx),
+        }
+    }
+
+    /// Shows the looks under the photo, or folds them to their bar, as Show Looks does, keeping
+    /// it in the settings.
+    fn toggle_looks(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.show_looks(!LooksStrip::is_open(cx), cx);
+        }
+    }
+
+    /// Shows the looks under the photo, with `open`, or only their bar. Folded, the photo no
+    /// longer shows the look the pointer was on.
+    fn show_looks(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if !open {
+            editing.previewing = None;
+            editing.strip.update(cx, |strip, _| strip.forget_hover());
+            editing
+                .panel
+                .update(cx, |panel, cx| panel.preview(None, cx));
+        }
+        AppSettings::update(cx, |settings| settings.looks_strip = open);
+        cx.notify();
+    }
+
+    /// Opens the looks strip on the look picked, as the panel's Browse asks.
+    fn browse_looks(&mut self, cx: &mut Context<Self>) {
+        self.show_looks(true, cx);
+        if let Some(editing) = &self.editing {
+            editing.strip.update(cx, |strip, cx| strip.browse(cx));
         }
     }
 
@@ -1293,8 +1403,15 @@ impl Viewer {
         let seen = Seen {
             version: state.version(),
             original: state.shows_original(),
-            changes: state.changes_anything(),
+            changes: state.shows_changes(),
         };
+        let (look, changes) = (state.look().cloned(), state.changes_anything());
+        if !state.is_previewing() {
+            editing.previewing = None;
+        }
+        editing
+            .strip
+            .update(cx, |strip, cx| strip.show_edit(look, changes, cx));
         if !seen.changes {
             // The photo shows as it is. What was graded, or is being graded, goes, so it never
             // stands in for the next edit.
@@ -1350,9 +1467,9 @@ impl Viewer {
         let lead = photos.first().copied().filter(|photo| photo.path == open);
         let fitted = lead.and_then(|photo| photo.fitted.clone());
         if let (Some(fitted), Some(full)) = (&fitted, lead.and_then(full_side)) {
-            editing
-                .panel
-                .update(cx, |panel, cx| panel.set_source(open, fitted, full, cx));
+            editing.thumbnails.update(cx, |thumbnails, cx| {
+                thumbnails.set_source(open, fitted, full, cx);
+            });
         }
         let seen = editing.seen;
         if !seen.changes {
@@ -1386,7 +1503,8 @@ impl Viewer {
         let path = photo.path.clone();
         let scale =
             full_side(photo).map_or(1.0, |full| f64::from(source.side) / f64::from(full.max(1)));
-        let edit = editing.panel.read(cx).state().edit();
+        // A look tried in the edit's place is what the photo shows meanwhile.
+        let edit = editing.panel.read(cx).state().shown_edit();
         let worked_out = editing
             .worked_out
             .clone()
@@ -2080,32 +2198,34 @@ impl Viewer {
         Some(editing.panel.read(cx).state().adjustments().clone())
     }
 
-    /// Whether the edit panel has made the looks' thumbnails, for a test.
+    /// Whether the looks' thumbnails are made, for a test.
     #[cfg(test)]
     pub fn has_look_thumbnails(&self, cx: &App) -> bool {
         self.editing
             .as_ref()
-            .is_some_and(|editing| editing.panel.read(cx).has_thumbnails())
+            .is_some_and(|editing| editing.thumbnails.read(cx).are_made())
     }
 
-    /// Whether the edit panel has made the thumbnail of the look of My looks with the id `id`,
-    /// for a test.
+    /// Whether the thumbnail of the look of My looks with the id `id` is made, for a test.
     #[cfg(test)]
     pub fn has_thumbnail_of_my_look(&self, id: u64, cx: &App) -> bool {
         self.editing
             .as_ref()
-            .is_some_and(|editing| editing.panel.read(cx).has_thumbnail_of_mine(id))
+            .is_some_and(|editing| editing.thumbnails.read(cx).mine(id).is_some())
     }
 
-    /// The photo the edit panel made the looks' thumbnails of, for a test.
+    /// The photo the looks' thumbnails were made of, for a test.
     #[cfg(test)]
     pub fn look_thumbnails_of(&self, cx: &App) -> Option<PathBuf> {
         let editing = self.editing.as_ref()?;
-        editing
-            .panel
-            .read(cx)
-            .thumbnails_of()
-            .map(Path::to_path_buf)
+        editing.thumbnails.read(cx).made_of().map(Path::to_path_buf)
+    }
+
+    /// How wide the edit panel was last drawn, for a test.
+    #[cfg(test)]
+    pub fn panel_width(&self, cx: &App) -> Option<f32> {
+        let editing = self.editing.as_ref()?;
+        Some(editing.panel.read(cx).drawn_width())
     }
 
     /// Whether the edit panel has the photo's histogram, for a test.
@@ -2349,6 +2469,13 @@ impl Viewer {
                     let drawing = viewer.drawing();
                     let mut dropped = viewer.swap_drawn(&drawing);
                     dropped.append(&mut viewer.retired);
+                    // The looks' thumbnails let go of, as of a look deleted.
+                    if let Some(editing) = &viewer.editing {
+                        let retired = editing
+                            .thumbnails
+                            .update(cx, |thumbnails, _| thumbnails.take_retired());
+                        dropped.extend(retired);
+                    }
                     (drawing, dropped)
                 });
                 for image in dropped {
@@ -2424,6 +2551,7 @@ impl Viewer {
             .on_pinch(cx.listener(|viewer, event: &PinchEvent, _, cx| viewer.pinch(event, cx)))
             .child(picture)
             .children(self.render_overlays(cx))
+            .children(self.render_previewing(cx))
             .context_menu(move |menu, _, cx| {
                 // Read before the viewer is updated: the browser reads the viewer for it.
                 let availability = availability
@@ -2475,6 +2603,40 @@ impl Viewer {
                 cell_overlay(at, cell, name, Some(delete), self.render_notice(photo, cx))
             })
             .collect()
+    }
+
+    /// While the pointer rests on a look's tile in the strip, what the photo shows meanwhile, at
+    /// its top: `Previewing Mono · click to apply`.
+    fn render_previewing(&self, cx: &App) -> Option<AnyElement> {
+        let editing = self.editing.as_ref()?;
+        // The original shows in the preview's place too.
+        if editing.panel.read(cx).state().shows_original() {
+            return None;
+        }
+        let name = editing.previewing.clone()?;
+        let text = SharedString::from(format!("Previewing {name} · click to apply"));
+        let tag = div()
+            .id("viewer-previewing")
+            .test_support()
+            .aria_label(text.clone())
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .bg(black().opacity(0.72))
+            .text_color(white())
+            .text_xs()
+            .whitespace_nowrap()
+            .child(text);
+        Some(
+            h_flex()
+                .absolute()
+                .top_2()
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(tag)
+                .into_any_element(),
+        )
     }
 
     /// The button by a cell's name that asks to delete the photo in it alone.
@@ -2590,7 +2752,11 @@ impl Render for Viewer {
         // Full screen, the photo is alone: no toolbar or status bar, and the browser hides the
         // menu bar.
         let full_screen = window.is_fullscreen();
-        let panel = self.editing.as_ref().map(|editing| editing.panel.clone());
+        let (panel, strip) = self
+            .editing
+            .as_ref()
+            .map(|editing| (editing.panel.clone(), editing.strip.clone()))
+            .unzip();
         // While editing, edit mode's keys take over from the viewer's where both have one.
         let context = if panel.is_some() {
             VIEWER_EDITING_CONTEXT
@@ -2627,6 +2793,7 @@ impl Render for Viewer {
             .on_action(cx.listener(|viewer, _: &ShowOriginal, window, cx| {
                 viewer.with_panel(|panel, _, cx| panel.toggle_original(cx), window, cx);
             }))
+            .on_action(cx.listener(|viewer, _: &ShowLooks, _, cx| viewer.toggle_looks(cx)))
             .on_action(cx.listener(|viewer, _: &ResetEdit, window, cx| {
                 viewer.with_panel(|panel, window, cx| panel.reset(window, cx), window, cx);
             }))
@@ -2708,14 +2875,21 @@ impl Render for Viewer {
             }))
             .size_full()
             .when(!full_screen, |viewer| viewer.child(self.render_toolbar(cx)))
-            // The edit panel, while editing, beside the photo.
+            // The edit panel, while editing, beside the photo, and the looks strip under it.
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_picture(full_screen, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.render_picture(full_screen, cx))
+                            .children(strip),
+                    )
                     .children(panel),
             )
             .when(!full_screen, |viewer| {

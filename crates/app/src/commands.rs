@@ -125,6 +125,9 @@ gpui_kit::actions!(
         DoneEditing,
         /// Shows the photo as it is in place of the edit, or the edit again.
         ShowOriginal,
+        /// Shows the looks under the photo while editing, or folds them to their bar, giving the
+        /// photo the room.
+        ShowLooks,
         /// Puts every setting of the edit back where it changes nothing.
         ResetEdit,
         /// Saves the edit as a new JPEG beside the photo, under a name asked for.
@@ -279,6 +282,8 @@ pub struct Availability {
     pub whole_shot: bool,
     /// The original shows in place of the edit.
     pub original: bool,
+    /// The looks show under the photo while editing, rather than only their bar.
+    pub looks: bool,
     /// The edit changes the photo, so there's something to save or copy.
     pub edit_changes: bool,
     /// Some setting of the edit isn't where it changes nothing, so Reset Edit has something to
@@ -749,6 +754,13 @@ pub fn commands() -> Vec<Command> {
             .menu(Edit, 3)
             .available_when(|available| available.editing)
             .checked_when(|available| available.original),
+        // L for looks: folded, the strip under the photo gives the photo its room.
+        Command::new::<ShowLooks>("Show Looks")
+            .keys(&["l"])
+            .in_editing()
+            .menu(Edit, 3)
+            .available_when(|available| available.editing)
+            .checked_when(|available| available.looks),
         Command::new::<ResetEdit>("Reset Edit")
             .menu(Edit, 3)
             .available_when(|available| available.editing && available.edit_resettable),
@@ -1234,6 +1246,7 @@ mod tests {
             undo: Some("Undo Look"),
             redo: None,
             editing: true,
+            looks: true,
             edit_changes: true,
             edit_resettable: true,
             ..viewing()
@@ -1594,7 +1607,7 @@ mod tests {
         let edit = items(&menus(&everything_available()), "Edit");
 
         assert_eq!(
-            edit[..16],
+            edit[..17],
             [
                 "Undo Rename",
                 "Redo Move",
@@ -1610,15 +1623,16 @@ mod tests {
                 "(Edit Photo)",
                 "(Edit Whole Shot)",
                 "(Show Original)",
+                "(Show Looks)",
                 "(Reset Edit)",
                 "---"
             ]
         );
         assert_eq!(
-            edit[16],
+            edit[17],
             "(Move the selection: Arrow keys, Page Up, Page Down, Home, End)"
         );
-        assert_eq!(edit.len(), 16 + SELECTION_HINTS.len());
+        assert_eq!(edit.len(), 17 + SELECTION_HINTS.len());
     }
 
     #[test]
@@ -1673,21 +1687,23 @@ mod tests {
         };
         assert_eq!(items(&super::menus(&busy), "Edit")[0], "Undo Look");
         assert_eq!(
-            items(&menus, "Edit")[11..15],
+            items(&menus, "Edit")[11..16],
             [
                 "✓ Edit Photo",
                 "(Edit Whole Shot)",
                 "Show Original",
+                "✓ Show Looks",
                 "Reset Edit"
             ]
         );
         let original = Availability {
             original: true,
+            looks: false,
             ..editing()
         };
         assert_eq!(
-            items(&super::menus(&original), "Edit")[13],
-            "✓ Show Original"
+            items(&super::menus(&original), "Edit")[13..15],
+            ["✓ Show Original", "Show Looks"]
         );
         // The edit is saved as a JPEG; the photo isn't renamed, moved or deleted meanwhile.
         assert_eq!(
@@ -1725,8 +1741,10 @@ mod tests {
         assert_eq!(command_of("escape", EDIT_CONTEXT), Some("Done Editing"));
         assert_eq!(command_of("ctrl-s", EDIT_CONTEXT), Some("Save as JPEG…"));
         assert_eq!(command_of("\\", EDIT_CONTEXT), Some("Show Original"));
+        assert_eq!(command_of("l", EDIT_CONTEXT), Some("Show Looks"));
         assert_eq!(command_of("e", VIEWER_CONTEXT), Some("Edit Photo"));
         assert_eq!(tooltip("Show Original"), "Show Original (\\)");
+        assert_eq!(tooltip("Show Looks"), "Show Looks (L)");
         let position = |label: &str| {
             commands()
                 .iter()

@@ -2,11 +2,14 @@
 //! panel's own settings, from Light and Color to the color mixer, the palette, color grading, the
 //! gradient map, curves, the vignette and grain; the edit's own history, which Undo and Redo go
 //! through while editing, whether the edit has been saved, and whether the original shows in its
-//! place. It has no UI code: the panel shows it, and the viewer grades the photo as it says.
+//! place, or a look tried before it's picked. It has no UI code: the panel shows it, and the
+//! viewer grades the photo as it says.
 //!
 //! A slider or a curve dragged changes the edit at once, so the photo follows, and the edit's
 //! history takes a step once it's let go ([`EditState::commit`]). Picking a look, Previous, Reset,
-//! and adding or removing a color of the palette or the gradient map are steps of their own.
+//! a section's reset, and adding or removing a color of the palette or the gradient map are steps
+//! of their own. Each section of the panel says whether it changes the photo, and what it
+//! changes, for its header ([`Adjustments::section_summary`]).
 
 use std::sync::Arc;
 
@@ -84,6 +87,137 @@ impl Channel {
             Self::Blue => "Blue",
         }
     }
+}
+
+/// A section of the edit panel, under the look, in the panel's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelSection {
+    Light,
+    Color,
+    ColorMixer,
+    Palette,
+    ColorGrading,
+    GradientMap,
+    Curves,
+    Effects,
+}
+
+impl PanelSection {
+    pub const ALL: [Self; 8] = [
+        Self::Light,
+        Self::Color,
+        Self::ColorMixer,
+        Self::Palette,
+        Self::ColorGrading,
+        Self::GradientMap,
+        Self::Curves,
+        Self::Effects,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Color => "Color",
+            Self::ColorMixer => "Color mixer",
+            Self::Palette => "Palette",
+            Self::ColorGrading => "Color grading",
+            Self::GradientMap => "Gradient map",
+            Self::Curves => "Curves",
+            Self::Effects => "Effects",
+        }
+    }
+
+    /// Its place in [`PanelSection::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Puts its settings in `grade` back where they start.
+    fn reset(self, grade: &mut Grade) {
+        let start = Grade::default();
+        match self {
+            Self::Light => {
+                grade.exposure = start.exposure;
+                grade.contrast = start.contrast;
+                grade.highlights = start.highlights;
+                grade.shadows = start.shadows;
+                grade.fade = start.fade;
+            }
+            Self::Color => {
+                grade.temperature = start.temperature;
+                grade.tint = start.tint;
+                grade.vibrance = start.vibrance;
+                grade.saturation = start.saturation;
+            }
+            Self::ColorMixer => grade.mixer = start.mixer,
+            Self::Palette => grade.palette = start.palette,
+            Self::ColorGrading => grade.grading = start.grading,
+            Self::GradientMap => grade.gradient = start.gradient,
+            Self::Curves => grade.curves = start.curves,
+            Self::Effects => {
+                grade.vignette = start.vignette;
+                grade.grain = start.grain;
+            }
+        }
+    }
+
+    /// The Edit menu's Undo and Redo once its reset is a step: `Undo Reset Light`.
+    fn reset_labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Light => ("Undo Reset Light", "Redo Reset Light"),
+            Self::Color => ("Undo Reset Color", "Redo Reset Color"),
+            Self::ColorMixer => ("Undo Reset Color Mixer", "Redo Reset Color Mixer"),
+            Self::Palette => ("Undo Reset Palette", "Redo Reset Palette"),
+            Self::ColorGrading => ("Undo Reset Color Grading", "Redo Reset Color Grading"),
+            Self::GradientMap => ("Undo Reset Gradient Map", "Redo Reset Gradient Map"),
+            Self::Curves => ("Undo Reset Curves", "Redo Reset Curves"),
+            Self::Effects => ("Undo Reset Effects", "Redo Reset Effects"),
+        }
+    }
+}
+
+/// A color a section's summary shows before its words: a band of the color mixer, a hue on the
+/// color wheel, or the gradient map's colors as a strip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Swatch {
+    Band(Band),
+    Hue(f32),
+    Gradient(Vec<[u8; 3]>),
+}
+
+/// A part of a closed section's summary: swatches, then words, as `● Shadows 25`. A header
+/// puts ` · ` between parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryPart {
+    pub swatches: Vec<Swatch>,
+    pub text: String,
+}
+
+impl SummaryPart {
+    fn words(text: impl Into<String>) -> Self {
+        Self {
+            swatches: Vec::new(),
+            text: text.into(),
+        }
+    }
+
+    fn with(swatches: Vec<Swatch>, text: impl Into<String>) -> Self {
+        Self {
+            swatches,
+            text: text.into(),
+        }
+    }
+}
+
+/// The words of a summary alone, its parts joined by ` · `, as the header says them to assistive
+/// technology: `Exposure +0.40 · Contrast +12`.
+pub fn summary_text(parts: &[SummaryPart]) -> String {
+    let texts: Vec<&str> = parts
+        .iter()
+        .map(|part| part.text.as_str())
+        .filter(|text| !text.is_empty())
+        .collect();
+    texts.join(" · ")
 }
 
 /// A section of the panel whose settings make one step of the history together, as the Edit
@@ -512,6 +646,160 @@ impl Adjustments {
         }
     }
 
+    /// The edit with `look` picked, as picking it makes it: at 100%, with the panel's settings
+    /// kept. The look it has already keeps its Amount.
+    pub fn with_look(&self, look: Option<Picked>) -> Self {
+        if look == self.look {
+            return self.clone();
+        }
+        Self {
+            look,
+            amount: Control::Amount.default_value(),
+            grade: self.grade.clone(),
+        }
+    }
+
+    /// Whether the settings of `section` change the photo, as grading goes by them: a palette
+    /// needs a pull or a mute as well as colors, color grading a strength, the gradient map its
+    /// Amount, and the vignette and grain theirs, not a shape alone.
+    pub fn section_changes(&self, section: PanelSection) -> bool {
+        let grade = &self.grade;
+        let moved = |values: &[f32]| values.iter().any(|&value| value != 0.0);
+        match section {
+            PanelSection::Light => moved(&[
+                grade.exposure,
+                grade.contrast,
+                grade.highlights,
+                grade.shadows,
+                grade.fade,
+            ]),
+            PanelSection::Color => moved(&[
+                grade.temperature,
+                grade.tint,
+                grade.vibrance,
+                grade.saturation,
+            ]),
+            PanelSection::ColorMixer => Band::ALL.into_iter().any(|band| self.band_moved(band)),
+            PanelSection::Palette => {
+                let palette = &grade.palette;
+                !palette.hues.is_empty() && moved(&[palette.pull, palette.mute])
+            }
+            PanelSection::ColorGrading => ToneRange::ALL
+                .into_iter()
+                .any(|range| self.tint(range).strength != 0.0),
+            PanelSection::GradientMap => {
+                let gradient = &grade.gradient;
+                gradient.amount != 0.0 && gradient.stops.len() >= MIN_GRADIENT_COLORS
+            }
+            PanelSection::Curves => Channel::ALL
+                .into_iter()
+                .any(|channel| self.curve(channel).len() >= 2),
+            PanelSection::Effects => moved(&[grade.vignette.amount, grade.grain.amount]),
+        }
+    }
+
+    /// Whether every setting of `section` is where it starts, so there's nothing to reset.
+    pub fn section_is_default(&self, section: PanelSection) -> bool {
+        let mut reset = self.grade.clone();
+        section.reset(&mut reset);
+        reset == self.grade
+    }
+
+    /// Whether any setting of a band of the color mixer has moved.
+    pub fn band_moved(&self, band: Band) -> bool {
+        MixSetting::ALL
+            .into_iter()
+            .any(|setting| self.value(Control::Mix(band, setting)) != 0.0)
+    }
+
+    /// What the settings of `section` change, for its header while it's closed: the sliders
+    /// moved with their values, as `Exposure +0.40`, the bands moved, the palette's colors with
+    /// its pull, each range tinted, the gradient map's colors with its Amount, the curves bent,
+    /// and the vignette's and grain's amounts. Nothing for a section that changes nothing.
+    pub fn section_summary(&self, section: PanelSection) -> Vec<SummaryPart> {
+        if !self.section_changes(section) {
+            return Vec::new();
+        }
+        let grade = &self.grade;
+        let sliders = |controls: &[Control]| -> Vec<SummaryPart> {
+            controls
+                .iter()
+                .filter(|&&control| self.value(control) != control.default_value())
+                .map(|&control| {
+                    let value = control.format(self.value(control));
+                    SummaryPart::words(format!("{} {value}", control.label()))
+                })
+                .collect()
+        };
+        match section {
+            PanelSection::Light => sliders(&Control::LIGHT),
+            PanelSection::Color => sliders(&Control::COLOR),
+            PanelSection::ColorMixer => Band::ALL
+                .into_iter()
+                .filter(|&band| self.band_moved(band))
+                .map(|band| SummaryPart::with(vec![Swatch::Band(band)], band_name(band)))
+                .collect(),
+            PanelSection::Palette => {
+                let palette = &grade.palette;
+                let colors = palette.hues.iter().map(|&hue| Swatch::Hue(hue)).collect();
+                let pull = format!("Pull {}", Control::PalettePull.format(palette.pull));
+                let mut parts = vec![SummaryPart::with(colors, pull)];
+                if palette.mute != 0.0 {
+                    let mute = Control::PaletteMute.format(palette.mute);
+                    parts.push(SummaryPart::words(format!("Mute {mute}")));
+                }
+                parts
+            }
+            PanelSection::ColorGrading => {
+                let mut parts: Vec<SummaryPart> = ToneRange::ALL
+                    .into_iter()
+                    .filter(|&range| self.tint(range).strength != 0.0)
+                    .map(|range| {
+                        let tint = self.tint(range);
+                        let strength = Control::Grading(range, TintSetting::Strength);
+                        let text = format!("{} {}", range.label(), strength.format(tint.strength));
+                        SummaryPart::with(vec![Swatch::Hue(tint.hue)], text)
+                    })
+                    .collect();
+                if grade.grading.balance != 0.0 {
+                    let balance = Control::Balance.format(grade.grading.balance);
+                    parts.push(SummaryPart::words(format!("Balance {balance}")));
+                }
+                parts
+            }
+            PanelSection::GradientMap => {
+                let gradient = &grade.gradient;
+                let colors = vec![Swatch::Gradient(self.gradient_colors())];
+                let amount = Control::GradientAmount.format(gradient.amount);
+                let mut parts = vec![SummaryPart::with(colors, format!("Amount {amount}"))];
+                if gradient.keep_light {
+                    parts.push(SummaryPart::words("Keeps the light"));
+                }
+                parts
+            }
+            PanelSection::Curves => {
+                let bent: Vec<&str> = Channel::ALL
+                    .into_iter()
+                    .filter(|&channel| self.curve(channel).len() >= 2)
+                    .map(Channel::label)
+                    .collect();
+                vec![SummaryPart::words(bent.join(", "))]
+            }
+            PanelSection::Effects => {
+                let mut parts = Vec::new();
+                if grade.vignette.amount != 0.0 {
+                    let amount = Control::VignetteAmount.format(grade.vignette.amount);
+                    parts.push(SummaryPart::words(format!("Vignette {amount}")));
+                }
+                if grade.grain.amount != 0.0 {
+                    let amount = Control::GrainAmount.format(grade.grain.amount);
+                    parts.push(SummaryPart::words(format!("Grain {amount}")));
+                }
+                parts
+            }
+        }
+    }
+
     fn slot(&mut self, control: Control) -> Option<&mut f32> {
         let grade = &mut self.grade;
         Some(match control {
@@ -593,6 +881,20 @@ fn spaced(colors: &[[u8; 3]]) -> Vec<Stop> {
         .collect()
 }
 
+/// A band's name, as the color mixer's tooltips and a summary say it.
+pub fn band_name(band: Band) -> &'static str {
+    match band {
+        Band::Red => "Red",
+        Band::Orange => "Orange",
+        Band::Yellow => "Yellow",
+        Band::Green => "Green",
+        Band::Aqua => "Aqua",
+        Band::Blue => "Blue",
+        Band::Purple => "Purple",
+        Band::Magenta => "Magenta",
+    }
+}
+
 /// How far apart two hues are on the color wheel, 0 to 180.
 fn hue_distance(a: f32, b: f32) -> f32 {
     let apart = (a - b).rem_euclid(360.0);
@@ -614,6 +916,8 @@ enum Changed {
     Section(Section),
     /// Reset put everything back where it changes nothing.
     Reset,
+    /// A section's reset put its settings back where they start.
+    ResetSection(PanelSection),
     /// Several things at once, as Previous moves them.
     Several,
 }
@@ -672,6 +976,7 @@ impl Changed {
             Self::Control(control) => control.labels().0,
             Self::Section(section) => section.undo_label(),
             Self::Reset => "Undo Reset",
+            Self::ResetSection(section) => section.reset_labels().0,
             Self::Several => "Undo Edit",
         }
     }
@@ -682,6 +987,7 @@ impl Changed {
             Self::Control(control) => control.labels().1,
             Self::Section(section) => section.redo_label(),
             Self::Reset => "Redo Reset",
+            Self::ResetSection(section) => section.reset_labels().1,
             Self::Several => "Redo Edit",
         }
     }
@@ -707,11 +1013,16 @@ pub struct EditState {
     saved: Option<Adjustments>,
     /// The original shows in place of the edit.
     original: bool,
-    /// Goes up at every change, so a picture graded for an older edit can be told from one
-    /// graded for this one.
+    /// A look tried before it's picked, as the pointer rests on its tile: the photo shows it in
+    /// place of the edit, which stays as it is.
+    preview: Option<Adjustments>,
+    /// Goes up at every change of what the photo shows, the edit or a preview, so a picture
+    /// graded for an older one can be told from one graded for this one.
     version: u64,
     /// Whether the edit changes the photo, worked out at every change.
     changes: bool,
+    /// Whether what the photo shows, the preview or else the edit, changes it.
+    shown_changes: bool,
 }
 
 impl Default for EditState {
@@ -725,8 +1036,10 @@ impl Default for EditState {
             at: 0,
             saved: None,
             original: false,
+            preview: None,
             version: 0,
             changes: false,
+            shown_changes: false,
         }
     }
 }
@@ -758,11 +1071,46 @@ impl EditState {
         self.now.look.as_ref()
     }
 
-    /// The edit changed: its version goes up, and whether it changes the photo is worked out
-    /// again.
+    /// The edit changed: a preview made of it goes, its version goes up, and whether it changes
+    /// the photo is worked out again.
     fn changed(&mut self) {
+        self.preview = None;
         self.version += 1;
         self.changes = self.now.changes_anything();
+        self.shown_changes = self.changes;
+    }
+
+    /// Shows `preview` in place of the edit, as a look tried before it's picked, or the edit
+    /// again with `None`. The edit and its history stay as they are, and any change to the edit
+    /// ends the preview. Says whether what the photo shows changed.
+    pub fn preview(&mut self, preview: Option<Adjustments>) -> bool {
+        let preview = preview.filter(|preview| *preview != self.now);
+        if preview == self.preview {
+            return false;
+        }
+        self.shown_changes = match &preview {
+            Some(preview) => preview.changes_anything(),
+            None => self.changes,
+        };
+        self.preview = preview;
+        self.version += 1;
+        true
+    }
+
+    /// Whether a look is being tried in place of the edit.
+    pub fn is_previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// The edit to show the photo with: the one tried, or else the edit itself. Saving and
+    /// copying go by [`EditState::edit`].
+    pub fn shown_edit(&self) -> Edit {
+        self.preview.as_ref().unwrap_or(&self.now).edit()
+    }
+
+    /// Whether what the photo shows, the preview or else the edit, changes it.
+    pub fn shows_changes(&self) -> bool {
+        self.shown_changes
     }
 
     /// Moves a slider to `value`, as a drag does, on its step and within its range. Undo goes
@@ -820,8 +1168,7 @@ impl EditState {
             return;
         }
         self.commit();
-        self.now.look = look;
-        self.now.amount = Control::Amount.default_value();
+        self.now = self.now.with_look(look);
         self.changed();
         self.push(Changed::Look);
     }
@@ -845,6 +1192,19 @@ impl EditState {
             self.changed();
             self.push(Changed::Reset);
         }
+    }
+
+    /// Puts the settings of `section` back where they start, the look and the other sections
+    /// staying: a step of its own, `Undo Reset Light`. Says whether anything changed.
+    pub fn reset_section(&mut self, section: PanelSection) -> bool {
+        if self.now.section_is_default(section) {
+            return false;
+        }
+        self.commit();
+        section.reset(&mut self.now.grade);
+        self.changed();
+        self.push(Changed::ResetSection(section));
+        true
     }
 
     /// Adds a color to the palette, up to [`PALETTE_COLORS`], at a hue far from those it has.
@@ -1547,5 +1907,274 @@ mod tests {
         state.undo();
         assert_eq!(state.look(), None);
         assert_eq!(state.redo_label(), Some("Redo Look"));
+    }
+
+    /// An edit of `grade` alone, without a look.
+    fn of(grade: Grade) -> Adjustments {
+        Adjustments {
+            grade,
+            ..Adjustments::default()
+        }
+    }
+
+    #[test]
+    fn a_section_changes_the_photo_as_grading_goes_by_it() {
+        let mut shape_only = Grade::default();
+        shape_only.vignette.size = 80.0;
+        shape_only.grain.size = 40.0;
+        let mut colors_only = Grade::default();
+        colors_only.palette.hues = vec![30.0, 200.0];
+        let mut balance_only = Grade::default();
+        balance_only.grading.balance = 40.0;
+        let mut stops_only = Grade::default();
+        stops_only.gradient.stops = spaced(&GRADIENT_START);
+        let nothing = [
+            (PanelSection::Effects, shape_only),
+            (PanelSection::Palette, colors_only),
+            (PanelSection::ColorGrading, balance_only),
+            (PanelSection::GradientMap, stops_only),
+        ];
+        for (section, grade) in nothing {
+            let edit = of(grade);
+            assert!(!edit.section_changes(section), "{section:?}");
+            assert!(!edit.changes_anything(), "{section:?}");
+            assert!(edit.section_summary(section).is_empty(), "{section:?}");
+            // There's something to reset all the same.
+            assert!(!edit.section_is_default(section), "{section:?}");
+        }
+
+        let mut grade = Grade {
+            fade: 10.0,
+            saturation: -20.0,
+            ..Grade::default()
+        };
+        grade.mixer[Band::Aqua as usize].luminance = 5.0;
+        grade.palette.hues = vec![200.0];
+        grade.palette.mute = 30.0;
+        grade.grading.midtones.strength = 10.0;
+        grade.gradient.stops = spaced(&GRADIENT_START);
+        grade.gradient.amount = 40.0;
+        grade.curves.green = vec![[0.0, 10.0], [255.0, 255.0]];
+        grade.grain.amount = 15.0;
+        for section in PanelSection::ALL {
+            // Each section alone changes the photo as the whole edit says it does.
+            let mut only = grade.clone();
+            for other in PanelSection::ALL
+                .into_iter()
+                .filter(|&other| other != section)
+            {
+                other.reset(&mut only);
+            }
+            let edit = of(only);
+            assert!(edit.section_changes(section), "{section:?}");
+            assert!(edit.changes_anything(), "{section:?}");
+            assert!(!edit.section_summary(section).is_empty(), "{section:?}");
+            // And the others, at their start, change nothing.
+            for other in PanelSection::ALL
+                .into_iter()
+                .filter(|&other| other != section)
+            {
+                assert!(!edit.section_changes(other), "{other:?} in {section:?}");
+                assert!(edit.section_is_default(other), "{other:?} in {section:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_setting_is_in_a_section() {
+        use imangoe_core::grade::{Curves, GradientMap, Grading, Mix, Palette};
+        let tint = Tint {
+            hue: 1.0,
+            strength: 1.0,
+        };
+        let bent = vec![[0.0, 1.0], [255.0, 255.0]];
+        // Every field named, so one added later has to be given a section here.
+        let mut everything = Grade {
+            exposure: 1.0,
+            contrast: 1.0,
+            highlights: 1.0,
+            shadows: 1.0,
+            fade: 1.0,
+            temperature: 1.0,
+            tint: 1.0,
+            vibrance: 1.0,
+            saturation: 1.0,
+            mixer: [Mix {
+                hue: 1.0,
+                saturation: 1.0,
+                luminance: 1.0,
+            }; 8],
+            palette: Palette {
+                hues: vec![1.0],
+                pull: 1.0,
+                mute: 1.0,
+            },
+            grading: Grading {
+                shadows: tint,
+                midtones: tint,
+                highlights: tint,
+                balance: 1.0,
+            },
+            gradient: GradientMap {
+                stops: spaced(&GRADIENT_START),
+                amount: 1.0,
+                keep_light: true,
+            },
+            curves: Curves {
+                rgb: bent.clone(),
+                red: bent.clone(),
+                green: bent.clone(),
+                blue: bent,
+            },
+            vignette: Vignette {
+                amount: 1.0,
+                size: 1.0,
+                feather: 1.0,
+            },
+            grain: Grain {
+                amount: 1.0,
+                size: 1.0,
+            },
+        };
+        for section in PanelSection::ALL {
+            assert!(!of(everything.clone()).section_is_default(section));
+            section.reset(&mut everything);
+        }
+        assert_eq!(everything, Grade::default());
+    }
+
+    #[test]
+    fn a_closed_section_sums_up_what_it_changes() {
+        let mut grade = Grade {
+            exposure: 0.4,
+            contrast: 12.0,
+            highlights: -25.0,
+            temperature: 6.0,
+            ..Grade::default()
+        };
+        grade.mixer[Band::Orange as usize].saturation = -10.0;
+        grade.mixer[Band::Blue as usize].hue = -8.0;
+        grade.palette.hues = vec![30.0, 210.0];
+        grade.palette.pull = 50.0;
+        grade.grading.shadows = Tint {
+            hue: 205.0,
+            strength: 25.0,
+        };
+        grade.grading.balance = 10.0;
+        grade.gradient.stops = spaced(&GRADIENT_START);
+        grade.gradient.amount = 60.0;
+        grade.gradient.keep_light = true;
+        grade.curves.rgb = vec![[0.0, 0.0], [64.0, 50.0], [255.0, 255.0]];
+        grade.curves.blue = vec![[0.0, 20.0], [255.0, 240.0]];
+        grade.vignette.amount = -20.0;
+        let edit = of(grade);
+        let says = |section| summary_text(&edit.section_summary(section));
+
+        assert_eq!(
+            says(PanelSection::Light),
+            "Exposure +0.40 · Contrast +12 · Highlights −25"
+        );
+        assert_eq!(says(PanelSection::Color), "Temperature +6");
+        assert_eq!(says(PanelSection::ColorMixer), "Orange · Blue");
+        assert_eq!(
+            edit.section_summary(PanelSection::ColorMixer)[0].swatches,
+            [Swatch::Band(Band::Orange)]
+        );
+        assert_eq!(says(PanelSection::Palette), "Pull 50");
+        assert_eq!(
+            edit.section_summary(PanelSection::Palette)[0].swatches,
+            [Swatch::Hue(30.0), Swatch::Hue(210.0)]
+        );
+        assert_eq!(says(PanelSection::ColorGrading), "Shadows 25 · Balance +10");
+        assert_eq!(
+            says(PanelSection::GradientMap),
+            "Amount 60 · Keeps the light"
+        );
+        assert_eq!(
+            edit.section_summary(PanelSection::GradientMap)[0].swatches,
+            [Swatch::Gradient(GRADIENT_START.to_vec())]
+        );
+        assert_eq!(says(PanelSection::Curves), "RGB, Blue");
+        assert_eq!(says(PanelSection::Effects), "Vignette −20");
+    }
+
+    #[test]
+    fn a_section_resets_alone_as_a_step_of_its_own() {
+        let mut state = EditState::default();
+        state.pick_look(built_in("Moody"));
+        state.set(Control::Exposure, 0.5);
+        state.set(Control::Fade, 20.0);
+        state.set(Control::Saturation, 30.0);
+        state.commit();
+        state.set(Control::VignetteSize, 70.0);
+        state.commit();
+
+        assert!(state.reset_section(PanelSection::Light));
+
+        let now = state.adjustments();
+        assert_eq!((now.grade.exposure, now.grade.fade), (0.0, 0.0));
+        assert_eq!(now.grade.saturation, 30.0, "Color stays");
+        assert_eq!(now.look, built_in("Moody"), "the look stays");
+        assert!(now.section_is_default(PanelSection::Light));
+        assert_eq!(state.undo_label(), Some("Undo Reset Light"));
+        // A section where it starts has nothing to reset.
+        assert!(!state.reset_section(PanelSection::Light));
+        assert!(!state.reset_section(PanelSection::Curves));
+        // The vignette's shape alone changes nothing, but resets.
+        assert!(state.reset_section(PanelSection::Effects));
+        assert_eq!(state.value(Control::VignetteSize), 50.0);
+        assert_eq!(state.undo_label(), Some("Undo Reset Effects"));
+
+        state.undo();
+        state.undo();
+        assert_eq!(state.value(Control::Exposure), 0.5);
+        assert_eq!(state.value(Control::VignetteSize), 70.0);
+        assert_eq!(state.redo_label(), Some("Redo Reset Light"));
+    }
+
+    #[test]
+    fn a_look_tried_shows_in_place_of_the_edit_until_the_edit_changes() {
+        let mut state = EditState::default();
+        state.set(Control::Contrast, 20.0);
+        state.commit();
+        let edit = state.edit();
+        let version = state.version();
+
+        // Tried, a look shows as picking it would make the edit: at 100%, the sliders kept.
+        let tried = state.adjustments().with_look(built_in("Mono"));
+        assert!(state.preview(Some(tried.clone())));
+
+        assert!(state.is_previewing());
+        assert!(state.version() > version, "the photo is graded again");
+        assert_eq!(state.shown_edit(), tried.edit());
+        assert_eq!(state.shown_edit().settings.contrast, 20.0);
+        // The edit, its history and whether it's saved stay as they were.
+        assert_eq!(state.edit(), edit);
+        assert_eq!(state.undo_label(), Some("Undo Contrast"));
+        assert!(
+            !state.preview(Some(tried)),
+            "the same again changes nothing"
+        );
+
+        // The edit tried is the edit: nothing to show in its place.
+        assert!(state.preview(Some(state.adjustments().clone())));
+        assert!(!state.is_previewing());
+        assert_eq!(state.shown_edit(), edit);
+
+        // No look at all shows the photo as the sliders alone have it, and nothing at all as it
+        // is.
+        let mut state = EditState::default();
+        state.pick_look(built_in("Sepia"));
+        assert!(state.preview(Some(state.adjustments().with_look(None))));
+        assert!(state.changes_anything());
+        assert!(!state.shows_changes());
+        assert!(state.preview(None));
+        assert!(state.shows_changes());
+
+        // Any change to the edit ends the preview.
+        state.preview(Some(state.adjustments().with_look(built_in("Vivid"))));
+        state.set(Control::Tint, 10.0);
+        assert!(!state.is_previewing());
+        assert_eq!(state.shown_edit(), state.edit());
     }
 }
