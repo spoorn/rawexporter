@@ -127,6 +127,21 @@ impl PanelSection {
         }
     }
 
+    /// Its title as a menu item or a tooltip names it, in title case as the Edit menu's items
+    /// are: `Reset Color Mixer`.
+    pub fn menu_title(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Color => "Color",
+            Self::ColorMixer => "Color Mixer",
+            Self::Palette => "Palette",
+            Self::ColorGrading => "Color Grading",
+            Self::GradientMap => "Gradient Map",
+            Self::Curves => "Curves",
+            Self::Effects => "Effects",
+        }
+    }
+
     /// Its place in [`PanelSection::ALL`].
     pub fn index(self) -> usize {
         self as usize
@@ -2130,6 +2145,13 @@ mod tests {
         assert_eq!(state.value(Control::Exposure), 0.5);
         assert_eq!(state.value(Control::VignetteSize), 70.0);
         assert_eq!(state.redo_label(), Some("Redo Reset Light"));
+
+        // A section's reset is named alike in its menu and in the Edit menu.
+        for section in PanelSection::ALL {
+            let (undo, redo) = section.reset_labels();
+            assert_eq!(undo, format!("Undo Reset {}", section.menu_title()));
+            assert_eq!(redo, format!("Redo Reset {}", section.menu_title()));
+        }
     }
 
     #[test]

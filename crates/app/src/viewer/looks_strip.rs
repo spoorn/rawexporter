@@ -546,7 +546,12 @@ impl LooksStrip {
         } else {
             theme.transparent
         };
-        let hover_border = if picked { theme.primary } else { theme.border };
+        // Not the border color, which the dark theme gives the tile's own background too.
+        let hover_border = if picked {
+            theme.primary
+        } else {
+            theme.muted_foreground.opacity(0.5)
+        };
         let label = name.clone();
         let (clicked, hovered) = (tile.clone(), tile);
         v_flex()

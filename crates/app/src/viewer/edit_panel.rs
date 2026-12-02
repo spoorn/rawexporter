@@ -1423,12 +1423,13 @@ impl EditPanel {
             )
         });
         let summary = (!summary.is_empty()).then(|| render_summary(at, &summary, cx));
+        let reset_label = format!("Reset {}", section.menu_title());
         let reset = resettable.then(|| {
             Button::new(("edit-section-reset", at))
                 .icon(Lucide::RotateCcw)
                 .ghost()
                 .xsmall()
-                .tooltip(format!("Reset {title}"))
+                .tooltip(reset_label.clone())
                 .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
                     // The click is the button's, not the header's: the section stays as it is.
                     cx.stop_propagation();
@@ -1468,7 +1469,7 @@ impl EditPanel {
                 }))
                 .separator()
                 .item(
-                    PopupMenuItem::new(format!("Reset {title}"))
+                    PopupMenuItem::new(reset_label.clone())
                         .disabled(!resettable)
                         .on_click(move |_, window, cx| {
                             let _ = reset.update(cx, |panel, cx| {
