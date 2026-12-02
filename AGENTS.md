@@ -768,7 +768,9 @@ Around the explorer and the viewer, in `crates/app/src/`:
   viewer's menu, which runs them on a photo of its choosing. A command whose
   menu items say more than its label, as Undo's `Undo Move`, takes it from
   `Availability` (`label_when`, `label_for`); the tooltips and the Keyboard
-  Shortcuts dialog keep its label.
+  Shortcuts dialog keep its label. One whose menu bar item says less, as
+  `Selected Photos…` in the File menu's Move by Format submenu, has a
+  `menu_label`, which nothing else uses.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
   JPEG makes and the JPEG of an edit (`edited_jpeg`, which the test's records
@@ -1007,6 +1009,15 @@ mean rewriting `crates/app`.
   action the key does. Rebuilding it closes an open menu, so the browser
   rebuilds it only when what's available changes. It can't be opened with
   Alt.
+- `AppMenuBar` makes a menu of more than 20 entries scroll, separators and
+  submenus counting one each (`PopupMenu::with_menu_items`), no higher than
+  half the window and 450 pixels, its scrollbar hidden until it scrolls
+  unless Windows always shows scrollbars, and it has no way to set another
+  height. So no menu has more, as `every_menu_shows_whole_without_scrolling`
+  in `commands.rs` checks: a group goes into a submenu (`in_submenu`), as
+  Move by Format and the Edit menu's Mouse and Keys do. A submenu opens as
+  the pointer comes onto it, and is drawn enabled whatever its `disabled`
+  says.
 - Key contexts: the window's root is `Imangoe`, with Settings, Keyboard
   Shortcuts and Exit. Inside it, side by side and never one inside the
   other, are `Browser` and `Viewer`, each with its own keys and action
@@ -1519,8 +1530,9 @@ mean rewriting `crates/app`.
   the dot names and hidden entries; system ones such as `$Recycle.Bin` stay
   out, as in Explorer. Links and junctions show as what they point to.
 - The menus list every command with its key. The keys that move the
-  selection are only described there, in the Edit menu and the Keyboard
-  Shortcuts dialog, rather than listed one by one.
+  selection are only described there, in the Edit menu's Mouse and Keys
+  submenu and the Keyboard Shortcuts dialog, rather than listed one by one.
+  Every menu shows whole, with no scrolling: none has more than 20 entries.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
   with a toolbar (Close, Previous, Next, Delete, Edit Photo; Zoom Out, the
   zoom, Zoom In, Fit, 100%, Formats Side by Side, Full Screen) and a status
@@ -1685,9 +1697,9 @@ mean rewriting `crates/app`.
   deleted stays, and a notification says why: one another program has open,
   or for good, a read-only one, as photos protected in the camera are.
   Shift+Delete does nothing; in the browser, Delete… deletes the selection.
-- Move by Format: File > Move Selected Photos by Format… (Ctrl+M) moves the
-  photos selected, and Move All Photos by Format… (Ctrl+Shift+M) every photo
-  the folder lists; folders selected stay. The dialog has a row for each
+- Move by Format: File > Move by Format > Selected Photos… (Ctrl+M) moves the
+  photos selected, and All Photos… (Ctrl+Shift+M) every photo the folder
+  lists; folders selected stay. The dialog has a row for each
   format among them, ARW, HEIF, JPEG and PNG, labelled by their extensions,
   with a tick to leave a format out, the folder it goes to, and Browse… for
   Windows' folder picker. A name alone, or a path that starts with one, is a

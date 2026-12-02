@@ -136,9 +136,9 @@ saves a JPEG of each, as `DSC01234 edit ARW.jpg` and `DSC01234 edit HIF.jpg`,
 with a tick to leave one out, and one Ctrl+Z takes them back. E and Shift+E
 switch between the two without losing the edit.
 
-Move by Format sorts a folder by file type: Move All Photos by Format… in the
-File menu (Ctrl+Shift+M) takes every photo in the folder, and Move Selected
-Photos by Format… (Ctrl+M) the photos selected. It lists the formats it found,
+Move by Format sorts a folder by file type: File > Move by Format > All
+Photos… (Ctrl+Shift+M) takes every photo in the folder, and Selected Photos…
+(Ctrl+M) the photos selected. It lists the formats it found,
 ARW, HEIF, JPEG and PNG, each with the folder its photos go to: at first a
 folder named after the extension, such as `ARW`, inside the folder shown, and
 after that wherever they went last. Type a folder's name, a path inside the

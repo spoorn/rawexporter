@@ -340,6 +340,8 @@ pub struct Command {
     pub menu: Option<(MenuName, u8)>,
     /// The submenu of that menu it's in, and its group there.
     submenu: Option<(&'static str, u8)>,
+    /// What its menu item says, when that's shorter than its label.
+    menu_label: Option<&'static str>,
     /// The right-click menus it's in, and its group in each.
     context_menus: &'static [(ContextMenu, u8)],
     /// What the right-click menus call it, when that's shorter than its label.
@@ -361,6 +363,7 @@ impl Command {
             contexts: &[BROWSER_CONTEXT],
             menu: None,
             submenu: None,
+            menu_label: None,
             context_menus: &[],
             context_label: None,
             label_in: None,
@@ -429,6 +432,13 @@ impl Command {
     /// the first of its commands.
     fn in_submenu(mut self, title: &'static str, group: u8) -> Self {
         self.submenu = Some((title, group));
+        self
+    }
+
+    /// Its menu item says `label`, shorter than its own, as in a submenu whose title says the
+    /// rest. The right-click menus, the tooltips and the Keyboard Shortcuts dialog keep its own.
+    fn menu_label(mut self, label: &'static str) -> Self {
+        self.menu_label = Some(label);
         self
     }
 
@@ -569,16 +579,21 @@ pub fn commands() -> Vec<Command> {
                     }
             }),
         // The selection gets the plain key, as actions go to it; Shift widens it to the folder.
-        // Windows types Ctrl+M as a carriage return, which GPUI drops: it's no Enter.
+        // Windows types Ctrl+M as a carriage return, which GPUI drops: it's no Enter. Both are in
+        // a submenu of their own, which keeps the File menu short enough to show whole.
         Command::new::<MoveSelectedByFormat>("Move Selected Photos by Format…")
             .keys(&["ctrl-m"])
             .menu(File, 1)
+            .in_submenu("Move by Format", 0)
+            .menu_label("Selected Photos…")
             .in_context_menus(&[(Selection, 2)])
             .context_label("Move by Format…")
             .available_when(|available| available.selected_photos && !available.busy),
         Command::new::<MoveAllByFormat>("Move All Photos by Format…")
             .keys(&["ctrl-shift-m"])
             .menu(File, 1)
+            .in_submenu("Move by Format", 0)
+            .menu_label("All Photos…")
             .in_context_menus(&[(Folder, 4)])
             .available_when(|available| available.photos && !available.busy),
         // Shift+Delete, which deletes for good in Explorer, stays unbound: photos go to the Recycle
@@ -633,10 +648,11 @@ pub fn commands() -> Vec<Command> {
             .keys(&["ctrl-,"])
             .in_app()
             .menu(File, 4),
+        // With Settings…, without a line of its own: the File menu has no entry to spare.
         Command::new::<Exit>("Exit")
             .keys(&["alt-f4"])
             .in_app()
-            .menu(File, 5),
+            .menu(File, 4),
         // Explorer's keys, and Ctrl+Shift+Z as other programs have it, in either view of the
         // folder and the viewer. The path bar's text has its own, as the dialogs' fields do.
         // While editing, they go through the edit's own history, which changes no files, so they
@@ -955,8 +971,8 @@ pub fn commands() -> Vec<Command> {
     ]
 }
 
-/// How the selection is moved and extended, which the Edit menu and the Keyboard Shortcuts
-/// dialog spell out instead of listing every key: what it does, and how.
+/// How the selection is moved and extended, which the Edit menu's Mouse and Keys submenu and the
+/// Keyboard Shortcuts dialog spell out instead of listing every key: what it does, and how.
 pub const SELECTION_HINTS: [(&str, &str); 5] = [
     (
         "Move the selection",
@@ -1008,7 +1024,10 @@ pub fn tooltip(label: &'static str) -> String {
 /// A command's item in a menu.
 fn menu_item(command: &Command, availability: &Availability) -> MenuItem {
     MenuItem::Action {
-        name: command.label_for(availability).into(),
+        name: command
+            .menu_label
+            .unwrap_or_else(|| command.label_for(availability))
+            .into(),
         action: command.action(),
         os_action: None,
         checked: command.is_checked(availability),
@@ -1062,6 +1081,11 @@ fn menu_items(commands: &[&Command], availability: &Availability) -> Vec<MenuIte
 }
 
 /// The menu bar, with the commands that can't run right now greyed out.
+///
+/// GPUI Kit's `AppMenuBar` makes a menu of more than 20 entries scroll, separators and submenus
+/// counting one each, no higher than half the window and 450 pixels, its scrollbar hidden until it
+/// scrolls unless Windows always shows scrollbars. So no menu has more: a group goes into a
+/// submenu instead, as Move by Format and the Edit menu's Mouse and Keys do.
 pub fn menus(availability: &Availability) -> Vec<OwnedMenu> {
     let commands = commands();
     MenuName::ALL
@@ -1074,12 +1098,19 @@ pub fn menus(availability: &Availability) -> Vec<OwnedMenu> {
             let mut items = menu_items(&in_menu, availability);
             if name == MenuName::Edit {
                 items.push(MenuItem::separator());
-                items.extend(SELECTION_HINTS.iter().map(|(what, how)| MenuItem::Action {
-                    name: format!("{what}: {how}").into(),
-                    action: Box::new(ShowHint),
-                    os_action: None,
-                    checked: false,
-                    disabled: true,
+                items.push(MenuItem::submenu(Menu {
+                    name: "Mouse and Keys".into(),
+                    items: SELECTION_HINTS
+                        .iter()
+                        .map(|(what, how)| MenuItem::Action {
+                            name: format!("{what}: {how}").into(),
+                            action: Box::new(ShowHint),
+                            os_action: None,
+                            checked: false,
+                            disabled: true,
+                        })
+                        .collect(),
+                    disabled: false,
                 }));
             }
             Menu {
@@ -1171,6 +1202,68 @@ mod tests {
             .find(|menu| menu.name.as_ref() == name)
             .unwrap_or_else(|| panic!("no {name} menu"));
         texts(&menu.items)
+    }
+
+    /// The items of the submenu `title` of a menu, as [`items`] gives a menu's.
+    fn submenu(menus: &[OwnedMenu], name: &str, title: &str) -> Vec<String> {
+        let menu = menus
+            .iter()
+            .find(|menu| menu.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("no {name} menu"));
+        menu.items
+            .iter()
+            .find_map(|item| match item {
+                OwnedMenuItem::Submenu(submenu) if submenu.name.as_ref() == title => {
+                    Some(texts(&submenu.items))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {title} in the {name} menu"))
+    }
+
+    /// The most entries a menu of the menu bar has, separators and submenus counting one each:
+    /// GPUI Kit's `AppMenuBar` makes a longer one scroll, no higher than half the window and 450
+    /// pixels, so its last items are out of sight, and unless Windows always shows scrollbars,
+    /// the scrollbar that would say so shows only while it scrolls.
+    const MOST_ENTRIES: usize = 20;
+
+    #[test]
+    fn every_menu_shows_whole_without_scrolling() {
+        for availability in [
+            Availability::default(),
+            everything_available(),
+            viewing(),
+            editing(),
+        ] {
+            let mut menus: Vec<OwnedMenu> = super::menus(&availability);
+            while let Some(menu) = menus.pop() {
+                let entries = menu.items.len();
+                assert!(
+                    entries <= MOST_ENTRIES,
+                    "the {} menu has {entries} entries, and GPUI Kit scrolls one of more than \
+                     {MOST_ENTRIES}: put a group of them in a submenu, with `in_submenu`",
+                    menu.name
+                );
+                menus.extend(menu.items.into_iter().filter_map(|item| match item {
+                    OwnedMenuItem::Submenu(submenu) => Some(submenu),
+                    _ => None,
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn the_file_menu_moves_by_format_from_a_submenu_that_names_the_rest() {
+        assert_eq!(
+            submenu(&menus(&everything_available()), "File", "Move by Format"),
+            ["Selected Photos…", "All Photos…"]
+        );
+        // The tooltips, the right-click menus and the Keyboard Shortcuts dialog keep the
+        // commands' own names.
+        assert_eq!(
+            tooltip("Move Selected Photos by Format…"),
+            "Move Selected Photos by Format… (Ctrl+M)"
+        );
     }
 
     /// A right-click menu's items as text, as [`items`] gives a menu's.
@@ -1289,8 +1382,7 @@ mod tests {
                 "Rename…",
                 "Move to…",
                 "Copy to…",
-                "Move Selected Photos by Format…",
-                "Move All Photos by Format…",
+                "Move by Format [Selected Photos…, All Photos…]",
                 "---",
                 "Delete…",
                 "Delete All Photos…",
@@ -1300,7 +1392,6 @@ mod tests {
                 "Photo Details…",
                 "---",
                 "Settings…",
-                "---",
                 "Exit"
             ]
         );
@@ -1357,8 +1448,7 @@ mod tests {
                 "Rename…",
                 "Move to…",
                 "Copy to…",
-                "(Move Selected Photos by Format…)",
-                "(Move All Photos by Format…)",
+                "Move by Format [(Selected Photos…), (All Photos…)]",
                 "---",
                 "Delete…",
                 "(Delete All Photos…)",
@@ -1368,7 +1458,6 @@ mod tests {
                 "Photo Details…",
                 "---",
                 "Settings…",
-                "---",
                 "Exit"
             ]
         );
@@ -1604,7 +1693,8 @@ mod tests {
 
     #[test]
     fn the_edit_menu_explains_the_selection_keys() {
-        let edit = items(&menus(&everything_available()), "Edit");
+        let menus = menus(&everything_available());
+        let edit = items(&menus, "Edit");
 
         assert_eq!(
             edit[..17],
@@ -1628,11 +1718,15 @@ mod tests {
                 "---"
             ]
         );
+        // In a submenu of their own, last, so the menu shows whole.
+        assert_eq!(edit.len(), 18);
+        assert!(edit[17].starts_with("Mouse and Keys ["), "{}", edit[17]);
+        let hints = submenu(&menus, "Edit", "Mouse and Keys");
         assert_eq!(
-            edit[17],
+            hints[0],
             "(Move the selection: Arrow keys, Page Up, Page Down, Home, End)"
         );
-        assert_eq!(edit.len(), 17 + SELECTION_HINTS.len());
+        assert_eq!(hints.len(), SELECTION_HINTS.len());
     }
 
     #[test]
@@ -1810,14 +1904,13 @@ mod tests {
         );
         // No photos to move, or none selected.
         assert_eq!(
-            items(&shown, "File")[5..11],
+            items(&shown, "File")[5..10],
             [
                 "New Folder…",
                 "(Rename…)",
                 "(Move to…)",
                 "(Copy to…)",
-                "(Move Selected Photos by Format…)",
-                "(Move All Photos by Format…)"
+                "Move by Format [(Selected Photos…), (All Photos…)]"
             ]
         );
         let unselected = Availability {
@@ -1825,11 +1918,8 @@ mod tests {
             ..availability
         };
         assert_eq!(
-            items(&menus(&unselected), "File")[9..11],
-            [
-                "(Move Selected Photos by Format…)",
-                "Move All Photos by Format…"
-            ]
+            submenu(&menus(&unselected), "File", "Move by Format"),
+            ["(Selected Photos…)", "All Photos…"]
         );
         // A job under way, or a rename: nothing else is made, renamed, moved or deleted
         // meanwhile, and nothing goes on the clipboard, which Copy as JPEG would replace.
@@ -1852,14 +1942,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            items(&menus(&busy), "File")[5..14],
+            items(&menus(&busy), "File")[5..13],
             [
                 "(New Folder…)",
                 "(Rename…)",
                 "(Move to…)",
                 "(Copy to…)",
-                "(Move Selected Photos by Format…)",
-                "(Move All Photos by Format…)",
+                "Move by Format [(Selected Photos…), (All Photos…)]",
                 "---",
                 "(Delete…)",
                 "(Delete All Photos…)"

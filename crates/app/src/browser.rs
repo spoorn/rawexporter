@@ -2245,8 +2245,21 @@ mod tests {
         settle(window, cx);
     }
 
-    /// The items of a menu, with `(x)` around the greyed-out ones and `✓ ` before a checked one.
+    /// The items of a menu, with `(x)` around the greyed-out ones and `✓ ` before a checked one;
+    /// not its lines or submenus.
     fn menu(name: &str, cx: &TestAppContext) -> Vec<String> {
+        cx.read(|cx| {
+            let menus = GlobalState::global(cx).app_menus();
+            let menu = menus
+                .iter()
+                .find(|menu| menu.name.as_ref() == name)
+                .unwrap();
+            menu_items(&menu.items)
+        })
+    }
+
+    /// The items of the submenu `title` of a menu, as [`menu`] gives a menu's.
+    fn submenu(name: &str, title: &str, cx: &TestAppContext) -> Vec<String> {
         cx.read(|cx| {
             let menus = GlobalState::global(cx).app_menus();
             let menu = menus
@@ -2255,18 +2268,31 @@ mod tests {
                 .unwrap();
             menu.items
                 .iter()
-                .filter_map(|item| match item {
-                    OwnedMenuItem::Action { name, disabled, .. } if *disabled => {
-                        Some(format!("({name})"))
+                .find_map(|item| match item {
+                    OwnedMenuItem::Submenu(submenu) if submenu.name.as_ref() == title => {
+                        Some(menu_items(&submenu.items))
                     }
-                    OwnedMenuItem::Action { name, checked, .. } if *checked => {
-                        Some(format!("✓ {name}"))
-                    }
-                    OwnedMenuItem::Action { name, .. } => Some(name.clone()),
                     _ => None,
                 })
-                .collect()
+                .unwrap_or_else(|| panic!("no {title} in the {name} menu"))
         })
+    }
+
+    /// The items among `items`, as [`menu`] gives them.
+    fn menu_items(items: &[OwnedMenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                OwnedMenuItem::Action { name, disabled, .. } if *disabled => {
+                    Some(format!("({name})"))
+                }
+                OwnedMenuItem::Action { name, checked, .. } if *checked => {
+                    Some(format!("✓ {name}"))
+                }
+                OwnedMenuItem::Action { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// A folder with a subfolder, three images of 4, 2 and 1 bytes, and a file that isn't one.
@@ -3305,8 +3331,6 @@ mod tests {
                 "Rename…",
                 "Move to…",
                 "Copy to…",
-                "(Move Selected Photos by Format…)",
-                "(Move All Photos by Format…)",
                 "Delete…",
                 "(Delete All Photos…)",
                 "Show in Explorer",
@@ -3315,6 +3339,10 @@ mod tests {
                 "Settings…",
                 "Exit"
             ]
+        );
+        assert_eq!(
+            submenu("File", "Move by Format", cx),
+            ["(Selected Photos…)", "(All Photos…)"]
         );
         assert_eq!(
             menu("View", cx)[..5],
@@ -3353,7 +3381,7 @@ mod tests {
         // Back in the folder, with the last photo seen selected.
         act(window, cx, |window, cx| window.press("escape", cx));
         assert_eq!(
-            menu("File", cx)[..11],
+            menu("File", cx)[..9],
             [
                 "Open",
                 "(Close Photo)",
@@ -3363,10 +3391,12 @@ mod tests {
                 "Rename…",
                 "Move to…",
                 "Copy to…",
-                "Move Selected Photos by Format…",
-                "Move All Photos by Format…",
                 "Delete…"
             ]
+        );
+        assert_eq!(
+            submenu("File", "Move by Format", cx),
+            ["Selected Photos…", "All Photos…"]
         );
     }
 
@@ -4716,21 +4746,21 @@ mod tests {
         let dir = shoot();
         let (window, _) = open(dir.path(), cx);
         assert_eq!(
-            menu("File", cx)[8..10],
-            [
-                "(Move Selected Photos by Format…)",
-                "Move All Photos by Format…"
-            ]
+            submenu("File", "Move by Format", cx),
+            ["(Selected Photos…)", "All Photos…"]
         );
 
         // A folder alone has no photos to move.
         act(window, cx, |window, cx| window.click(("tile", 0_usize), cx));
-        assert_eq!(menu("File", cx)[8], "(Move Selected Photos by Format…)");
+        assert_eq!(
+            submenu("File", "Move by Format", cx)[0],
+            "(Selected Photos…)"
+        );
         act(window, cx, |window, cx| window.press("ctrl-m", cx));
         assert!(!dialog_open(window, cx));
 
         act(window, cx, |window, cx| window.click(("tile", 1_usize), cx));
-        assert_eq!(menu("File", cx)[8], "Move Selected Photos by Format…");
+        assert_eq!(submenu("File", "Move by Format", cx)[0], "Selected Photos…");
     }
 
     #[gpui_kit::test]
