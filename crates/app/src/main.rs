@@ -15,6 +15,7 @@ mod open_file;
 mod photo_details;
 mod settings;
 mod system;
+mod themes;
 mod thumbnails;
 mod transfer;
 mod viewer;
@@ -42,6 +43,7 @@ fn main() {
         .with_assets(assets::AppAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            themes::init(cx);
             AppSettings::init(settings::settings_file(), cx);
             commands::init(cx);
             // What Copy as JPEG left for pasting can go once it's a day old.
@@ -51,9 +53,11 @@ fn main() {
                     let _ = clipboard::remove_old(&folder, Duration::from_secs(24 * 60 * 60));
                 })
                 .detach();
-            // A photo's picture a copy promised is made before the app goes, so it can still be
-            // pasted after.
-            cx.on_app_quit(|_| {
+            // An accent dragged in the color picker that's waiting to be saved is, and a photo's
+            // picture a copy promised is made before the app goes, so it can still be pasted
+            // after.
+            cx.on_app_quit(|cx| {
+                AppSettings::save(cx);
                 clipboard::shutdown();
                 async {}
             })

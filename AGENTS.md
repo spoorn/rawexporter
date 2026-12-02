@@ -26,7 +26,9 @@ Scope for now:
 The app is an explorer with a first viewer: a menu bar, a folder tree, a path
 bar, the open folder as a grid of thumbnails or in a Details table, with
 multi-selection and keyboard navigation in both, and a status bar, plus
-Settings and Keyboard Shortcuts dialogs. All four formats get thumbnails,
+Settings and Keyboard Shortcuts dialogs. It's light or dark as Windows is, or
+always one of them, dark in One Dark Pro, in an accent of the user's, or
+Black, the title bar too on Windows 11. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
@@ -290,6 +292,13 @@ For the explorer, `core` also has:
   source `DROPEFFECT_NONE` and a "Performed DropEffect" of none, with a
   "Logical Performed DropEffect" of move, as Explorer does after a move of
   its own, so the source removes nothing.
+- `crates/core/src/title_bar.rs`: the window's title bar, which Windows
+  draws, in the app's theme. `color` sets whether it's dark, which Windows
+  draws its minimize, maximize and close buttons for, and its color, its
+  title's and its border's (`TitleBar`, of `Rgb`s), through the Desktop
+  Window Manager (`DwmSetWindowAttribute`, in `title_bar/windows.rs`).
+  Windows 10 takes only whether it's dark; the colors are Windows 11's, and
+  Windows 10 refusing them isn't an error. Elsewhere it does nothing.
 - `crates/core/src/details.rs`: `photo_details`, for Photo Details…: the
   file's size, times and read-only attribute, `image_info`, and labelled EXIF
   lines (camera, lens, exposure, flash, time zone, GPS). An ARW's EXIF is
@@ -807,7 +816,29 @@ Around the explorer and the viewer, in `crates/app/src/`:
   `Rules::Look`, for Save as Look… and a look's Rename…, any name goes but
   another look's, by any case.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
-- `settings.rs`: the settings (theme, hidden files, start folder) and how
+- `themes.rs`: One Dark Pro, the dark theme besides GPUI Kit's own, which
+  the settings call Black, in GPUI Kit's theme format
+  (`themes/one-dark-pro.json`, colors alone, in its blue accent), read at
+  start (`init`, before the settings, in `main.rs` and the tests' `init`)
+  into a global of the app's own: GPUI Kit's `ThemeRegistry` puts its own
+  theme of the same name in place of the dark one whenever it changes, which
+  would drop the accent. `dark` gives the theme for the settings, One Dark
+  Pro in the accent picked (`with_accent`), or Black's, also if One Dark Pro
+  couldn't be read. `with_accent` sets the twelve colors an accent gives:
+  `primary` and its text, `ring`, `caret`, `sidebar.primary` and its text,
+  `list.active` and `table.active`, tinted 20%, with their borders,
+  `drop_target` at 25% and `selection` at 30%; GPUI Kit works out sliders,
+  progress bars and hovers from `primary`. The text on it (`text_on`) is One
+  Dark Pro's light or dark, whichever has the higher WCAG contrast. `ACCENTS`
+  are the 16 offered by name (`Preset`), from the blue around the color
+  wheel, the 10 `in_picker` also the color picker's quick colors. `title_bar`
+  gives the title bar a theme gives the window: its `title_bar` color,
+  `foreground` for the title and `window_border`. The browser keeps the
+  window's handle and colors the title bar (`color_title_bar`) at start, as
+  Windows switches between light and dark, and as the theme or dark theme
+  changes; the accent doesn't touch it.
+- `settings.rs`: the settings (theme, dark theme, One Dark Pro's accent,
+  hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size and
   shape, tree width, whether the viewer showed formats side by side, the edit
   panel's width, `edit_panel_width` within `EDIT_PANEL_WIDTHS`, whether the
@@ -816,13 +847,34 @@ Around the explorer and the viewer, in `crates/app/src/`:
   (`SavedLook`: an id, a name and grades),
   kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
   whenever they change. A missing or damaged file gives the defaults;
-  unknown fields are ignored and sizes out of range are clamped. A look that
+  unknown fields are ignored and sizes out of range are clamped. A theme or
+  dark theme the app doesn't know, as one a later version added, or an
+  accent that isn't `#rrggbb` (`Accent`, opaque, either case read, lower
+  case kept), starts over alone (`or_default`). `apply_theme` puts the dark
+  theme picked, in its accent, in GPUI Kit's dark slot, then switches to the
+  mode. `AppSettings::update_unsaved` changes the settings without writing
+  them, as each write waits for the disk on the UI thread, for an accent
+  dragged in the color picker; `save` writes them if they changed since,
+  which `update` does too, as the picker closes, as it goes with the dialog,
+  and as the app quits. A look that
   can't be read is left out alone (`looks_that_read`), and the looks read are
   kept within their sliders, each with an id of its own (`tidy_looks`), the
   last id given never lower than theirs (`last_look_id`). Tests
   pass no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
-  components, and the Keyboard Shortcuts dialog.
+  components, and the Keyboard Shortcuts dialog. Its Accent row
+  (`accent_field`, through `SettingField::render`) has a swatch for each of
+  `themes::ACCENTS`, `("accent", index)`, the one picked ringed, then GPUI
+  Kit's `ColorSelect` on a `ColorPickerState` made before the dialog opens
+  (`accent_picker`), which `open_settings` gives back for tests. A swatch
+  saves at once and sets the picker, so it opens on it. A color dragged in
+  the picker's sliders the theme takes at once (`update_unsaved`), and it's
+  saved once the picker closes, or goes with the dialog; one picked from its
+  swatches or hex field closes it and is saved at once. While the dark theme
+  isn't One Dark Pro, the row is greyed out (`SettingItem::disabled`, which
+  the field reads from `RenderOptions::is_disabled`), the swatches take no
+  clicks and the picker is a copy of its field (`field_copy`), as
+  `ColorSelect` can't be turned off.
 - `delete.rs`: `Bin`, where deleted photos go, and where Undo puts them back
   from (`restore`): `SystemBin`, core's, in the app, and in tests `TestBin`,
   a temp folder, each file in a folder of its own there, so no test touches
@@ -887,6 +939,32 @@ mean rewriting `crates/app`.
   `gpui-kit-assets`. The app registers `AppAssets` from `assets.rs`, which
   adds the icons in its `icon_assets!` list; add any other icon there. Use
   `gpui_kit::assets::IconName` for the full Lucide catalog.
+- Themes: GPUI Kit keeps a theme for each mode (`Theme::light_theme`,
+  `dark_theme`), and `Theme::change` loads the mode's, the mode it's in too.
+  A theme given in the same `Theme::update` as a change of mode is taken as
+  loaded already, so `apply_theme` gives it in an update of its own first. A
+  theme file sets only what it names: the corner radius, the fonts and the
+  code colors (`highlight`) stay as the last theme left them, so the app's
+  themes are colors alone. A color left out takes a fallback worked out from
+  the theme's others, but `background`, `foreground`, `border`,
+  `muted.background`, `primary.background`, `secondary.background`, `overlay`
+  and the `base.*` colors take the default theme's of the mode. The keys are
+  `ThemeConfigColors`' in the pinned `theme/schema.rs`; one it doesn't know,
+  as `slider.bar.background` in GPUI Kit's own default theme, and a color it
+  can't read, are dropped without a word, which `themes.rs`'s test catches.
+  `list.active.background` and `table.active.background` are capped at 20%
+  opacity, `selection.background` at 30%. `scrollbar.background` is drawn
+  over what scrolls, so it has to be transparent. GPUI Kit's `Button` draws a
+  ghost button's text in `secondary.foreground`. Whenever `ThemeRegistry`
+  changes, its observer puts its own themes, by name, in `Theme`'s light and
+  dark slots and loads the mode's: a theme the app makes up, as One Dark Pro
+  in an accent, stays out of the registry.
+- The title bar is Windows', which GPUI makes light or dark as Windows is,
+  as the window opens and, after a switch, once the app's
+  `observe_window_appearance` listeners have run: the browser colors it as
+  the theme is (`core::title_bar`) from a task, which runs after that and
+  outside any update. GPUI shows the window before the browser is made, so
+  it may show Windows' own colors for a moment first.
 - `uniform_list` calls its row callback for row 0 to measure the row height,
   besides the rows in view, so that callback can't tell which rows are in
   view. A `UniformListDecoration` gets the drawn range after layout and any
@@ -958,9 +1036,20 @@ mean rewriting `crates/app`.
   overflows: pad the content clear of it, as the edit panel does.
 - GPUI Kit's `ColorPicker` draws a swatch button that opens a popover of
   swatches, HSLA sliders and a hex field, its `ColorPickerState` emitting
-  `ColorPickerEvent::Change` for each: a swatch picked closes it first, the
-  sliders keep it open. `set_value` emits nothing. `anchor(Anchor::TopRight)`
-  opens it to the left, for a panel at the window's right.
+  `ColorPickerEvent::Change` for each: a swatch picked closes it first, as
+  Enter in the hex field does (`select_color`, `commit_hex`), the sliders
+  keep it open (`update_color`), a change at each move. `set_value` emits
+  nothing. `anchor(Anchor::TopRight)` opens it to the left, for a panel at
+  the window's right. `ColorSelect` is the same picker drawn as a framed
+  field with the hex, as a `Select` is; neither can be turned off.
+  `featured_colors` is the popover's first row of swatches, which doesn't
+  wrap and holds 11.
+- The setting components: `SettingField::render` draws a field of the app's
+  own, told by `RenderOptions::is_disabled` whether its `SettingItem` is
+  `disabled`, which greys the row out but leaves the field's clicks to it.
+  `SettingItem::layout(Axis::Vertical)` puts the title and description above
+  the field. The Settings dialog's builder runs on every frame, so what it
+  reads of the settings follows them.
 - A canvas paints lines and shapes with `PathBuilder` (`stroke` or `fill`,
   `move_to`, `line_to`, `add_polygon`), then `Window::paint_path`, and boxes
   with `quad` and `fill`. A hitbox's `Bounds::contains` leaves out its right
@@ -1175,6 +1264,20 @@ mean rewriting `crates/app`.
 
 ## Browsing and viewing
 
+- Themes: Settings' Theme is Same as Windows (the default), Light or Dark,
+  and its Dark theme the colors while it's dark: One Dark Pro (the default),
+  Atom's blue-grey with blue for what's selected, or Black, GPUI Kit's own,
+  near black with white buttons. Either applies at once, and the title bar
+  follows: on Windows 11 in the theme's colors, on Windows 10 light or dark.
+  The viewer shows photos on the theme's background, and on black full
+  screen. Accent sets One Dark Pro's color of what's selected, buttons,
+  sliders, checkboxes, progress bars, focus rings and the text cursor: a
+  click on one of 16 swatches, One Dark's colors (blue, purple, red, orange,
+  yellow, green, cyan) and lavenders, pinks and salmons, or any color in the
+  color picker beside them, its sliders followed as they move, Enter in its
+  hex field taking a color typed. A button's text is light or dark,
+  whichever reads better on it. Greyed out while Black is the dark theme,
+  which keeps its white.
 - Browser: folder tree, path bar, and the folder as a virtualized thumbnail
   grid or a Details table, switched with Ctrl+1 and Ctrl+2, the View menu or
   the toolbar. Thumbnails mode is the default; a toolbar slider sets the
@@ -1884,8 +1987,9 @@ These are original photos. Every action follows these rules:
   through `windows` for the shell's file operations and windows and for drag
   and drop, kept in platform modules such as `core/src/browse/windows.rs`,
   `core/src/delete/windows.rs`, `core/src/fileops/windows.rs`,
-  `core/src/clipboard/windows.rs`, `core/src/shell/windows.rs` and
-  `core/src/dragdrop/windows.rs`, each with a `// SAFETY:` comment.
+  `core/src/clipboard/windows.rs`, `core/src/shell/windows.rs`,
+  `core/src/dragdrop/windows.rs` and `core/src/title_bar/windows.rs`, each
+  with a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -2018,6 +2122,19 @@ entries stay until trimmed; say so, or clean up only what the check added.
   vignette and grain are checked on grey pictures (`effects.rs`): grain
   larger than a pixel at half size against the full size's, shrunk, by
   correlation.
+- Themes: `themes.rs` checks that One Dark Pro is a dark theme of colors
+  alone and that GPUI Kit reads every key and color it has, by reading the
+  file as GPUI Kit does and writing it back; that an accent, the 16 offered
+  and others as far apart as white, near black and one translucent, sets its
+  twelve colors and no others, blue giving the file as it is; and that a
+  button's text is the one that stands out more. The browser's test picks
+  themes as the Settings dialog does (`pick_theme`) and reads the theme's
+  name, its background and the title bar it gives; the title bar itself is
+  only colored on Windows, outside the tests, and is checked by hand. The
+  Settings dialog's test clicks the swatches (`swatch`) and drives the
+  picker `open_settings` gives through its state, as its sliders and
+  swatches do, checking when the settings wait to be written
+  (`AppSettings::is_unsaved`), the last as the dialog closes.
 - Edit mode: `viewer/edit.rs` tests the edit's model, its history and labels
   included. The browser's UI tests open a PNG of one color (`to_edit`) and
   press E; `open_to_edit` opens it in a window 1500 high, so the panel's

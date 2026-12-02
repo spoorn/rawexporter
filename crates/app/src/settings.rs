@@ -1,10 +1,12 @@
-//! The user's settings: the theme, whether hidden files show, and the folder to start in, plus
-//! how the browser was last left: the folder, the view, the sort order, the thumbnail size and
-//! shape and the folder tree's width, whether the viewer showed photos side by side, how wide the
-//! edit panel was and whether the looks showed under the photo, and where Move by Format last
-//! moved each format; and the looks the user saved, My looks. They live in
-//! `%APPDATA%\imangoe\settings.json` and are saved whenever they change.
+//! The user's settings: the theme, the dark theme and its accent, whether hidden files show, and
+//! the folder to start in, plus how the browser was last left: the folder, the view, the sort
+//! order, the thumbnail size and shape and the folder tree's width, whether the viewer showed
+//! photos side by side, how wide the edit panel was and whether the looks showed under the photo,
+//! and where Move by Format last moved each format; and the looks the user saved, My looks. They
+//! live in `%APPDATA%\imangoe\settings.json` and are saved whenever they change, or for an accent
+//! dragged in the color picker, once the picker closes.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -16,9 +18,10 @@ use gpui_kit::{App, Global, Window};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use imangoe_core::fileops::OnConflict;
 use imangoe_core::grade::Grade;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::browser::{ThumbnailShape, ViewMode};
+use crate::themes;
 
 /// The thumbnail size the grid starts with, in logical pixels, and the range it may have.
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 160;
@@ -47,6 +50,70 @@ impl ThemeChoice {
         (Self::Light, "light", "Light"),
         (Self::Dark, "dark", "Dark"),
     ];
+}
+
+/// The theme the app takes while it's dark, always or as Windows is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DarkTheme {
+    /// Atom's One Dark, as VS Code's One Dark Pro has it: blue-grey, with blue for what's picked.
+    #[default]
+    OneDarkPro,
+    /// GPUI Kit's own: black, with white for what's picked.
+    Black,
+}
+
+impl DarkTheme {
+    /// Each choice as stored, with its label.
+    pub const OPTIONS: [(Self, &'static str, &'static str); 2] = [
+        (Self::OneDarkPro, "one_dark_pro", "One Dark Pro"),
+        (Self::Black, "black", "Black"),
+    ];
+}
+
+/// One Dark Pro's accent: the color of what's selected, of buttons and sliders, and of the text
+/// cursor. Opaque, and kept as `#rrggbb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Accent(pub [u8; 3]);
+
+impl Accent {
+    /// One Dark Pro's own, the blue of its badges.
+    pub const BLUE: Self = Self([0x4d, 0x78, 0xcc]);
+
+    /// The color as `#rrggbb`, in lower case.
+    pub fn hex(self) -> String {
+        let [red, green, blue] = self.0;
+        format!("#{red:02x}{green:02x}{blue:02x}")
+    }
+
+    /// The color `#rrggbb` names, in either case.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix('#')?;
+        if digits.len() != 6 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        let level = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16).ok();
+        Some(Self([level(0)?, level(2)?, level(4)?]))
+    }
+}
+
+impl Default for Accent {
+    fn default() -> Self {
+        Self::BLUE
+    }
+}
+
+impl Serialize for Accent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Accent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom(format!("not a color: {text}")))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +254,17 @@ pub struct SavedLook {
     pub grades: Vec<Grade>,
 }
 
+/// A setting as the file has it, or its default if this version can't read it, as a theme a
+/// later version added: that setting starts over rather than all of them.
+fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
 /// My looks as the file has them: one that can't be read is left out rather than all of them,
 /// and so is everything but a list.
 fn looks_that_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SavedLook>, D::Error> {
@@ -221,7 +299,14 @@ fn tidy_looks(looks: Vec<SavedLook>) -> Vec<SavedLook> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(deserialize_with = "or_default")]
     pub theme: ThemeChoice,
+    /// The theme while the app is dark.
+    #[serde(deserialize_with = "or_default")]
+    pub dark_theme: DarkTheme,
+    /// One Dark Pro's accent.
+    #[serde(deserialize_with = "or_default")]
+    pub accent: Accent,
     pub show_hidden: bool,
     pub start_in: StartFolder,
     /// The folder open most recently, for [`StartFolder::LastFolder`]. Kept whatever the setting,
@@ -257,6 +342,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            dark_theme: DarkTheme::default(),
+            accent: Accent::default(),
             show_hidden: false,
             start_in: StartFolder::default(),
             last_folder: None,
@@ -348,10 +435,13 @@ pub fn settings_file() -> Option<PathBuf> {
 }
 
 /// The settings of the running app. Changing them through [`AppSettings::update`] saves them and
-/// notifies observers of this global.
+/// notifies observers of this global; [`AppSettings::update_unsaved`] leaves saving them to
+/// [`AppSettings::save`].
 pub struct AppSettings {
     settings: Settings,
     file: Option<PathBuf>,
+    /// Whether the settings have changed since they were last written.
+    unsaved: Cell<bool>,
 }
 
 impl Global for AppSettings {}
@@ -360,7 +450,11 @@ impl AppSettings {
     /// Loads the settings from `file`. Without a file, as in tests, they're kept in memory only.
     pub fn init(file: Option<PathBuf>, cx: &mut App) {
         let settings = file.as_deref().map(Settings::load).unwrap_or_default();
-        cx.set_global(Self { settings, file });
+        cx.set_global(Self {
+            settings,
+            file,
+            unsaved: Cell::new(false),
+        });
     }
 
     pub fn get(cx: &App) -> &Settings {
@@ -369,24 +463,63 @@ impl AppSettings {
 
     /// Changes the settings. If anything changed, they're saved and observers are notified.
     pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
-        let mut settings = Self::get(cx).clone();
-        change(&mut settings);
-        if &settings == Self::get(cx) {
+        if Self::change(cx, change) {
+            Self::save(cx);
+        }
+    }
+
+    /// Changes the settings as [`Self::update`] does, but leaves writing them to [`Self::save`],
+    /// as for a color dragged in a picker: each write waits for the disk, on the UI thread.
+    pub fn update_unsaved(cx: &mut App, change: impl FnOnce(&mut Settings)) {
+        Self::change(cx, change);
+    }
+
+    /// Writes the settings, if they've changed since they were last written.
+    pub fn save(cx: &App) {
+        let this = cx.global::<Self>();
+        if !this.unsaved.replace(false) {
             return;
         }
-        let this = cx.global_mut::<Self>();
-        this.settings = settings;
         if let Some(file) = &this.file
             && let Err(error) = this.settings.save(file)
         {
             eprintln!("warning: unable to save the settings: {error:#}");
         }
     }
+
+    /// Whether the settings have changed since they were last written.
+    #[cfg(test)]
+    pub fn is_unsaved(cx: &App) -> bool {
+        cx.global::<Self>().unsaved.get()
+    }
+
+    /// Changes the settings in memory, notifying observers if anything changed, and says whether
+    /// it did.
+    fn change(cx: &mut App, change: impl FnOnce(&mut Settings)) -> bool {
+        let mut settings = Self::get(cx).clone();
+        change(&mut settings);
+        if &settings == Self::get(cx) {
+            return false;
+        }
+        let this = cx.global_mut::<Self>();
+        this.settings = settings;
+        this.unsaved.set(true);
+        true
+    }
 }
 
-/// Applies the theme setting: always light, always dark, or whatever Windows uses.
+/// Applies the theme settings: always light, always dark, or whatever Windows uses, dark in the
+/// dark theme chosen, in its accent.
 pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
-    match AppSettings::get(cx).theme {
+    let settings = AppSettings::get(cx);
+    let (choice, dark) = (
+        settings.theme,
+        themes::dark(settings.dark_theme, settings.accent, cx),
+    );
+    // GPUI Kit keeps a theme for each mode and loads it as it switches to that mode, the mode it's
+    // in too. Given in the same update as a switch, it would be taken as loaded already.
+    Theme::update(cx, |theme| theme.dark_theme = dark);
+    match choice {
         ThemeChoice::System => Theme::sync_system_appearance(window, cx),
         ThemeChoice::Light => Theme::change(ThemeMode::Light, window, cx),
         ThemeChoice::Dark => Theme::change(ThemeMode::Dark, window, cx),
@@ -400,6 +533,8 @@ mod tests {
     fn customized() -> Settings {
         Settings {
             theme: ThemeChoice::Dark,
+            dark_theme: DarkTheme::Black,
+            accent: Accent([0xc6, 0x78, 0xdd]),
             show_hidden: true,
             start_in: StartFolder::LastFolder,
             last_folder: Some(PathBuf::from(r"D:\Photos\2026")),
@@ -512,6 +647,9 @@ mod tests {
         let settings = Settings::load(&file);
 
         assert_eq!(settings.theme, ThemeChoice::Light);
+        // Settings kept before there was a choice are dark in One Dark Pro, in its blue.
+        assert_eq!(settings.dark_theme, DarkTheme::OneDarkPro);
+        assert_eq!(settings.accent, Accent::BLUE);
         assert!(!settings.show_hidden);
         assert_eq!(settings.start_in, StartFolder::Pictures);
         assert_eq!(settings.view, ViewMode::Thumbnails);
@@ -527,6 +665,92 @@ mod tests {
             "the looks show under the photo at first"
         );
         assert_eq!(settings.move_by_format, MoveSettings::default());
+    }
+
+    #[test]
+    fn a_theme_this_version_doesnt_know_starts_over_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(
+            &file,
+            r#"{ "theme": "dark", "dark_theme": "solarized", "show_hidden": true }"#,
+        )
+        .unwrap();
+
+        let settings = Settings::load(&file);
+
+        assert_eq!(settings.dark_theme, DarkTheme::OneDarkPro);
+        assert_eq!(settings.theme, ThemeChoice::Dark);
+        assert!(settings.show_hidden, "the other settings stay as they were");
+
+        fs::write(&file, r#"{ "theme": "sepia", "dark_theme": "black" }"#).unwrap();
+        let settings = Settings::load(&file);
+        assert_eq!(settings.theme, ThemeChoice::System);
+        assert_eq!(settings.dark_theme, DarkTheme::Black);
+    }
+
+    #[test]
+    fn keeps_the_accent_as_its_hex_and_starts_over_alone_from_another() {
+        let text = serde_json::to_string(&customized()).unwrap();
+        assert!(text.contains(r##""accent":"#c678dd""##), "{text}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let accent_of = |accent: &str| {
+            fs::write(
+                &file,
+                format!(r#"{{ "accent": {accent}, "show_hidden": true }}"#),
+            )
+            .unwrap();
+            let settings = Settings::load(&file);
+            assert!(
+                settings.show_hidden,
+                "the other settings stay with {accent}"
+            );
+            settings.accent
+        };
+        assert_eq!(accent_of(r##""#C678DD""##), Accent([0xc6, 0x78, 0xdd]));
+        assert_eq!(accent_of(r##""#f4a7c3""##), Accent([0xf4, 0xa7, 0xc3]));
+        for unread in [
+            r#""purple""#,
+            r##""#12""##,
+            r##""#c678dd80""##,
+            r##""c678dd""##,
+            r##""#c678dg""##,
+            "12",
+            "null",
+        ] {
+            assert_eq!(accent_of(unread), Accent::BLUE, "{unread}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_unsaved_change_waits_to_be_written_once(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let purple = Accent([0xc6, 0x78, 0xdd]);
+        cx.update(|cx| {
+            AppSettings::init(Some(file.clone()), cx);
+            AppSettings::update_unsaved(cx, |settings| settings.accent = purple);
+            assert_eq!(AppSettings::get(cx).accent, purple);
+        });
+        assert!(!file.exists(), "written before it was saved");
+
+        cx.update(|cx| AppSettings::save(cx));
+        assert_eq!(Settings::load(&file).accent, purple);
+        // Written once: saved again with nothing changed since, it isn't written again.
+        fs::remove_file(&file).unwrap();
+        cx.update(|cx| AppSettings::save(cx));
+        assert!(!file.exists());
+
+        // A change saved at once writes the ones waiting too.
+        cx.update(|cx| {
+            AppSettings::update_unsaved(cx, |settings| settings.accent = Accent::BLUE);
+            AppSettings::update(cx, |settings| settings.show_hidden = true);
+            assert!(!AppSettings::is_unsaved(cx));
+        });
+        let saved = Settings::load(&file);
+        assert_eq!((saved.accent, saved.show_hidden), (Accent::BLUE, true));
     }
 
     #[test]
@@ -619,5 +843,27 @@ mod tests {
             Some(StartFolder::LastFolder)
         );
         assert_eq!(from_key(&ThemeChoice::OPTIONS, "purple"), None);
+        assert_eq!(
+            from_key(&DarkTheme::OPTIONS, "one_dark_pro"),
+            Some(DarkTheme::OneDarkPro)
+        );
+        // The keys the dropdowns go by are the ones the file has.
+        fn stored<T: Serialize>(choice: T) -> String {
+            serde_json::to_value(choice)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+        for (choice, key, _) in ThemeChoice::OPTIONS {
+            assert_eq!(stored(choice), key);
+        }
+        for (choice, key, _) in DarkTheme::OPTIONS {
+            assert_eq!(stored(choice), key);
+        }
+        assert_eq!(stored(Accent::BLUE), "#4d78cc");
+        for (choice, key, _) in StartFolder::OPTIONS {
+            assert_eq!(stored(choice), key);
+        }
     }
 }

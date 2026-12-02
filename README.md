@@ -301,6 +301,13 @@ from WSL. Either way the app is built and opens on Windows: from WSL, the
 `justfile` calls Windows' cargo through `cmd.exe`. `just clean` deletes the
 build artifacts, as `cargo clean` does.
 
+Settings (Ctrl+,) picks the theme: light or dark as Windows is, or always one
+of them, and the dark theme: One Dark Pro, after Atom's One Dark, or Black.
+One Dark Pro's accent, the color of what's selected and of buttons and
+sliders, is One Dark's blue to begin with: pick another of 16, or any color
+in the color picker beside them. On Windows 11 the title bar takes the theme's
+colors too.
+
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and shape and
 the folder tree's width, so it opens the same way next time, whether the

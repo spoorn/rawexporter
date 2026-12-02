@@ -17,4 +17,5 @@ mod jpeg;
 mod metadata;
 pub mod shell;
 pub mod thumbnail;
+pub mod title_bar;
 pub mod undo;

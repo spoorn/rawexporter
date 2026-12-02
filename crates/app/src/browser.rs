@@ -42,6 +42,7 @@ use imangoe_core::browse::{Entry, EntryKind, ListOptions, SortDirection, SortKey
 use imangoe_core::delete::Outcome;
 use imangoe_core::fileops;
 use imangoe_core::thumbnail::ThumbnailCache;
+use imangoe_core::title_bar;
 use imangoe_core::undo::Change;
 
 use crate::commands::{
@@ -60,6 +61,7 @@ use crate::dialogs;
 use crate::move_by_format::{self, MoveByFormat, MoveEvent, Scope};
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::system::System;
+use crate::themes;
 use crate::transfer::{Transfer, TransferEvent};
 use crate::viewer::{AvailabilityOf, Step, Viewer, ViewerEvent, ViewerState};
 use details_table::{DetailsTable, NO_ROW};
@@ -207,6 +209,10 @@ pub struct Browser {
     /// Looks at the drives an action to undo or redo is on, and whether copies an undo removes
     /// would go to the Recycle Bin, before it starts.
     undoing: Option<Task<()>>,
+    /// The handle Windows knows the window by, to color its title bar; none in tests.
+    window_handle: Option<isize>,
+    /// Colors the title bar as the theme is, once the event that changed the theme is over.
+    coloring_title_bar: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -289,9 +295,11 @@ impl Browser {
         GlobalState::global_mut(cx).set_app_menus(commands::menus(&Availability::default()));
         let menu_bar = AppMenuBar::new(cx);
         let subscriptions = vec![
-            // The Windows light or dark setting matters while the theme follows it.
-            cx.observe_window_appearance(window, |_, window, cx| {
+            // The Windows light or dark setting matters while the theme follows it. Either way,
+            // GPUI then gives the title bar Windows' mode, which the theme's takes over again.
+            cx.observe_window_appearance(window, |browser, window, cx| {
                 settings::apply_theme(Some(window), cx);
+                browser.color_title_bar(cx);
             }),
             // Another program may have put something on the clipboard meanwhile.
             cx.observe_window_activation(window, |browser, window, cx| {
@@ -357,8 +365,11 @@ impl Browser {
             drag_over: drag_drop::DragOver::default(),
             history: UndoStack::default(),
             undoing: None,
+            window_handle: drag_drop::window_handle(window),
+            coloring_title_bar: None,
             _subscriptions: subscriptions,
         };
+        browser.color_title_bar(cx);
         browser.update_menus(cx);
         browser.focus_contents(window, cx);
         if let Some(start) = start {
@@ -1330,8 +1341,14 @@ impl Browser {
 
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = AppSettings::get(cx).clone();
-        if settings.theme != self.settings.theme {
+        let theme_changed = (settings.theme, settings.dark_theme)
+            != (self.settings.theme, self.settings.dark_theme);
+        // An accent dragged in the color picker changes with each move; the title bar has none.
+        if theme_changed || settings.accent != self.settings.accent {
             settings::apply_theme(None, cx);
+        }
+        if theme_changed {
+            self.color_title_bar(cx);
         }
         if settings.show_hidden != self.settings.show_hidden {
             let options = list_options(&settings);
@@ -1344,6 +1361,23 @@ impl Browser {
         }
         self.settings = settings;
         cx.notify();
+    }
+
+    /// Colors the window's title bar as the theme is, once the event that changed the theme is
+    /// over: as Windows switches between light and dark, GPUI gives the title bar Windows' mode
+    /// after the app has heard of the switch. Windows is asked outside any update of GPUI's.
+    fn color_title_bar(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.window_handle else {
+            return;
+        };
+        self.coloring_title_bar = Some(cx.spawn(async move |browser, cx| {
+            let Ok(title_bar) = browser.update(cx, |_, cx| themes::title_bar(cx.theme())) else {
+                return;
+            };
+            if let Err(error) = title_bar::color(window, title_bar) {
+                eprintln!("warning: unable to color the title bar: {error:#}");
+            }
+        }));
     }
 
     fn on_tree_event(
@@ -1799,7 +1833,7 @@ mod tests {
     use std::time::Duration;
 
     use gpui_kit::component::table::{ColumnSort, TableDelegate as _};
-    use gpui_kit::component::{GlobalState, WindowExt as _};
+    use gpui_kit::component::{ActiveTheme as _, GlobalState, WindowExt as _};
     use gpui_kit::test::ClickOptions;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -1818,6 +1852,7 @@ mod tests {
     use imangoe_core::info::ImageInfo;
     use imangoe_core::shell::Opener;
     use imangoe_core::thumbnail::ThumbnailCache;
+    use imangoe_core::title_bar::{self, TitleBar};
 
     use imangoe_core::dragdrop::{self, Answer, Drag, DragEnd, Keys};
 
@@ -1831,9 +1866,13 @@ mod tests {
         SquareThumbnails, ThreeByTwoThumbnails,
     };
     use crate::delete::tests::TestBin;
-    use crate::settings::{AppSettings, SavedConflict, SavedSort, SortBy};
+    use crate::dialogs;
+    use crate::settings::{
+        Accent, AppSettings, DarkTheme, SavedConflict, SavedSort, SortBy, ThemeChoice,
+    };
     use crate::system::System;
     use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell};
+    use crate::themes;
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
     use crate::viewer::{
@@ -1847,6 +1886,7 @@ mod tests {
     fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            themes::init(cx);
             AppSettings::init(None, cx);
             commands::init(cx);
         });
@@ -2429,6 +2469,189 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(label("status-summary", window, cx), "1 folder, 4 images");
+    }
+
+    /// Picks the theme and the dark theme as the Settings dialog does, and says what the app
+    /// shows: the theme's name, its background and the title bar it gives the window.
+    fn pick_theme(
+        theme: ThemeChoice,
+        dark_theme: DarkTheme,
+        cx: &mut TestAppContext,
+    ) -> (String, title_bar::Rgb, TitleBar) {
+        cx.update(|cx| {
+            AppSettings::update(cx, |settings| {
+                settings.theme = theme;
+                settings.dark_theme = dark_theme;
+            });
+        });
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let theme = cx.theme();
+            (
+                theme.theme_name().to_string(),
+                themes::rgb(theme.background),
+                themes::title_bar(theme),
+            )
+        })
+    }
+
+    /// A color as `0xRRGGBB` says.
+    fn level(hex: u32) -> title_bar::Rgb {
+        let [_, red, green, blue] = hex.to_be_bytes();
+        title_bar::Rgb { red, green, blue }
+    }
+
+    #[gpui_kit::test]
+    fn the_theme_and_the_title_bar_follow_the_settings(cx: &mut TestAppContext) {
+        let dir = folder();
+        let _ = open(dir.path(), cx);
+
+        let (name, background, bar) = pick_theme(ThemeChoice::Dark, DarkTheme::OneDarkPro, cx);
+        assert_eq!(
+            (name.as_str(), background),
+            ("One Dark Pro", level(0x282c34))
+        );
+        assert_eq!(
+            bar,
+            TitleBar {
+                dark: true,
+                background: level(0x282c34),
+                text: level(0xabb2bf),
+                border: level(0x181a1f),
+            }
+        );
+
+        // Dark already: the other dark theme takes its place.
+        let (name, background, bar) = pick_theme(ThemeChoice::Dark, DarkTheme::Black, cx);
+        assert_eq!(
+            (name.as_str(), background),
+            ("Default Dark", level(0x0a0a0a))
+        );
+        assert_eq!((bar.dark, bar.background), (true, level(0x171717)));
+
+        for dark_theme in [DarkTheme::OneDarkPro, DarkTheme::Black] {
+            let (name, background, bar) = pick_theme(ThemeChoice::Light, dark_theme, cx);
+            assert_eq!(
+                (name.as_str(), background),
+                ("Default Light", level(0xffffff))
+            );
+            assert_eq!((bar.dark, bar.background), (false, level(0xf8f8f8)));
+        }
+        // The dark theme picked while light is the one dark takes.
+        let (name, ..) = pick_theme(ThemeChoice::Dark, DarkTheme::Black, cx);
+        assert_eq!(name, "Default Dark");
+    }
+
+    /// The accent of the name Settings offers.
+    fn preset(name: &str) -> Accent {
+        themes::ACCENTS
+            .iter()
+            .find(|preset| preset.name == name)
+            .expect("an accent offered")
+            .accent
+    }
+
+    /// The swatch of the accent named, in the Settings dialog's Accent row.
+    fn swatch(name: &str) -> (&'static str, usize) {
+        let at = themes::ACCENTS
+            .iter()
+            .position(|preset| preset.name == name);
+        ("accent", at.expect("an accent offered"))
+    }
+
+    /// The primary color the theme draws, as an accent.
+    fn primary(cx: &TestAppContext) -> Accent {
+        cx.read(|cx| themes::accent_of(cx.theme().primary))
+    }
+
+    #[gpui_kit::test]
+    fn the_accent_colors_one_dark_pro_alone(cx: &mut TestAppContext) {
+        let dir = folder();
+        let _ = open(dir.path(), cx);
+        pick_theme(ThemeChoice::Dark, DarkTheme::OneDarkPro, cx);
+
+        let purple = preset("Purple");
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.accent = purple));
+        cx.run_until_parked();
+
+        let (name, selected) = cx.read(|cx| {
+            let theme = cx.theme();
+            (theme.theme_name().to_string(), theme.list_active)
+        });
+        assert_eq!((name.as_str(), primary(cx)), ("One Dark Pro", purple));
+        assert_eq!(themes::rgb(selected), level(0xc678dd));
+        assert!((selected.a - 0.2).abs() < 0.01, "{}", selected.a);
+        // Black has its own; One Dark Pro keeps the accent meanwhile.
+        pick_theme(ThemeChoice::Dark, DarkTheme::Black, cx);
+        assert_eq!(primary(cx), Accent([0xfa, 0xfa, 0xfa]));
+        pick_theme(ThemeChoice::Dark, DarkTheme::OneDarkPro, cx);
+        assert_eq!(primary(cx), purple);
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_pick_an_accent_and_keep_one_dragged_once_the_picker_closes(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = folder();
+        let (window, _) = open(dir.path(), cx);
+        pick_theme(ThemeChoice::Dark, DarkTheme::OneDarkPro, cx);
+        let picker = cx
+            .update_window(window, |_, window, cx| dialogs::open_settings(window, cx))
+            .expect("open the settings");
+        settle(window, cx);
+        // The accent, and whether it's waiting to be saved.
+        let accent = |cx: &TestAppContext| {
+            cx.read(|cx| (AppSettings::get(cx).accent, AppSettings::is_unsaved(cx)))
+        };
+        let drag = |accent: Accent, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            picker.update(cx, |picker, cx| {
+                picker.set_open(true, cx);
+                picker.update_color(themes::hsla_of(accent), window, cx);
+            });
+        };
+
+        // A swatch is picked at once and saved, and the picker opens on it.
+        let purple = preset("Purple");
+        act(window, cx, |window, cx| window.click(swatch("Purple"), cx));
+        assert_eq!((accent(cx), primary(cx)), ((purple, false), purple));
+        let opens_on = cx.read(|cx| picker.read(cx).value().map(themes::accent_of));
+        assert_eq!(opens_on, Some(purple));
+
+        // A color dragged in the picker shows at once, and is saved once the picker closes.
+        let yellow = preset("Yellow");
+        act(window, cx, |window, cx| drag(yellow, window, cx));
+        assert_eq!((accent(cx), primary(cx)), ((yellow, true), yellow));
+        act(window, cx, |_, cx| {
+            picker.update(cx, |picker, cx| picker.set_open(false, cx));
+        });
+        assert_eq!(accent(cx), (yellow, false));
+
+        // One picked from the picker's swatches closes it, and is saved at once.
+        let rose = preset("Rose");
+        act(window, cx, |window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.select_color(themes::hsla_of(rose), window, cx);
+            });
+        });
+        assert_eq!(accent(cx), (rose, false));
+
+        // While Black is the dark theme, the swatches take no clicks.
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.dark_theme = DarkTheme::Black));
+        settle(window, cx);
+        act(window, cx, |window, cx| window.click(swatch("Cyan"), cx));
+        assert_eq!(accent(cx).0, rose);
+
+        // A color dragged as the dialog closes is saved as the picker goes with it.
+        cx.update(|cx| {
+            AppSettings::update(cx, |settings| settings.dark_theme = DarkTheme::OneDarkPro);
+        });
+        let green = preset("Green");
+        act(window, cx, |window, cx| drag(green, window, cx));
+        assert_eq!(accent(cx), (green, true));
+        drop(picker);
+        act(window, cx, |window, cx| window.close_dialog(cx));
+        let_motion_rest(window, cx);
+        assert_eq!(accent(cx), (green, false));
     }
 
     #[gpui_kit::test]
