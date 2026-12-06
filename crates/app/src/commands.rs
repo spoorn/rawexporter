@@ -133,7 +133,7 @@ gpui_kit::actions!(
         ShowLooks,
         /// Puts every setting of the edit back where it changes nothing.
         ResetEdit,
-        /// Saves the edit as a new JPEG beside the photo, under a name asked for.
+        /// Saves the edit as a new JPEG, in a folder and under a name asked for.
         SaveAsJpeg,
         /// Saves the edit as one of My looks, under a name asked for, to use on other photos.
         SaveAsLook,

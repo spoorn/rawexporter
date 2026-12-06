@@ -112,13 +112,21 @@ Amount included. Right-click one to rename or delete it. They're kept with the
 app's settings, so they're there next time.
 
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
-JPEG beside it, named as `DSC01234 edit.jpg` unless you type another name: the
-whole photo at full size, at quality 95 with every colour detail kept, with its
+JPEG, named as `DSC01234 edit.jpg` unless you type another name, in the folder
+under Save in: beside the photo the first time, then wherever you last saved.
+Type a full path, or a folder's name, such as `Edits`, for a folder in the
+photo's, or pick one with Browse…. The dialog shows the full path the JPEG
+will have, and says if the folder is new, which saving makes, or why it can't
+save there, such as a name already taken. A folder in the photo's is
+remembered by its name, so the next shoot's edits go to its own `Edits`; any
+other is remembered as it is, while it's there. The JPEG is the whole photo at
+full size, at quality 95 with every colour detail kept, with its
 camera details, and never over a file that's there. A HIF's edit is worked out
 from all 10 bits the camera recorded, so skies and shadows pushed hard stay
 smooth rather than banding. A JPEG's or PNG's colour profile goes with its
 edit. A PNG's transparent parts come out white. Ctrl+Z after editing
-sends that JPEG to the Recycle Bin. Copy, or Ctrl+C while editing, puts a JPEG
+sends that JPEG to the Recycle Bin, and removes a folder the save made for it.
+Copy, or Ctrl+C while editing, puts a JPEG
 of the edit on the clipboard instead of the photo, ready to paste into a chat or
 an editor. Esc, or Done, leaves the panel; if the edit hasn't been saved, it
 asks first whether to save it, discard it, or keep editing. Saving leaves once
@@ -132,8 +140,9 @@ other, right-click its cell side by side and choose Edit Photo: the panel's
 header names the file being edited. Edit Whole Shot (Shift+E, the right-click
 menu, or the Whole shot button in the panel) edits every format of the name at
 once, side by side, each graded alike; Save as JPEG… then asks for one name and
-saves a JPEG of each, as `DSC01234 edit ARW.jpg` and `DSC01234 edit HIF.jpg`,
-with a tick to leave one out, and one Ctrl+Z takes them back. E and Shift+E
+one folder, and saves a JPEG of each there, as `DSC01234 edit ARW.jpg` and
+`DSC01234 edit HIF.jpg`, with a tick to leave one out, and one Ctrl+Z takes
+them back. E and Shift+E
 switch between the two without losing the edit; an edit saved of one format,
 then switched to the whole shot, asks again on leaving, as the other format
 has no JPEG of it yet. Copy in a cell's right-click menu copies the edit of

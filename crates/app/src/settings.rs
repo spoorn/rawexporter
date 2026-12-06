@@ -329,6 +329,10 @@ pub struct Settings {
     pub edit_panel_width: u32,
     /// Whether edit mode shows the looks under the photo, or only their bar, as it was left.
     pub looks_strip: bool,
+    /// The folder Save as JPEG… last saved to, where the next save starts: one in the photos'
+    /// folder by its path from there, as `Edits`, so the next photos' edits go to the folder of
+    /// that name in theirs; any other by its full path; nothing for the photos' own folder.
+    pub save_jpeg_folder: String,
     pub move_by_format: MoveSettings,
     /// The looks the user saved, My looks, in the order they were saved.
     #[serde(deserialize_with = "looks_that_read")]
@@ -355,6 +359,7 @@ impl Default for Settings {
             side_by_side: false,
             edit_panel_width: DEFAULT_EDIT_PANEL_WIDTH,
             looks_strip: true,
+            save_jpeg_folder: String::new(),
             move_by_format: MoveSettings::default(),
             my_looks: Vec::new(),
             last_look_id: 0,
@@ -549,6 +554,7 @@ mod tests {
             side_by_side: true,
             edit_panel_width: 420,
             looks_strip: false,
+            save_jpeg_folder: "Edits".to_owned(),
             move_by_format: MoveSettings {
                 destinations: BTreeMap::from([
                     ("arw".to_owned(), "RAW".to_owned()),
@@ -664,6 +670,7 @@ mod tests {
             settings.looks_strip,
             "the looks show under the photo at first"
         );
+        assert_eq!(settings.save_jpeg_folder, "", "beside the photo at first");
         assert_eq!(settings.move_by_format, MoveSettings::default());
     }
 

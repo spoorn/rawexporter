@@ -88,6 +88,28 @@ Not in the menus yet, each a command of its own in `commands.rs`:
 - Sidecar files, such as an `.xmp` beside a photo, which the browser doesn't
   list, don't move or get renamed with it.
 
+## Browse… opening on the folder typed
+
+Browse… in Save as JPEG…, Move by Format, Move to… and Copy to… opens
+Windows' folder picker wherever Windows last left it, usually on the folder
+picked last, rather than on the folder in the field.
+
+What's known:
+
+- GPUI's `prompt_for_paths` takes no folder to start in: its Windows picker
+  (`file_open_dialog` in `gpui-pre-windows` 0.3.14's `platform.rs`) never
+  calls `IFileDialog::SetFolder`. Its `prompt_for_new_path` does, but asks
+  for a file, not a folder.
+
+Ways to do it:
+
+1. A folder picker of the app's own in core: `IFileOpenDialog` with
+   `FOS_PICKFOLDERS`, `SetFolder` on the field's folder, or the nearest
+   folder above it that's there, run on a thread of its own as the shell's
+   calls are, owned by the window. Tests would answer it through a double of
+   `System`'s, as they do the shell, in place of
+   `simulate_path_prompt_response`.
+
 ## Move by Format in the background
 
 Move by Format shows its progress in its dialog, which stays until the move

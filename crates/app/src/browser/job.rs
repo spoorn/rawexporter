@@ -11,7 +11,7 @@ use super::undo_stack::ActionKind;
 pub enum JobKind {
     /// Copy as JPEG: a JPEG of each photo, for the clipboard.
     MakingJpegs,
-    /// Save as JPEG: an edit saved beside its photo, named as the JPEG.
+    /// Save as JPEG: an edit saved in the folder chosen, named as the JPEG.
     SavingJpeg,
     /// Deleting photos to the Recycle Bin.
     Recycling,

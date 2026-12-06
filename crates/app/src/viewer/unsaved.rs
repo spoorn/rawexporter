@@ -41,7 +41,7 @@ impl UnsavedDialog {
 impl Render for UnsavedDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note = SharedString::from(
-            "The photo itself never changes: the edit is kept only as a JPEG saved beside it.",
+            "The photo itself never changes: the edit is kept only as a JPEG saved of it.",
         );
         v_flex()
             .gap_4()
@@ -107,7 +107,7 @@ pub fn ask(
         )
         .width(px(460.))
         .close_button(false)
-        // It comes and goes at once, so Save's name dialog can open right after it.
+        // It comes and goes at once, so Save as JPEG's dialog can open right after it.
         .entrance(DialogEntrance::None)
         .on_ok(move |_, window, cx| {
             on_ok.update(cx, |dialog, cx| dialog.answer(Answer::Save, window, cx));

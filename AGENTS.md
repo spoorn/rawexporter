@@ -73,8 +73,10 @@ mixer, a palette of colors to pull toward, color grading, a gradient map of
 colors picked, curves over the histogram, a vignette and grain, which the
 photo follows as they move, each section's header saying what it changes and
 resetting it alone; the edit's own Undo and Redo, Show Original and Reset;
-Save as JPEG… beside the photo, which Undo takes back, and Copy of the edit as
-a JPEG. Esc leaves, asking about an edit not yet saved.
+Save as JPEG… into a folder typed or picked, which it shows in full, beside
+the photo at first and then where the last save went, which Undo takes back,
+and Copy of the edit as a JPEG. Esc leaves, asking about an edit not yet
+saved.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
 side, and saves a JPEG of each; a cell's right-click menu edits that format.
 
@@ -166,8 +168,13 @@ For the explorer, `core` also has:
   the first number free, or that of the same file; one copied into its own
   folder always takes a number. `make_folder` makes a destination, saying
   which folders it made, and `what_is_at` says what's at one, for the
-  dialog's hints. `copy_file` copies the same way on any drive, keeping the
-  original. `move_to` and `copy_to` move and copy to a name given, never over
+  dialog's hints. `make_folders` makes a folder for files to be saved in,
+  the photos' own folder too, as Save as JPEG does, `remove_folders_made`
+  removes those again while they're empty, when nothing was saved in them,
+  and `names_in` lists the names of everything in a folder, hidden ones too,
+  which a file made there can't take. `copy_file` copies the same way on any
+  drive, keeping the original. `move_to` and `copy_to` move and copy to a
+  name given, never over
   anything there, for Undo and Redo. `rename` and
   `rename_all` (a shot's formats, all or none, undone if one fails) and
   `new_folder` never replace anything, and `name_problem` says why Windows
@@ -479,9 +486,14 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   notification (`tell`).
 - `job.rs`: `Job`, the model of a job, Copy as JPEG, a delete, an undo or
   redo, or edit mode's Save as JPEG and Copy (`copy_edit` and `save_edit` in
-  `file_commands.rs`: a JPEG of each photo the edit names, after one name
-  with what `edit_endings` gives each, as ` ARW.jpg` for a shot, saved one at
-  a time and recorded as one action, which `finish_saving` reports), which
+  `file_commands.rs`: once `save_dialog::look_for_start` has looked at the
+  folder it starts in, in the background (`asking_where`), and the save
+  dialog has said where and under which name, a JPEG of each photo the edit
+  names, after one name with what `edit_endings` gives each, as ` ARW.jpg`
+  for a shot, in that folder, made first (`fileops::make_folders`), saved one
+  at a time and recorded as one action with the folders made, which
+  `finish_saving` reports, keeping the folder for the next save; folders
+  made for JPEGs none of which were saved are removed again), which
   works through photos in the background while the
   browser stays in use: what it does, which photo of how many it's at,
   whether Cancel was pressed, and what the status bar says. UI-free and
@@ -794,10 +806,12 @@ fitted picture counts goes to the panel, for Curves, the newest version's
 (`histogram_of`); while the edit changes nothing, that picture is counted as
 it is (`count_histogram`). `done_editing` leaves at once, or asks first
 (`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
-close the photo. `SaveEdit` asks the browser for the name dialog, with the
+close the photo. `SaveEdit` asks the browser for the save dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
-formats shown that can be, and the panel the edit is of. Once the name is
-given, the browser saves as a job, and once every JPEG is saved, calls
+formats shown that can be, and the panel the edit is of. The browser opens it
+only if that panel is still open once it has looked at the folder the dialog
+starts in (`still_edits`), and no other dialog is. Once the folder and name
+are given, the browser saves as a job, and once every JPEG is saved, calls
 `saved`, which marks the edit saved, if it's of the panel still open, for
 the photos the save offered, and goes on as `then` said, asking first if the
 edit has changed meanwhile. `edited_photos` names the photos an edit is of,
@@ -882,13 +896,46 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `open_file.rs`: the dialog that asks before opening a file that isn't a
   photo, double-clicked in the tree, saying what `core::shell::opener` said:
   the app's name, that a program runs, or that Windows will ask for an app.
-- `name_dialog.rs`: the dialog that asks for a name, for Rename…, New Folder…
-  and Save as JPEG…: it keeps what follows the name, as a file's extension,
-  offers other files along with it, each an `Other` with its tick's words and
-  what follows the name in its own, as the shot's other formats, and says as
-  the name is typed why it can't be used, for any of them. With
+- `name_dialog.rs`: the dialog that asks for a name, for Rename… and New
+  Folder…: it keeps what follows the name, as a file's extension, offers
+  other files along with it, each an `Other` with its tick's words and what
+  follows the name in its own, as the shot's other formats, and says as the
+  name is typed why it can't be used, for any of them (`names_problem`: a
+  name Windows doesn't take, or one the folder has, by any case). With
   `Rules::Look`, for Save as Look… and a look's Rename…, any name goes but
-  another look's, by any case.
+  another look's, by any case. `free_file_name` gives the first name, or
+  with a number, that's free with each of the endings given, for New
+  Folder… and Save as JPEG….
+- `save_dialog.rs`: the dialog Save as JPEG… asks with (`open_dialog`): the
+  name, with what follows it in the photo open's JPEG after it, the folder
+  as typed (Save in), a full path or a folder's name or path from the
+  photos' folder, Browse… for Windows' folder picker, which fills it with
+  the full path, and under them the full path of each JPEG to save, or why
+  they can't go there (`save-where`). The other formats of a shot are ticks
+  (`("save-other", at)`). Each change of the folder is looked at in the
+  background (`look_at`: what's there, through `fileops::what_is_at`, and
+  the names in it, `fileops::names_in`; one that can't be read is
+  `Found::Unknown`, tried all the same). `look_for_start` finds the folder
+  it starts in: the one the settings keep (`save_jpeg_folder`), while
+  `state::starts_in` says so, or the photos' own. `folder_to_keep` is how the
+  browser keeps a folder saved to. Its model is `save_dialog/state.rs`,
+  UI-free and unit-tested (`SaveState`): the name offered, `DSC01234 edit`
+  or with a number while any JPEG's name is taken in the folder looked at,
+  offered anew for each folder until the name is typed (`set_looked`); what
+  was found there (`Looked`), which counts only while the folder typed is
+  that one; the lines under the fields (`lines`: the paths, then that the
+  folder is new, or a name taken; or alone, a folder that names none, no
+  name, a file in the folder's place or a drive that isn't there); and
+  `chosen`, the folder, name and ticks once it can save. `to_keep` keeps a
+  folder in the photos' by its path from there, the photos' own as nothing
+  and any other by its full path; `kept_folder` reads it back for the next
+  photos, and `starts_in` takes one in their folder even if it isn't there
+  yet, to be made, and one elsewhere only while it's there.
+- `destination.rs`: the folder a destination typed names (`resolve`): a
+  folder's name, or a path that starts with one, in the photos' folder, `..`
+  going up from it, quotes dropped, and why one names none (`Problem`), for
+  Move by Format's rows and Save as JPEG's Save in. `same_folder` compares
+  two worked out, and `inside` gives a folder's path from one it's in.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `themes.rs`: One Dark Pro, the dark theme besides GPUI Kit's own, which
   the settings call Black, in GPUI Kit's theme format
@@ -916,9 +963,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   the browser was left (last folder, view, sort order, thumbnail size and
   shape, tree width, whether the viewer showed formats side by side, the edit
   panel's width, `edit_panel_width` within `EDIT_PANEL_WIDTHS`, whether the
-  looks strip was open, `looks_strip`, and where Move by Format last moved
-  each format, with its choice for a name that's taken), and My looks
-  (`SavedLook`: an id, a name and grades),
+  looks strip was open, `looks_strip`, the folder Save as JPEG… last saved
+  to, `save_jpeg_folder`, as `save_dialog::folder_to_keep` gives it, and
+  where Move by Format last moved each format, with its choice for a name
+  that's taken), and My looks (`SavedLook`: an id, a name and grades),
   kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
   whenever they change. A missing or damaged file gives the defaults;
   unknown fields are ignored and sizes out of range are clamped. A theme or
@@ -978,7 +1026,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   Bin, which its recycle step notes. `Open(folder)` comes from the report. Its
   model is
   `move_by_format/state.rs`, UI-free and unit-tested: the rows, one per
-  format, where each goes (`resolve`, which checks the text typed), the hint
+  format, where each goes (`resolve`, which checks the text typed through
+  `destination::resolve`, and refuses the photos' own folder), the hint
   under each row, and the run, then the report.
 
 ## Layout
@@ -1682,13 +1731,28 @@ mean rewriting `crates/app`.
   stepping is off, the arrow keys move the slider that has the keyboard, and
   Formats Side by Side, Full Screen, Rename…, Move to…, Copy to… and Delete…
   are greyed out. Save as JPEG… (Ctrl+S, the panel or the File menu) asks for
-  a name, `DSC01234 edit` first, numbered while the folder shows the name
-  taken, and saves the full-size photo graded, each pixel exactly from every
-  bit it has, a HIF's 10 and a 16-bit PNG's 16, rounded once, as a JPEG of
-  quality 95 beside it, with its EXIF, Orientation 1, a JPEG's or PNG's
-  colour profile and the photo's modified time, over white where a PNG is
-  transparent, never over anything:
-  a job, which Undo takes back after editing. The JPEG joins the folder. Only
+  a name and a folder, Save in: the name `DSC01234 edit` first, numbered
+  while the folder has the name taken, and the folder the last save went to,
+  beside the photo the first time. The folder is typed, a full path or a
+  folder's name or path from the photo's folder, `..` going up, or picked
+  with Browse…, Windows' folder picker, which opens where Windows left it.
+  Under them the dialog shows the full path of each JPEG, and that a folder
+  isn't there yet, made as it saves; or in red why it can't save there: a
+  name taken in that folder or one Windows doesn't take, a file in the
+  folder's place, a drive that isn't there, or a path that names no folder,
+  Save greyed out meanwhile. Until the name is typed, each folder looked at
+  offers the name free there. A folder in the photo's folder is kept by its
+  path from there, so the next photos' save starts in the folder of that
+  name in theirs, made as it saves; any other is kept by its full path and
+  starts the next save only while it's there, as a card may be taken out,
+  else beside the photo. It saves the full-size photo graded, each pixel
+  exactly from every bit it has, a HIF's 10 and a 16-bit PNG's 16, rounded
+  once, as a JPEG of quality 95, with its EXIF, Orientation 1, a JPEG's or
+  PNG's colour profile and the photo's modified time, over white where a PNG
+  is transparent, never over anything:
+  a job, which Undo takes back after editing, the folders it made with it.
+  A JPEG saved in the folder open, or a folder made there, joins it; folders
+  made for JPEGs none of which were saved are removed again. Only
   once every JPEG is saved does the edit count as saved; one that fails or is
   cancelled leaves it open, still to save. Copy (Ctrl+C, Ctrl+Shift+C or the
   panel's Copy) puts a JPEG of the edit on the clipboard, as Copy as JPEG
@@ -1756,8 +1820,9 @@ mean rewriting `crates/app`.
   each cell graded alike; the header says `DSC00001 · ARW, HIF`. The checked
   one of the two leaves edit mode, and the other switches, keeping the edit
   and its history. Save as JPEG… then asks for one name, `DSC00001 edit`, and
-  saves a JPEG of each format, named with it, as `DSC00001 edit ARW.jpg` and
-  `DSC00001 edit HIF.jpg`, numbered while the folder shows either taken; the
+  one folder, and saves a JPEG of each format there, named with it, as
+  `DSC00001 edit ARW.jpg` and `DSC00001 edit HIF.jpg`, numbered while the
+  folder has either taken; the
   other formats are ticked, as in Rename…, and a format that can't be shown
   isn't offered. They're saved one at a time as one job, `Saving JPEGs: 1 of
   2 · DSC00001 edit ARW.jpg`, and one Ctrl+Z takes them all back. Copy copies
@@ -2067,9 +2132,11 @@ These are original photos. Every action follows these rules:
   back; a redo replaces it again, to the Recycle Bin, only if it's as the
   undo left it. A JPEG Save as JPEG made goes as a copy does, and comes back
   from the Recycle Bin on a redo.
-- An edit never changes the photo: Save as JPEG writes a new JPEG beside it
-  (`grade::save_jpeg`), at a name nothing has, and fails rather than go over
-  a file made meanwhile.
+- An edit never changes the photo: Save as JPEG writes a new JPEG in the
+  folder chosen, beside the photo at first (`grade::save_jpeg`), at a name
+  nothing has, and fails rather than go over a file made meanwhile. A folder
+  it makes for it (`fileops::make_folders`) is undone with it, and removed
+  again, only while empty, if nothing was saved in it.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. Delete, Copy as JPEG, Undo
@@ -2265,7 +2332,14 @@ entries stay until trimmed; say so, or clean up only what the check added.
   by a click springs open, which `let_motion_rest` lets finish, while closing
   one removes its sliders at once. `drawn` is the picture the viewer draws,
   graded while editing, `middle` its middle pixel, and `adjustments` the edit
-  the panel has. Save as JPEG writes a real JPEG into the test's folder; the
+  the panel has. Save as JPEG writes a real JPEG into the test's folder, or a
+  folder in it or another temp folder: `retype` types over the save
+  dialog's name or folder (`save-name`, `save-folder`), `says("save-where")`
+  reads the lines under them, one a line, and Browse… is answered with
+  `simulate_path_prompt_response`; the folder kept is the test's settings'
+  `save_jpeg_folder`, nothing at first. Pressing Ctrl+S in an
+  `update_window` of its own leaves the look at the folder it starts in to
+  run later, as on a slow drive. The
   edit's Copy goes to `TestClipboard`, which records it (`edited`). A shot of
   two formats is a JPEG and a PNG of one name (`two_formats`), so nothing
   decodes a full-size photo; `drawn_shown` gives each photo shown's picture.

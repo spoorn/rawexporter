@@ -30,9 +30,10 @@ use crate::commands::{
     self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
 };
 use crate::move_by_format::{self, Kind, Scope};
-use crate::name_dialog::{self, Named, Other, Request, Rules};
+use crate::name_dialog::{self, Named, Other, Request, Rules, free_file_name};
 use crate::open_file;
 use crate::photo_details;
+use crate::save_dialog::{self, Chosen, Looked};
 use crate::settings::{AppSettings, SavedSort};
 use crate::transfer::{self, Origin};
 use crate::viewer::SaveEdit;
@@ -593,10 +594,11 @@ impl Browser {
         self.start_job(job, task, cx);
     }
 
-    /// Asks for a name for the edit `save` asks to save, beside its photos, then saves it as a
-    /// JPEG of each, as the dialog ticks them: a job, which grades each whole photo in the
-    /// background, and one action Undo can take back. The viewer goes on as `save` says once the
-    /// name is given.
+    /// Asks where to save the edit `save` asks to save, and under which name, then saves it as a
+    /// JPEG of each of its photos, as the dialog ticks them: a job, which grades each whole photo
+    /// in the background, and one action Undo can take back. The dialog starts in the folder the
+    /// last save went to, once that's been looked at in the background, or else beside the
+    /// photos. The viewer goes on as `save` says once every JPEG is saved.
     pub(super) fn save_edit(
         &mut self,
         save: SaveEdit,
@@ -604,57 +606,70 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if self.busy() {
-            tell(
-                NotificationType::Info,
-                "Saving waits for the job under way".to_owned(),
-                Some("try again once it's done".to_owned()),
-                window,
-                cx,
-            );
+            tell_saving_waits(window, cx);
             return;
         }
-        let Some(stem) = save
+        let Some(photo_folder) = save
             .photos
             .first()
-            .and_then(|photo| photo.file_stem())
-            .map(|stem| stem.to_string_lossy().into_owned())
+            .and_then(|photo| photo.parent())
+            .map(Path::to_path_buf)
         else {
             return;
         };
-        // The names the folder shows, which the JPEGs can't take: they never go over anything.
-        let taken: Vec<String> = self
-            .state
-            .read(cx)
-            .entries()
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect();
-        let endings = edit_endings(&save.photos);
-        let others = save
-            .photos
-            .iter()
-            .zip(&endings)
-            .skip(1)
-            .map(|(photo, ending)| Other {
-                label: format!("Also save from {}", name_of(photo)),
-                extension: ending.clone(),
-            })
-            .collect();
-        let request = Request {
-            title: "Save as JPEG",
-            name: free_file_name(&format!("{stem} edit"), &endings, &taken),
-            extension: endings.first().cloned(),
-            others,
-            taken,
-            confirm: "Save",
-            rules: Rules::File,
+        let kept = AppSettings::get(cx).save_jpeg_folder.clone();
+        let look =
+            cx.background_spawn(async move { save_dialog::look_for_start(&photo_folder, &kept) });
+        self.asking_where = Some(cx.spawn_in(window, async move |browser, cx| {
+            let start = look.await;
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.asking_where = None;
+                // While a slow drive was looked at, the edit may have been left, or another
+                // dialog opened, as the one asking whether to save it: then nothing opens.
+                let editing = browser
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.read(cx).still_edits(&save));
+                if editing && !window.has_active_dialog(cx) {
+                    browser.ask_where_to_save(save, start, window, cx);
+                }
+            });
+        }));
+    }
+
+    /// Opens the dialog that asks where to save the edit `save` asks to save, and under which
+    /// name, starting in the folder `start` looked at.
+    fn ask_where_to_save(
+        &mut self,
+        save: SaveEdit,
+        start: Looked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo) = save.photos.first() else {
+            return;
+        };
+        let (Some(photo_folder), Some(stem)) = (photo.parent(), photo.file_stem()) else {
+            return;
+        };
+        let request = save_dialog::Request {
+            photo_folder: photo_folder.to_path_buf(),
+            stem: format!("{} edit", stem.to_string_lossy()),
+            endings: edit_endings(&save.photos),
+            others: save
+                .photos
+                .iter()
+                .skip(1)
+                .map(|photo| format!("Also save from {}", name_of(photo)))
+                .collect(),
+            start,
         };
         let browser = cx.weak_entity();
-        name_dialog::open_dialog(
+        save_dialog::open_dialog(
             request,
-            move |named, window, cx| {
+            move |chosen, window, cx| {
                 let _ = browser.update(cx, |browser, cx| {
-                    browser.start_saving(&save, &named, window, cx);
+                    browser.start_saving(&save, &chosen, window, cx);
                 });
             },
             window,
@@ -662,23 +677,22 @@ impl Browser {
         );
     }
 
-    /// Saves the edit `save` asked to save, as `named` names it and ticks the photos, as a JPEG
-    /// of each beside it, one at a time, and has the viewer go on as it said.
+    /// Saves the edit `save` asked to save as `chosen` says, as a JPEG of each photo ticked, one
+    /// at a time, in the folder chosen, which is made first if it isn't there, and has the viewer
+    /// go on as `save` said.
     fn start_saving(
         &mut self,
         save: &SaveEdit,
-        named: &Named,
+        chosen: &Chosen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(folder) = save.photos.first().and_then(|photo| photo.parent()) else {
-            return;
-        };
         if self.busy() {
+            tell_saving_waits(window, cx);
             return;
         }
         let endings = edit_endings(&save.photos);
-        let ticked = std::iter::once(true).chain(named.others.iter().copied());
+        let ticked = std::iter::once(true).chain(chosen.others.iter().copied());
         let saves: Vec<(PathBuf, PathBuf)> = save
             .photos
             .iter()
@@ -686,7 +700,7 @@ impl Browser {
             .zip(ticked)
             .filter(|(_, ticked)| *ticked)
             .map(|((photo, ending), _)| {
-                let output = folder.join(format!("{}{ending}", named.name));
+                let output = chosen.folder.join(format!("{}{ending}", chosen.name));
                 (photo.clone(), output)
             })
             .collect();
@@ -696,52 +710,81 @@ impl Browser {
         let mut job = Job::new(JobKind::SavingJpeg, saves.len());
         job.start_on(name_of(first));
         let edit = save.edit();
-        let save = save.clone();
+        let (save, folder) = (save.clone(), chosen.folder.clone());
         let task = cx.spawn_in(window, async move |browser, cx| {
+            let making = {
+                let folder = folder.clone();
+                cx.background_spawn(async move { fileops::make_folders(&folder) })
+            };
             let mut saved = Vec::new();
-            for (photo, output) in &saves {
-                let goes_on = browser.update(cx, |browser, cx| browser.job_goes_on(output, cx));
-                if !matches!(goes_on, Ok(true)) {
-                    break;
+            let mut folders = Vec::new();
+            match making.await {
+                Ok(made) => {
+                    folders = made;
+                    for (photo, output) in &saves {
+                        let goes_on =
+                            browser.update(cx, |browser, cx| browser.job_goes_on(output, cx));
+                        if !matches!(goes_on, Ok(true)) {
+                            break;
+                        }
+                        let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
+                        let made = cx
+                            .background_spawn(async move {
+                                grade::save_jpeg(&photo, &edit, &output)?;
+                                Ok::<_, anyhow::Error>((undo::made_file(&output), output))
+                            })
+                            .await;
+                        saved.push(made);
+                        if browser
+                            .update(cx, |browser, cx| browser.job_did_one(cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                 }
-                let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
-                let made = cx
-                    .background_spawn(async move {
-                        grade::save_jpeg(&photo, &edit, &output)?;
-                        Ok::<_, anyhow::Error>((undo::made_file(&output), output))
-                    })
+                // With no folder to go to, none can be saved.
+                Err(error) => {
+                    let why = format!("couldn't make {}: {}", name_of(&folder), reason(&error));
+                    saved = saves
+                        .iter()
+                        .map(|_| Err(anyhow::Error::msg(why.clone())))
+                        .collect();
+                }
+            }
+            // Folders made for JPEGs none of which were saved go again, as nothing was saved.
+            if !saved.iter().any(Result::is_ok) && !folders.is_empty() {
+                let made = std::mem::take(&mut folders);
+                cx.background_spawn(async move { fileops::remove_folders_made(&made) })
                     .await;
-                saved.push(made);
-                if browser
-                    .update(cx, |browser, cx| browser.job_did_one(cx))
-                    .is_err()
-                {
-                    return;
-                }
             }
             let outputs: Vec<PathBuf> = saves.into_iter().map(|(_, output)| output).collect();
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.end_job(cx);
-                browser.finish_saving(&outputs, saved, &save, window, cx);
+                browser.finish_saving(&outputs, folders, saved, &save, window, cx);
             });
         });
         self.start_job(job, task, cx);
     }
 
     /// Takes what became of the JPEGs at `outputs` of the edit `save` asked to save, as saving
-    /// got to them: those made join the folder and the history, as one action, and a
-    /// notification says how it went. Once every one is saved, the edit counts as saved, and the
+    /// got to them, and of the `folders` made for them: those made join the folder and the tree,
+    /// and the history, as one action, and a notification says how it went. The next save starts
+    /// in the folder they went to. Once every one is saved, the edit counts as saved, and the
     /// viewer goes on as `save` said; otherwise it stays open, still to be saved.
     fn finish_saving(
         &mut self,
         outputs: &[PathBuf],
+        folders: Vec<PathBuf>,
         saved: Vec<anyhow::Result<(Option<Change>, PathBuf)>>,
         save: &SaveEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut made = Vec::new();
-        let mut changes = Vec::new();
+        // The folders made first, so an undo, which goes from the last, removes them once the
+        // JPEGs in them have gone.
+        let mut changes: Vec<Change> = folders.iter().cloned().map(Change::MadeFolder).collect();
         let mut failed = Vec::new();
         for (output, saved) in outputs.iter().zip(&saved) {
             match saved {
@@ -752,13 +795,27 @@ impl Browser {
                 Err(error) => failed.push(format!("{}: {}", name_of(output), reason(error))),
             }
         }
-        if !changes.is_empty() {
+        // An action that made no JPEG to take back is none.
+        if changes.len() > folders.len() {
             self.record(ActionKind::SaveAsJpeg, changes, cx);
         }
-        if !made.is_empty() {
-            self.tree.update(cx, |tree, cx| tree.show_made(&made, cx));
-            // The JPEGs join the folder.
-            self.refresh(cx);
+        if let Some(went_to) = made.first().and_then(|jpeg| jpeg.parent()) {
+            let shown: Vec<PathBuf> = folders.iter().chain(&made).cloned().collect();
+            self.tree.update(cx, |tree, cx| tree.show_made(&shown, cx));
+            // What was saved in the open folder, or a folder made in it, joins it.
+            let location = self.location(cx);
+            let here = shown.iter().any(|path| {
+                path.parent()
+                    .zip(location.as_deref())
+                    .is_some_and(|(parent, location)| fileops::same_path(parent, location))
+            });
+            if here {
+                self.refresh(cx);
+            }
+            if let Some(photo_folder) = save.photos.first().and_then(|photo| photo.parent()) {
+                let keep = save_dialog::folder_to_keep(photo_folder, went_to);
+                AppSettings::update(cx, |settings| settings.save_jpeg_folder = keep);
+            }
         }
         let folder = outputs
             .first()
@@ -1395,6 +1452,17 @@ pub(super) fn tell(
     window.push_notification(note, cx);
 }
 
+/// Says that Save as JPEG… waits until the job under way is done.
+fn tell_saving_waits(window: &mut Window, cx: &mut App) {
+    tell(
+        NotificationType::Info,
+        "Saving waits for the job under way".to_owned(),
+        Some("try again once it's done".to_owned()),
+        window,
+        cx,
+    );
+}
+
 /// Why something failed, as a notification says it: the words of what went wrong, without
 /// Windows' error number.
 fn reason(error: &anyhow::Error) -> String {
@@ -1452,24 +1520,6 @@ fn split_extension(name: &str) -> (String, Option<String>) {
 /// `name`, or with a number added as `name (2)`, whichever is the first not in `taken`.
 fn free_name(name: &str, taken: &[String]) -> String {
     free_file_name(name, &[String::new()], taken)
-}
-
-/// `name`, or with a number added as `name (2)`, whichever is the first that, with any of
-/// `endings` after it, isn't in `taken`, whatever the case of its letters.
-fn free_file_name(name: &str, endings: &[String], taken: &[String]) -> String {
-    let is_taken = |candidate: &str| {
-        endings.iter().any(|ending| {
-            let lower = format!("{candidate}{ending}").to_lowercase();
-            taken.iter().any(|taken| taken.to_lowercase() == lower)
-        })
-    };
-    (1..)
-        .map(|number| match number {
-            1 => name.to_owned(),
-            number => format!("{name} ({number})"),
-        })
-        .find(|candidate| !is_taken(candidate))
-        .unwrap_or_else(|| name.to_owned())
 }
 
 #[cfg(test)]

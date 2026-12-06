@@ -331,6 +331,21 @@ pub fn new_folder(folder: &Path, name: &str) -> Result<PathBuf> {
 pub fn make_folder(folder: &Path, from: &Path) -> Result<Vec<PathBuf>> {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    let made = make_folders(folder)?;
+    if let (Ok(made), Ok(from)) = (fs::canonicalize(folder), fs::canonicalize(from))
+        && made == from
+    {
+        bail!("it's the folder the photos are in");
+    }
+    Ok(made)
+}
+
+/// Makes `folder`, and the folders above it that are missing, for files to be saved in, and
+/// returns those it made, the one nearest the drive first, for Undo to remove again. Fails when a
+/// file has its name. Windows asks for no disk that isn't in its drive: the call fails instead.
+pub fn make_folders(folder: &Path) -> Result<Vec<PathBuf>> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
     if fs::metadata(folder).is_ok_and(|metadata| !metadata.is_dir()) {
         bail!("a file has that name");
     }
@@ -343,12 +358,35 @@ pub fn make_folder(folder: &Path, from: &Path) -> Result<Vec<PathBuf>> {
         .map(Path::to_path_buf)
         .collect();
     fs::create_dir_all(folder).with_context(|| format!("unable to make {}", folder.display()))?;
-    if let (Ok(made), Ok(from)) = (fs::canonicalize(folder), fs::canonicalize(from))
-        && made == from
-    {
-        bail!("it's the folder the photos are in");
-    }
     Ok(missing.into_iter().rev().collect())
+}
+
+/// Removes `folders`, which [`make_folders`] made for files that then weren't saved in them, the
+/// last first, each only while nothing is in it: one that has something stays, as does any
+/// that can't be removed.
+pub fn remove_folders_made(folders: &[PathBuf]) {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    for folder in folders.iter().rev() {
+        // Fails, leaving it, unless it's an empty folder: never a recursive delete.
+        let _ = fs::remove_dir(folder);
+    }
+}
+
+/// The names of everything in `folder`, files, folders and links, hidden ones too: the names a
+/// file made there can't take. Windows asks for no disk that isn't in its drive: the call fails
+/// instead.
+pub fn names_in(folder: &Path) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
+    let entries =
+        fs::read_dir(folder).with_context(|| format!("unable to read {}", folder.display()))?;
+    entries
+        .map(|entry| {
+            let entry = entry.with_context(|| format!("unable to read {}", folder.display()))?;
+            Ok(entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 /// What's at a path photos are to be moved to.
@@ -1947,6 +1985,58 @@ mod tests {
             itself.root_cause().to_string(),
             "it's the folder the photos are in"
         );
+    }
+
+    #[test]
+    fn makes_the_folders_files_are_saved_in_the_photos_folder_too() {
+        let fixture = Fixture::new();
+        let dcim = fixture.folder("DCIM");
+        let edits = dcim.join("Edits").join("2026");
+
+        // The photos' own folder is there already: nothing to make, and nothing wrong.
+        assert!(make_folders(&dcim).unwrap().is_empty());
+        let made = make_folders(&edits).unwrap();
+        assert_eq!(made, [dcim.join("Edits"), edits.clone()]);
+        assert!(edits.is_dir());
+
+        let file = fixture.existing("notes", "not a folder");
+        let over_file = make_folders(&file).unwrap_err();
+        assert_eq!(over_file.root_cause().to_string(), "a file has that name");
+        assert!(make_folders(&file.join("Edits")).is_err());
+    }
+
+    #[test]
+    fn removes_the_folders_made_only_while_they_are_empty() {
+        let fixture = Fixture::new();
+        let dcim = fixture.folder("DCIM");
+        let made = make_folders(&dcim.join("Edits").join("2026")).unwrap();
+
+        remove_folders_made(&made);
+        assert_eq!(fixture.names("DCIM"), ["DSC00001.ARW"]);
+
+        // One with a file in it stays, and so does each folder above it.
+        let made = make_folders(&dcim.join("Edits").join("2026")).unwrap();
+        fs::write(made[1].join("kept.jpg"), "a file").unwrap();
+        remove_folders_made(&made);
+        assert!(made[1].join("kept.jpg").exists());
+        assert!(made[0].is_dir());
+        // Nor is a folder with a photo in it ever removed.
+        remove_folders_made(std::slice::from_ref(&dcim));
+        assert!(fixture.photo.exists());
+    }
+
+    #[test]
+    fn lists_the_names_of_everything_in_a_folder() {
+        let fixture = Fixture::new();
+        fixture.existing(".hidden", "dot file");
+        fixture.existing("DSC00001 edit.jpg", "a JPEG");
+        fs::create_dir(fixture.folder("ARW").join("Edits")).unwrap();
+
+        let mut names = names_in(&fixture.folder("ARW")).unwrap();
+        names.sort();
+
+        assert_eq!(names, [".hidden", "DSC00001 edit.jpg", "Edits"]);
+        assert!(names_in(&fixture.folder("gone")).is_err());
     }
 
     /// A link needs no privileges on Linux, as it does on Windows.

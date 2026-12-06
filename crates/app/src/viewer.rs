@@ -26,8 +26,8 @@
 //! on a look's tile in the strip, which shows that look meanwhile. Zoomed in, the sharper
 //! pictures are graded once the edit keeps still. The last graded picture stays on screen
 //! meanwhile. Ctrl+Z and Ctrl+Y go through the edit's own history, Copy copies the edit as a
-//! JPEG, Save as JPEG… has the browser save it beside the photo, and Save as Look… keeps it as one
-//! of My looks. Esc leaves edit mode, asking first about an edit that hasn't been saved.
+//! JPEG, Save as JPEG… has the browser save it in a folder it asks for, and Save as Look… keeps it
+//! as one of My looks. Esc leaves edit mode, asking first about an edit that hasn't been saved.
 //!
 //! A photo shows first as the quick picture built into it, if it has one, then as a picture the
 //! size it's fitted at. Zoomed in, it's drawn from its full picture, or below 50% from a copy of
@@ -555,6 +555,13 @@ impl Viewer {
     /// Whether the edit panel is open.
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    /// Whether the edit `save` asks to save is still open: its panel is the one open.
+    pub fn still_edits(&self, save: &SaveEdit) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.panel.entity_id() == save.panel)
     }
 
     /// What the edit panel says about the commands, while it's open: the edit's Undo and Redo,
@@ -1205,9 +1212,9 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Asks the browser to save the edit as a JPEG, which asks for a name first, then to do as
-    /// `then` says: of the photo open, or while the whole shot is edited, of each format shown
-    /// that can be.
+    /// Asks the browser to save the edit as a JPEG, which asks where and under which name first,
+    /// then to do as `then` says: of the photo open, or while the whole shot is edited, of each
+    /// format shown that can be.
     fn save_edit(&mut self, then: Then, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;

@@ -1,7 +1,7 @@
 //! The dialog that asks for a name: Rename… for a photo or a folder, with the other formats of a
-//! photo's shot renamed along with it, New Folder…, and Save as JPEG… for an edit, of each format
-//! of the shot when the whole shot is edited; and a look's, for Save as Look… and Rename… of one
-//! of My looks.
+//! photo's shot renamed along with it, and New Folder…; and a look's, for Save as Look… and
+//! Rename… of one of My looks. Save as JPEG… asks with a dialog of its own, which names files by
+//! the same rules ([`names_problem`], [`free_file_name`]).
 //!
 //! As the name is typed, it says why the name can't be used: a character Windows doesn't take,
 //! or the name of something the folder already shows, or for a look, the name of another. Nothing
@@ -29,7 +29,7 @@ pub struct Request {
     /// The name it starts with: a file's name without its extension, or a folder's name.
     pub name: String,
     /// What the file's name has after the name typed, shown after it: the extension that stays,
-    /// as `.ARW`, or for an edit of a shot's ARW, ` ARW.jpg`; none for a folder.
+    /// as `.ARW`; none for a folder.
     pub extension: Option<String>,
     /// The other files offered along with it, each ticked.
     pub others: Vec<Other>,
@@ -119,22 +119,7 @@ impl NameDialog {
                 .any(|taken| taken.to_lowercase() == lower);
             return taken.then(|| format!("There's a look called {typed} already"));
         }
-        for name in self.new_names(&typed) {
-            if let Some(problem) = fileops::name_problem(&name) {
-                return Some(problem.to_owned());
-            }
-            // Windows doesn't tell names apart by case.
-            let lower = name.to_lowercase();
-            if self
-                .request
-                .taken
-                .iter()
-                .any(|taken| taken.to_lowercase() == lower)
-            {
-                return Some(format!("{name} is already in this folder"));
-            }
-        }
-        None
+        names_problem(&self.new_names(&typed), &self.request.taken)
     }
 
     /// Hands over the name, once, unless it can't be used. Returns whether the dialog can close.
@@ -279,4 +264,65 @@ pub fn open_dialog(
             input.select_all(window, cx);
         });
     });
+}
+
+/// Why files can't take `names` in a folder that holds `taken`, if they can't: a name Windows
+/// doesn't take, or one the folder has already, by any case, as Windows doesn't tell names apart
+/// by case.
+pub fn names_problem(names: &[String], taken: &[String]) -> Option<String> {
+    for name in names {
+        if let Some(problem) = fileops::name_problem(name) {
+            return Some(problem.to_owned());
+        }
+        let lower = name.to_lowercase();
+        if taken.iter().any(|taken| taken.to_lowercase() == lower) {
+            return Some(format!("{name} is already in this folder"));
+        }
+    }
+    None
+}
+
+/// `name`, or with a number added as `name (2)`, whichever is the first that, with any of
+/// `endings` after it, isn't in `taken`, whatever the case of its letters.
+pub fn free_file_name(name: &str, endings: &[String], taken: &[String]) -> String {
+    let is_taken = |candidate: &str| {
+        endings.iter().any(|ending| {
+            let lower = format!("{candidate}{ending}").to_lowercase();
+            taken.iter().any(|taken| taken.to_lowercase() == lower)
+        })
+    };
+    (1..)
+        .map(|number| match number {
+            1 => name.to_owned(),
+            number => format!("{name} ({number})"),
+        })
+        .find(|candidate| !is_taken(candidate))
+        .unwrap_or_else(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_why_files_cant_take_names() {
+        let taken = ["DSC00001.ARW".to_owned(), "Edits".to_owned()];
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+
+        assert_eq!(names_problem(&names(&["Harbour.ARW"]), &taken), None);
+        assert_eq!(
+            names_problem(&names(&["Harbour.ARW", "dsc00001.arw"]), &taken),
+            Some("dsc00001.arw is already in this folder".to_owned())
+        );
+        assert_eq!(
+            names_problem(&names(&["EDITS"]), &taken),
+            Some("EDITS is already in this folder".to_owned())
+        );
+        assert_eq!(
+            names_problem(&names(&["Harbour?.ARW"]), &taken),
+            Some(r#"A name can't have any of < > : " / \ | ? * in it"#.to_owned())
+        );
+    }
 }

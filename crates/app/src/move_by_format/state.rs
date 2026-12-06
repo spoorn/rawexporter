@@ -6,13 +6,14 @@
 //! and hands in what it found, and hands in what became of each photo as it's moved.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, EntryKind};
 use imangoe_core::fileops::{Found, OnConflict, Outcome};
 use imangoe_core::format::ImageFormat;
 
 use crate::browser::format_size;
+use crate::destination;
 
 /// The formats, in the order the dialog lists them.
 const FORMATS: [ImageFormat; 4] = [
@@ -139,12 +140,8 @@ pub struct Check {
 /// Why a destination as typed can't be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
-    Empty,
-    /// A drive without the folder's path from its top, as `D:Photos`, or a path from the top of
-    /// a drive without the drive, as `\Photos`.
-    Partial,
-    /// A name with a character Windows doesn't take in names, or ending in a space or a dot.
-    BadName,
+    /// It names no folder.
+    Typed(destination::Problem),
     /// The folder the photos are in already.
     SameFolder,
 }
@@ -152,74 +149,20 @@ pub enum Problem {
 impl Problem {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Empty => "Type a folder's name, or a path",
-            Self::Partial => r"Give the drive and the whole path, as D:\Photos, or a folder's name",
-            Self::BadName => {
-                r#"A folder's name can't have any of < > : " | ? * in it, or end in a space or a dot"#
-            }
+            Self::Typed(problem) => problem.message(),
             Self::SameFolder => "That's the folder the photos are in",
         }
     }
 }
 
-/// The folder that `text`, as typed for a destination, names for photos in `folder`. A name, or
-/// a path that starts with one, is in `folder`, and `..` goes up from it. Quotes around the text
-/// are dropped, as Explorer's Copy as Path puts there.
+/// The folder that `text`, as typed for a destination, names for photos in `folder`, as
+/// [`destination::resolve`] works it out: never `folder` itself, as they're in it already.
 pub fn resolve(folder: &Path, text: &str) -> Result<PathBuf, Problem> {
-    let text = text.trim().trim_matches('"').trim();
-    if text.is_empty() {
-        return Err(Problem::Empty);
-    }
-    let typed = Path::new(text);
-    let has_prefix = matches!(typed.components().next(), Some(Component::Prefix(_)));
-    if (has_prefix || typed.has_root()) && !typed.is_absolute() {
-        return Err(Problem::Partial);
-    }
-    let bad_name = typed.components().any(|component| match component {
-        Component::Normal(name) => !is_good_name(&name.to_string_lossy()),
-        _ => false,
-    });
-    if bad_name {
-        return Err(Problem::BadName);
-    }
-    let resolved = if typed.is_absolute() {
-        normalize(typed)
-    } else {
-        normalize(&folder.join(typed))
-    };
-    if same_path(&resolved, &normalize(folder)) {
+    let resolved = destination::resolve(folder, text).map_err(Problem::Typed)?;
+    if destination::same_folder(&resolved, folder) {
         return Err(Problem::SameFolder);
     }
     Ok(resolved)
-}
-
-/// Whether Windows takes `name` as a folder's name as it is. It drops a space or a dot at the
-/// end, so a folder of another name would be made.
-fn is_good_name(name: &str) -> bool {
-    let bad_character = name
-        .chars()
-        .any(|character| character < ' ' || r#"<>:"|?*"#.contains(character));
-    !bad_character && !name.ends_with([' ', '.'])
-}
-
-/// `path` with `.` and `..` worked out, never going above its drive.
-fn normalize(path: &Path) -> PathBuf {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normal.pop();
-            }
-            other => normal.push(other.as_os_str()),
-        }
-    }
-    normal
-}
-
-/// Whether two worked-out paths name the same folder, ignoring case as Windows does.
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// What a row says under its destination: where its photos would go, or why they can't.
@@ -1015,53 +958,20 @@ mod tests {
     }
 
     #[test]
-    fn works_out_the_folder_a_destination_names() {
+    fn says_why_a_destination_cannot_be_used() {
         let folder = Path::new(r"E:\DCIM\100MSDCF");
         let resolved = |text| resolve(folder, text);
 
         assert_eq!(resolved("ARW"), Ok(PathBuf::from(r"E:\DCIM\100MSDCF\ARW")));
         assert_eq!(
-            resolved(r"Sorted\RAW\"),
-            Ok(PathBuf::from(r"E:\DCIM\100MSDCF\Sorted\RAW"))
-        );
-        assert_eq!(resolved(r"..\ARW"), Ok(PathBuf::from(r"E:\DCIM\ARW")));
-        assert_eq!(
-            resolved(r"D:\Photos\RAW"),
-            Ok(PathBuf::from(r"D:\Photos\RAW"))
+            resolved("  "),
+            Err(Problem::Typed(destination::Problem::Empty))
         );
         assert_eq!(
-            resolved(r#" "D:\Photos\RAW" "#),
-            Ok(PathBuf::from(r"D:\Photos\RAW"))
+            resolved("RAW?"),
+            Err(Problem::Typed(destination::Problem::BadName))
         );
-        assert_eq!(
-            resolved("D:/Photos/RAW"),
-            Ok(PathBuf::from(r"D:\Photos\RAW"))
-        );
-        assert_eq!(
-            resolved(r"\\nas\photos\RAW"),
-            Ok(PathBuf::from(r"\\nas\photos\RAW"))
-        );
-        // `..` stops at the top of the drive.
-        assert_eq!(resolved(r"..\..\..\..\RAW"), Ok(PathBuf::from(r"E:\RAW")));
-    }
-
-    #[test]
-    fn says_why_a_destination_cannot_be_used() {
-        let folder = Path::new(r"E:\DCIM\100MSDCF");
-        let resolved = |text| resolve(folder, text);
-
-        assert_eq!(resolved("  "), Err(Problem::Empty));
-        assert_eq!(resolved(r#""""#), Err(Problem::Empty));
-        assert_eq!(resolved("D:Photos"), Err(Problem::Partial));
-        assert_eq!(resolved(r"\Photos"), Err(Problem::Partial));
-        assert_eq!(resolved("RAW?"), Err(Problem::BadName));
-        assert_eq!(resolved(r"Sorted\RAW."), Err(Problem::BadName));
-        assert_eq!(resolved(r"RAW \2026"), Err(Problem::BadName));
-        // Spaces around the whole are only dropped.
-        assert_eq!(
-            resolved(" RAW "),
-            Ok(PathBuf::from(r"E:\DCIM\100MSDCF\RAW"))
-        );
+        // The photos are in that folder already.
         assert_eq!(resolved("."), Err(Problem::SameFolder));
         assert_eq!(resolved(r"ARW\.."), Err(Problem::SameFolder));
         assert_eq!(resolved(r"e:\dcim\100msdcf"), Err(Problem::SameFolder));

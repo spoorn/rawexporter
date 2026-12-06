@@ -198,6 +198,9 @@ pub struct Browser {
     job: Option<Running>,
     /// Asks Windows for a window, or reads a photo's details or makes a folder.
     asking: Option<Task<()>>,
+    /// Looks at the folder Save as JPEG… starts in, before its dialog opens; replacing it drops
+    /// the look, so the dialog opens once.
+    asking_where: Option<Task<()>>,
     /// Asks Windows which app opens a file double-clicked in the folder tree, or has it open it.
     opening: Option<Task<()>>,
     /// The entry selected in the folder that the folder tree was last told to highlight.
@@ -371,6 +374,7 @@ impl Browser {
             copying: None,
             job: None,
             asking: None,
+            asking_where: None,
             opening: None,
             followed: None,
             table_menu,
@@ -7393,7 +7397,7 @@ mod tests {
 
         act(window, cx, |window, cx| window.press("ctrl-s", cx));
 
-        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        assert_eq!(says("save-title", window, cx), "Save as JPEG");
         act(window, cx, |window, cx| window.press("enter", cx));
         let saved = dir.path().join("a edit.jpg");
         assert!(saved.exists());
@@ -7449,7 +7453,7 @@ mod tests {
             "Save your edit of a.png?"
         );
         act(window, cx, |window, cx| window.press("enter", cx));
-        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        assert_eq!(says("save-title", window, cx), "Save as JPEG");
         act(window, cx, |window, cx| window.press("enter", cx));
 
         assert!(dir.path().join("a edit (2).jpg").exists());
@@ -7458,6 +7462,296 @@ mod tests {
             "taken"
         );
         assert!(!viewing(&browser, cx), "then the photo closed");
+    }
+
+    /// Types `text` over what the field of the save dialog `id` holds.
+    fn retype(id: &'static str, text: &str, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        act(window, cx, |window, cx| {
+            window.click(id, cx);
+            window.press("ctrl-a", cx);
+            window.input(text, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn saves_the_edit_into_a_new_folder_and_starts_there_next_time(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        // Taken beside the photo, but not in the folder the JPEG goes to.
+        fs::write(dir.path().join("a edit.jpg"), "taken").unwrap();
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        // Entries: a edit.jpg, a.png, b.png.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+
+        // The first time, beside the photo, under a name that's free there.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        assert_eq!(
+            says("save-where", window, cx),
+            dir.path().join("a edit (2).jpg").display().to_string()
+        );
+
+        // A folder in the photo's that isn't there yet, where the name is free again.
+        retype("save-folder", "Edits", window, cx);
+        let edits = dir.path().join("Edits");
+        let saved = edits.join("a edit.jpg");
+        assert_eq!(
+            says("save-where", window, cx),
+            format!(
+                "{}\nEdits is a new folder: saving makes it",
+                saved.display()
+            )
+        );
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(saved.exists());
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Saved a edit.jpg: in {}", edits.display())
+        );
+        // The folder made joins the folder open; the JPEG is in it.
+        assert_eq!(
+            names(&browser, cx),
+            ["Edits", "a edit.jpg", "a.png", "b.png"]
+        );
+        let kept = cx.read(|cx| AppSettings::get(cx).save_jpeg_folder.clone());
+        assert_eq!(
+            kept, "Edits",
+            "kept by its name, for the next photos' folder"
+        );
+
+        // One Ctrl+Z takes the JPEG back, then the folder made for it.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!editing(&browser, cx));
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(doubles.bin.recycled(), ["a edit.jpg"]);
+        assert!(!edits.exists());
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Removed a edit.jpg: from {}", edits.display())
+        );
+        assert_eq!(names(&browser, cx), ["a edit.jpg", "a.png", "b.png"]);
+
+        // The next save starts in the folder of that name, made again as it saves.
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Sepia", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        assert_eq!(
+            says("save-where", window, cx),
+            format!(
+                "{}\nEdits is a new folder: saving makes it",
+                saved.display()
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_picked_elsewhere_is_where_saves_start_while_it_is_there(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+
+        act(window, cx, |window, cx| window.click("save-browse", cx));
+        assert!(cx.did_prompt_for_paths());
+        let picked = elsewhere.path().to_path_buf();
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(options.directories && !options.files);
+            Some(vec![picked])
+        });
+        settle(window, cx);
+        let saved = elsewhere.path().join("a edit.jpg");
+        assert_eq!(says("save-where", window, cx), saved.display().to_string());
+        act(window, cx, |window, cx| window.click("save-confirm", cx));
+
+        assert!(saved.exists());
+        assert!(
+            !names(&browser, cx).contains(&"a edit.jpg".to_owned()),
+            "not beside the photo"
+        );
+        let kept = cx.read(|cx| AppSettings::get(cx).save_jpeg_folder.clone());
+        assert_eq!(kept, elsewhere.path().display().to_string());
+
+        // The next save starts there, under a name that's free there.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        assert_eq!(
+            says("save-where", window, cx),
+            elsewhere
+                .path()
+                .join("a edit (2).jpg")
+                .display()
+                .to_string()
+        );
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+
+        // Gone, as a card taken out: beside the photo instead.
+        drop(elsewhere);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        assert_eq!(
+            says("save-where", window, cx),
+            dir.path().join("a edit.jpg").display().to_string()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_save_dialog_says_why_the_jpeg_cant_go_where_typed(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        fs::write(dir.path().join("notes"), "not a folder").unwrap();
+        fs::write(dir.path().join("taken.jpg"), "taken").unwrap();
+        let (window, _) = open(dir.path(), cx);
+        // Entries: a.png, b.png, taken.jpg.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+
+        // A name the folder has.
+        retype("save-name", "taken", window, cx);
+        assert_eq!(
+            says("save-where", window, cx),
+            format!(
+                "{}\ntaken.jpg is already in this folder",
+                dir.path().join("taken.jpg").display()
+            )
+        );
+        assert!(disabled("save-confirm", window, cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dialog_open(window, cx), "Enter saves nothing");
+
+        // A file where the folder would be.
+        retype("save-folder", "notes", window, cx);
+        assert_eq!(
+            says("save-where", window, cx),
+            format!(
+                "{}: a file has that name",
+                dir.path().join("notes").display()
+            )
+        );
+        assert!(disabled("save-confirm", window, cx));
+
+        // The name typed stays as the folder changes, and is free in this one.
+        retype("save-folder", "Edits", window, cx);
+        assert_eq!(
+            says("save-where", window, cx),
+            format!(
+                "{}\nEdits is a new folder: saving makes it",
+                dir.path().join("Edits").join("taken.jpg").display()
+            )
+        );
+        assert!(!disabled("save-confirm", window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_whole_shot_is_saved_in_the_folder_chosen(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+
+        retype("save-folder", r"Edits\Mono", window, cx);
+        let folder = dir.path().join("Edits").join("Mono");
+        assert_eq!(
+            says("save-where", window, cx),
+            format!(
+                "{}\n{}\nMono is a new folder: saving makes it",
+                folder.join("DSC00001 edit JPG.jpg").display(),
+                folder.join("DSC00001 edit PNG.jpg").display()
+            )
+        );
+        act(window, cx, |window, cx| window.click("save-confirm", cx));
+
+        assert_eq!(
+            names_in(&folder),
+            ["DSC00001 edit JPG.jpg", "DSC00001 edit PNG.jpg"]
+        );
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Saved 2 JPEGs: in {}", folder.display())
+        );
+        let kept = cx.read(|cx| AppSettings::get(cx).save_jpeg_folder.clone());
+        assert_eq!(kept, r"Edits\Mono");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_made_for_a_save_that_fails_goes_again(cx: &mut TestAppContext) {
+        let dir = to_edit();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        retype("save-folder", "Edits", window, cx);
+
+        // Another program takes the photo away before it's read.
+        fs::remove_file(dir.path().join("a.png")).unwrap();
+        act(window, cx, |window, cx| window.click("save-confirm", cx));
+
+        let notice = says("file-notice", window, cx);
+        assert!(notice.starts_with("Couldn't save a edit.jpg"), "{notice}");
+        assert!(
+            !dir.path().join("Edits").exists(),
+            "nothing was saved in it"
+        );
+        assert!(editing(&browser, cx), "the edit stays, still to save");
+        let kept = cx.read(|cx| AppSettings::get(cx).save_jpeg_folder.clone());
+        assert_eq!(kept, "", "only a folder saved to is kept");
+    }
+
+    #[gpui_kit::test]
+    fn a_save_asked_for_while_the_folder_is_looked_at_opens_only_over_the_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = to_edit();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+
+        // Ctrl+S looks at the folder first, which takes a while on a slow drive. Meanwhile the
+        // edit is reset and left: nothing opens.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-s", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("edit-reset", cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        settle(window, cx);
+        assert!(!editing(&browser, cx));
+        assert!(!dialog_open(window, cx));
+
+        // Meanwhile asked whether to save the edit: the question stays alone.
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        cx.update_window(window, |_, window, cx| window.press("ctrl-s", cx))
+            .unwrap();
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(
+            says("unsaved-question", window, cx),
+            "Save your edit of a.png?"
+        );
+        assert!(!shows("save-title", window, cx));
+        // Saving from there asks where, once.
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(says("save-title", window, cx), "Save as JPEG");
     }
 
     #[gpui_kit::test]
@@ -8047,11 +8341,11 @@ mod tests {
 
         // One name for both, each format after it, both ticked.
         act(window, cx, |window, cx| window.press("ctrl-s", cx));
-        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        assert_eq!(says("save-title", window, cx), "Save as JPEG");
         let ticked = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                window.find(("name-other", 0_usize)).checked()
+                window.find(("save-other", 0_usize)).checked()
             })
             .unwrap();
         assert_eq!(ticked, Some(true));
@@ -8097,7 +8391,7 @@ mod tests {
 
         // The PNG open comes first; the JPEG's tick goes.
         act(window, cx, |window, cx| {
-            window.click(("name-other", 0_usize), cx)
+            window.click(("save-other", 0_usize), cx)
         });
         act(window, cx, |window, cx| window.press("enter", cx));
 
@@ -8135,7 +8429,7 @@ mod tests {
         );
         // Saved of both, it's left.
         act(window, cx, |window, cx| window.press("enter", cx));
-        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        assert_eq!(says("save-title", window, cx), "Save as JPEG");
         act(window, cx, |window, cx| window.press("enter", cx));
         assert!(dir.path().join("DSC00001 edit PNG.jpg").exists());
         assert!(!editing(&browser, cx));
@@ -8199,7 +8493,7 @@ mod tests {
         // Close Photo asks; Enter there saves, but another program takes the name first.
         act(window, cx, |window, cx| window.click("viewer-close", cx));
         act(window, cx, |window, cx| window.press("enter", cx));
-        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        assert_eq!(says("save-title", window, cx), "Save as JPEG");
         let taken = dir.path().join("a edit.jpg");
         fs::write(&taken, "made meanwhile").unwrap();
         act(window, cx, |window, cx| window.press("enter", cx));
