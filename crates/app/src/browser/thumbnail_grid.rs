@@ -882,12 +882,13 @@ fn thumbnail_side(tile_size: f32, scale: f32) -> u32 {
 }
 
 /// How many thumbnails are made at once: one per processor core but one, kept for the UI, from
-/// 2 to 8.
+/// 2 to 16. On 28 cores, Windows made a folder's first ARW and HIF thumbnails 1.5 to 1.7 times as
+/// fast with sixteen as with eight.
 fn workers() -> usize {
     std::thread::available_parallelism()
         .map_or(4, |cores| cores.get())
         .saturating_sub(1)
-        .clamp(2, 8)
+        .clamp(2, 16)
 }
 
 #[cfg(test)]

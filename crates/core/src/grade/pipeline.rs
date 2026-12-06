@@ -120,7 +120,7 @@ impl Pipeline {
     /// `picture`, a photo's full picture, as this grades it, for a JPEG: each pixel's color worked
     /// out exactly, rather than through a table, from every bit it has, then the vignette and
     /// grain, also exactly, then over white where it isn't opaque, as a JPEG has no transparency,
-    /// rounded to 8 bits once, at the end. RGB, row by row. Uses up to eight threads.
+    /// rounded to 8 bits once, at the end. RGB, row by row. Uses up to a thread per core.
     pub fn render(&self, picture: &FullPixels) -> Vec<u8> {
         let (width, height) = picture.dimensions();
         let (width, height) = (width as usize, height as usize);
@@ -206,7 +206,7 @@ impl Pipeline {
     /// Adds the vignette and grain to `pixels`, `width` by `height` in `order`, a picture of the
     /// photo at `scale` of its full size: the vignette is measured from the frame, and the grain
     /// is the full size's, or as faint as it would look shrunk that much where it's finer than
-    /// the picture's pixels. Uses up to eight threads for a large picture.
+    /// the picture's pixels. Uses up to a thread per core for a large picture.
     pub fn add_effects(
         &self,
         pixels: &mut [u8],

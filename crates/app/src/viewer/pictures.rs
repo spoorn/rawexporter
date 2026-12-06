@@ -197,7 +197,7 @@ pub fn shrink(source: &Picture, side: u32) -> Option<Picture> {
 /// A copy of `source` as `pipeline` grades it, through its `table`, for the screen: its vignette
 /// and grain as they look on a picture `scale` of the photo's full size. Its pixels are BGRA, as
 /// the source's are. Comes with how many of its pixels have each level, before the vignette and
-/// grain. About 10 ms for a picture fitted to a 1440p screen, on a few threads.
+/// grain. About 5 ms through the table for a picture fitted to a 1440p screen, on 28 cores.
 pub fn graded(
     source: &Picture,
     pipeline: &Pipeline,

@@ -11,7 +11,9 @@ use std::time::SystemTime;
 
 use gpui_kit::{RenderImage, SharedString};
 use image::{Frame, RgbaImage};
-use imangoe_core::thumbnail::{ThumbnailCache, ThumbnailRequest, thumbnail_with_tile_threads};
+use imangoe_core::thumbnail::{
+    ThumbnailCache, ThumbnailRequest, swap_red_and_blue, thumbnail_with_tile_threads,
+};
 
 /// How much memory the thumbnails may take: 256 MB of decoded pixels. The ones on screen also
 /// have a copy on the GPU, which goes when they leave the store.
@@ -254,11 +256,10 @@ pub fn make(request: &ThumbnailRequest, cache: Option<&ThumbnailCache>) -> Made 
 
 /// Pixels as `image` decodes them, as a picture GPUI can draw. GPUI draws BGRA pixels, with
 /// straight alpha as `image` has them. A full-size photo has millions of pixels, so this runs in
-/// the background too.
+/// the background too, and core swaps them, as the app's code isn't optimized in a debug build:
+/// a loop of its own took a second for a full-size photo there.
 pub fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+    swap_red_and_blue(&mut pixels);
     Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 

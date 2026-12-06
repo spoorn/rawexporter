@@ -15,6 +15,7 @@ mod heif;
 pub mod info;
 mod jpeg;
 mod metadata;
+mod parallel;
 pub mod shell;
 pub mod thumbnail;
 pub mod title_bar;

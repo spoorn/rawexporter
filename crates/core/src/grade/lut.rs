@@ -87,7 +87,7 @@ pub struct Lut {
 impl Lut {
     /// Grades `pixels`, in `order`, in place, blending for each the graded colors of the four grid
     /// colors around it (tetrahedral interpolation, which keeps greys grey). Alpha stays. Says how
-    /// many of the graded pixels have each level. Uses up to eight threads for a large picture.
+    /// many of the graded pixels have each level. Uses up to a thread per core for a large picture.
     pub fn apply(&self, pixels: &mut [u8], order: ChannelOrder) -> Histogram {
         let parts = in_parallel(pixels, 4, |_, run| {
             let mut histogram = Histogram::default();

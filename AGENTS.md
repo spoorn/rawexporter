@@ -315,7 +315,13 @@ For the explorer, `core` also has:
   which other matrices and monochrome still take, cuts a 10-bit picture to 8
   rather than rounding, and gives a 4:2:2 picture's colour sample to two
   pixels alike. Each tile of a grid is converted alone, so at its right edge
-  its last colour sample stands alone, a column at each seam.
+  its last colour sample stands alone, a column at each seam. The colours go
+  straight into the rows they're given (`convert_into`), as far across and
+  down as those reach, in bands of rows shared out among threads: a picture
+  alone's rows, or a tile's part of its grid's picture (`tile_parts`), so
+  nothing is cropped or copied into place after. The samples past a
+  corner's right and bottom edges blend into it as they would into the whole
+  picture.
 - `crates/core/src/info.rs`: `image_info`, an image's size the right way up
   and its date taken, from headers and EXIF alone, for the Details table.
 - `crates/core/src/thumbnail/`: thumbnails of all four formats, the queue that
@@ -326,6 +332,16 @@ For the explorer, `core` also has:
   photo's full picture at the precision its file has, for an edit saved
   (`FullPixels`): 16-bit RGB for a HIF, 16 bits for a 16-bit PNG, with its
   alpha, and 8-bit RGBA otherwise, with the ICC profile a JPEG or PNG has.
+  A JPEG's RGB becomes RGBA in bands of rows on up to eight threads
+  (`rgba_of`), unless the caller keeps the work on its own thread, as the
+  thumbnail grid does. `swap_red_and_blue` makes RGBA pixels BGRA, as the
+  app draws them, the same way.
+- `crates/core/src/parallel.rs`: work on a large picture shared out among
+  threads in runs of whole rows or pixels (`in_parallel`), as many as there's
+  work for (`threads`): grading, a HEIF's colours, and copying pixels from
+  one layout to another, which goes at memory's pace beyond eight threads
+  (`COPYING`): a full-size picture became RGBA in 13 ms on eight, 11 on 28,
+  and 52 on one as the `image` crate does it.
 - `crates/core/src/grade/`: color grading, for the viewer's edit mode. A
   `Grade` holds every setting of the edit panel, the vignette's and grain's
   shapes among them (`Vignette`'s size and feather, `Grain`'s size), and its
@@ -358,7 +374,11 @@ For the explorer, `core` also has:
   than a pixel of the picture are each pixel's own noise, as faint as they'd
   look shrunk; larger ones are a lattice of the full size's, smoothed by a
   cubic B-spline (`Coarse`), so a fitted picture shows the grains a JPEG
-  saved at full size has. All three use up to eight threads (`in_parallel`).
+  saved at full size has. All three share the work out among threads
+  (`in_parallel`): one below 64 Ki items, then eight, or one for each 64 Ki
+  if that's more, up to one per core (`threads_for`). Starting a thread takes
+  tens of microseconds on Windows: on 28 cores, a look's thumbnail took three
+  to four times as long on all of them as on eight.
   `looks` are the 38 built-in
   looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
   anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
@@ -370,8 +390,8 @@ For the explorer, `core` also has:
   repo in `~/.opencode/plan/color-grading-prototype/`.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
-ties the parts together and lists folders off the UI thread, and its modules
-in `crates/app/src/browser/`:
+ties the parts together and lists folders off the UI thread, sorted there in
+the order it has then, and its modules in `crates/app/src/browser/`:
 
 - `state.rs`: `BrowserState`, which holds the open folder, its history, its
   contents, their sort order, the view mode and the selection, and takes
@@ -380,7 +400,12 @@ in `crates/app/src/browser/`:
   renamed ones their new names (`rename_entries`). A photo double-clicked in
   the tree before its folder is listed opens once it is
   (`navigate_to_photo`, `open_when_listed`, then `take_open`). It has no UI
-  code and is unit-tested.
+  code and is unit-tested. `finish_load` sorts a listing, which takes a
+  single pass for one sorted already. What takes many paths at once, as
+  `remove_entries` and `Selection::select_paths`, looks each up in a set
+  rather than searching the folder for it: Delete All Photos… and an undo
+  of it go through thousands, and searching took over a second for 5,000 in
+  a debug build.
 - `selection.rs`: `Selection`, the selected entries by path, with the rules
   for clicks, right-clicks, Ctrl and Shift clicks and keyboard moves through
   a list or a grid (`Layout`), and `InView`, which keeps the same entries in
@@ -442,7 +467,9 @@ in `crates/app/src/browser/`:
   hands each photo to the background and checks for Cancel in between, as
   Move by Format's `run` does, and gives the viewer the job to show
   (`set_job`). While it runs, `Availability.busy` greys out the commands that
-  change files or the clipboard, and Undo and Redo (`Browser::busy`). A delete
+  change files or the clipboard, and Undo and Redo (`Browser::busy`); the
+  menus follow the job as it starts and ends (`start_job`, `end_job`), not at
+  each photo, as working out what they offer goes through the folder. A delete
   takes the photos gone out of the folder `FORGET_EVERY` (8) at a time, so the
   viewer doesn't show each format of a shot alone as the others go.
 - `undo_stack.rs`: `UndoStack`, the history Undo and Redo go through, the
@@ -485,7 +512,10 @@ in `crates/app/src/browser/`:
   nearest folder above it that the action didn't remove too.
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
   other views. `job_status` in `status_bar.rs` draws the job, with its bar
-  and Cancel, for both status bars. The tree's logic is the UI-free
+  and Cancel, for both status bars. What the status bar says the folder
+  holds, and of what's selected, the browser works out as its state changes
+  (`on_state_changed`), not at every frame, as both go through the folder.
+  The tree's logic is the UI-free
   `TreeModel`: drives, folders, photos and other files (`NodeKind`), each
   folder's folders first, then its files, by name. The tree checks the
   drives every 2 seconds. It tells the browser of a click (`Select`) and a
@@ -495,7 +525,12 @@ in `crates/app/src/browser/`:
   whenever the browser lists it as the open folder (`relist`), after a
   rename or a move into it (`show_made`), keeping what's expanded under it
   (`relisted`), at most one listing of a folder at a time. Deleted and moved
-  photos leave it at once (`remove`).
+  photos leave it at once (`remove`). A listing comes sorted, each path's
+  key worked out, off the UI thread (`Listed`). `remove` and `show_made`
+  (`to_list_again`) find each folder once and look through its children
+  once, not once a path, as thousands of photos can go or come back at once:
+  `remove` as if one path at a time, each taking the first child of its name
+  left, names differing only in case being one name to the tree.
 
 The viewer is `crates/app/src/viewer.rs`, the `Viewer` view, which the
 browser draws in place of the folder while a photo is open, and its modules
@@ -748,8 +783,9 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `thumbnails.rs`: `ThumbnailStore`, the thumbnails in memory within a
   256 MB budget, dropping the least recently shown first, and `make`, which
   takes a thumbnail from the disk cache or makes and keeps it there, and
-  turns it into a picture GPUI can draw. The store is unit-tested. Tests
-  pass no cache, or one in a temp folder.
+  turns it into a picture GPUI can draw (`render_image`, through core's
+  `swap_red_and_blue`). The store is unit-tested. Tests pass no cache, or one
+  in a temp folder.
 - `assets.rs`: the icons, GPUI Kit's default bundle plus the extra ones the
   app uses.
 - `commands.rs`: every command, listed once with its label, keys, key
@@ -757,6 +793,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   available. The key bindings, the menu bar, the right-click menus
   (`context_menu`, for `ContextMenu::Selection`, `Folder` or `Viewer`), the
   toolbar tooltips and the Keyboard Shortcuts dialog are all built from it.
+  The list is made once (`commands`, a `LazyLock`), and so are the tooltips
+  (`tooltip`), as the toolbars ask for theirs at every frame.
   Add new commands, such as file actions, there. Commands bind in `Browser`
   by default; `in_viewer` and `in_app` put them in the viewer or everywhere,
   `on_files` in either view of the folder and the viewer, but not the tree or
@@ -856,9 +894,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   theme picked, in its accent, in GPUI Kit's dark slot, then switches to the
   mode. `AppSettings::update_unsaved` changes the settings without writing
   them, as each write waits for the disk on the UI thread, for an accent
-  dragged in the color picker; `save` writes them if they changed since,
-  which `update` does too, as the picker closes, as it goes with the dialog,
-  and as the app quits. A look that
+  dragged in the color picker and the folder open; `save` writes them if
+  they changed since, which `update` does too, as the picker closes, as it
+  goes with the dialog, once the browser has stayed in a folder for a second
+  (`LAST_FOLDER_SAVE_DELAY`), and as the app quits. A look that
   can't be read is left out alone (`looks_that_read`), and the looks read are
   kept within their sliders, each with an id of its own (`tidy_looks`), the
   last id given never lower than theirs (`last_look_id`). Tests
@@ -1811,12 +1850,20 @@ mean rewriting `crates/app`.
   Every level is rounded once, to 8 bits to show or 16 for an edit saved.
   Thumbnails use the smallest built-in picture that covers them and take the
   main picture's exact shape. For a grid, one thread reads the compressed
-  tiles and assembles the picture. Decoding uses at most four threads
-  including that one, within the CPU and tile-pixel limits; each tile's
-  colour is converted on its own thread. The thumbnail grid uses one per file
-  because it already decodes multiple files at once. A full-size a6700 HIF
-  decodes in about 260 ms in 8 bits and 310 ms in 16, as the real-photo test
-  times it in WSL.
+  tiles. Decoding uses at most four threads including that one, within the
+  CPU and tile-pixel limits; each tile's colours then go straight into the
+  picture, made on the cores the tiles decoding beside it leave, seven each
+  on 28, where one thread took 40 to 50 ms a tile and copying the tiles into
+  place 36 ms more. The thumbnail grid uses one thread per file, colours and
+  all, because it already decodes multiple files at once. Each tile gets a decoder
+  of one thread (`VideoDecoder::with_threads`), and a picture alone, as a
+  preview, one of as many threads as the caller allows: `hpvcd::decode_hevc`
+  starts a thread for each CPU for every picture, which on 28 made the
+  thumbnail grid's HIF thumbnails three times slower on Windows. The pixels
+  are the same whatever the number of threads. A full-size a6700 HIF decodes
+  in about 220 ms in 8 bits or 16 in WSL, and 250 ms on Windows, as the
+  real-photo test and repeated runs time it: most of that is the slowest
+  tile's HEVC, 150 to 200 ms.
 - JPEG: `jpeg-decoder`, which can decode at 1/2, 1/4 or 1/8 size, so a
   thumbnail of a 24 MP JPEG needs about 1 MB of pixels instead of 76 MB. Its
   `scale` stops when either axis covers its target, so pass the desired long
@@ -1877,7 +1924,11 @@ mean rewriting `crates/app`.
   old ones are made again. Version 3 came with the HEIF colour conversion.
 - The grid makes thumbnails at 256 pixels on the longer side, or 512 when the
   tile times the display scale is larger, with one job per core but one,
-  from 2 to 8. It asks for the rows in view, then a screenful below and
+  from 2 to 16: on 28 cores, Windows made a folder's first ARW and HIF
+  thumbnails 1.5 to 1.7 times as fast with sixteen as with eight. A job that
+  decodes a photo whole, as for a PNG, holds up to about 180 MB for one the
+  a6700's size, so sixteen at once may take nearly 3 GB, reckoned rather
+  than measured. It asks for the rows in view, then a screenful below and
   above, as far as half the memory budget. In memory they take up to 256 MB
   of pixels; only those in view also have a GPU copy.
 - Memory: a decoded 6192x4128 RGBA frame is about 100 MB. The viewer keeps
@@ -2049,7 +2100,10 @@ the toolchains. Debug builds and tests optimize the code that makes pictures
 `image`'s resizing and encoding are generic, built in the crate that calls
 them, and it converts the pixels itself. Unoptimized, a 24 MP photo's fit or Copy as JPEG took 1 to
 7 s, and optimized 0.1 to 1.2 s; core takes a few seconds more to build
-after a change. The app's own code stays unoptimized.
+after a change. The app's own code stays unoptimized, so a loop over a
+picture's pixels goes in core: the app's own swap of red and blue took a
+second for a full-size photo in a debug build, where core's
+`swap_red_and_blue` takes 6 ms.
 
 GPUI needed no extra setup on this machine: the MSVC toolchain and the Windows
 SDK (10.0.22621) were enough. Release builds compile GPUI's shaders with the

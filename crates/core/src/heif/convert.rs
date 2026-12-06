@@ -9,6 +9,8 @@ use anyhow::{Result, bail, ensure};
 use hpvcd::{Cicp, FrameYuv, MatrixCoefficients, SampleBuf};
 use image::{Pixel, Primitive, Rgb, Rgba};
 
+use crate::parallel;
+
 /// A pixel a HEIF picture decodes to: 8-bit RGBA, to show, or 16-bit RGB, for an edit saved.
 pub(crate) trait HeifPixel:
     Pixel<Subpixel = <Self as HeifPixel>::Channel> + Send + Sync + 'static
@@ -104,36 +106,44 @@ impl Conversion {
     }
 }
 
-/// `yuv`, a picture with colour, as `P` pixels row by row, through `conversion`.
+/// How many pixels are worth a thread of their own when making their colours: about 2 ms' work.
+const PIXELS_PER_THREAD: usize = 1 << 18;
+
+/// The top left corner of `yuv`, a picture with colour, as `P` pixels through `conversion`, into
+/// `rows`: the picture's row `y` into `rows[y]`, as many pixels as it holds. The rows are shared
+/// out among up to `threads` threads, when there are enough of them.
 ///
 /// HEVC places a colour sample over the first of the two pixels across it stands for, and in a
 /// 4:2:0 picture between the two rows it stands for. So across, a pixel under a sample takes it,
 /// and the one after takes the mean of the samples either side; down a 4:2:0 picture, each row
 /// takes three quarters of the nearer sample row and a quarter of the farther. At the picture's
-/// right and bottom edges the last sample stands alone.
-pub(crate) fn convert<P: HeifPixel>(
+/// right and bottom edges the last sample stands alone; at the corner's, the samples past it
+/// blend in as they do for the whole picture.
+pub(crate) fn convert_into<P: HeifPixel>(
     yuv: &FrameYuv,
     conversion: &Conversion,
-) -> Result<Vec<P::Channel>> {
+    rows: &mut [&mut [P::Channel]],
+    threads: usize,
+) -> Result<()> {
     match (&yuv.y, &yuv.cb, &yuv.cr) {
         (SampleBuf::U8(luma), SampleBuf::U8(cb), SampleBuf::U8(cr)) => {
-            planes::<_, P>(yuv, luma, cb, cr, conversion)
+            planes::<_, P>(yuv, [luma, cb, cr], conversion, rows, threads)
         }
         (SampleBuf::U16(luma), SampleBuf::U16(cb), SampleBuf::U16(cr)) => {
-            planes::<_, P>(yuv, luma, cb, cr, conversion)
+            planes::<_, P>(yuv, [luma, cb, cr], conversion, rows, threads)
         }
         _ => bail!("the decoder gave the picture's planes in different depths"),
     }
 }
 
-/// [`convert`] for planes of samples of one kind.
-fn planes<T: Copy + Into<f32>, P: HeifPixel>(
+/// [`convert_into`] for planes of samples of one kind.
+fn planes<T: Copy + Into<f32> + Sync, P: HeifPixel>(
     yuv: &FrameYuv,
-    luma: &[T],
-    cb: &[T],
-    cr: &[T],
+    [luma, cb, cr]: [&[T]; 3],
     conversion: &Conversion,
-) -> Result<Vec<P::Channel>> {
+    rows: &mut [&mut [P::Channel]],
+    threads: usize,
+) -> Result<()> {
     let (width, height) = (yuv.width, yuv.height);
     let (chroma_width, chroma_height) = (yuv.chroma_width, yuv.chroma_height);
     let (across, down) = (yuv.chroma.sub_w(), yuv.chroma.sub_h());
@@ -163,73 +173,105 @@ fn planes<T: Copy + Into<f32>, P: HeifPixel>(
         cb_to_b,
     } = *conversion;
     let channels = usize::from(P::CHANNEL_COUNT);
-    let mut pixels = vec![<P::Channel as Primitive>::DEFAULT_MIN_VALUE; width * height * channels];
-    // The colour differences of the row being made: a sample row's, blended down, then each
-    // pixel's, blended across.
-    let (mut blue_samples, mut red_samples) = (vec![0.0; chroma_width], vec![0.0; chroma_width]);
-    let (mut blue, mut red) = (vec![0.0_f32; width], vec![0.0_f32; width]);
-    for (y, row) in pixels.chunks_exact_mut(width * channels).enumerate() {
-        let (nearer, farther, far_share) = if down == 2 {
-            let nearer = y / 2;
-            let farther = if y % 2 == 0 {
-                nearer.saturating_sub(1)
-            } else {
-                (nearer + 1).min(chroma_height - 1)
-            };
-            (nearer, farther, 0.25)
-        } else {
-            (y, y, 0.0)
-        };
-        let (near_at, far_at) = (nearer * chroma_width, farther * chroma_width);
-        let blended = |plane: &[T], i: usize| {
-            let level = plane[near_at + i].into() * (1.0 - far_share)
-                + plane[far_at + i].into() * far_share;
-            (level - chroma_zero) * chroma_scale
-        };
-        for i in 0..chroma_width {
-            blue_samples[i] = blended(cb, i);
-            red_samples[i] = blended(cr, i);
-        }
-        if across == 2 {
-            for x in 0..width {
-                let i = x / 2;
-                (blue[x], red[x]) = if x % 2 == 0 {
-                    (blue_samples[i], red_samples[i])
+    ensure!(
+        fits(rows, channels, (width, height)),
+        "the pixels asked for aren't all in the picture"
+    );
+    let pixels = rows.iter().map(|row| row.len() / channels).sum();
+    let threads = parallel::threads(pixels, PIXELS_PER_THREAD, threads);
+    parallel::in_parallel(rows, 1, threads, |first, rows| {
+        // The colour differences of the row being made: a sample row's, blended down, then each
+        // pixel's, blended across.
+        let (mut blue_samples, mut red_samples) =
+            (vec![0.0; chroma_width], vec![0.0; chroma_width]);
+        let (mut blue, mut red) = (vec![0.0_f32; width], vec![0.0_f32; width]);
+        for (y, row) in (first..).zip(rows.iter_mut()) {
+            let shown = row.len() / channels;
+            let (nearer, farther, far_share) = if down == 2 {
+                let nearer = y / 2;
+                let farther = if y % 2 == 0 {
+                    nearer.saturating_sub(1)
                 } else {
-                    let next = (i + 1).min(chroma_width - 1);
-                    (
-                        (blue_samples[i] + blue_samples[next]) * 0.5,
-                        (red_samples[i] + red_samples[next]) * 0.5,
-                    )
+                    (nearer + 1).min(chroma_height - 1)
                 };
+                (nearer, farther, 0.25)
+            } else {
+                (y, y, 0.0)
+            };
+            let (near_at, far_at) = (nearer * chroma_width, farther * chroma_width);
+            let blended = |plane: &[T], i: usize| {
+                let level = plane[near_at + i].into() * (1.0 - far_share)
+                    + plane[far_at + i].into() * far_share;
+                (level - chroma_zero) * chroma_scale
+            };
+            for i in 0..chroma_width {
+                blue_samples[i] = blended(cb, i);
+                red_samples[i] = blended(cr, i);
             }
-        } else {
-            blue.copy_from_slice(&blue_samples);
-            red.copy_from_slice(&red_samples);
+            if across == 2 {
+                for x in 0..shown {
+                    let i = x / 2;
+                    (blue[x], red[x]) = if x % 2 == 0 {
+                        (blue_samples[i], red_samples[i])
+                    } else {
+                        let next = (i + 1).min(chroma_width - 1);
+                        (
+                            (blue_samples[i] + blue_samples[next]) * 0.5,
+                            (red_samples[i] + red_samples[next]) * 0.5,
+                        )
+                    };
+                }
+            } else {
+                blue.copy_from_slice(&blue_samples);
+                red.copy_from_slice(&red_samples);
+            }
+            let lumas = &luma[y * width..][..shown];
+            for (x, (out, &sample)) in row.chunks_exact_mut(channels).zip(lumas).enumerate() {
+                let light = (sample.into() - luma_black) * luma_scale;
+                let (pb, pr) = (blue[x], red[x]);
+                let rgb = [
+                    light + cr_to_r * pr,
+                    light + cb_to_g * pb + cr_to_g * pr,
+                    light + cb_to_b * pb,
+                ];
+                *P::from_slice_mut(out) = P::from_unit(rgb);
+            }
         }
-        let lumas = &luma[y * width..(y + 1) * width];
-        for (x, (out, &sample)) in row.chunks_exact_mut(channels).zip(lumas).enumerate() {
-            let light = (sample.into() - luma_black) * luma_scale;
-            let (pb, pr) = (blue[x], red[x]);
-            let rgb = [
-                light + cr_to_r * pr,
-                light + cb_to_g * pb + cr_to_g * pr,
-                light + cb_to_b * pb,
-            ];
-            *P::from_slice_mut(out) = P::from_unit(rgb);
-        }
-    }
-    Ok(pixels)
+    });
+    Ok(())
 }
 
-/// `rgba`, 8-bit RGBA as the decoder's own conversion gives it, as `P` pixels.
-pub(crate) fn from_rgba8<P: HeifPixel>(rgba: &[u8]) -> Vec<P::Channel> {
+/// `rgba`, 8-bit RGBA `width` by `height` as the decoder's own conversion gives it, as `P` pixels
+/// into `rows`, as [`convert_into`] has them.
+pub(crate) fn from_rgba8_into<P: HeifPixel>(
+    rgba: &[u8],
+    (width, height): (usize, usize),
+    rows: &mut [&mut [P::Channel]],
+) -> Result<()> {
     let channels = usize::from(P::CHANNEL_COUNT);
-    let mut pixels = vec![<P::Channel as Primitive>::DEFAULT_MIN_VALUE; rgba.len() / 4 * channels];
-    for (out, pixel) in pixels.chunks_exact_mut(channels).zip(rgba.chunks_exact(4)) {
-        *P::from_slice_mut(out) = P::from_levels([pixel[0], pixel[1], pixel[2]]);
+    ensure!(
+        width > 0 && rgba.len() == width * height * 4,
+        "the decoder gave the wrong number of pixels"
+    );
+    ensure!(
+        fits(rows, channels, (width, height)),
+        "the pixels asked for aren't all in the picture"
+    );
+    for (row, source) in rows.iter_mut().zip(rgba.chunks_exact(width * 4)) {
+        for (out, pixel) in row.chunks_exact_mut(channels).zip(source.chunks_exact(4)) {
+            *P::from_slice_mut(out) = P::from_levels([pixel[0], pixel[1], pixel[2]]);
+        }
     }
-    pixels
+    Ok(())
+}
+
+/// Whether `rows` of pixels of `channels` levels each lie in the top left corner of a picture
+/// `width` by `height`.
+fn fits<C>(rows: &[&mut [C]], channels: usize, (width, height): (usize, usize)) -> bool {
+    rows.len() <= height
+        && rows
+            .iter()
+            .all(|row| row.len() <= width * channels && row.len() % channels == 0)
 }
 
 #[cfg(test)]
@@ -262,9 +304,41 @@ mod tests {
         }
     }
 
+    /// A 10-bit picture `width` by `height` of `chroma` whose samples differ from each other, the
+    /// same every time.
+    fn varied((width, height): (usize, usize), chroma: ChromaFormat) -> FrameYuv {
+        let mut seed = 7_u32;
+        let mut samples = |count: usize| -> Vec<u16> {
+            (0..count)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    ((seed >> 16) % 1024) as u16
+                })
+                .collect()
+        };
+        let chroma_samples = width.div_ceil(chroma.sub_w()) * height.div_ceil(chroma.sub_h());
+        let luma = samples(width * height);
+        let cb = samples(chroma_samples);
+        let cr = samples(chroma_samples);
+        ten_bit((width, height), chroma, luma, cb, cr)
+    }
+
+    /// The whole of `yuv` as `P` pixels, its rows shared out among up to `threads` threads.
+    fn convert<P: HeifPixel>(
+        yuv: &FrameYuv,
+        conversion: &Conversion,
+        threads: usize,
+    ) -> Result<Vec<P::Channel>> {
+        let row = yuv.width * usize::from(P::CHANNEL_COUNT);
+        let mut pixels = vec![<P::Channel as Primitive>::DEFAULT_MIN_VALUE; row * yuv.height];
+        let mut rows: Vec<_> = pixels.chunks_exact_mut(row.max(1)).collect();
+        convert_into::<P>(yuv, conversion, &mut rows, threads)?;
+        Ok(pixels)
+    }
+
     fn rgba(yuv: &FrameYuv, colour: Cicp) -> Vec<[u8; 3]> {
         let conversion = Conversion::new(colour, yuv.bit_depth).unwrap();
-        let pixels = convert::<Rgba<u8>>(yuv, &conversion).unwrap();
+        let pixels = convert::<Rgba<u8>>(yuv, &conversion, 1).unwrap();
         assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == u8::MAX));
         pixels
             .chunks_exact(4)
@@ -274,7 +348,7 @@ mod tests {
 
     fn rgb16(yuv: &FrameYuv, colour: Cicp) -> Vec<[u16; 3]> {
         let conversion = Conversion::new(colour, yuv.bit_depth).unwrap();
-        let pixels = convert::<Rgb<u16>>(yuv, &conversion).unwrap();
+        let pixels = convert::<Rgb<u16>>(yuv, &conversion, 1).unwrap();
         pixels
             .chunks_exact(3)
             .map(|pixel| [pixel[0], pixel[1], pixel[2]])
@@ -448,10 +522,9 @@ mod tests {
         }
         assert_eq!(Conversion::new(FULL_601, 7), None, "too few bits");
         // What the decoder converts, as 16-bit pixels.
-        assert_eq!(
-            from_rgba8::<Rgb<u16>>(&[255, 128, 0, 255]),
-            [65535, 128 * 257, 0]
-        );
+        let mut pixel = [0_u16; 3];
+        from_rgba8_into::<Rgb<u16>>(&[255, 128, 0, 255], (1, 1), &mut [&mut pixel[..]]).unwrap();
+        assert_eq!(pixel, [65535, 128 * 257, 0]);
     }
 
     #[test]
@@ -483,7 +556,56 @@ mod tests {
         let empty = ten_bit((0, 0), ChromaFormat::Yuv422, vec![], vec![], vec![]);
 
         for yuv in [short, mixed, misshapen, empty] {
-            assert!(convert::<Rgba<u8>>(&yuv, &conversion).is_err());
+            assert!(convert::<Rgba<u8>>(&yuv, &conversion, 1).is_err());
         }
+        // Nor pixels outside the picture.
+        let picture = ten_bit(
+            (4, 2),
+            ChromaFormat::Yuv422,
+            vec![512; 8],
+            vec![512; 4],
+            vec![512; 4],
+        );
+        let (mut wide, mut deep) = ([0_u8; 5 * 4], [0_u8; 4 * 4]);
+        let mut too_wide = [&mut wide[..]];
+        let mut too_deep: Vec<&mut [u8]> = deep.chunks_exact_mut(4).take(3).collect();
+        for rows in [&mut too_wide[..], &mut too_deep[..]] {
+            assert!(convert_into::<Rgba<u8>>(&picture, &conversion, rows, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn makes_a_corner_as_the_whole_picture_has_it() {
+        // The corner's last column and row blend with the samples past them, in every layout.
+        let conversion = Conversion::new(FULL_601, 10).unwrap();
+        let (width, (corner_width, corner_height)) = (13, (8, 6));
+        for chroma in [
+            ChromaFormat::Yuv420,
+            ChromaFormat::Yuv422,
+            ChromaFormat::Yuv444,
+        ] {
+            let yuv = varied((width, 9), chroma);
+            let whole = convert::<Rgb<u16>>(&yuv, &conversion, 1).unwrap();
+
+            let mut corner = vec![0_u16; corner_width * corner_height * 3];
+            let mut rows: Vec<_> = corner.chunks_exact_mut(corner_width * 3).collect();
+            convert_into::<Rgb<u16>>(&yuv, &conversion, &mut rows, 1).unwrap();
+
+            for (y, row) in corner.chunks_exact(corner_width * 3).enumerate() {
+                let expected = &whole[y * width * 3..][..corner_width * 3];
+                assert_eq!(row, expected, "{chroma:?}, row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn shares_the_rows_out_among_threads_alike() {
+        // Enough pixels for several threads, each making the rows from where its share starts.
+        let conversion = Conversion::new(FULL_601, 10).unwrap();
+        let yuv = varied((1024, 1100), ChromaFormat::Yuv420);
+        assert_eq!(
+            convert::<Rgba<u8>>(&yuv, &conversion, 8).unwrap(),
+            convert::<Rgba<u8>>(&yuv, &conversion, 1).unwrap()
+        );
     }
 }

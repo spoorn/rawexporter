@@ -19,6 +19,7 @@ mod undo;
 mod undo_stack;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,7 +39,9 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, MouseButton, MouseDownEvent,
     ScrollStrategy, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
 };
-use imangoe_core::browse::{Entry, EntryKind, ListOptions, SortDirection, SortKey, list_folder};
+use imangoe_core::browse::{
+    Entry, EntryKind, ListOptions, SortDirection, SortKey, list_folder, sort_entries,
+};
 use imangoe_core::delete::Outcome;
 use imangoe_core::fileops;
 use imangoe_core::thumbnail::ThumbnailCache;
@@ -100,6 +103,10 @@ type BuildMenu = Rc<dyn Fn(ContextMenu, PopupMenu, &mut Window, &mut App) -> Pop
 /// notches writes the settings once, as a drag of the slider does.
 const TILE_SIZE_SAVE_DELAY: Duration = Duration::from_millis(500);
 
+/// How long the browser stays in a folder before it's kept as the one to open with, so going
+/// through several writes the settings once. The app keeps it as it quits too.
+const LAST_FOLDER_SAVE_DELAY: Duration = Duration::from_secs(1);
+
 /// How long a folder may take to list before "Loading…" shows, so a quick one doesn't flash it.
 const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(300);
 
@@ -147,6 +154,13 @@ pub struct Browser {
     size_slider: Entity<SliderState>,
     /// Waits to keep the thumbnail size the wheel came to; replacing it starts the wait over.
     saving_tile_size: Option<Task<()>>,
+    /// Waits to write the settings with the folder open, as the one to open with; replacing it
+    /// starts the wait over.
+    saving_last_folder: Option<Task<()>>,
+    /// What the status bar says the folder holds, and of what's selected: worked out as they
+    /// change rather than at every frame, as both go through the whole folder.
+    folder_summary: SharedString,
+    selection_summary: SharedString,
     /// The folder tree and the contents side by side, and where the line between them is.
     panes: Entity<ResizableState>,
     /// The folder tree's width when the window opened.
@@ -336,6 +350,9 @@ impl Browser {
             grid,
             size_slider,
             saving_tile_size: None,
+            saving_last_folder: None,
+            folder_summary: SharedString::default(),
+            selection_summary: SharedString::default(),
             panes,
             tree_width,
             menu_bar,
@@ -452,8 +469,13 @@ impl Browser {
         }));
         let path = request.path.clone();
         let options = list_options(AppSettings::get(cx));
+        // Sorted off the UI thread, in the order the browser has now; the state then only checks
+        // the order, unless it has changed meanwhile.
+        let order = self.state.read(cx).sort();
         let listing = cx.background_spawn(async move {
-            list_folder(&path, options).map_err(|error| format!("{error:#}"))
+            let mut listing = list_folder(&path, options).map_err(|error| format!("{error:#}"))?;
+            sort_entries(&mut listing.entries, order);
+            Ok(listing)
         });
         self.listing = Some(cx.spawn(async move |browser, cx| {
             let result = listing.await;
@@ -637,11 +659,16 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.state.read(cx).entries();
+        // Looked up rather than searched for, as Delete All Photos… offers thousands. The first
+        // entry of a path, should two have it.
+        let mut entries: HashMap<&Path, &Entry> = HashMap::new();
+        for entry in self.state.read(cx).entries() {
+            entries.entry(entry.path.as_path()).or_insert(entry);
+        }
         let photos: Vec<Offered> = paths
             .into_iter()
             .filter_map(|path| {
-                let entry = entries.iter().find(|entry| entry.path == path)?;
+                let entry = *entries.get(path.as_path())?;
                 Some(Offered {
                     name: entry.name.clone(),
                     size: entry.size.map(format_size),
@@ -816,10 +843,12 @@ impl Browser {
         viewer.update(cx, |viewer, cx| viewer.deleted(&entries, cx));
     }
 
-    /// Starts `job`, which `task` runs, telling the browser as it goes.
+    /// Starts `job`, which `task` runs, telling the browser as it goes. The commands that change
+    /// files or the clipboard wait until it's done.
     fn start_job(&mut self, job: Job, task: Task<()>, cx: &mut Context<Self>) {
         self.job = Some(Running { job, _task: task });
         self.job_changed(cx);
+        self.update_menus(cx);
     }
 
     /// The job is at the photo at `path` now, unless Cancel was pressed: it's to stop then, and
@@ -861,15 +890,16 @@ impl Browser {
     fn end_job(&mut self, cx: &mut Context<Self>) {
         self.job = None;
         self.job_changed(cx);
+        self.update_menus(cx);
     }
 
-    /// The status bars, the viewer's too, and the menus follow the job.
+    /// The status bars, the viewer's too, follow the job. The menus change only as it starts and
+    /// ends: working out what they offer goes through the whole folder, twice a photo otherwise.
     fn job_changed(&mut self, cx: &mut Context<Self>) {
         let job = self.job.as_ref().map(|running| running.job.clone());
         if let Some(viewer) = &self.viewer {
             viewer.update(cx, |viewer, cx| viewer.set_job(job, cx));
         }
-        self.update_menus(cx);
         cx.notify();
     }
 
@@ -1235,7 +1265,12 @@ impl Browser {
             });
             self.grid.update(cx, |grid, _| grid.folder_changed());
             if let Some(folder) = location {
-                AppSettings::update(cx, |settings| settings.last_folder = Some(folder));
+                // Each write of the settings waits for the disk, on the UI thread.
+                AppSettings::update_unsaved(cx, |settings| settings.last_folder = Some(folder));
+                self.saving_last_folder = Some(cx.spawn(async move |browser, cx| {
+                    cx.background_executor().timer(LAST_FOLDER_SAVE_DELAY).await;
+                    let _ = browser.update(cx, |_, cx| AppSettings::save(cx));
+                }));
             }
         }
         if let Some(index) = state.update(cx, |state, _| state.take_reveal()) {
@@ -1255,6 +1290,11 @@ impl Browser {
         if followed != self.followed {
             self.followed.clone_from(&followed);
             self.tree.update(cx, |tree, cx| tree.follow(followed, cx));
+        }
+        {
+            let state = state.read(cx);
+            self.folder_summary = status_bar::summary(state.contents()).into();
+            self.selection_summary = status_bar::selection_summary(state).into();
         }
         self.update_viewer_entries(cx);
         self.update_menus(cx);

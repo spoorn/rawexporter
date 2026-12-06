@@ -196,9 +196,11 @@ impl Selection {
     /// Selects the entries at `paths` that `entries` has, alone, the first of them shown taking
     /// the focus. Returns false, changing nothing, when it has none of them.
     pub fn select_paths(&mut self, entries: &[Entry], paths: &[PathBuf]) -> bool {
+        // Looked up rather than searched for: an undo can put thousands back.
+        let paths: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         let chosen: Vec<&Entry> = entries
             .iter()
-            .filter(|entry| paths.contains(&entry.path))
+            .filter(|entry| paths.contains(entry.path.as_path()))
             .collect();
         let Some(first) = chosen.first() else {
             return false;

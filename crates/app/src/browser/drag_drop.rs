@@ -31,6 +31,7 @@ use gpui_kit::{
 };
 use image::RgbaImage;
 use imangoe_core::dragdrop::{self, Answer, Drag, DragEnd, DragRequest, DropHandler, Keys};
+use imangoe_core::thumbnail::swap_red_and_blue;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::state::{Contents, ViewMode};
@@ -567,9 +568,7 @@ fn scroll_by(handle: &UniformListScrollHandle, step: Pixels) -> bool {
 fn rgba_of(picture: &RenderImage) -> Option<RgbaImage> {
     let size = picture.size(0);
     let mut pixels = picture.as_bytes(0)?.to_vec();
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+    swap_red_and_blue(&mut pixels);
     RgbaImage::from_raw(
         u32::try_from(size.width.0).ok()?,
         u32::try_from(size.height.0).ok()?,

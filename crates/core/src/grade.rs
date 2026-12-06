@@ -25,6 +25,8 @@ mod stage;
 
 use serde::{Deserialize, Serialize};
 
+use crate::parallel;
+
 pub use looks::{GROUPS, Look, looks};
 pub use lut::{ChannelOrder, Histogram, Lut};
 pub use pipeline::Pipeline;
@@ -442,13 +444,20 @@ impl Edit {
     }
 }
 
-/// How many threads grading `items` takes: one, unless there's enough to share, then one for each
-/// core, up to eight.
+/// How many items of a picture or table are worth a thread of their own.
+const ITEMS_PER_THREAD: usize = 1 << 16;
+
+/// How many threads grading `items` takes: one, unless there's enough to share; then eight, or one
+/// for each [`ITEMS_PER_THREAD`] if that's more, as many as there are cores at most. Starting a
+/// thread takes tens of microseconds on Windows: on 28 cores, a look's thumbnail of 288 by 192
+/// pixels took three to four times as long on all of them as on eight, and a picture fitted to a
+/// 1440p screen 60% as long.
 fn threads_for(items: usize) -> usize {
-    if items < 1 << 16 {
+    if items < ITEMS_PER_THREAD {
         return 1;
     }
-    std::thread::available_parallelism().map_or(1, |cores| cores.get().min(8))
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    (items / ITEMS_PER_THREAD).max(8).min(cores)
 }
 
 /// Runs `work` on `items`, split into about equal runs of whole `unit`s, on threads of their own
@@ -459,28 +468,7 @@ fn in_parallel<T: Send, R: Send>(
     unit: usize,
     work: impl Fn(usize, &mut [T]) -> R + Sync,
 ) -> Vec<R> {
-    let units = items.len() / unit.max(1);
-    let threads = threads_for(items.len()).min(units.max(1));
-    if threads <= 1 {
-        return vec![work(0, items)];
-    }
-    let per_thread = units.div_ceil(threads);
-    std::thread::scope(|scope| {
-        let work = &work;
-        let handles: Vec<_> = items
-            .chunks_mut(per_thread * unit)
-            .enumerate()
-            .map(|(index, run)| scope.spawn(move || work(index * per_thread, run)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    })
+    parallel::in_parallel(items, unit, threads_for(items.len()), work)
 }
 
 #[cfg(test)]

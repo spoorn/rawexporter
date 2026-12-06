@@ -14,15 +14,16 @@ mod convert;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use hpvcd::{Cicp, MatrixCoefficients, Primaries, TransferFunction};
+use hpvcd::{Cicp, FrameYuv, MatrixCoefficients, Primaries, TransferFunction, VideoDecoder};
 use image::{ImageBuffer, RgbaImage, imageops};
 
 pub(crate) use self::convert::HeifPixel;
-use self::convert::{Conversion, convert, from_rgba8};
+use self::convert::{Conversion, convert_into, from_rgba8_into};
 
 /// A picture decoded to `P` pixels.
 pub(crate) type Decoded<P> = ImageBuffer<P, Vec<<P as HeifPixel>::Channel>>;
@@ -191,7 +192,10 @@ impl HeifFile {
 
     /// Decodes a picture as 8-bit RGBA, cropped to its declared size and the right way up. For a
     /// grid, `max_tile_threads` includes the calling thread; one decodes all its tiles in
-    /// sequence.
+    /// sequence, and with more, each tile's colours are made on the cores the tiles decoding
+    /// beside it leave. A picture that isn't a grid gets a decoder with that many threads of its
+    /// own, which it shares work out to only for a stream coded in wavefronts and for the filters
+    /// of a large picture, and its colours are made on as many.
     pub fn decode<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -218,7 +222,12 @@ impl HeifFile {
             self.decode_grid(reader, picture, max_tile_threads)?
         } else {
             let stream = self.hevc_stream(reader, picture.id)?;
-            self.decode_hevc(picture, &stream)?
+            let threads = max_tile_threads.clamp(1, MAX_TILE_THREADS);
+            let mut image = Decoded::<P>::new(picture.width, picture.height);
+            let mut rows = rows_of(&mut image);
+            self.decode_hevc::<P>(picture, &stream, threads, threads, &mut rows)?;
+            drop(rows);
+            image
         };
         Ok(apply_transforms(image, &picture.transforms))
     }
@@ -280,30 +289,50 @@ impl HeifFile {
             .with_context(|| format!("item {id} has invalid HEVC data"))
     }
 
-    /// Decodes a stream and crops its padding to the item's declared size, as stored.
-    fn decode_hevc<P: HeifPixel>(&self, picture: &Picture, stream: &[u8]) -> Result<Decoded<P>> {
+    /// Decodes a stream with a decoder of `threads` threads, and makes the pixels of `rows`, the
+    /// item's rows from the top, as far across as each reaches, on up to `colour_threads`
+    /// threads. The item's declared size crops the padding the decoded picture has, as stored.
+    fn decode_hevc<P: HeifPixel>(
+        &self,
+        picture: &Picture,
+        stream: &[u8],
+        threads: usize,
+        colour_threads: usize,
+        rows: &mut [&mut [P::Channel]],
+    ) -> Result<()> {
         let (id, width, height) = (picture.id, picture.width, picture.height);
         let colour = self.properties_of(id).find_map(|property| match property {
             Property::Colour(colour) => Some(*colour),
             _ => None,
         });
-        let (coded_width, coded_height, pixels) = decode_frame::<P>(stream, colour)
+        let frame = decode_frame(stream, colour, threads)
             .with_context(|| format!("unable to decode item {id}"))?;
+        let (coded_width, coded_height) = (frame.width, frame.height);
         ensure!(
             coded_width >= width && coded_height >= height,
             "item {id} decodes to {coded_width}x{coded_height}, smaller than its {width}x{height}"
         );
-        let image = Decoded::<P>::from_raw(coded_width, coded_height, pixels)
-            .ok_or_else(|| anyhow!("item {id} decoded to the wrong number of pixels"))?;
-        if (coded_width, coded_height) == (width, height) {
-            Ok(image)
-        } else {
-            Ok(imageops::crop_imm(&image, 0, 0, width, height).to_image())
+        let channels = usize::from(P::CHANNEL_COUNT);
+        ensure!(
+            rows.len() <= height as usize
+                && rows
+                    .iter()
+                    .all(|row| row.len() <= width as usize * channels),
+            "item {id} has fewer pixels than were asked for"
+        );
+        let size = (coded_width as usize, coded_height as usize);
+        match &frame.samples {
+            Samples::Yuv(yuv, conversion) => {
+                convert_into::<P>(yuv, conversion, rows, colour_threads)
+            }
+            Samples::Rgba(rgba) => from_rgba8_into::<P>(rgba, size, rows),
         }
+        .with_context(|| format!("unable to decode item {id}"))
     }
 
     /// Decodes a grid of HEVC tiles into one picture. Each tile's colour is converted alone, so
-    /// at a tile's right edge its last colour sample stands alone, as at the picture's.
+    /// at a tile's right edge its last colour sample stands alone, as at the picture's. Its
+    /// pixels go straight into the picture, as far as it covers it.
     fn decode_grid<P: HeifPixel, R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -347,23 +376,23 @@ impl HeifFile {
             "the grid's tiles don't cover it"
         );
         let mut canvas = Decoded::<P>::new(width, height);
-        let mut place = |index: usize, image: &Decoded<P>| {
-            let row = index as i64 / i64::from(columns);
-            let column = index as i64 % i64::from(columns);
-            imageops::replace(
-                &mut canvas,
-                image,
-                column * i64::from(tile_width),
-                row * i64::from(tile_height),
-            );
-        };
-        let threads = thread::available_parallelism()
+        let mut parts = tile_parts(&mut canvas, columns, (tile_width, tile_height), tiles.len());
+        let cores = thread::available_parallelism()
             .map(usize::from)
-            .unwrap_or(1)
+            .unwrap_or(1);
+        let threads = cores
             .min(max_tile_threads.clamp(1, MAX_TILE_THREADS))
             .min((MAX_PIXELS / tile_pixels) as usize);
-        // Read and place tiles on this thread. Each worker owns just one stream, and even a
-        // grid with hundreds of tiles only has one batch of decoded pixels waiting to be placed.
+        // A tile's colours are made on the cores the tiles decoding beside it leave it, unless
+        // the caller does all the work on its own thread.
+        let colour_threads = if max_tile_threads > 1 {
+            (cores / threads).max(1)
+        } else {
+            1
+        };
+        // Read tiles on this thread. Each worker owns just one stream, and makes its tile's
+        // pixels in the picture, so even a grid with hundreds of tiles holds no more than one
+        // batch of them decoded at once.
         for (batch_index, batch) in tiles.chunks(threads).enumerate() {
             thread::scope(|scope| -> Result<()> {
                 let mut workers = Vec::new();
@@ -375,27 +404,30 @@ impl HeifFile {
                         "the grid's tiles differ"
                     );
                     let stream = self.hevc_stream(reader, id)?;
-                    let decode = move || self.decode_hevc::<P>(&picture, &stream);
-                    let index = batch_index * threads + offset;
+                    let mut rows = mem::take(&mut parts[batch_index * threads + offset]);
+                    // The tiles are decoded side by side already: each takes one thread.
+                    let mut decode = move || {
+                        self.decode_hevc::<P>(&picture, &stream, 1, colour_threads, &mut rows)
+                    };
                     if offset + 1 == batch.len() {
                         // Decode the last tile here. A one-thread budget spawns no workers.
-                        place(index, &decode()?);
+                        decode()?;
                     } else {
                         let worker = thread::Builder::new()
                             .spawn_scoped(scope, decode)
                             .context("unable to start a HEIF tile decoder")?;
-                        workers.push((index, worker));
+                        workers.push(worker);
                     }
                 }
-                for (index, worker) in workers {
-                    let image = worker
+                for worker in workers {
+                    worker
                         .join()
                         .map_err(|_| anyhow!("a HEIF tile decoder panicked"))??;
-                    place(index, &image);
                 }
                 Ok(())
             })?;
         }
+        drop(parts);
         Ok(canvas)
     }
 
@@ -674,17 +706,31 @@ fn annex_b(config: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(stream)
 }
 
-/// Decodes the first picture of an HEVC stream as `P` pixels at its coded size, converting its
-/// colours as `colour` says, or else as the stream says, or else as HEIF's default: here, for
-/// the matrices `Conversion` knows, and otherwise by the decoder's own conversion, in 8 bits. The
-/// decoder is a dependency: should it panic on a damaged file, that becomes an error, not a
-/// crash.
-fn decode_frame<P: HeifPixel>(
-    stream: &[u8],
-    colour: Option<Cicp>,
-) -> Result<(u32, u32, Vec<P::Channel>)> {
+/// The first picture of an HEVC stream, at its coded size, before its colours become pixels.
+struct Frame {
+    width: u32,
+    height: u32,
+    samples: Samples,
+}
+
+/// What a frame's pixels are made of.
+enum Samples {
+    /// Its YCbCr, which the `Conversion` makes RGB here.
+    Yuv(FrameYuv, Conversion),
+    /// 8-bit RGBA from the decoder's own conversion, for what `Conversion` doesn't do.
+    Rgba(Vec<u8>),
+}
+
+/// Decodes the first picture of an HEVC stream, whose colours are to be converted as `colour`
+/// says, or else as the stream says, or else as HEIF's default: here, for the matrices
+/// `Conversion` knows, and otherwise by the decoder's own conversion, in 8 bits. The decoder has
+/// `threads` threads, which give the same pixels whatever their number: `hpvcd::decode_hevc`
+/// starts one for each CPU for every picture, which on 28 had the thumbnail grid's workers, each
+/// decoding a picture, make a third as many thumbnails. The decoder is a dependency: should it
+/// panic on a damaged file, that becomes an error, not a crash.
+fn decode_frame(stream: &[u8], colour: Option<Cicp>, threads: usize) -> Result<Frame> {
     let decoded = catch_unwind(AssertUnwindSafe(|| -> Result<_> {
-        let frames = hpvcd::decode_hevc(stream)?;
+        let frames = VideoDecoder::with_threads(threads).decode_all(stream)?;
         let frame = frames
             .first()
             .ok_or_else(|| anyhow!("the HEVC data holds no picture"))?;
@@ -695,13 +741,50 @@ fn decode_frame<P: HeifPixel>(
         let height = u32::try_from(frame.height())?;
         let conversion = Conversion::new(colour, frame.bit_depth())
             .filter(|_| !frame.chroma_format().is_monochrome());
-        let pixels = match conversion {
-            Some(conversion) => convert::<P>(&frame.to_yuv(), &conversion)?,
-            None => from_rgba8::<P>(&frame.to_rgba8_with_color(colour)),
+        let samples = match conversion {
+            Some(conversion) => Samples::Yuv(frame.to_yuv(), conversion),
+            None => Samples::Rgba(frame.to_rgba8_with_color(colour)),
         };
-        Ok((width, height, pixels))
+        Ok(Frame {
+            width,
+            height,
+            samples,
+        })
     }));
     decoded.unwrap_or_else(|_| bail!("the HEVC decoder failed"))
+}
+
+/// `image`'s rows, each a slice of its levels.
+fn rows_of<P: HeifPixel>(image: &mut Decoded<P>) -> Vec<&mut [P::Channel]> {
+    let row = image.width() as usize * usize::from(P::CHANNEL_COUNT);
+    image.chunks_exact_mut(row.max(1)).collect()
+}
+
+/// Each of the `count` tiles' parts of `canvas`, a grid of them `columns` across, each `size`,
+/// in file order: of each of the canvas's rows the tile covers, the pixels it covers. A tile at
+/// the canvas's right or bottom edge covers less of it, or none.
+fn tile_parts<P: HeifPixel>(
+    canvas: &mut Decoded<P>,
+    columns: u32,
+    (tile_width, tile_height): (u32, u32),
+    count: usize,
+) -> Vec<Vec<&mut [P::Channel]>> {
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let (columns, tile_height) = (columns as usize, tile_height as usize);
+    let tile_row = tile_width as usize * channels;
+    let mut parts: Vec<Vec<&mut [P::Channel]>> = (0..count).map(|_| Vec::new()).collect();
+    for (y, mut row) in rows_of(canvas).into_iter().enumerate() {
+        let first = y / tile_height.max(1) * columns;
+        for part in parts.iter_mut().skip(first).take(columns) {
+            let covers = tile_row.min(row.len());
+            let (covered, rest) = mem::take(&mut row).split_at_mut(covers);
+            row = rest;
+            if !covered.is_empty() {
+                part.push(covered);
+            }
+        }
+    }
+    parts
 }
 
 fn apply_transforms<P: HeifPixel>(image: Decoded<P>, transforms: &[Transform]) -> Decoded<P> {

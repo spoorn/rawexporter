@@ -2,8 +2,11 @@
 //! bindings, the menu bar, the right-click menus and the Keyboard Shortcuts dialog are all built
 //! from [`commands`], so they always agree. Add new commands, such as file actions, here.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::{Action, App, KeyBinding, Keystroke, Menu, MenuItem, OwnedMenu};
+use gpui_kit::{Action, App, KeyBinding, Keystroke, Menu, MenuItem, OwnedMenu, SharedString};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 
 gpui_kit::actions!(
@@ -497,8 +500,15 @@ fn sorted_by(availability: &Availability, key: SortKey) -> bool {
     availability.sort.key == key
 }
 
-/// Every command, in menu order.
-pub fn commands() -> Vec<Command> {
+/// Every command, in menu order: made once, as the toolbars ask for their tooltips at every
+/// frame.
+pub fn commands() -> &'static [Command] {
+    static COMMANDS: LazyLock<Vec<Command>> = LazyLock::new(every_command);
+    &COMMANDS
+}
+
+/// Every command, in menu order, as [`commands`] has them.
+fn every_command() -> Vec<Command> {
     use ContextMenu::{Folder, Selection, Viewer};
     use MenuName::{Edit, File, Go, Help, View};
     vec![
@@ -1008,16 +1018,35 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-/// A command's label with its first key, such as `Back (Alt+Left)`, for a tooltip.
-pub fn tooltip(label: &'static str) -> String {
-    let key = commands()
-        .into_iter()
-        .find(|command| command.label == label)
-        .and_then(|command| command.keys.first().copied())
-        .and_then(|key| Keystroke::parse(key).ok());
+/// A command's label with its first key, such as `Back (Alt+Left)`, for a tooltip: worked out
+/// once, as the toolbars ask at every frame.
+pub fn tooltip(label: &'static str) -> SharedString {
+    static TOOLTIPS: LazyLock<HashMap<&'static str, SharedString>> = LazyLock::new(|| {
+        let mut tooltips = HashMap::new();
+        // The first command of a label, should two have it.
+        for command in commands() {
+            tooltips
+                .entry(command.label)
+                .or_insert_with(|| tooltip_of(command));
+        }
+        tooltips
+    });
+    TOOLTIPS
+        .get(label)
+        .cloned()
+        .unwrap_or_else(|| SharedString::new_static(label))
+}
+
+/// What a command's tooltip says: its label, with its first key.
+fn tooltip_of(command: &Command) -> SharedString {
+    let label = command.label;
+    let key = command
+        .keys
+        .first()
+        .and_then(|&key| Keystroke::parse(key).ok());
     match key {
-        Some(key) => format!("{label} ({})", Kbd::format(&key)),
-        None => label.to_owned(),
+        Some(key) => format!("{label} ({})", Kbd::format(&key)).into(),
+        None => SharedString::new_static(label),
     }
 }
 

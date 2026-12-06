@@ -6,7 +6,7 @@
 //! in the open folder, where the tree shows it, or else is on the open folder. The drives are
 //! checked every few seconds, so a card put in or taken out shows up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -78,8 +78,6 @@ pub struct Node {
     pub ready: bool,
     pub expanded: bool,
     children: Children,
-    /// The drive or folder it's in; `None` for a drive.
-    parent: Option<NodeId>,
     /// The path's components in lowercase, to match paths the way Windows does.
     key: Vec<String>,
 }
@@ -208,12 +206,12 @@ impl TreeModel {
 
     /// Takes what's in a drive or folder once it's listed: its folders, then its files; `None`
     /// when it couldn't be read.
-    pub fn finish_loading(&mut self, id: NodeId, entries: Option<Vec<Entry>>) {
-        let children = match entries {
-            Some(entries) => {
-                let ids = in_tree_order(entries)
+    pub fn finish_loading(&mut self, id: NodeId, listed: Option<Listed>) {
+        let children = match listed {
+            Some(Listed(entries)) => {
+                let ids = entries
                     .into_iter()
-                    .map(|entry| self.add_entry(entry, id))
+                    .map(|(entry, key)| self.add_entry(entry, key, id))
                     .collect();
                 Children::Loaded(ids)
             }
@@ -239,7 +237,11 @@ impl TreeModel {
     }
 
     fn find_node(&self, path: &Path, shown: bool) -> Option<NodeId> {
-        let target = path_key(path);
+        self.find_key(&path_key(path), shown)
+    }
+
+    /// The node whose key is `target`, as [`TreeModel::find_node`] finds it.
+    fn find_key(&self, target: &[String], shown: bool) -> Option<NodeId> {
         let mut candidates: &[NodeId] = &self.roots;
         loop {
             let id = candidates
@@ -262,7 +264,7 @@ impl TreeModel {
     /// once it is.
     pub fn loaded_above(&self, path: &Path) -> Option<NodeId> {
         let target = path_key(path);
-        let mut candidates = self.roots.clone();
+        let mut candidates: &[NodeId] = &self.roots;
         let mut found = None;
         loop {
             let deeper = candidates.iter().copied().find(|&id| {
@@ -276,25 +278,85 @@ impl TreeModel {
                 return None;
             };
             found = Some(id);
-            candidates = children.clone();
+            candidates = children;
+        }
+    }
+
+    /// The drives and folders to list again to show `paths`, files and folders just made, or
+    /// renamed, moved or copied in: the deepest one listed above each, and those of `paths`
+    /// that are folders the tree has listed. Each folder's children are looked through once, not
+    /// once a path, as an undo can put thousands back.
+    pub fn to_list_again(&self, paths: &[PathBuf]) -> Vec<NodeId> {
+        // The one above depends only on the folder a path is in: asked once a folder.
+        let mut asked: HashSet<&Path> = HashSet::new();
+        let above = paths
+            .iter()
+            .filter(|path| path.parent().is_none_or(|folder| asked.insert(folder)))
+            .filter_map(|path| self.loaded_above(path));
+        let listed = self
+            .find_all(paths)
+            .into_iter()
+            .flatten()
+            .filter(|&id| self.is_listed(id));
+        let mut folders: Vec<NodeId> = above.chain(listed).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        folders
+    }
+
+    /// The node at each of `paths`, as [`TreeModel::find`] finds it, looking through each
+    /// folder's children once rather than once a path.
+    fn find_all(&self, paths: &[PathBuf]) -> Vec<Option<NodeId>> {
+        // The children of each folder, by name, the first of each.
+        let mut folders: HashMap<Vec<String>, Option<HashMap<String, NodeId>>> = HashMap::new();
+        paths
+            .iter()
+            .map(|path| {
+                let mut key = path_key(path);
+                // A drive's own path is in no folder.
+                if self.roots.iter().any(|&root| self.nodes[root].key == key) {
+                    return self.find_key(&key, false);
+                }
+                let name = key.pop()?;
+                let children = folders.entry(key).or_insert_with_key(|folder| {
+                    let (_, children) = self.listed_children(folder)?;
+                    let mut by_name = HashMap::with_capacity(children.len());
+                    for &child in children {
+                        by_name.entry(name_of(&self.nodes[child])).or_insert(child);
+                    }
+                    Some(by_name)
+                });
+                children.as_ref()?.get(&name).copied()
+            })
+            .collect()
+    }
+
+    /// The node whose key is `key`, and its children, if what's in it is listed.
+    fn listed_children(&self, key: &[String]) -> Option<(NodeId, &[NodeId])> {
+        let id = self.find_key(key, false)?;
+        match &self.nodes[id].children {
+            Children::Loaded(children) => Some((id, children)),
+            _ => None,
         }
     }
 
     /// Takes what's in a drive or folder already listed, as listed again: those still there keep
     /// their nodes, and what's expanded under them, new ones join, and those gone leave. `None`,
     /// when it couldn't be read, leaves them as they were.
-    pub fn relisted(&mut self, id: NodeId, entries: Option<Vec<Entry>>) {
-        let (Some(entries), Children::Loaded(before)) = (entries, &self.nodes[id].children) else {
+    pub fn relisted(&mut self, id: NodeId, listed: Option<Listed>) {
+        let (Some(Listed(entries)), Children::Loaded(before)) = (listed, &self.nodes[id].children)
+        else {
             return;
         };
-        let mut known: HashMap<Vec<String>, NodeId> = before
+        // By name: all in this folder, their keys differ only in their last component.
+        let mut known: HashMap<String, NodeId> = before
             .iter()
-            .map(|&child| (self.nodes[child].key.clone(), child))
+            .map(|&child| (name_of(&self.nodes[child]), child))
             .collect();
         let mut children = Vec::with_capacity(entries.len());
-        for entry in in_tree_order(entries) {
+        for (entry, key) in entries {
             let kind = NodeKind::of(entry.kind);
-            let child = match known.remove(&path_key(&entry.path)) {
+            let child = match key.last().and_then(|name| known.remove(name)) {
                 Some(child) if self.nodes[child].kind == kind => {
                     // Its name may differ in the case of its letters now.
                     let node = &mut self.nodes[child];
@@ -302,7 +364,7 @@ impl TreeModel {
                     node.path = entry.path;
                     child
                 }
-                _ => self.add_entry(entry, id),
+                _ => self.add_entry(entry, key, id),
             };
             children.push(child);
         }
@@ -314,19 +376,38 @@ impl TreeModel {
     /// deleted or moved away, without listing those again. Returns false, changing nothing, when
     /// the tree has none of them.
     pub fn remove(&mut self, paths: &[PathBuf]) -> bool {
-        let mut removed = false;
+        // As if one path at a time, each taking the first child of its name left in its folder,
+        // but each folder found and looked through once rather than once a path: thousands of
+        // photos can go at once.
+        type ByName = HashMap<String, VecDeque<NodeId>>;
+        let mut folders: HashMap<Vec<String>, Option<(NodeId, ByName)>> = HashMap::new();
+        let mut gone: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
         for path in paths {
-            let Some(id) = self.find(path) else {
+            let mut key = path_key(path);
+            let Some(name) = key.pop() else {
                 continue;
             };
-            let Some(parent) = self.nodes[id].parent else {
-                continue;
-            };
-            if let Children::Loaded(children) = &mut self.nodes[parent].children {
-                children.retain(|&child| child != id);
-                removed = true;
+            let folder = folders.entry(key).or_insert_with_key(|folder| {
+                let (id, children) = self.listed_children(folder)?;
+                let mut by_name = ByName::new();
+                for &child in children {
+                    let name = name_of(&self.nodes[child]);
+                    by_name.entry(name).or_default().push_back(child);
+                }
+                Some((id, by_name))
+            });
+            if let Some((folder, by_name)) = folder
+                && let Some(child) = by_name.get_mut(&name).and_then(VecDeque::pop_front)
+            {
+                gone.entry(*folder).or_default().insert(child);
             }
         }
+        for (folder, gone) in &gone {
+            if let Children::Loaded(children) = &mut self.nodes[*folder].children {
+                children.retain(|child| !gone.contains(child));
+            }
+        }
+        let removed = !gone.is_empty();
         if removed {
             self.rebuild_rows();
         }
@@ -374,9 +455,9 @@ impl TreeModel {
         step
     }
 
-    fn add_entry(&mut self, entry: Entry, parent: NodeId) -> NodeId {
+    fn add_entry(&mut self, entry: Entry, key: Vec<String>, parent: NodeId) -> NodeId {
         let kind = NodeKind::of(entry.kind);
-        self.add_node(entry.path, entry.name, kind, Some(parent), true)
+        self.add_keyed(entry.path, key, entry.name, kind, Some(parent), true)
     }
 
     fn add_node(
@@ -387,9 +468,23 @@ impl TreeModel {
         parent: Option<NodeId>,
         ready: bool,
     ) -> NodeId {
+        let key = path_key(&path);
+        self.add_keyed(path, key, name, kind, parent, ready)
+    }
+
+    /// Adds a node at `path`, whose key is `key`.
+    fn add_keyed(
+        &mut self,
+        path: PathBuf,
+        key: Vec<String>,
+        name: String,
+        kind: NodeKind,
+        parent: Option<NodeId>,
+        ready: bool,
+    ) -> NodeId {
         let depth = parent.map_or(0, |parent| self.nodes[parent].depth + 1);
         self.nodes.push(Node {
-            key: path_key(&path),
+            key,
             path,
             name,
             kind,
@@ -397,7 +492,6 @@ impl TreeModel {
             ready,
             expanded: false,
             children: Children::Unloaded,
-            parent,
         });
         self.nodes.len() - 1
     }
@@ -416,6 +510,25 @@ impl TreeModel {
         }
         self.rows = rows;
     }
+}
+
+/// What's in a drive or folder, in the order the tree shows it, each with its path's key: worked
+/// out off the UI thread, as a folder can hold thousands of photos.
+pub struct Listed(Vec<(Entry, Vec<String>)>);
+
+impl Listed {
+    pub fn new(entries: Vec<Entry>) -> Self {
+        let entries = in_tree_order(entries).into_iter().map(|entry| {
+            let key = path_key(&entry.path);
+            (entry, key)
+        });
+        Self(entries.collect())
+    }
+}
+
+/// The last component of a node's key: what tells it from the others in its folder.
+fn name_of(node: &Node) -> String {
+    node.key.last().cloned().unwrap_or_default()
 }
 
 /// A folder's entries in the order the tree shows them: its folders, then its files, each by name.
@@ -464,10 +577,11 @@ fn every_file(options: ListOptions) -> ListOptions {
     }
 }
 
-/// What's in `folder`, or `None` if it can't be read.
-fn entries_of(folder: &Path, options: ListOptions) -> Option<Vec<Entry>> {
+/// What's in `folder`, in the order the tree shows it, or `None` if it can't be read. Listed,
+/// sorted and given keys here, off the UI thread.
+fn listed_in(folder: &Path, options: ListOptions) -> Option<Listed> {
     let listing = browse::list_folder(folder, options).ok()?;
-    Some(listing.entries)
+    Some(Listed::new(listing.entries))
 }
 
 const ROW_HEIGHT: f32 = 26.;
@@ -685,17 +799,7 @@ impl FolderTree {
     /// that are folders the tree has listed, so what went into them shows too. Nothing changes
     /// where the tree hasn't listed the folder they're in yet; they show once it does.
     pub fn show_made(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let above = paths
-            .iter()
-            .filter_map(|path| self.model.loaded_above(path));
-        let listed = paths
-            .iter()
-            .filter_map(|path| self.model.find(path))
-            .filter(|&id| self.model.is_listed(id));
-        let mut folders: Vec<NodeId> = above.chain(listed).collect();
-        folders.sort_unstable();
-        folders.dedup();
-        for id in folders {
+        for id in self.model.to_list_again(paths) {
             self.relist_node(id, cx);
         }
     }
@@ -719,7 +823,7 @@ impl FolderTree {
         self.relisting.insert(id, false);
         let path = self.model.node(id).path.clone();
         let (options, generation) = (self.options, self.generation);
-        let listed = cx.background_spawn(async move { entries_of(&path, options) });
+        let listed = cx.background_spawn(async move { listed_in(&path, options) });
         cx.spawn(async move |tree, cx| {
             let listed = listed.await;
             let _ = tree.update(cx, |tree, cx| {
@@ -825,15 +929,15 @@ impl FolderTree {
     fn load(&mut self, id: NodeId, cx: &mut Context<Self>) {
         let path = self.model.node(id).path.clone();
         let (options, generation) = (self.options, self.generation);
-        let entries = cx.background_spawn(async move { entries_of(&path, options) });
+        let listed = cx.background_spawn(async move { listed_in(&path, options) });
         cx.spawn(async move |tree, cx| {
-            let entries = entries.await;
+            let listed = listed.await;
             let _ = tree.update(cx, |tree, cx| {
                 // The tree started over while this was loading; `id` is someone else now.
                 if tree.generation != generation {
                     return;
                 }
-                tree.model.finish_loading(id, entries);
+                tree.model.finish_loading(id, listed);
                 tree.continue_reveal(cx);
                 tree.highlight();
                 cx.notify();
@@ -979,7 +1083,7 @@ mod tests {
 
     /// A listing of `parent`: a folder for each name without a dot, and a file for each other
     /// name, a photo if its extension says so.
-    fn listed(parent: &str, names: &[&str]) -> Option<Vec<Entry>> {
+    fn listed(parent: &str, names: &[&str]) -> Option<Listed> {
         let entries = names.iter().map(|&name| {
             let path = Path::new(parent).join(name);
             let kind = if name.contains('.') {
@@ -995,7 +1099,7 @@ mod tests {
                 modified: None,
             }
         });
-        Some(entries.collect())
+        Some(Listed::new(entries.collect()))
     }
 
     fn row_names(model: &TreeModel) -> Vec<&str> {
@@ -1103,7 +1207,7 @@ mod tests {
         let (empty, notes) = (model.rows()[1], model.rows()[3]);
 
         model.expand(empty);
-        model.finish_loading(empty, Some(Vec::new()));
+        model.finish_loading(empty, Some(Listed::new(Vec::new())));
 
         // An empty folder stays open, with nothing under it, as in a file explorer.
         assert!(model.node(empty).can_expand());
@@ -1202,6 +1306,91 @@ mod tests {
             PathBuf::from(r"D:\x.jpg"),
         ];
         assert!(!model.remove(&elsewhere));
+    }
+
+    #[test]
+    fn takes_many_out_at_once_as_one_at_a_time_would() {
+        // Names that differ only in case are one name to the tree, each path taking the first
+        // of them left; a path given twice takes the next.
+        let build = || {
+            let mut model = model();
+            model.expand(0);
+            let names = ["Photos", "A.jpg", "a.jpg", "b.jpg", "c.jpg", "d.jpg"];
+            model.finish_loading(0, listed(r"C:\", &names));
+            let photos = model.find(Path::new(r"C:\Photos")).unwrap();
+            model.expand(photos);
+            model.finish_loading(photos, listed(r"C:\Photos", &["e.jpg", "f.jpg"]));
+            model
+        };
+        let gone = [
+            r"C:\a.jpg",
+            r"C:\c.jpg",
+            r"C:\C.JPG",
+            r"C:\Photos\f.jpg",
+            r"C:\Photos\x.jpg",
+            r"D:\b.jpg",
+            r"C:\",
+        ]
+        .map(PathBuf::from);
+
+        let (mut together, mut one_at_a_time) = (build(), build());
+        assert!(together.remove(&gone));
+        for path in &gone {
+            one_at_a_time.remove(std::slice::from_ref(path));
+        }
+
+        assert_eq!(row_names(&together), row_names(&one_at_a_time));
+        assert_eq!(
+            row_names(&together),
+            [
+                "Local Disk (C:)",
+                "Photos",
+                "e.jpg",
+                "a.jpg",
+                "b.jpg",
+                "d.jpg",
+                "Local Disk (E:)"
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_the_folders_to_list_again_as_one_path_at_a_time_would() {
+        let mut model = model();
+        model.expand(0);
+        model.finish_loading(0, listed(r"C:\", &["Photos", "a.jpg"]));
+        let photos = model.find(Path::new(r"C:\Photos")).unwrap();
+        model.finish_loading(photos, listed(r"C:\Photos", &["2026", "b.jpg"]));
+        let year = model.find(Path::new(r"C:\Photos\2026")).unwrap();
+        model.finish_loading(year, listed(r"C:\Photos\2026", &["c.jpg"]));
+        let paths = [
+            r"C:\Photos\new.jpg",
+            r"C:\Photos\New folder",
+            r"C:\Photos\2026",
+            r"C:\photos\2026\d.jpg",
+            r"C:\",
+            r"C:\Users\Public\e.jpg",
+            r"D:\f.jpg",
+            r"E:\g.jpg",
+        ]
+        .map(PathBuf::from);
+
+        let above = paths.iter().filter_map(|path| model.loaded_above(path));
+        let listed = paths
+            .iter()
+            .filter_map(|path| model.find(path))
+            .filter(|&id| model.is_listed(id));
+        let mut one_at_a_time: Vec<NodeId> = above.chain(listed).collect();
+        one_at_a_time.sort_unstable();
+        one_at_a_time.dedup();
+
+        let folders = model.to_list_again(&paths);
+        assert_eq!(folders, one_at_a_time);
+        let names: Vec<&str> = folders
+            .iter()
+            .map(|&id| model.node(id).name.as_str())
+            .collect();
+        assert_eq!(names, ["Local Disk (C:)", "Photos", "2026"]);
     }
 
     #[test]

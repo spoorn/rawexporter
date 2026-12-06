@@ -8,7 +8,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClickEvent, Context, Window, div, px};
+use gpui_kit::{App, ClickEvent, Context, SharedString, Window, div, px};
 
 use super::Browser;
 use super::state::ViewMode;
@@ -125,7 +125,7 @@ impl Browser {
 fn nav_button(
     id: &'static str,
     icon: IconName,
-    tooltip: String,
+    tooltip: SharedString,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {

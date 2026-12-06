@@ -7,6 +7,7 @@
 //! Everything that touches a file or asks Windows runs in the background; what became of it
 //! shows in a notification, which takes the place of the last one, in the viewer too.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -474,12 +475,13 @@ impl Browser {
             });
             let cancelled = made.len() < photos.len() || cancelling.unwrap_or(true);
             // The formats of a shot can share a JPEG, which goes once.
-            let mut jpegs: Vec<PathBuf> = Vec::new();
-            for shared in made.iter().filter_map(|made| made.as_ref().ok()) {
-                if !jpegs.contains(&shared.jpeg) {
-                    jpegs.push(shared.jpeg.clone());
-                }
-            }
+            let mut counted: HashSet<&Path> = HashSet::new();
+            let jpegs: Vec<PathBuf> = made
+                .iter()
+                .filter_map(|made| made.as_ref().ok())
+                .filter(|shared| counted.insert(shared.jpeg.as_path()))
+                .map(|shared| shared.jpeg.clone())
+                .collect();
             let put = if cancelled || jpegs.is_empty() {
                 None
             } else {
@@ -1260,6 +1262,9 @@ fn said_how_jpegs_went(
     cx: &mut App,
 ) {
     let mut jpegs: Vec<PathBuf> = Vec::new();
+    // Looked up rather than searched for, as thousands can be copied at once.
+    let mut counted: HashSet<PathBuf> = HashSet::new();
+    let copying: HashSet<&Path> = photos.iter().map(PathBuf::as_path).collect();
     let mut copied = 0;
     let mut failed = Vec::new();
     // The JPEGs of ARWs made of the HIF of their shot, which wasn't copied with them.
@@ -1275,11 +1280,11 @@ fn said_how_jpegs_went(
             }
         };
         copied += 1;
-        if !jpegs.contains(&shared.jpeg) {
+        if counted.insert(shared.jpeg.clone()) {
             jpegs.push(shared.jpeg.clone());
         }
         match shared.made_of {
-            MadeOf::Heif(heif) if heif != *photo && !photos.contains(&heif) => {
+            MadeOf::Heif(heif) if heif != *photo && !copying.contains(heif.as_path()) => {
                 of_heifs.push(shared.jpeg);
             }
             MadeOf::CameraJpegInstead { heif, reason } => instead.push(format!(

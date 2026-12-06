@@ -212,8 +212,9 @@ impl BrowserState {
         self.open.take()
     }
 
-    /// Shows a finished listing. Returns false, changing nothing, when the request is out of
-    /// date because the user has moved on since.
+    /// Shows a finished listing, sorted. Returns false, changing nothing, when the request is out
+    /// of date because the user has moved on since. A listing sorted already, as the browser
+    /// sorts one off the UI thread, takes a single pass to check.
     pub fn finish_load(&mut self, generation: u64, result: Result<Listing, String>) -> bool {
         if generation != self.generation {
             return false;
@@ -255,14 +256,16 @@ impl BrowserState {
         };
         let before = entries.len();
         let focus = self.selection.focus_index(entries);
+        // Looked up rather than searched for, as thousands can go at once.
+        let gone: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         // Where the focus lands: the first entry after the focused one that stays.
         let next = focus.map(|focus| {
             entries[..focus]
                 .iter()
-                .filter(|entry| !paths.contains(&entry.path))
+                .filter(|entry| !gone.contains(entry.path.as_path()))
                 .count()
         });
-        entries.retain(|entry| !paths.contains(&entry.path));
+        entries.retain(|entry| !gone.contains(entry.path.as_path()));
         if entries.len() == before {
             return false;
         }

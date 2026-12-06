@@ -19,16 +19,16 @@ impl Browser {
         let state = self.state.read(cx);
         // "Loading…" waits as long as the content pane's notice does.
         let quick_load = matches!(state.contents(), Contents::Loading) && !self.show_loading;
-        let summary = SharedString::from(if quick_load {
-            String::new()
+        let summary = if quick_load {
+            SharedString::default()
         } else {
-            summary(state.contents())
-        });
+            self.folder_summary.clone()
+        };
         let progress = SharedString::from(match state.view() {
             ViewMode::Thumbnails => thumbnail_progress(self.grid.read(cx).pending()),
             ViewMode::Details => String::new(),
         });
-        let selection = SharedString::from(selection_summary(state));
+        let selection = self.selection_summary.clone();
         // A job under way shows in place of what the folder holds.
         let start = match &self.job {
             Some(running) => job_status(
@@ -131,7 +131,7 @@ fn thumbnail_progress(pending: usize) -> String {
 }
 
 /// Describes what's shown, such as `2 folders, 6 images`.
-fn summary(contents: &Contents) -> String {
+pub(super) fn summary(contents: &Contents) -> String {
     match contents {
         Contents::Empty => String::new(),
         Contents::Loading => "Loading…".to_owned(),
@@ -157,7 +157,7 @@ fn summary(contents: &Contents) -> String {
 
 /// Describes the selection, such as `2 selected (62.8 MB)`; empty when nothing is selected.
 /// Folders have no size, so only the images count toward it.
-fn selection_summary(state: &BrowserState) -> String {
+pub(super) fn selection_summary(state: &BrowserState) -> String {
     let selection = state.selection();
     if selection.is_empty() {
         return String::new();

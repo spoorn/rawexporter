@@ -12,7 +12,7 @@ use jpeg_decoder::{CodingProcess, Decoder, PixelFormat};
 
 use crate::format::{ImageFormat, open_image};
 use crate::heif::{self, Picture};
-use crate::{arw, jpeg};
+use crate::{arw, jpeg, parallel};
 
 /// A thumbnail, and the size of the image it shows.
 #[derive(Debug, Clone)]
@@ -32,7 +32,8 @@ pub fn thumbnail(path: &Path, max_side: u32) -> Result<Thumbnail> {
 }
 
 /// Like [`thumbnail`], with a limit on HEIF tile decoding for callers processing several photos
-/// at once. Use one to do all work on the calling thread. Other formats ignore the limit.
+/// at once. Use one to do all work on the calling thread; with more, the colours of a HEIF and
+/// the RGBA pixels of a large picture of any format are shared out among threads too.
 pub fn thumbnail_with_tile_threads(
     path: &Path,
     max_side: u32,
@@ -72,18 +73,39 @@ impl Request {
 
 fn make(path: &Path, request: Request, max_tile_threads: usize) -> Result<Option<Thumbnail>> {
     let (format, reader) = open_image(path)?;
+    // Copying pixels goes as fast as memory: eight threads keep it busy.
+    let threads = if max_tile_threads > 1 {
+        parallel::COPYING
+    } else {
+        1
+    };
     match format {
-        ImageFormat::Jpeg => jpeg_picture(reader, request),
+        ImageFormat::Jpeg => jpeg_picture(reader, request, threads),
         ImageFormat::Png => match request {
             Request::Preview(_) => Ok(None),
-            Request::Fit(side) => png_thumbnail(reader, side).map(Some),
+            Request::Fit(side) => png_thumbnail(reader, side, threads).map(Some),
         },
-        ImageFormat::Arw => arw_picture(reader, request),
+        ImageFormat::Arw => arw_picture(reader, request, threads),
         ImageFormat::Heif => heif_picture(reader, request, max_tile_threads),
     }
 }
 
-fn jpeg_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Option<Thumbnail>> {
+/// Swaps each pixel's red and blue, in place, four bytes a pixel: RGBA pixels become BGRA, the
+/// order Windows draws them in, and back. On up to eight threads for a large picture.
+pub fn swap_red_and_blue(pixels: &mut [u8]) {
+    let threads = parallel::threads(pixels.len(), parallel::BYTES_PER_COPY, parallel::COPYING);
+    parallel::in_parallel(pixels, 4, threads, |_, run| {
+        for pixel in run.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    });
+}
+
+fn jpeg_picture<R: Read + Seek>(
+    mut reader: R,
+    request: Request,
+    threads: usize,
+) -> Result<Option<Thumbnail>> {
     let mut decoder = Decoder::new(&mut reader);
     decoder.read_info()?;
     let info = decoder.info().context("missing JPEG frame header")?;
@@ -108,6 +130,7 @@ fn jpeg_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Optio
         height,
         orientation,
         request.max_side(),
+        threads,
     )))
 }
 
@@ -159,16 +182,24 @@ fn sample_bits<R: Read + Seek>(reader: &mut R, range: std::ops::Range<u64>) -> u
     jpeg::frame_at(reader, range).map_or(16, |frame| frame.precision)
 }
 
-fn png_thumbnail<R: std::io::BufRead + Seek>(reader: R, max_side: u32) -> Result<Thumbnail> {
+fn png_thumbnail<R: std::io::BufRead + Seek>(
+    reader: R,
+    max_side: u32,
+    threads: usize,
+) -> Result<Thumbnail> {
     let mut decoder = PngDecoder::new(reader)?;
     let orientation = decoder.orientation()?;
     let image = DynamicImage::from_decoder(decoder)?;
     let (width, height) = (image.width(), image.height());
-    Ok(finish(image, width, height, orientation, max_side))
+    Ok(finish(image, width, height, orientation, max_side, threads))
 }
 
 /// An ARW's full size is the largest embedded JPEG's. The ARW supplies the orientation.
-fn arw_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Option<Thumbnail>> {
+fn arw_picture<R: Read + Seek>(
+    mut reader: R,
+    request: Request,
+    threads: usize,
+) -> Result<Option<Thumbnail>> {
     let contents = arw::read_arw(&mut reader)?;
     let full = contents
         .largest()
@@ -193,7 +224,7 @@ fn arw_picture<R: Read + Seek>(mut reader: R, request: Request) -> Result<Option
         Request::Fit(_) => (picture.width, picture.height), // Keep existing thumbnail sizes.
         Request::Preview(_) => (full.width, full.height),
     };
-    let mut made = finish(image, shape.0, shape.1, orientation, max_side);
+    let mut made = finish(image, shape.0, shape.1, orientation, max_side, threads);
     (made.full_width, made.full_height) = oriented(full.width, full.height, orientation);
     Ok(Some(made))
 }
@@ -222,6 +253,7 @@ fn heif_picture<R: Read + Seek>(
         full_height,
         Orientation::NoTransforms,
         request.max_side(),
+        1,
     )))
 }
 
@@ -299,14 +331,15 @@ fn to_image(
     image.ok_or_else(|| anyhow!("the decoded JPEG has the wrong number of pixels"))
 }
 
-/// Turns the image the right way up and shrinks it to fit `max_side`. `width` and `height` are the
-/// full image's, before turning.
+/// Turns the image the right way up and shrinks it to fit `max_side`, making it RGBA on up to
+/// `threads` threads. `width` and `height` are the full image's, before turning.
 fn finish(
     mut image: DynamicImage,
     width: u32,
     height: u32,
     orientation: Orientation,
     max_side: u32,
+    threads: usize,
 ) -> Thumbnail {
     image.apply_orientation(orientation);
     let (full_width, full_height) = oriented(width, height, orientation);
@@ -314,7 +347,7 @@ fn finish(
     // HEIF get the same size. Never larger than the picture it's made from.
     let longest = image.width().max(image.height());
     let (target_width, target_height) = fit(full_width, full_height, max_side.min(longest));
-    let image = image.into_rgba8();
+    let image = rgba_of(image, threads);
     let image = if (target_width, target_height) == image.dimensions() {
         image
     } else {
@@ -325,6 +358,29 @@ fn finish(
         full_width,
         full_height,
     }
+}
+
+/// `image` as RGBA pixels. RGB, as a JPEG decodes, is copied in bands of rows on up to `threads`
+/// threads, where the `image` crate would copy it on one: a full-size a6700 picture took 52 ms
+/// that way, and 13 on eight threads.
+fn rgba_of(image: DynamicImage, threads: usize) -> RgbaImage {
+    let rgb = match image {
+        DynamicImage::ImageRgb8(rgb) => rgb,
+        other => return other.into_rgba8(),
+    };
+    let (width, height) = rgb.dimensions();
+    let mut rgba = RgbaImage::new(width, height);
+    let row = width as usize * 4;
+    let threads = parallel::threads(rgba.len(), parallel::BYTES_PER_COPY, threads);
+    let source = rgb.as_raw();
+    parallel::in_parallel(&mut rgba, row, threads, |first_row, rows| {
+        let from = &source[first_row * width as usize * 3..];
+        for (pixel, from) in rows.chunks_exact_mut(4).zip(from.chunks_exact(3)) {
+            pixel[..3].copy_from_slice(from);
+            pixel[3] = u8::MAX;
+        }
+    });
+    rgba
 }
 
 /// A width and height after turning by `orientation`.
@@ -705,5 +761,51 @@ mod tests {
         assert_eq!(fit(4128, 6192, 256), (171, 256));
         assert_eq!(fit(100, 50, 256), (100, 50));
         assert_eq!(fit(10000, 1, 256), (256, 1));
+    }
+
+    /// An RGB picture `width` by `height` whose pixels differ from each other.
+    fn varied(width: u32, height: u32) -> DynamicImage {
+        let mut seed = 3_u32;
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let [r, g, b, _] = seed.to_le_bytes();
+            image::Rgb([r, g, b])
+        }))
+    }
+
+    #[test]
+    fn makes_rgb_rgba_as_the_image_crate_does_on_any_number_of_threads() {
+        // Large enough for several threads, and small ones, odd sizes and grey among them.
+        for (width, height) in [(1601, 1403), (7, 3), (0, 0)] {
+            let image = varied(width, height);
+            for threads in [1, 8] {
+                assert_eq!(
+                    rgba_of(image.clone(), threads),
+                    image.to_rgba8(),
+                    "{width}x{height} on {threads}"
+                );
+            }
+        }
+        let grey = DynamicImage::ImageLuma8(GrayImage::from_raw(2, 1, vec![9, 200]).unwrap());
+        assert_eq!(rgba_of(grey.clone(), 8), grey.to_rgba8());
+    }
+
+    #[test]
+    fn swaps_red_and_blue_in_place() {
+        let mut pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+        swap_red_and_blue(&mut pixels);
+        assert_eq!(pixels, [3, 2, 1, 4, 7, 6, 5, 8]);
+        // A picture large enough for several threads comes back as it was, swapped twice.
+        let picture = varied(1601, 1403).to_rgba8().into_raw();
+        let mut swapped = picture.clone();
+        swap_red_and_blue(&mut swapped);
+        assert!(
+            swapped
+                .chunks_exact(4)
+                .zip(picture.chunks_exact(4))
+                .all(|(a, b)| a == [b[2], b[1], b[0], b[3]])
+        );
+        swap_red_and_blue(&mut swapped);
+        assert_eq!(swapped, picture);
     }
 }
