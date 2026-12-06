@@ -168,11 +168,16 @@ For the explorer, `core` also has:
   the first number free, or that of the same file; one copied into its own
   folder always takes a number. `make_folder` makes a destination, saying
   which folders it made, and `what_is_at` says what's at one, for the
-  dialog's hints. `make_folders` makes a folder for files to be saved in,
-  the photos' own folder too, as Save as JPEG does, `remove_folders_made`
-  removes those again while they're empty, when nothing was saved in them,
-  and `names_in` lists the names of everything in a folder, hidden ones too,
-  which a file made there can't take. `copy_file` copies the same way on any
+  dialogs' hints: for a path that isn't there, the nearest folder above it
+  that's there decides, a file there being `Found::FileAbove`.
+  `make_folders` makes a folder for files to be saved in, the photos' own
+  folder too, as Save as JPEG does: each missing folder in turn, from the
+  drive down, with `create_dir`, saying only those it made, not one another
+  program made meanwhile, and removing those again if one can't be made.
+  `remove_folders_made` removes them again while they're empty, when
+  nothing was saved in them, and `names_in` lists the names of everything in
+  a folder, hidden ones too, which a file made there can't take. `copy_file`
+  copies the same way on any
   drive, keeping the original. `move_to` and `copy_to` move and copy to a
   name given, never over
   anything there, for Undo and Redo. `rename` and
@@ -486,11 +491,11 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   notification (`tell`).
 - `job.rs`: `Job`, the model of a job, Copy as JPEG, a delete, an undo or
   redo, or edit mode's Save as JPEG and Copy (`copy_edit` and `save_edit` in
-  `file_commands.rs`: once `save_dialog::look_for_start` has looked at the
-  folder it starts in, in the background (`asking_where`), and the save
-  dialog has said where and under which name, a JPEG of each photo the edit
-  names, after one name with what `edit_endings` gives each, as ` ARW.jpg`
-  for a shot, in that folder, made first (`fileops::make_folders`), saved one
+  `file_commands.rs`: once the save dialog, which opens at once, so the edit
+  can't change meanwhile, has said where and under which name, a JPEG of
+  each photo the edit names, after one name with what `edit_endings` gives
+  each, as ` ARW.jpg` for a shot, in that folder, made first
+  (`fileops::make_folders`), saved one
   at a time and recorded as one action with the folders made, which
   `finish_saving` reports, keeping the folder for the next save; folders
   made for JPEGs none of which were saved are removed again), which
@@ -517,6 +522,8 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   (`clear_redo`). An action is taken off to run (`take`), and `settle` sorts
   out what became of each change: what went goes on the other stack, what
   went for good (`went_for_good`, as a JPEG deleted for good) is only said,
+  and so are the folders made for files deleted for good, which would come
+  back empty, on their own, when nothing else went the other way,
   what the job didn't get to, or copies Windows wouldn't recycle, go back to
   try again (`put_back`), and what failed is dropped. `notice` says how it
   went, naming what couldn't be undone. UI-free and unit-tested.
@@ -808,9 +815,8 @@ it is (`count_histogram`). `done_editing` leaves at once, or asks first
 (`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
 close the photo. `SaveEdit` asks the browser for the save dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
-formats shown that can be, and the panel the edit is of. The browser opens it
-only if that panel is still open once it has looked at the folder the dialog
-starts in (`still_edits`), and no other dialog is. Once the folder and name
+formats shown that can be, and the panel the edit is of. The dialog opens at
+once, so the edit stays as it was asked to be saved. Once the folder and name
 are given, the browser saves as a job, and once every JPEG is saved, calls
 `saved`, which marks the edit saved, if it's of the panel still open, for
 the photos the save offered, and goes on as `then` said, asking first if the
@@ -903,39 +909,52 @@ Around the explorer and the viewer, in `crates/app/src/`:
   name is typed why it can't be used, for any of them (`names_problem`: a
   name Windows doesn't take, or one the folder has, by any case). With
   `Rules::Look`, for Save as Look… and a look's Rename…, any name goes but
-  another look's, by any case. `free_file_name` gives the first name, or
-  with a number, that's free with each of the endings given, for New
-  Folder… and Save as JPEG….
+  another look's, by any case. The names taken are a `Taken`, a set of them
+  in lower case, made once, so each frame looks the name up rather than
+  going through the folder. `free_file_name` gives the first name, or with a
+  number, that's free with each of the endings given, for New Folder… and
+  Save as JPEG….
 - `save_dialog.rs`: the dialog Save as JPEG… asks with (`open_dialog`): the
   name, with what follows it in the photo open's JPEG after it, the folder
   as typed (Save in), a full path or a folder's name or path from the
   photos' folder, Browse… for Windows' folder picker, which fills it with
   the full path, and under them the full path of each JPEG to save, or why
   they can't go there (`save-where`). The other formats of a shot are ticks
-  (`("save-other", at)`). Each change of the folder is looked at in the
-  background (`look_at`: what's there, through `fileops::what_is_at`, and
-  the names in it, `fileops::names_in`; one that can't be read is
-  `Found::Unknown`, tried all the same). `look_for_start` finds the folder
-  it starts in: the one the settings keep (`save_jpeg_folder`), while
-  `state::starts_in` says so, or the photos' own. `folder_to_keep` is how the
-  browser keeps a folder saved to. Its model is `save_dialog/state.rs`,
-  UI-free and unit-tested (`SaveState`): the name offered, `DSC01234 edit`
+  (`("save-other", at)`). It opens at once, showing the folder the settings
+  keep (`save_jpeg_folder`) or else the photos' own, and looks in the
+  background at where it starts (`look_for_start`: the kept one while
+  `state::starts_in` says so, or the photos' own), taking that once it's
+  found unless a folder was typed or picked meanwhile (`set_start`, whose
+  `Refill` says what the fields show anew). Each change of the folder is
+  looked at too (`look_at`: what's there, through `fileops::what_is_at`, and
+  the names in it, `fileops::names_in`, as a `Taken`; a folder whose
+  contents can't be read is a folder all the same, with no names known).
+  Save waits until the folder has been looked at, and after
+  `LOOKING_NOTICE_DELAY` (300 ms) without an answer, the lines say it's
+  looking (`still_looking`), as on a network drive that's asleep or gone.
+  A name offered anew is all selected, as at the start. `folder_to_keep` is
+  how the browser keeps a folder saved to. Its model is
+  `save_dialog/state.rs`, UI-free and unit-tested (`SaveState`): the photos'
+  folder in full (`destination::full`), the name offered, `DSC01234 edit`
   or with a number while any JPEG's name is taken in the folder looked at,
   offered anew for each folder until the name is typed (`set_looked`); what
   was found there (`Looked`), which counts only while the folder typed is
   that one; the lines under the fields (`lines`: the paths, then that the
-  folder is new, or a name taken; or alone, a folder that names none, no
-  name, a file in the folder's place or a drive that isn't there); and
-  `chosen`, the folder, name and ticks once it can save. `to_keep` keeps a
-  folder in the photos' by its path from there, the photos' own as nothing
-  and any other by its full path; `kept_folder` reads it back for the next
-  photos, and `starts_in` takes one in their folder even if it isn't there
-  yet, to be made, and one elsewhere only while it's there.
+  folder is new, or a name taken, or that it's still being looked at; or
+  alone, a folder that names none, no name, a file in the folder's place or
+  in its way, or a drive that isn't there); and `chosen`, the folder, name
+  and ticks once it can save. `to_keep` keeps a folder in the photos' by its
+  path from there, the photos' own as nothing and any other by its full
+  path; `kept_folder` reads it back for the next photos, and `starts_in`
+  takes one kept by its path from there even if it isn't there yet, to be
+  made, and one kept by its full path only while it's there.
 - `destination.rs`: the folder a destination typed names (`resolve`): a
   folder's name, or a path that starts with one, in the photos' folder, `..`
-  going up from it, quotes dropped, and why one names none (`Problem`), for
-  Move by Format's rows and Save as JPEG's Save in. `same_folder` compares
-  two worked out, and `inside` gives a folder's path from one it's in.
+  going up from it, quotes dropped (`unquoted`), and why one names none
+  (`Problem`), for Move by Format's rows and Save as JPEG's Save in.
+  `same_folder` compares two worked out, `inside` gives a folder's path from
+  one it's in, and `full` makes a relative path, as one typed in the path
+  bar, a full one, from the folder the app was started in.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `themes.rs`: One Dark Pro, the dark theme besides GPUI Kit's own, which
   the settings call Black, in GPUI Kit's theme format
@@ -1636,7 +1655,9 @@ mean rewriting `crates/app`.
   through a link: one whose original has gone or changed is the last of it,
   so it stays, the dialog says how many do, and the notification names them.
   Undoing a Save as JPEG there deletes the JPEG for good the same way, saying
-  the photo stays, and says it's removed. With a drive the action is on gone,
+  the photo stays, and says it's removed. A folder made for copies or JPEGs
+  deleted for good goes with them, and Redo doesn't make it again empty.
+  With a drive the action is on gone,
   as a card taken out, nothing runs and the notification asks for it back, as
   `Undo Move needs E:\`; with another card or drive in its place, told by
   its serial number, it asks for the one the files were on, as `Undo Move
@@ -1736,12 +1757,15 @@ mean rewriting `crates/app`.
   beside the photo the first time. The folder is typed, a full path or a
   folder's name or path from the photo's folder, `..` going up, or picked
   with Browse…, Windows' folder picker, which opens where Windows left it.
-  Under them the dialog shows the full path of each JPEG, and that a folder
-  isn't there yet, made as it saves; or in red why it can't save there: a
-  name taken in that folder or one Windows doesn't take, a file in the
-  folder's place, a drive that isn't there, or a path that names no folder,
-  Save greyed out meanwhile. Until the name is typed, each folder looked at
-  offers the name free there. A folder in the photo's folder is kept by its
+  The dialog opens at once and looks at the folder in the background, Save
+  greyed out until it's done, saying it's looking once that takes 300 ms,
+  as on a network drive that's asleep or gone. Under the fields it shows the
+  full path of each JPEG, and that a folder isn't there yet, made as it
+  saves; or in red why it can't save there: a name taken in that folder or
+  one Windows doesn't take, a file in the folder's place or in its way, a
+  drive that isn't there, or a path that names no folder, Save greyed out
+  meanwhile. Until the name is typed, each folder looked at offers the name
+  free there, all selected. A folder in the photo's folder is kept by its
   path from there, so the next photos' save starts in the folder of that
   name in theirs, made as it saves; any other is kept by its full path and
   starts the next save only while it's there, as a card may be taken out,
@@ -2128,15 +2152,18 @@ These are original photos. Every action follows these rules:
   as it was, so it's never the last one, and never a read-only one. A photo
   deleted again by a redo goes only if it's as the undo put it back. A
   folder is removed only if the action made it and nothing is in it
-  (`remove_dir`). A file a move replaced comes back once the photo has gone
-  back; a redo replaces it again, to the Recycle Bin, only if it's as the
+  (`remove_dir`), and isn't made again by a redo once the files the action
+  made in it were deleted for good. A file a move replaced comes back once
+  the photo has gone back; a redo replaces it again, to the Recycle Bin,
+  only if it's as the
   undo left it. A JPEG Save as JPEG made goes as a copy does, and comes back
   from the Recycle Bin on a redo.
 - An edit never changes the photo: Save as JPEG writes a new JPEG in the
   folder chosen, beside the photo at first (`grade::save_jpeg`), at a name
   nothing has, and fails rather than go over a file made meanwhile. A folder
-  it makes for it (`fileops::make_folders`) is undone with it, and removed
-  again, only while empty, if nothing was saved in it.
+  it makes for it (`fileops::make_folders`, each in turn, counting only those
+  it made) is undone with it, and removed again, only while empty, if
+  nothing was saved in it, or if a folder on the way can't be made.
 - Copies and conversions keep the source's modified time.
 - Actions run in the background with progress and cancel. A failing file is
   reported and the rest of the batch continues. Delete, Copy as JPEG, Undo
@@ -2338,8 +2365,10 @@ entries stay until trimmed; say so, or clean up only what the check added.
   reads the lines under them, one a line, and Browse… is answered with
   `simulate_path_prompt_response`; the folder kept is the test's settings'
   `save_jpeg_folder`, nothing at first. Pressing Ctrl+S in an
-  `update_window` of its own leaves the look at the folder it starts in to
-  run later, as on a slow drive. The
+  `update_window` of its own shows the dialog before the folder it starts in
+  has been looked at, as on a slow drive. "Looking at the folder…" only
+  shows in the model's tests: advancing the clock to its 300 ms runs the
+  look too. The
   edit's Copy goes to `TestClipboard`, which records it (`edited`). A shot of
   two formats is a JPEG and a PNG of one name (`two_formats`), so nothing
   decodes a full-size photo; `drawn_shown` gives each photo shown's picture.

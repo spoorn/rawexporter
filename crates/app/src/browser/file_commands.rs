@@ -29,11 +29,12 @@ use super::undo_stack::ActionKind;
 use crate::commands::{
     self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
 };
+use crate::destination;
 use crate::move_by_format::{self, Kind, Scope};
-use crate::name_dialog::{self, Named, Other, Request, Rules, free_file_name};
+use crate::name_dialog::{self, Named, Other, Request, Rules, Taken, free_file_name};
 use crate::open_file;
 use crate::photo_details;
-use crate::save_dialog::{self, Chosen, Looked};
+use crate::save_dialog::{self, Chosen};
 use crate::settings::{AppSettings, SavedSort};
 use crate::transfer::{self, Origin};
 use crate::viewer::SaveEdit;
@@ -596,9 +597,10 @@ impl Browser {
 
     /// Asks where to save the edit `save` asks to save, and under which name, then saves it as a
     /// JPEG of each of its photos, as the dialog ticks them: a job, which grades each whole photo
-    /// in the background, and one action Undo can take back. The dialog starts in the folder the
-    /// last save went to, once that's been looked at in the background, or else beside the
-    /// photos. The viewer goes on as `save` says once every JPEG is saved.
+    /// in the background, and one action Undo can take back. The dialog opens at once, in the
+    /// folder the last save went to, which it looks at meanwhile, or else beside the photos: the
+    /// edit can't change while it's open. The viewer goes on as `save` says once every JPEG is
+    /// saved.
     pub(super) fn save_edit(
         &mut self,
         save: SaveEdit,
@@ -609,43 +611,6 @@ impl Browser {
             tell_saving_waits(window, cx);
             return;
         }
-        let Some(photo_folder) = save
-            .photos
-            .first()
-            .and_then(|photo| photo.parent())
-            .map(Path::to_path_buf)
-        else {
-            return;
-        };
-        let kept = AppSettings::get(cx).save_jpeg_folder.clone();
-        let look =
-            cx.background_spawn(async move { save_dialog::look_for_start(&photo_folder, &kept) });
-        self.asking_where = Some(cx.spawn_in(window, async move |browser, cx| {
-            let start = look.await;
-            let _ = browser.update_in(cx, |browser, window, cx| {
-                browser.asking_where = None;
-                // While a slow drive was looked at, the edit may have been left, or another
-                // dialog opened, as the one asking whether to save it: then nothing opens.
-                let editing = browser
-                    .viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.read(cx).still_edits(&save));
-                if editing && !window.has_active_dialog(cx) {
-                    browser.ask_where_to_save(save, start, window, cx);
-                }
-            });
-        }));
-    }
-
-    /// Opens the dialog that asks where to save the edit `save` asks to save, and under which
-    /// name, starting in the folder `start` looked at.
-    fn ask_where_to_save(
-        &mut self,
-        save: SaveEdit,
-        start: Looked,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let Some(photo) = save.photos.first() else {
             return;
         };
@@ -662,7 +627,7 @@ impl Browser {
                 .skip(1)
                 .map(|photo| format!("Also save from {}", name_of(photo)))
                 .collect(),
-            start,
+            kept: AppSettings::get(cx).save_jpeg_folder.clone(),
         };
         let browser = cx.weak_entity();
         save_dialog::open_dialog(
@@ -802,8 +767,11 @@ impl Browser {
         if let Some(went_to) = made.first().and_then(|jpeg| jpeg.parent()) {
             let shown: Vec<PathBuf> = folders.iter().chain(&made).cloned().collect();
             self.tree.update(cx, |tree, cx| tree.show_made(&shown, cx));
-            // What was saved in the open folder, or a folder made in it, joins it.
-            let location = self.location(cx);
+            // What was saved in the open folder, or a folder made in it, joins it. The JPEGs'
+            // paths are full, as the open folder's may not be, as one typed in the path bar.
+            let location = self
+                .location(cx)
+                .map(|location| destination::full(&location));
             let here = shown.iter().any(|path| {
                 path.parent()
                     .zip(location.as_deref())
@@ -1239,7 +1207,7 @@ impl Browser {
             .collect();
         let request = Request {
             title: "New Folder",
-            name: free_name("New folder", &taken),
+            name: free_name("New folder", &taken.iter().collect()),
             extension: None,
             others: Vec::new(),
             taken,
@@ -1518,7 +1486,7 @@ fn split_extension(name: &str) -> (String, Option<String>) {
 }
 
 /// `name`, or with a number added as `name (2)`, whichever is the first not in `taken`.
-fn free_name(name: &str, taken: &[String]) -> String {
+fn free_name(name: &str, taken: &Taken) -> String {
     free_file_name(name, &[String::new()], taken)
 }
 
@@ -1542,18 +1510,16 @@ mod tests {
 
     #[test]
     fn a_new_folder_takes_the_first_free_name() {
-        let taken = ["new folder".to_owned(), "New folder (2)".to_owned()];
-        assert_eq!(free_name("New folder", &[]), "New folder");
+        let taken: Taken = ["new folder", "New folder (2)"].into_iter().collect();
+        assert_eq!(free_name("New folder", &Taken::default()), "New folder");
         assert_eq!(free_name("New folder", &taken), "New folder (3)");
     }
 
     #[test]
     fn an_edit_takes_the_first_name_free_with_its_extension() {
-        let taken = [
-            "DSC00273.ARW".to_owned(),
-            "DSC00273 EDIT.JPG".to_owned(),
-            "DSC00273 edit (2)".to_owned(),
-        ];
+        let taken: Taken = ["DSC00273.ARW", "DSC00273 EDIT.JPG", "DSC00273 edit (2)"]
+            .into_iter()
+            .collect();
         let jpeg = [".jpg".to_owned()];
         // A folder called `DSC00273 edit (2)` doesn't take `DSC00273 edit (2).jpg`.
         assert_eq!(
@@ -1574,7 +1540,7 @@ mod tests {
         assert_eq!(endings, [" ARW.jpg", " HIF.jpg"]);
 
         // Free for one format only isn't free: each JPEG takes the name with its own.
-        let taken = ["DSC00001 edit HIF.jpg".to_owned()];
+        let taken: Taken = ["DSC00001 edit HIF.jpg"].into_iter().collect();
         assert_eq!(
             free_file_name("DSC00001 edit", &endings, &taken),
             "DSC00001 edit (2)"

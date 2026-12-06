@@ -117,9 +117,11 @@ under Save in: beside the photo the first time, then wherever you last saved.
 Type a full path, or a folder's name, such as `Edits`, for a folder in the
 photo's, or pick one with Browse…. The dialog shows the full path the JPEG
 will have, and says if the folder is new, which saving makes, or why it can't
-save there, such as a name already taken. A folder in the photo's is
-remembered by its name, so the next shoot's edits go to its own `Edits`; any
-other is remembered as it is, while it's there. The JPEG is the whole photo at
+save there, such as a name already taken. On a network drive that's slow to
+answer, it says it's still looking at the folder, and Save waits for it. A
+folder in the photo's is remembered by its name, so the next shoot's edits go
+to its own `Edits`; any other is remembered as it is, while it's there. The
+JPEG is the whole photo at
 full size, at quality 95 with every colour detail kept, with its
 camera details, and never over a file that's there. A HIF's edit is worked out
 from all 10 bits the camera recorded, so skies and shadows pushed hard stay

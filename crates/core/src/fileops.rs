@@ -341,24 +341,40 @@ pub fn make_folder(folder: &Path, from: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Makes `folder`, and the folders above it that are missing, for files to be saved in, and
-/// returns those it made, the one nearest the drive first, for Undo to remove again. Fails when a
-/// file has its name. Windows asks for no disk that isn't in its drive: the call fails instead.
+/// returns those it made, the one nearest the drive first, for Undo to remove again. Only the
+/// folders this call made are its own: not one another program makes meanwhile. Fails when a file
+/// has its name, or when a folder can't be made, removing again those it made on the way. Windows
+/// asks for no disk that isn't in its drive: the call fails instead.
 pub fn make_folders(folder: &Path) -> Result<Vec<PathBuf>> {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
     if fs::metadata(folder).is_ok_and(|metadata| !metadata.is_dir()) {
         bail!("a file has that name");
     }
-    let missing: Vec<PathBuf> = folder
+    // Those that can't be looked at are tried too: making them says why, if it fails.
+    let missing: Vec<&Path> = folder
         .ancestors()
-        .take_while(|path| {
-            !path.as_os_str().is_empty()
-                && matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound)
-        })
-        .map(Path::to_path_buf)
+        .take_while(|path| !path.as_os_str().is_empty() && fs::symlink_metadata(path).is_err())
         .collect();
-    fs::create_dir_all(folder).with_context(|| format!("unable to make {}", folder.display()))?;
-    Ok(missing.into_iter().rev().collect())
+    let mut made = Vec::new();
+    // From the one nearest the drive down, each made in turn.
+    for path in missing.into_iter().rev() {
+        match fs::create_dir(path) {
+            Ok(()) => made.push(path.to_path_buf()),
+            // Made meanwhile, as by another program: there, but not this call's to remove.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                remove_folders_made(&made);
+                return Err(error).with_context(|| format!("unable to make {}", path.display()));
+            }
+        }
+    }
+    // A file made meanwhile in a folder's place leaves no folder.
+    if !fs::metadata(folder).is_ok_and(|metadata| metadata.is_dir()) {
+        remove_folders_made(&made);
+        bail!("unable to make {}", folder.display());
+    }
+    Ok(made)
 }
 
 /// Removes `folders`, which [`make_folders`] made for files that then weren't saved in them, the
@@ -389,15 +405,19 @@ pub fn names_in(folder: &Path) -> Result<Vec<String>> {
         .collect()
 }
 
-/// What's at a path photos are to be moved to.
+/// What's at a path photos are to be moved to, or files saved in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found {
     /// A folder.
     Folder,
-    /// Nothing yet, but the folder above it is there: the move makes it.
+    /// Nothing yet, and the nearest of the folders above it that's there is a folder: the move
+    /// makes it.
     Nothing,
     /// A file, so no folder can be made there.
     File,
+    /// Nothing yet, but the nearest of the folders above it that's there is a file, so it can't
+    /// be made either.
+    FileAbove,
     /// Nothing, and no folder above it either, not even its drive.
     NoDrive,
     /// It couldn't be looked at, as when access is denied.
@@ -412,16 +432,17 @@ pub fn what_is_at(path: &Path) -> Found {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Found::Folder,
         Ok(_) => Found::File,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let above = path
-                .ancestors()
-                .skip(1)
-                .any(|folder| fs::metadata(folder).is_ok_and(|metadata| metadata.is_dir()));
-            if above {
-                Found::Nothing
-            } else {
-                Found::NoDrive
+        // On Linux, a file in place of a folder above it fails the look as "not a folder".
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            // The nearest of the folders above it that's there decides whether it can be made.
+            for above in path.ancestors().skip(1) {
+                match fs::metadata(above) {
+                    Ok(metadata) if metadata.is_dir() => return Found::Nothing,
+                    Ok(_) => return Found::FileAbove,
+                    Err(_) => {}
+                }
             }
+            Found::NoDrive
         }
         Err(_) => Found::Unknown,
     }
@@ -2101,6 +2122,27 @@ mod tests {
         assert_eq!(what_is_at(&fixture.folder("HIF")), Found::Nothing);
         assert_eq!(what_is_at(&file), Found::File);
         assert_eq!(what_is_at(&fixture.folder("a").join("b")), Found::Nothing);
+        // A file where a folder on the way would be: no folder can be made there either.
+        assert_eq!(what_is_at(&file.join("Edits")), Found::FileAbove);
+        assert_eq!(
+            what_is_at(&file.join("Edits").join("2026")),
+            Found::FileAbove
+        );
+    }
+
+    #[test]
+    fn takes_back_the_folders_it_made_when_one_cant_be_made() {
+        let fixture = Fixture::new();
+        let edits = fixture.folder("DCIM").join("Edits");
+        // Longer than a name can be, on Windows and Linux alike.
+        let too_long = edits.join("a".repeat(300));
+
+        assert!(make_folders(&too_long).is_err());
+
+        assert_eq!(fixture.names("DCIM"), ["DSC00001.ARW"], "Edits went again");
+        let file = fixture.existing("notes", "not a folder");
+        assert!(make_folders(&file.join("Edits")).is_err());
+        assert_eq!(fixture.names("ARW"), ["notes"]);
     }
 
     /// A card in a reader is another drive: the file is copied there, checked, and the original

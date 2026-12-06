@@ -35,7 +35,7 @@ impl Problem {
 /// a path that starts with one, is in `folder`, and `..` goes up from it. Quotes around the text
 /// are dropped, as Explorer's Copy as Path puts there.
 pub fn resolve(folder: &Path, text: &str) -> Result<PathBuf, Problem> {
-    let text = text.trim().trim_matches('"').trim();
+    let text = unquoted(text);
     if text.is_empty() {
         return Err(Problem::Empty);
     }
@@ -56,6 +56,17 @@ pub fn resolve(folder: &Path, text: &str) -> Result<PathBuf, Problem> {
     } else {
         normalize(&folder.join(typed))
     })
+}
+
+/// `text` as typed for a destination, without the spaces and quotes around it.
+pub fn unquoted(text: &str) -> &str {
+    text.trim().trim_matches('"').trim()
+}
+
+/// `path` as a full path: one that's relative, as a folder typed in the path bar can be, is taken
+/// from the folder the app was started in. Asks nothing of the drive.
+pub fn full(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Whether `a` and `b` name the same folder, once `.` and `..` are worked out, ignoring case as
@@ -160,6 +171,18 @@ mod tests {
             resolved(" RAW "),
             Ok(PathBuf::from(r"E:\DCIM\100MSDCF\RAW"))
         );
+    }
+
+    #[test]
+    fn takes_a_relative_path_from_where_the_app_started() {
+        let started_in = std::env::current_dir().unwrap();
+
+        assert_eq!(full(Path::new("Photos")), started_in.join("Photos"));
+        assert_eq!(
+            full(Path::new(r"D:\Photos\Trip")),
+            PathBuf::from(r"D:\Photos\Trip")
+        );
+        assert_eq!(unquoted(r#" "D:\Photos" "#), r"D:\Photos");
     }
 
     #[test]

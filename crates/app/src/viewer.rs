@@ -557,13 +557,6 @@ impl Viewer {
         self.editing.is_some()
     }
 
-    /// Whether the edit `save` asks to save is still open: its panel is the one open.
-    pub fn still_edits(&self, save: &SaveEdit) -> bool {
-        self.editing
-            .as_ref()
-            .is_some_and(|editing| editing.panel.entity_id() == save.panel)
-    }
-
     /// What the edit panel says about the commands, while it's open: the edit's Undo and Redo,
     /// whether the original shows, and whether the edit changes anything or can be reset.
     pub fn edit_availability(&self, cx: &App) -> Option<EditAvailability> {

@@ -451,6 +451,10 @@ impl MoveState {
                     text.push_str(": a file has that name");
                     warning = true;
                 }
+                Found::FileAbove => {
+                    text.push_str(": a file is in the way");
+                    warning = true;
+                }
                 Found::NoDrive => {
                     text.push_str(": that drive isn't there");
                     warning = true;
@@ -1016,6 +1020,17 @@ mod tests {
         state.set_check(1, check(r"Q:\Photos", Found::NoDrive, true));
         assert_eq!(state.hint(1).text, r"Q:\Photos: that drive isn't there");
         assert!(state.hint(1).warning);
+
+        state.set_destination(1, r"notes\HIF".to_owned());
+        state.set_check(1, check(r"C:\Photos\notes\HIF", Found::FileAbove, true));
+        assert_eq!(
+            state.hint(1),
+            Hint {
+                text: r"C:\Photos\notes\HIF: a file is in the way".to_owned(),
+                warning: true
+            }
+        );
+        assert!(!state.can_start());
 
         state.set_destination(1, r"E:\HIF".to_owned());
         state.set_check(1, check(r"E:\HIF", Found::Folder, false));

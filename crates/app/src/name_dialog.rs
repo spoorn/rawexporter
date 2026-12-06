@@ -8,6 +8,7 @@
 //! is renamed or made here: whoever asked does that with the name given, and the rename of a
 //! file itself still never replaces anything.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -67,10 +68,35 @@ pub struct Named {
     pub others: Vec<bool>,
 }
 
+/// Names a folder holds, or the looks there are, which a new name can't take, as Windows tells
+/// names apart: by any case. Looked up rather than searched, as a folder can hold thousands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Taken(HashSet<String>);
+
+impl Taken {
+    /// Whether `name` is among them, by any case.
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains(&name.to_lowercase())
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for Taken {
+    fn from_iter<I: IntoIterator<Item = S>>(names: I) -> Self {
+        Self(
+            names
+                .into_iter()
+                .map(|name| name.as_ref().to_lowercase())
+                .collect(),
+        )
+    }
+}
+
 type OnConfirm = Rc<dyn Fn(Named, &mut Window, &mut App)>;
 
 struct NameDialog {
     request: Request,
+    /// The request's names taken, to look the name up in at every frame.
+    taken: Taken,
     input: Entity<InputState>,
     /// Which of the others are ticked.
     ticked: Vec<bool>,
@@ -111,15 +137,12 @@ impl NameDialog {
             return Some("Type a name".to_owned());
         }
         if self.request.rules == Rules::Look {
-            let lower = typed.to_lowercase();
-            let taken = self
-                .request
+            return self
                 .taken
-                .iter()
-                .any(|taken| taken.to_lowercase() == lower);
-            return taken.then(|| format!("There's a look called {typed} already"));
+                .has(&typed)
+                .then(|| format!("There's a look called {typed} already"));
         }
-        names_problem(&self.new_names(&typed), &self.request.taken)
+        names_problem(&self.new_names(&typed), &self.taken)
     }
 
     /// Hands over the name, once, unless it can't be used. Returns whether the dialog can close.
@@ -227,6 +250,7 @@ pub fn open_dialog(
         });
         NameDialog {
             ticked: vec![true; request.others.len()],
+            taken: request.taken.iter().collect(),
             request,
             input: input.clone(),
             on_confirm: Rc::new(on_confirm),
@@ -269,13 +293,12 @@ pub fn open_dialog(
 /// Why files can't take `names` in a folder that holds `taken`, if they can't: a name Windows
 /// doesn't take, or one the folder has already, by any case, as Windows doesn't tell names apart
 /// by case.
-pub fn names_problem(names: &[String], taken: &[String]) -> Option<String> {
+pub fn names_problem(names: &[String], taken: &Taken) -> Option<String> {
     for name in names {
         if let Some(problem) = fileops::name_problem(name) {
             return Some(problem.to_owned());
         }
-        let lower = name.to_lowercase();
-        if taken.iter().any(|taken| taken.to_lowercase() == lower) {
+        if taken.has(name) {
             return Some(format!("{name} is already in this folder"));
         }
     }
@@ -284,12 +307,11 @@ pub fn names_problem(names: &[String], taken: &[String]) -> Option<String> {
 
 /// `name`, or with a number added as `name (2)`, whichever is the first that, with any of
 /// `endings` after it, isn't in `taken`, whatever the case of its letters.
-pub fn free_file_name(name: &str, endings: &[String], taken: &[String]) -> String {
+pub fn free_file_name(name: &str, endings: &[String], taken: &Taken) -> String {
     let is_taken = |candidate: &str| {
-        endings.iter().any(|ending| {
-            let lower = format!("{candidate}{ending}").to_lowercase();
-            taken.iter().any(|taken| taken.to_lowercase() == lower)
-        })
+        endings
+            .iter()
+            .any(|ending| taken.has(&format!("{candidate}{ending}")))
     };
     (1..)
         .map(|number| match number {
@@ -306,7 +328,7 @@ mod tests {
 
     #[test]
     fn says_why_files_cant_take_names() {
-        let taken = ["DSC00001.ARW".to_owned(), "Edits".to_owned()];
+        let taken: Taken = ["DSC00001.ARW", "Edits"].into_iter().collect();
         let names = |names: &[&str]| -> Vec<String> {
             names.iter().map(|name| (*name).to_owned()).collect()
         };
@@ -324,5 +346,14 @@ mod tests {
             names_problem(&names(&["Harbour?.ARW"]), &taken),
             Some(r#"A name can't have any of < > : " / \ | ? * in it"#.to_owned())
         );
+    }
+
+    #[test]
+    fn names_taken_are_found_by_any_case() {
+        let taken: Taken = ["DSC00001 EDIT.JPG".to_owned()].iter().collect();
+
+        assert!(taken.has("dsc00001 edit.jpg"));
+        assert!(!taken.has("DSC00001 edit (2).jpg"));
+        assert!(!Taken::default().has(""));
     }
 }

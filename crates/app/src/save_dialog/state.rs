@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use imangoe_core::fileops::Found;
 
 use crate::destination;
-use crate::name_dialog::{free_file_name, names_problem};
+use crate::name_dialog::{Taken, free_file_name, names_problem};
 
 /// What was found at a folder the JPEGs may go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,8 +19,9 @@ pub struct Looked {
     /// The folder looked at.
     pub folder: PathBuf,
     pub found: Found,
-    /// The names of everything in it, which the JPEGs can't take: none unless it's a folder.
-    pub names: Vec<String>,
+    /// The names of everything in it, which the JPEGs can't take: none unless it's a folder whose
+    /// contents could be read.
+    pub names: Taken,
 }
 
 /// A line the dialog says under its fields: where a JPEG goes, or why it can't.
@@ -47,6 +48,13 @@ impl Line {
     }
 }
 
+/// What the dialog's fields are to show anew, where it changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Refill {
+    pub folder: Option<String>,
+    pub name: Option<String>,
+}
+
 /// Where the JPEGs go and what they're called, once the dialog can save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chosen {
@@ -60,8 +68,8 @@ pub struct Chosen {
 
 /// The name and the folder the dialog has, and what was found at the folder.
 pub struct SaveState {
-    /// The folder the photos are in, which a folder's name alone, or a path that starts with
-    /// one, is in.
+    /// The folder the photos are in, in full, which a folder's name alone, or a path that starts
+    /// with one, is in.
     photo_folder: PathBuf,
     /// The name offered, as `DSC01234 edit`, with a number while it's taken.
     stem: String,
@@ -76,27 +84,41 @@ pub struct SaveState {
     others: Vec<bool>,
     /// The folder as typed.
     folder: String,
+    /// A folder was typed or picked: the one the dialog started in no longer counts.
+    folder_chosen: bool,
     /// What was found at the folder last looked at.
     looked: Option<Looked>,
+    /// The folder has been looked at for a while without an answer, as a network drive that's
+    /// asleep or gone can take.
+    slow: bool,
 }
 
 impl SaveState {
     /// The dialog for an edit of photos in `photo_folder`, saved as a JPEG of each, named with
-    /// what follows the name in each, `endings`, the photo open's first, and every one ticked.
-    /// It starts in the folder `start` looked at, offering `stem`, or with a number while any of
-    /// the JPEGs' names is taken there.
-    pub fn new(photo_folder: PathBuf, stem: String, endings: Vec<String>, start: Looked) -> Self {
-        let name = free_file_name(&stem, &endings, &start.names);
+    /// what follows the name in each, `endings`, the photo open's first, and every one ticked,
+    /// offering `stem` until the folder has been looked at. It starts in the folder the last
+    /// save went to, as [`to_keep`] kept it in `kept`, or the photos' own: [`SaveState::set_start`]
+    /// takes which, once that's been looked at.
+    pub fn new(photo_folder: &Path, stem: String, endings: Vec<String>, kept: &str) -> Self {
+        let photo_folder = destination::full(photo_folder);
+        let start = kept_folder(&photo_folder, kept).unwrap_or_else(|| photo_folder.clone());
         Self {
+            folder: start.display().to_string(),
             photo_folder,
+            name: stem.clone(),
             stem,
             others: vec![true; endings.len().saturating_sub(1)],
             endings,
-            name,
             typed: false,
-            folder: start.folder.display().to_string(),
-            looked: Some(start),
+            folder_chosen: false,
+            looked: None,
+            slow: false,
         }
+    }
+
+    /// The folder the photos are in, in full.
+    pub fn photo_folder(&self) -> &Path {
+        &self.photo_folder
     }
 
     pub fn name(&self) -> &str {
@@ -131,15 +153,31 @@ impl SaveState {
         }
     }
 
-    /// Takes the folder as typed: what was found at the one before no longer counts, unless it's
-    /// the same folder.
+    /// Takes the folder as typed, or picked: what was found at the one before no longer counts,
+    /// unless it's the same folder, and nor does the one the dialog started in.
     pub fn set_folder(&mut self, text: String) {
         self.folder = text;
+        self.folder_chosen = true;
+        self.slow = false;
     }
 
     /// The folder the JPEGs go to, as typed.
     pub fn folder(&self) -> Result<PathBuf, destination::Problem> {
         destination::resolve(&self.photo_folder, &self.folder)
+    }
+
+    /// Takes what was found at the folder the dialog starts in, as `look_for_start` chose it: the
+    /// one the last save went to, or the photos' own in its place. Unless a folder was typed or
+    /// picked meanwhile, the JPEGs go there. Returns what the fields are to show anew.
+    pub fn set_start(&mut self, start: Looked) -> Refill {
+        if self.folder_chosen {
+            return Refill::default();
+        }
+        let text = start.folder.display().to_string();
+        let folder = (text != self.folder).then(|| text.clone());
+        self.folder = text;
+        let name = self.set_looked(start);
+        Refill { folder, name }
     }
 
     /// Takes what was found at a folder, while the JPEGs still go there. Unless it was typed, the
@@ -156,6 +194,13 @@ impl SaveState {
         }
         self.name = offered.clone();
         Some(offered)
+    }
+
+    /// The folder has been looked at for a while, with no answer yet: the dialog says so.
+    pub fn still_looking(&mut self) {
+        if self.looked().is_none() {
+            self.slow = true;
+        }
     }
 
     /// What was found at the folder the JPEGs go to, once it's been looked at.
@@ -179,8 +224,8 @@ impl SaveState {
     }
 
     /// What the dialog says under its fields: where each JPEG goes, in full, the photo open's
-    /// first, and when the folder isn't there yet, that saving makes it; or why they can't go
-    /// there.
+    /// first, and when the folder isn't there yet, that saving makes it, or while it's taking
+    /// long to look at, that it's being looked at; or why they can't go there.
     pub fn lines(&self) -> Vec<Line> {
         let folder = match self.folder() {
             Ok(folder) => folder,
@@ -190,30 +235,30 @@ impl SaveState {
             return vec![Line::warning("Type a name")];
         }
         let looked = self.looked();
-        match looked.map(|looked| looked.found) {
-            Some(Found::File) => {
-                return vec![Line::warning(format!(
-                    "{}: a file has that name",
-                    folder.display()
-                ))];
-            }
-            Some(Found::NoDrive) => {
-                return vec![Line::warning(format!(
-                    "{}: that drive isn't there",
-                    folder.display()
-                ))];
-            }
-            Some(Found::Folder | Found::Nothing | Found::Unknown) | None => {}
+        let found = looked.map(|looked| looked.found);
+        let blocked = match found {
+            Some(Found::File) => Some("a file has that name"),
+            Some(Found::FileAbove) => Some("a file is in the way"),
+            Some(Found::NoDrive) => Some("that drive isn't there"),
+            Some(Found::Folder | Found::Nothing | Found::Unknown) | None => None,
+        };
+        if let Some(why) = blocked {
+            return vec![Line::warning(format!("{}: {why}", folder.display()))];
         }
         let names = self.names();
         let mut lines: Vec<Line> = names
             .iter()
             .map(|name| Line::plain(folder.join(name).display().to_string()))
             .collect();
-        let taken = looked.map_or(&[][..], |looked| looked.names.as_slice());
-        if let Some(problem) = names_problem(&names, taken) {
+        let Some(looked) = looked else {
+            if self.slow {
+                lines.push(Line::plain("Looking at the folder…"));
+            }
+            return lines;
+        };
+        if let Some(problem) = names_problem(&names, &looked.names) {
             lines.push(Line::warning(problem));
-        } else if looked.is_some_and(|looked| looked.found == Found::Nothing) {
+        } else if looked.found == Found::Nothing {
             lines.push(Line::plain(format!(
                 "{} is a new folder: saving makes it",
                 name_of(&folder)
@@ -248,7 +293,8 @@ impl SaveState {
 /// a folder in theirs by its path from there, so the next photos' edits go to the folder of that
 /// name in theirs, the photos' folder itself as nothing, and any other folder by its full path.
 pub fn to_keep(photo_folder: &Path, folder: &Path) -> String {
-    match destination::inside(folder, photo_folder) {
+    let folder = destination::full(folder);
+    match destination::inside(&folder, &destination::full(photo_folder)) {
         Some(inside) => inside.display().to_string(),
         None => folder.display().to_string(),
     }
@@ -260,15 +306,15 @@ pub fn kept_folder(photo_folder: &Path, kept: &str) -> Option<PathBuf> {
     destination::resolve(photo_folder, kept).ok()
 }
 
-/// Whether a save of photos in `photo_folder` starts in `folder`, the one the last save went to,
-/// as `found` there. One in their folder does, made as the JPEGs are saved if it isn't there; one
-/// elsewhere only while it's there, as on a card, which may have been taken out. Otherwise the
-/// save starts in the photos' own folder.
-pub fn starts_in(photo_folder: &Path, folder: &Path, found: Found) -> bool {
+/// Whether a save starts in the folder the last save went to, as [`to_keep`] kept it in `kept`,
+/// as `found` there. One kept by its path from the photos' folder does, made as the JPEGs are
+/// saved if it isn't there; one kept by its full path only while it's there, as on a card, which
+/// may have been taken out. Otherwise the save starts in the photos' own folder.
+pub fn starts_in(kept: &str, found: Found) -> bool {
     match found {
         Found::Folder => true,
-        Found::Nothing => destination::inside(folder, photo_folder).is_some(),
-        Found::File | Found::NoDrive | Found::Unknown => false,
+        Found::Nothing => !Path::new(destination::unquoted(kept)).is_absolute(),
+        Found::File | Found::FileAbove | Found::NoDrive | Found::Unknown => false,
     }
 }
 
@@ -290,18 +336,20 @@ mod tests {
         Looked {
             folder: PathBuf::from(folder),
             found,
-            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            names: names.iter().collect(),
         }
     }
 
-    /// The dialog for one photo in `PHOTOS`, starting there, which holds `names`.
+    /// The dialog for one photo in `PHOTOS`, started there, which holds `names`.
     fn one_photo(names: &[&str]) -> SaveState {
-        SaveState::new(
-            PathBuf::from(PHOTOS),
+        let mut state = SaveState::new(
+            Path::new(PHOTOS),
             "DSC01234 edit".to_owned(),
             vec![".jpg".to_owned()],
-            looked(PHOTOS, Found::Folder, names),
-        )
+            "",
+        );
+        state.set_start(looked(PHOTOS, Found::Folder, names));
+        state
     }
 
     fn texts(state: &SaveState) -> Vec<String> {
@@ -327,6 +375,74 @@ mod tests {
                 others: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn starts_before_the_folder_is_looked_at_and_says_so_once_it_takes_long() {
+        let mut state = SaveState::new(
+            Path::new(PHOTOS),
+            "DSC01234 edit".to_owned(),
+            vec![".jpg".to_owned()],
+            r"\\nas\photos\Edits",
+        );
+        // In the folder the last save went to, until it's found to be gone.
+        assert_eq!(state.folder_text(), r"\\nas\photos\Edits");
+        assert_eq!(texts(&state), [r"\\nas\photos\Edits\DSC01234 edit.jpg"]);
+        assert_eq!(state.chosen(), None, "not looked at yet");
+        state.still_looking();
+        assert_eq!(
+            texts(&state),
+            [
+                r"\\nas\photos\Edits\DSC01234 edit.jpg",
+                "Looking at the folder…"
+            ]
+        );
+
+        // Gone: beside the photos instead, under a name free there.
+        let refill = state.set_start(looked(PHOTOS, Found::Folder, &["DSC01234 edit.jpg"]));
+        assert_eq!(
+            refill,
+            Refill {
+                folder: Some(PHOTOS.to_owned()),
+                name: Some("DSC01234 edit (2)".to_owned()),
+            }
+        );
+        assert_eq!(texts(&state), [r"D:\Photos\Trip\DSC01234 edit (2).jpg"]);
+        assert!(state.chosen().is_some());
+    }
+
+    #[test]
+    fn a_folder_typed_before_the_start_is_looked_at_stays() {
+        let mut state = SaveState::new(
+            Path::new(PHOTOS),
+            "DSC01234 edit".to_owned(),
+            vec![".jpg".to_owned()],
+            "",
+        );
+        state.set_folder("Edits".to_owned());
+
+        assert_eq!(
+            state.set_start(looked(PHOTOS, Found::Folder, &[])),
+            Refill::default()
+        );
+        assert_eq!(state.folder_text(), "Edits");
+        assert_eq!(state.chosen(), None, "Edits isn't looked at yet");
+    }
+
+    #[test]
+    fn a_relative_photos_folder_is_taken_from_where_the_app_started() {
+        let relative = Path::new("Photos");
+        let full = destination::full(relative);
+        let mut state = SaveState::new(relative, "a edit".to_owned(), vec![".jpg".to_owned()], "");
+
+        assert_eq!(state.photo_folder(), full);
+        assert_eq!(state.folder_text(), full.display().to_string());
+        state.set_start(looked(&full.display().to_string(), Found::Folder, &[]));
+        assert_eq!(
+            state.chosen().map(|chosen| chosen.folder),
+            Some(full.clone())
+        );
+        assert_eq!(to_keep(relative, &full.join("Edits")), "Edits");
     }
 
     #[test]
@@ -423,6 +539,16 @@ mod tests {
         );
         assert_eq!(state.chosen(), None);
 
+        state.set_folder(r"notes\Edits".to_owned());
+        state.set_looked(looked(r"D:\Photos\Trip\notes\Edits", Found::FileAbove, &[]));
+        assert_eq!(
+            state.lines(),
+            [Line::warning(
+                r"D:\Photos\Trip\notes\Edits: a file is in the way"
+            )]
+        );
+        assert_eq!(state.chosen(), None);
+
         state.set_folder(r"Z:\Edits".to_owned());
         state.set_looked(looked(r"Z:\Edits", Found::NoDrive, &[]));
         assert_eq!(
@@ -445,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_cant_be_looked_in_is_tried() {
+    fn a_folder_that_cant_be_looked_at_is_tried() {
         let mut state = one_photo(&[]);
         state.set_folder(r"\\nas\photos".to_owned());
         state.set_looked(looked(r"\\nas\photos", Found::Unknown, &[]));
@@ -457,11 +583,12 @@ mod tests {
     #[test]
     fn a_shot_saves_a_jpeg_of_each_format_ticked() {
         let mut state = SaveState::new(
-            PathBuf::from(PHOTOS),
+            Path::new(PHOTOS),
             "DSC01234 edit".to_owned(),
             vec![" ARW.jpg".to_owned(), " HIF.jpg".to_owned()],
-            looked(PHOTOS, Found::Folder, &["DSC01234 edit HIF.jpg"]),
+            "",
         );
+        state.set_start(looked(PHOTOS, Found::Folder, &["DSC01234 edit HIF.jpg"]));
         // Free for one format only isn't free.
         assert_eq!(state.name(), "DSC01234 edit (2)");
         assert_eq!(state.ending(), " ARW.jpg");
@@ -515,20 +642,16 @@ mod tests {
 
     #[test]
     fn starts_in_the_last_folder_while_it_can() {
-        let photos = Path::new(PHOTOS);
-        let inside = Path::new(r"D:\Photos\Trip\Edits");
-        let elsewhere = Path::new(r"E:\Edits");
-
-        assert!(starts_in(photos, inside, Found::Folder));
-        assert!(
-            starts_in(photos, inside, Found::Nothing),
-            "made as it saves"
-        );
-        assert!(starts_in(photos, elsewhere, Found::Folder));
-        // Gone, as a card taken out, or with a file in its place: the photos' own instead.
-        assert!(!starts_in(photos, elsewhere, Found::Nothing));
-        assert!(!starts_in(photos, elsewhere, Found::NoDrive));
-        assert!(!starts_in(photos, inside, Found::File));
-        assert!(!starts_in(photos, elsewhere, Found::Unknown));
+        assert!(starts_in("Edits", Found::Folder));
+        assert!(starts_in(r"Edits\2026", Found::Nothing), "made as it saves");
+        assert!(starts_in(r"E:\Edits", Found::Folder));
+        // Kept by its full path, it's used only while it's there, even in the photos' folder:
+        // gone, as a card taken out, or with a file in its way, the photos' own instead.
+        assert!(!starts_in(r"D:\Photos\Exports", Found::Nothing));
+        assert!(!starts_in(r#""D:\Photos\Exports""#, Found::Nothing));
+        assert!(!starts_in(r"E:\Edits", Found::NoDrive));
+        assert!(!starts_in("Edits", Found::File));
+        assert!(!starts_in(r"Edits\2026", Found::FileAbove));
+        assert!(!starts_in(r"E:\Edits", Found::Unknown));
     }
 }

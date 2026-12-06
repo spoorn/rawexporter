@@ -266,6 +266,17 @@ pub fn settle(direction: Direction, action: &Action, results: Vec<Option<Ran>>) 
     }
     // A refusal stops the job too, to ask about the copies.
     settled.cancelled = unreached && !settled.refused;
+    // With the files deleted for good, the folders they were made in would come back empty, on
+    // their own: they went for good too.
+    let only_folders = settled
+        .went
+        .iter()
+        .all(|change| matches!(change, Change::MadeFolder(_)));
+    if !settled.went_for_good.is_empty() && only_folders {
+        // Made first, they come first, as the action made them.
+        let folders = std::mem::take(&mut settled.went);
+        settled.went_for_good.splice(0..0, folders);
+    }
     settled
 }
 
@@ -777,6 +788,41 @@ mod tests {
         let mut stack = UndoStack::default();
         stack.put_back(Direction::Undo, &saved, settled.went, settled.left);
         assert_eq!(stack.label(Direction::Redo), None);
+    }
+
+    #[test]
+    fn a_folder_emptied_of_jpegs_deleted_for_good_leaves_nothing_to_redo() {
+        let folder = Change::MadeFolder(path("/DCIM/Edits"));
+        let jpeg = Change::MadeFile {
+            path: path("/DCIM/Edits/DSC00273 edit.jpg"),
+            stamp: Stamp {
+                size: 9,
+                modified: None,
+            },
+            bin: None,
+        };
+        let saved = action(ActionKind::SaveAsJpeg, vec![folder.clone(), jpeg.clone()]);
+
+        let settled = settle(
+            Direction::Undo,
+            &saved,
+            vec![done(&folder), Some(Ran::Final(jpeg.clone()))],
+        );
+
+        assert!(settled.went.is_empty(), "nothing to redo");
+        assert_eq!(settled.went_for_good, [folder.clone(), jpeg]);
+        assert_eq!(
+            notice(Direction::Undo, &saved, &settled).unwrap().1,
+            "Removed DSC00273 edit.jpg"
+        );
+        let mut stack = UndoStack::default();
+        stack.put_back(Direction::Undo, &saved, settled.went, settled.left);
+        assert_eq!(stack.label(Direction::Redo), None);
+
+        // A new folder undone, with nothing deleted for good, is there to make again.
+        let made = action(ActionKind::NewFolder, vec![folder.clone()]);
+        let settled = settle(Direction::Undo, &made, vec![done(&folder)]);
+        assert_eq!(settled.went, [folder]);
     }
 
     #[test]
