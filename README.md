@@ -134,7 +134,10 @@ menu, or the Whole shot button in the panel) edits every format of the name at
 once, side by side, each graded alike; Save as JPEG… then asks for one name and
 saves a JPEG of each, as `DSC01234 edit ARW.jpg` and `DSC01234 edit HIF.jpg`,
 with a tick to leave one out, and one Ctrl+Z takes them back. E and Shift+E
-switch between the two without losing the edit.
+switch between the two without losing the edit; an edit saved of one format,
+then switched to the whole shot, asks again on leaving, as the other format
+has no JPEG of it yet. Copy in a cell's right-click menu copies the edit of
+the photo in that cell.
 
 Move by Format sorts a folder by file type: File > Move by Format > All
 Photos… (Ctrl+Shift+M) takes every photo in the folder, and Selected Photos…
@@ -151,7 +154,9 @@ is replaced and both files stay. Photos moved to another drive are copied,
 checked, and only then removed from where they were; meanwhile no other
 program can change or replace them, so what's removed is what was copied. A
 photo protected in the camera is copied but left in place, as is a file whose
-extra data the other drive can't keep. The move runs with a progress bar and a
+extra data the other drive can't keep, or that was given more meanwhile. A
+link to a file isn't moved to another drive, so the file it leads to stays
+where it is. The move runs with a progress bar and a
 Cancel button, then says what moved where, with a button to open each folder,
 and lists any photo that didn't move, and why.
 
@@ -252,10 +257,11 @@ move made go once they're empty again, and copies and saved JPEGs go to the
 Recycle Bin. What comes back into the folder shown is selected; in the
 viewer, Del then Ctrl+Z shows the photo just deleted again. Nothing is undone
 over anything: a file of the same name there now, a copy changed since it was
-made, a folder with something new in it, or a photo no longer in the Recycle
-Bin stays as it is, and the notification names it with the reason, along with
-what was undone. An undo runs in the status bar as a delete does, with Cancel,
-and what it hadn't got to can be undone next.
+made, a photo moved or renamed that has changed since or is another file of
+its name, a folder with something new in it, or a photo no longer in the
+Recycle Bin stays as it is, and the notification names it with the reason,
+along with what was undone. An undo runs in the status bar as a delete does,
+with Cancel, and what it hadn't got to can be undone next.
 
 A card has no Recycle Bin, so undoing a copy onto one asks before deleting the
 copies for good, saying where the originals stay. Only copies whose originals
@@ -263,7 +269,8 @@ are still there, unchanged, are deleted: one whose original has gone is the
 last of it, so it stays, and the notification says so. Undoing a JPEG saved on
 a card asks the same way. With the card taken out, undoing something on it
 waits until it's back, and with another card in its place, until the one the
-files were on is back. A photo deleted again with Redo goes only if it's still
+files were on is back, also when the card is changed while the question is
+asked. A photo deleted again with Redo goes only if it's still
 the one that came back. A delete for good can't be undone, nor can Cut, Copy,
 Copy as JPEG or Copy Path, which change no files, and the history lasts until
 the app closes.

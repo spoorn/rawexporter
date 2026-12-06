@@ -100,8 +100,9 @@ type OnConfirm = Rc<dyn Fn(Vec<PathBuf>, Way, &mut Window, &mut App)>;
 /// What the files an undo deletes for good are of, as the dialog says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopiesOf {
-    /// Copies of files whose originals are in this folder, or in folders in it, as they were.
-    Originals(PathBuf),
+    /// Copies of files whose originals are in this folder, or in folders in it, as they were;
+    /// `None` when they have no folder in common, as originals on two drives.
+    Originals(Option<PathBuf>),
     /// JPEGs Save as JPEG made of photos, which stay as they are.
     Photos,
 }
@@ -165,12 +166,14 @@ impl DeleteDialog {
         let copies = self.copies.as_ref()?;
         let one = self.photos.len() == 1;
         let mut note = match (&copies.of, one) {
-            (CopiesOf::Originals(folder), true) => {
+            (CopiesOf::Originals(Some(folder)), true) => {
                 format!("The original stays in {}.", folder.display())
             }
-            (CopiesOf::Originals(folder), false) => {
+            (CopiesOf::Originals(Some(folder)), false) => {
                 format!("The originals stay in {}.", folder.display())
             }
+            (CopiesOf::Originals(None), true) => "The original stays where it is.".to_owned(),
+            (CopiesOf::Originals(None), false) => "The originals stay where they are.".to_owned(),
             (CopiesOf::Photos, true) => "The photo it was made from stays as it is.".to_owned(),
             (CopiesOf::Photos, false) => {
                 "The photos they were made from stay as they are.".to_owned()
@@ -578,6 +581,38 @@ pub mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn says_where_the_originals_of_copies_stay_in_one_folder_or_more() {
+        let copies = |of: CopiesOf| {
+            let copy = |name: &str| Offered {
+                path: PathBuf::from(name),
+                name: name.to_owned(),
+                size: None,
+                bytes: None,
+            };
+            DeleteDialog {
+                photos: vec![(copy("a.ARW"), true), (copy("b.ARW"), true)],
+                way: Way::NoRecycleBin,
+                folders: 0,
+                copies: Some(Copies { of, kept: 0 }),
+                on_confirm: Rc::new(|_, _, _, _| {}),
+                confirmed: false,
+            }
+        };
+        let folder = PathBuf::from(r"C:\Trip");
+        assert_eq!(
+            copies(CopiesOf::Originals(Some(folder.clone()))).copies_note(),
+            Some(format!("The originals stay in {}.", folder.display()))
+        );
+        // Originals on two drives have no folder in common: the dialog asks all the same.
+        let dialog = copies(CopiesOf::Originals(None));
+        assert_eq!(
+            dialog.copies_note().as_deref(),
+            Some("The originals stay where they are.")
+        );
+        assert_eq!(dialog.question(), "Delete these 2 copies permanently?");
     }
 
     #[test]

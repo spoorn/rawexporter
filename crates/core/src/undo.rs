@@ -1,9 +1,10 @@
 //! Undoing and redoing what the file commands did. A command that changes files says what it
 //! changed, as [`Change`]s, and [`undo`] and [`redo`] take one back or do it again. Neither goes
 //! over anything: a file of the name there now, something put in a folder since, a copy changed
-//! since it was made, or a file no longer in the Recycle Bin keeps a change from being undone,
-//! and [`Ran::Failed`] says why. A copy is deleted for good only while its original is there as
-//! it was, and a photo put back from the Recycle Bin goes there again only as it was put back.
+//! since it was made, a file moved or renamed that has changed since or is another of its name,
+//! or a file no longer in the Recycle Bin keeps a change from being undone, and [`Ran::Failed`]
+//! says why. A copy is deleted for good only while its original is there as it was, a file of
+//! its own, and a photo put back from the Recycle Bin goes there again only as it was put back.
 //! What's moved back to another drive is copied and checked first, as any move is, and
 //! [`drive_problem`] tells beforehand when the card or drive the changes were on is gone, or
 //! another one is in its place.
@@ -40,12 +41,31 @@ pub const CHANGED_SINCE_RESTORED: &str = "it has changed since it was put back, 
 /// it was.
 pub const ORIGINAL_CHANGED: &str = "its original has changed since it was copied, so it stays";
 
+/// Why a copy isn't deleted for good when its original's name leads to the copy itself, as
+/// through a link: the copy is the only one.
+pub const ORIGINAL_IS_COPY: &str = "its original's name leads to this copy, so it stays";
+
+/// Why a file moved isn't moved back, or again, once it has changed, or is another file of its
+/// name.
+pub const CHANGED_SINCE_MOVED: &str =
+    "it has changed since it was moved, or it's another file of its name, so it stays";
+
+/// Why a file renamed isn't renamed back, or again, once it has changed, or is another file of
+/// its name.
+pub const CHANGED_SINCE_RENAMED: &str =
+    "it has changed since it was renamed, or it's another file of its name, so it stays";
+
 /// A change a file command made, which can be undone, and redone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// Files or folders renamed in their folder, each given with its old path and its new one: a
-    /// shot's formats together, undone and redone all or none.
-    Renamed(Vec<(PathBuf, PathBuf)>),
+    /// shot's formats together, undone and redone all or none. `stamps` has a file's size and
+    /// modified time then, one for each, to tell it from another given its name since; a folder
+    /// has none.
+    Renamed {
+        renames: Vec<(PathBuf, PathBuf)>,
+        stamps: Vec<Option<Stamp>>,
+    },
     /// A folder made where there was none: by New Folder, or for files to go into.
     MadeFolder(PathBuf),
     /// A folder a move emptied, removed.
@@ -57,11 +77,14 @@ pub enum Change {
         bin: Option<PathBuf>,
         restored: Option<Stamp>,
     },
-    /// A file moved from `from` to `to`, in place of another one if `replaced` says so.
+    /// A file moved from `from` to `to`, in place of another one if `replaced` says so. `stamp` is
+    /// its size and modified time then, to tell it from another given its name since, when they
+    /// could be read.
     Moved {
         from: PathBuf,
         to: PathBuf,
         replaced: Option<Replaced>,
+        stamp: Option<Stamp>,
     },
     /// A folder moved from `from` to `to` in one rename, with all that's in it.
     MovedFolder { from: PathBuf, to: PathBuf },
@@ -201,7 +224,7 @@ impl Change {
     /// The file or folder it's about, for saying which one is being undone.
     pub fn path(&self) -> &Path {
         match self {
-            Self::Renamed(renames) => renames
+            Self::Renamed { renames, .. } => renames
                 .first()
                 .map_or(Path::new(""), |(old, _)| old.as_path()),
             Self::MadeFolder(folder) | Self::RemovedFolder(folder) => folder,
@@ -216,7 +239,7 @@ impl Change {
     /// Every file and folder it's about, where it was and where it went.
     fn paths(&self) -> Vec<&Path> {
         match self {
-            Self::Renamed(renames) => renames
+            Self::Renamed { renames, .. } => renames
                 .iter()
                 .flat_map(|(old, new)| [old.as_path(), new.as_path()])
                 .collect(),
@@ -234,7 +257,7 @@ impl Change {
     pub fn effects(&self, undone: bool) -> Effects {
         let mut effects = Effects::default();
         match self {
-            Self::Renamed(renames) => {
+            Self::Renamed { renames, .. } => {
                 let renames: Vec<(PathBuf, PathBuf)> = if undone {
                     renames
                         .iter()
@@ -252,7 +275,9 @@ impl Change {
             Self::RemovedFolder(folder) => effects.gone.push(folder.clone()),
             Self::Recycled { from, .. } if undone => effects.appeared.push(from.clone()),
             Self::Recycled { from, .. } => effects.gone.push(from.clone()),
-            Self::Moved { from, to, replaced } if undone => {
+            Self::Moved {
+                from, to, replaced, ..
+            } if undone => {
                 effects.appeared.push(from.clone());
                 if matches!(replaced, Some(Replaced::Back(_))) {
                     effects.appeared.push(to.clone());
@@ -291,7 +316,13 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
     match change {
-        Change::Renamed(renames) => rename_all(renames.iter().map(|(old, new)| (new, old)), change),
+        Change::Renamed { renames, stamps } => {
+            let renamed = renames.iter().map(|(_, new)| new);
+            if let Some(why) = not_as_left(renamed, stamps, CHANGED_SINCE_RENAMED) {
+                return Ran::Failed(why);
+            }
+            rename_all(renames.iter().map(|(old, new)| (new, old)), change)
+        }
         Change::MadeFolder(folder) => match remove_empty(folder) {
             Emptied::Removed => kept(change),
             Emptied::NotEmpty => Ran::Failed("something is in it now, so it stays".to_owned()),
@@ -313,7 +344,15 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
                 Err(error) => Ran::Failed(reason(&error)),
             }
         }
-        Change::Moved { from, to, replaced } => {
+        Change::Moved {
+            from,
+            to,
+            replaced,
+            stamp,
+        } => {
+            if let Some(why) = not_as_left([to], &[*stamp], CHANGED_SINCE_MOVED) {
+                return Ran::Failed(why);
+            }
             if let Err(reason) = move_file(to, from) {
                 return Ran::Failed(reason);
             }
@@ -323,6 +362,7 @@ pub fn undo(change: &Change, permanently: bool, bin: &RecycleBin) -> Ran {
                     from: from.clone(),
                     to: to.clone(),
                     replaced,
+                    stamp: *stamp,
                 }),
                 note,
             }
@@ -374,7 +414,13 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
     #[cfg(windows)]
     let _no_dialogs = crate::browse::CriticalErrorDialogsOff::new();
     match change {
-        Change::Renamed(renames) => rename_all(renames.iter().map(|(old, new)| (old, new)), change),
+        Change::Renamed { renames, stamps } => {
+            let renamed_back = renames.iter().map(|(old, _)| old);
+            if let Some(why) = not_as_left(renamed_back, stamps, CHANGED_SINCE_RENAMED) {
+                return Ran::Failed(why);
+            }
+            rename_all(renames.iter().map(|(old, new)| (old, new)), change)
+        }
         Change::MadeFolder(folder) => match fs::create_dir(folder) {
             Ok(()) => kept(change),
             // Made since by something else, so it's not this one's to remove on an undo.
@@ -427,7 +473,16 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
                 delete::Outcome::Failed(reason) => Ran::Failed(reason),
             }
         }
-        Change::Moved { from, to, replaced } => {
+        Change::Moved {
+            from,
+            to,
+            replaced,
+            stamp,
+        } => {
+            // The file moved back, not another given its name since: before anything makes way.
+            if let Some(why) = not_as_left([from], &[*stamp], CHANGED_SINCE_MOVED) {
+                return Ran::Failed(why);
+            }
             let replaced = match make_way(replaced.as_ref(), to, bin) {
                 Ok(replaced) => replaced,
                 Err(reason) => return Ran::Failed(reason),
@@ -437,6 +492,7 @@ pub fn redo(change: &Change, bin: &RecycleBin) -> Ran {
                     from: from.clone(),
                     to: to.clone(),
                     replaced,
+                    stamp: *stamp,
                 }),
                 Err(reason) => {
                     undo_make_way(replaced.as_ref(), to, bin);
@@ -537,8 +593,8 @@ pub fn step_change(step: &Step, done: &Done) -> Option<Change> {
 }
 
 /// What moving or copying the file at `from` changed, as `outcome` says, for undoing it. A file
-/// it replaced went to the Recycle Bin at `replaced`, when Windows said where. Reads a copy's
-/// size and modified time, so call it off the UI thread.
+/// it replaced went to the Recycle Bin at `replaced`, when Windows said where. Reads the size and
+/// modified time of the file where it went, so call it off the UI thread.
 pub fn file_change(from: &Path, outcome: &Outcome, replaced: Option<PathBuf>) -> Option<Change> {
     let from = from.to_path_buf();
     match outcome {
@@ -550,6 +606,7 @@ pub fn file_change(from: &Path, outcome: &Outcome, replaced: Option<PathBuf>) ->
             from,
             to: to.clone(),
             replaced: did_replace.then_some(Replaced::InBin(replaced)),
+            stamp: Stamp::read(to),
         }),
         Outcome::Copied {
             to,
@@ -576,12 +633,14 @@ pub fn file_change(from: &Path, outcome: &Outcome, replaced: Option<PathBuf>) ->
     }
 }
 
-/// Whether the original of the copy `change` made is where it was, as it was then, so the copy
-/// isn't the only one of it: only then is a copy deleted for good. `None` for a change that made
-/// no copy. Asks the drive, so call it off the UI thread.
+/// Whether the original of the copy `change` made is where it was, as it was then, a file of its
+/// own, so the copy isn't the only one of it: only then is a copy deleted for good. `None` for a
+/// change that made no copy. Asks the drive, so call it off the UI thread.
 pub fn original_is_there(change: &Change) -> Option<bool> {
     match change {
-        Change::Copied { from, stamp, .. } => Some(original_problem(from, stamp).is_none()),
+        Change::Copied {
+            from, to, stamp, ..
+        } => Some(original_problem(from, to, stamp).is_none()),
         _ => None,
     }
 }
@@ -724,6 +783,22 @@ fn remove_empty(folder: &Path) -> Emptied {
     Emptied::Failed(io_reason(&error))
 }
 
+/// Why one of the files at `paths` isn't the one a move or rename left there, as its stamp in
+/// `stamps` says it was: it has changed since, or another file has been given its name, as `why`
+/// says. `None` when each is as it was, or isn't there, which moving or renaming it says in words
+/// of its own, or has no stamp to tell by, as a folder.
+fn not_as_left<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    stamps: &[Option<Stamp>],
+    why: &str,
+) -> Option<String> {
+    paths.into_iter().zip(stamps).find_map(|(path, stamp)| {
+        let stamp = stamp.as_ref()?;
+        let metadata = fs::symlink_metadata(path).ok()?;
+        (!stamp.matches(&metadata)).then(|| why.to_owned())
+    })
+}
+
 /// Moves the file at `from` to `to`, never over anything there.
 fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     if to.parent().is_some_and(|folder| !is_folder(folder)) {
@@ -795,7 +870,7 @@ fn remove_copy(
         Ok(metadata) if !stamp.matches(&metadata) => return Removal::Failed(CHANGED.to_owned()),
         Ok(_) => {}
     }
-    if permanently && let Some(why) = original_problem(from, stamp) {
+    if permanently && let Some(why) = original_problem(from, to, stamp) {
         return Removal::Failed(why);
     }
     let outcome = if permanently {
@@ -812,11 +887,17 @@ fn remove_copy(
     }
 }
 
-/// Why the original of a copy, at `from`, isn't as the copy is, `stamp`: gone, or changed since,
-/// which leaves the copy the only one of it as it was. `None` when it's there as it was.
-fn original_problem(from: &Path, stamp: &Stamp) -> Option<String> {
+/// Why the original of the copy at `to`, at `from`, isn't as the copy is, `stamp`: gone, changed
+/// since, or the copy itself, as when a link was left in its place, which leaves the copy the only
+/// one of it as it was. `None` when it's there as it was, a file of its own.
+fn original_problem(from: &Path, to: &Path, stamp: &Stamp) -> Option<String> {
     match fs::metadata(from) {
-        Ok(metadata) if stamp.matches(&metadata) => None,
+        Ok(metadata) if stamp.matches(&metadata) => match fileops::is_one_file(from, to) {
+            Ok(false) => None,
+            Ok(true) => Some(ORIGINAL_IS_COPY.to_owned()),
+            // It can't be told whether it's the copy itself: the copy stays.
+            Err(error) => Some(io_reason(&error)),
+        },
         Ok(_) => Some(ORIGINAL_CHANGED.to_owned()),
         Err(_) => Some(format!(
             "its original is no longer in {}, so it stays",
@@ -1088,6 +1169,7 @@ mod tests {
             from: photo.clone(),
             to: moved.clone(),
             replaced: None,
+            stamp: Stamp::read(&moved),
         };
 
         let back = kept_by(undone(&change, &bin));
@@ -1118,6 +1200,7 @@ mod tests {
             from: photo.clone(),
             to: moved.clone(),
             replaced: None,
+            stamp: Stamp::read(&moved),
         };
         fs::write(&photo, "another photo").unwrap();
 
@@ -1151,6 +1234,7 @@ mod tests {
             from: photo.clone(),
             to: moved.clone(),
             replaced: Some(Replaced::InBin(item)),
+            stamp: Stamp::read(&moved),
         };
 
         let back = kept_by(undone(&change, &bin));
@@ -1186,6 +1270,7 @@ mod tests {
             from: photo.clone(),
             to: older.clone(),
             replaced: Some(Replaced::Back(Stamp::read(&older).unwrap())),
+            stamp: Stamp::read(&photo),
         };
         fs::write(&older, "edited since").unwrap();
 
@@ -1194,6 +1279,44 @@ mod tests {
         assert_eq!(read(&older), "edited since");
         assert_eq!(read(&photo), "the photo");
         assert!(bin.names().is_empty());
+    }
+
+    #[test]
+    fn moves_back_and_again_only_the_file_it_moved() {
+        let (_dir, photo, arw) = card();
+        let bin = TestBin::new();
+        let moved = arw.join("DSC00001.ARW");
+        fs::rename(&photo, &moved).unwrap();
+        let change = Change::Moved {
+            from: photo.clone(),
+            to: moved.clone(),
+            replaced: None,
+            stamp: Stamp::read(&moved),
+        };
+        // Moved on elsewhere, and another photo of the name in its place.
+        let elsewhere = arw.join("DSC00001 moved on.ARW");
+        fs::rename(&moved, &elsewhere).unwrap();
+        fs::write(&moved, "another photo of the name").unwrap();
+
+        assert_eq!(
+            undone(&change, &bin),
+            Ran::Failed(CHANGED_SINCE_MOVED.to_owned())
+        );
+        assert_eq!(read(&moved), "another photo of the name");
+        assert!(!photo.exists());
+
+        // Back in its place, it goes back; another put where it went back to doesn't go again.
+        fs::rename(&moved, arw.join("another.ARW")).unwrap();
+        fs::rename(&elsewhere, &moved).unwrap();
+        let back = kept_by(undone(&change, &bin));
+        fs::rename(&photo, &elsewhere).unwrap();
+        fs::write(&photo, "yet another").unwrap();
+        assert_eq!(
+            redone(&back, &bin),
+            Ran::Failed(CHANGED_SINCE_MOVED.to_owned())
+        );
+        assert_eq!(read(&photo), "yet another");
+        assert!(!moved.exists());
     }
 
     #[test]
@@ -1397,10 +1520,16 @@ mod tests {
         for name in ["Harbour.ARW", "Harbour.HIF"] {
             fs::write(path(name), name).unwrap();
         }
-        let change = Change::Renamed(vec![
-            (path("DSC00001.ARW"), path("Harbour.ARW")),
-            (path("DSC00001.HIF"), path("Harbour.HIF")),
-        ]);
+        let change = Change::Renamed {
+            renames: vec![
+                (path("DSC00001.ARW"), path("Harbour.ARW")),
+                (path("DSC00001.HIF"), path("Harbour.HIF")),
+            ],
+            stamps: vec![
+                Stamp::read(&path("Harbour.ARW")),
+                Stamp::read(&path("Harbour.HIF")),
+            ],
+        };
 
         kept_by(undone(&change, &bin));
         assert_eq!(read(&path("DSC00001.HIF")), "Harbour.HIF");
@@ -1416,6 +1545,37 @@ mod tests {
         fs::write(path("Harbour.HIF"), "another").unwrap();
         assert!(matches!(redone(&change, &bin), Ran::Failed(_)));
         assert!(path("DSC00001.ARW").exists() && path("DSC00001.HIF").exists());
+    }
+
+    #[test]
+    fn renames_back_only_the_files_it_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = TestBin::new();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["Harbour.ARW", "Harbour.HIF"] {
+            fs::write(path(name), name).unwrap();
+        }
+        let change = Change::Renamed {
+            renames: vec![
+                (path("DSC00001.ARW"), path("Harbour.ARW")),
+                (path("DSC00001.HIF"), path("Harbour.HIF")),
+            ],
+            stamps: vec![
+                Stamp::read(&path("Harbour.ARW")),
+                Stamp::read(&path("Harbour.HIF")),
+            ],
+        };
+        // Another file given the HIF's new name since.
+        fs::rename(path("Harbour.HIF"), path("Elsewhere.HIF")).unwrap();
+        fs::write(path("Harbour.HIF"), "another file of the name").unwrap();
+
+        assert_eq!(
+            undone(&change, &bin),
+            Ran::Failed(CHANGED_SINCE_RENAMED.to_owned())
+        );
+        // Neither went back.
+        assert!(path("Harbour.ARW").exists());
+        assert!(!path("DSC00001.ARW").exists() && !path("DSC00001.HIF").exists());
     }
 
     #[test]
@@ -1518,6 +1678,32 @@ mod tests {
         // To the Recycle Bin it goes all the same: it can come back from there.
         kept_by(undone(&change, &bin));
         assert_eq!(bin.names(), ["DSC00001.ARW"]);
+    }
+
+    /// A link needs no privileges on Linux, as it does on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_whose_original_leads_to_it_is_not_deleted_for_good() {
+        let (_dir, photo, arw) = card();
+        let bin = TestBin::new();
+        let to = arw.join("DSC00001.ARW");
+        fileops::copy_to(&photo, &to).unwrap();
+        let change = Change::Copied {
+            from: photo.clone(),
+            to: to.clone(),
+            stamp: Stamp::read(&to).unwrap(),
+            replaced: None,
+        };
+        // The original moved where the copy is, leaving a link to it in its place: the copy is the
+        // only one now, as the link shows it, as it was.
+        fs::remove_file(&photo).unwrap();
+        std::os::unix::fs::symlink(&to, &photo).unwrap();
+
+        assert_eq!(original_is_there(&change), Some(false));
+        let for_good = with(&bin, |recycle_bin| undo(&change, true, recycle_bin));
+
+        assert_eq!(for_good, Ran::Failed(ORIGINAL_IS_COPY.to_owned()));
+        assert_eq!(read(&to), "the photo");
     }
 
     #[test]

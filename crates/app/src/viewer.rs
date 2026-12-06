@@ -586,8 +586,11 @@ impl Viewer {
             return;
         }
         match action {
-            // While editing, a copy is of the edit, as a JPEG, once it changes the photo.
-            FileAction::Copy | FileAction::CopyAsJpeg if self.copy_edit(cx) => return,
+            // While editing, a copy is of the edit, as a JPEG, once it changes the photo: of the
+            // photo the menu was opened on, or else the photo open.
+            FileAction::Copy | FileAction::CopyAsJpeg if self.copy_edit(target.as_deref(), cx) => {
+                return;
+            }
             // The photo being edited stays where it is, under its name.
             FileAction::Rename | FileAction::MoveTo | FileAction::CopyTo | FileAction::Delete
                 if self.editing.is_some() =>
@@ -1139,7 +1142,10 @@ impl Viewer {
     /// do with it. Not editing, Close Photo closes the photo.
     fn done_editing(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved = match &self.editing {
-            Some(editing) => editing.panel.read(cx).state().is_unsaved(),
+            Some(editing) => {
+                let photos = self.edited_photos(editing);
+                editing.panel.read(cx).state().is_unsaved(&photos)
+            }
             None => false,
         };
         if !unsaved {
@@ -1210,13 +1216,7 @@ impl Viewer {
         if !state.changes_anything() {
             return;
         }
-        let open = self.state.path().to_path_buf();
-        let others = self
-            .shown
-            .iter()
-            .filter(|photo| editing.shot && photo.path != open && photo.error.is_none())
-            .map(|photo| photo.path.clone());
-        let photos = std::iter::once(open.clone()).chain(others).collect();
+        let photos = self.edited_photos(editing);
         cx.emit(ViewerEvent::SaveEdit(Box::new(SaveEdit {
             photos,
             adjustments: state.adjustments().clone(),
@@ -1226,9 +1226,11 @@ impl Viewer {
     }
 
     /// The browser saved every JPEG of the edit `save` asked to save: if it's of the edit open,
-    /// that edit counts as saved as it was then, and the viewer does as `save` said, asking
-    /// first if the edit has changed since. A save that failed, or was cancelled, comes to
-    /// nothing here: the edit stays open, still to be saved.
+    /// that edit counts as saved as it was then, for the photos `save` offered, those the user
+    /// unticked too, and the viewer does as `save` said, asking first if the edit has changed
+    /// since, or is of photos it wasn't saved for, as the whole shot after one format. A save
+    /// that failed, or was cancelled, comes to nothing here: the edit stays open, still to be
+    /// saved.
     pub fn saved(&mut self, save: &SaveEdit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
@@ -1236,17 +1238,30 @@ impl Viewer {
         if editing.panel.entity_id() != save.panel {
             return;
         }
-        editing
-            .panel
-            .update(cx, |panel, cx| panel.mark_saved(&save.adjustments, cx));
+        editing.panel.update(cx, |panel, cx| {
+            panel.mark_saved(&save.adjustments, &save.photos, cx);
+        });
         if save.then != Then::KeepEditing {
             self.done_editing(save.then, window, cx);
         }
     }
 
+    /// The photos `editing` is of now, each saved as a JPEG of its own: the photo open, and while
+    /// the whole shot is edited, after it the other formats of its name shown that can be.
+    fn edited_photos(&self, editing: &Editing) -> Vec<PathBuf> {
+        let open = self.state.path().to_path_buf();
+        let others = self
+            .shown
+            .iter()
+            .filter(|photo| editing.shot && photo.path != open && photo.error.is_none())
+            .map(|photo| photo.path.clone());
+        std::iter::once(open.clone()).chain(others).collect()
+    }
+
     /// Asks the browser to put a JPEG of the edit on the clipboard, while editing, if the edit
-    /// changes the photo. Says whether it asked.
-    fn copy_edit(&mut self, cx: &mut Context<Self>) -> bool {
+    /// changes the photo: of the photo `target` names, one of those shown, as a cell's right-click
+    /// menu does, or else of the photo open, as the keys do. Says whether it asked.
+    fn copy_edit(&mut self, target: Option<&Path>, cx: &mut Context<Self>) -> bool {
         let Some(editing) = &self.editing else {
             return false;
         };
@@ -1254,8 +1269,11 @@ impl Viewer {
         if !state.changes_anything() {
             return false;
         }
+        let photo = target
+            .filter(|target| self.state.shot().contains(target))
+            .unwrap_or_else(|| self.state.path());
         cx.emit(ViewerEvent::CopyEdit {
-            photo: self.state.path().to_path_buf(),
+            photo: photo.to_path_buf(),
             edit: Box::new(state.edit()),
         });
         true
@@ -1301,7 +1319,7 @@ impl Viewer {
             PanelEvent::Edited => self.edited(cx),
             PanelEvent::Done => self.done_editing(Then::StopEditing, window, cx),
             PanelEvent::Copy => {
-                self.copy_edit(cx);
+                self.copy_edit(None, cx);
             }
             PanelEvent::Save => self.save_edit(Then::KeepEditing, cx),
             PanelEvent::WholeShot => {

@@ -274,7 +274,7 @@ impl JpegBatch {
                 });
             }
             ImageFormat::Arw => match self.heif_of_shot(path) {
-                Some(heif) => match self.jpeg_of(&heif, ImageFormat::Heif, make_room) {
+                Some(Ok(heif)) => match self.jpeg_of(&heif, ImageFormat::Heif, make_room) {
                     Ok(jpeg) => {
                         return Ok(Shared {
                             jpeg,
@@ -286,6 +286,7 @@ impl JpegBatch {
                         reason: error.root_cause().to_string(),
                     },
                 },
+                Some(Err((heif, reason))) => MadeOf::CameraJpegInstead { heif, reason },
                 None => MadeOf::CameraJpeg,
             },
         };
@@ -337,15 +338,22 @@ impl JpegBatch {
     }
 
     /// The HIF of the shot of the ARW at `arw`: a HEIF file beside it, by its extension and its
-    /// first bytes, with the same name by any case. Each folder is read once a batch.
-    fn heif_of_shot(&mut self, arw: &Path) -> Option<PathBuf> {
+    /// first bytes, with the same name by any case. One of the name whose first bytes can't be
+    /// read, as when another program has it open or it's cut short, comes with why, for the
+    /// camera's JPEG to be said to stand in for it; one that's another format by them is none.
+    /// Each folder is read once a batch.
+    fn heif_of_shot(&mut self, arw: &Path) -> Option<Result<PathBuf, (PathBuf, String)>> {
         let folder = arw.parent()?;
         let heifs = self
             .heifs
             .entry(folder.to_path_buf())
             .or_insert_with(|| heifs_in(folder));
         let heif = heifs.get(&shot_key(arw))?;
-        matches!(open_image(heif), Ok((ImageFormat::Heif, _))).then(|| heif.clone())
+        match open_image(heif) {
+            Ok((ImageFormat::Heif, _)) => Some(Ok(heif.clone())),
+            Ok(_) => None,
+            Err(error) => Some(Err((heif.clone(), error.root_cause().to_string()))),
+        }
     }
 }
 
@@ -1673,9 +1681,13 @@ mod tests {
             jpeg(&RgbImage::from_pixel(8, 8, Rgb(RED))),
         )
         .unwrap();
+        // Cut short before its first bytes: a HIF that can't be read, not none.
+        let short = arw_in(dir.path(), "DSC00275.ARW");
+        let empty = dir.path().join("DSC00275.HIF");
+        fs::write(&empty, b"").unwrap();
         let folder = dir.path().join("clipboard");
 
-        let shared = jpegs_for(&[arw, other], &folder);
+        let shared = jpegs_for(&[arw, other, short], &folder);
 
         let first = shared[0].as_ref().unwrap();
         assert_eq!(first.jpeg, folder.join("DSC00273.JPG"));
@@ -1687,7 +1699,16 @@ mod tests {
         assert!(reason.contains("runs past the end of the file"), "{reason}");
         let second = shared[1].as_ref().unwrap();
         assert_eq!(second.made_of, MadeOf::CameraJpeg);
-        assert_eq!(names(&folder), ["DSC00273.JPG", "DSC00274.JPG"]);
+        let third = shared[2].as_ref().unwrap();
+        let MadeOf::CameraJpegInstead { heif, reason } = &third.made_of else {
+            panic!("{:?}", third.made_of);
+        };
+        assert_eq!(heif, &empty);
+        assert!(reason.contains("not a JPEG, PNG, HEIF or ARW"), "{reason}");
+        assert_eq!(
+            names(&folder),
+            ["DSC00273.JPG", "DSC00274.JPG", "DSC00275.JPG"]
+        );
     }
 
     #[test]

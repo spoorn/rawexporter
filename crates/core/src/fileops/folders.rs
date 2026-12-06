@@ -145,7 +145,7 @@ pub fn plan_folder(source: &Path, into: &Path, copies: bool, cancel: &AtomicBool
         });
     } else {
         let whole = !copies && same_drive(source, &target);
-        let mut entries = match entries_of(source) {
+        let mut entries = match entries_of(source, cancel) {
             Ok(entries) => entries,
             Err(error) => {
                 return Err(error).with_context(|| format!("unable to read {}", source.display()));
@@ -225,6 +225,10 @@ fn plan_contents(
     plan: &mut Plan,
 ) {
     plan.steps.push(Step::MakeFolder(target.to_path_buf()));
+    // Cancelled while the folder was read, it's no use sorting what was.
+    if way.cancel.load(Ordering::Relaxed) {
+        return;
+    }
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries.iter() {
         if way.cancel.load(Ordering::Relaxed) {
@@ -275,7 +279,7 @@ fn plan_folder_in(source: &Path, name: &OsStr, target: &Path, way: Way, plan: &m
         });
         return;
     }
-    match entries_of(source) {
+    match entries_of(source, way.cancel) {
         Ok(mut entries) => plan_contents(source, &goes_to, &mut entries, way, plan),
         // Nothing is made for it, and a move leaves it where it is.
         Err(error) => plan
@@ -284,9 +288,17 @@ fn plan_folder_in(source: &Path, name: &OsStr, target: &Path, way: Way, plan: &m
     }
 }
 
-/// What's in the folder at `folder`.
-fn entries_of(folder: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
-    fs::read_dir(folder)?.collect()
+/// What's in the folder at `folder`, as far as it has been read once `cancel` is set: a folder of
+/// many thousands, as on a network drive, can take a while to read.
+fn entries_of(folder: &Path, cancel: &AtomicBool) -> std::io::Result<Vec<fs::DirEntry>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        entries.push(entry?);
+    }
+    Ok(entries)
 }
 
 /// Where a folder called `name` goes in `into`: under its own name, or with a number when a file
@@ -372,8 +384,8 @@ fn move_whole(rename: Rename, from: &Path, to: &Path, cancel: &AtomicBool) -> Re
     let merges = error.kind() == ErrorKind::AlreadyExists
         && fs::symlink_metadata(to).is_ok_and(|there| there.is_dir());
     if crosses_drives(&error) || merges {
-        let mut entries =
-            entries_of(from).with_context(|| format!("unable to read {}", from.display()))?;
+        let mut entries = entries_of(from, cancel)
+            .with_context(|| format!("unable to read {}", from.display()))?;
         let mut plan = Plan {
             target: to.to_path_buf(),
             ..Plan::default()
@@ -825,6 +837,15 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), CANCELLED);
+        // It stops reading a folder too, which can take a while for a large one.
+        let read = entries_of(&fixture.path("Trip"), &cancelled).unwrap();
+        assert!(read.is_empty(), "{} read", read.len());
+        let going_on = AtomicBool::new(false);
+        assert!(
+            !entries_of(&fixture.path("Trip"), &going_on)
+                .unwrap()
+                .is_empty()
+        );
 
         // A folder that can't move whole plans nothing once cancelled.
         let step = Step::MoveFolder {

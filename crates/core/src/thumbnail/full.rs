@@ -24,7 +24,8 @@ pub type Rgba16Image = ImageBuffer<Rgba<u16>, Vec<u16>>;
 pub struct FullPicture {
     pub pixels: FullPixels,
     /// The ICC profile of the colour space its colours are in, as a JPEG or PNG can say, for a
-    /// JPEG made of them to say too. `None` is sRGB, as the a6700's photos are.
+    /// JPEG made of them to say too. `None` is sRGB, as the a6700's photos are; a profile of other
+    /// than RGB colours, as a CMYK JPEG's, is left out, as the pixels aren't in it once decoded.
     pub icc: Option<Vec<u8>>,
 }
 
@@ -83,7 +84,7 @@ fn picture_of(path: &Path) -> Result<FullPicture> {
             };
             Ok(FullPicture {
                 pixels: FullPixels::Rgba8(thumbnail(path, u32::MAX)?.image),
-                icc,
+                icc: rgb_profile(icc),
             })
         }
         // The camera's JPEG in an ARW has no profile: it's sRGB, or Adobe RGB, which only its
@@ -98,7 +99,7 @@ fn picture_of(path: &Path) -> Result<FullPicture> {
 /// A PNG's picture, the right way up, in 16 bits a channel if it has more than 8.
 fn png_picture<R: BufRead + Seek>(reader: R) -> Result<FullPicture> {
     let mut decoder = PngDecoder::new(reader)?;
-    let icc = decoder.icc_profile().ok().flatten();
+    let icc = rgb_profile(decoder.icc_profile().ok().flatten());
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
@@ -112,6 +113,13 @@ fn png_picture<R: BufRead + Seek>(reader: R) -> Result<FullPicture> {
         image => FullPixels::Rgba8(image.into_rgba8()),
     };
     Ok(FullPicture { pixels, icc })
+}
+
+/// `icc`, if it's a profile of RGB colours, as the pixels are once decoded. A CMYK JPEG's profile,
+/// or a grey picture's, is of colours the pixels are no longer in, and would mislabel a JPEG made
+/// of them, so it goes. A profile says its colours' space at bytes 16 to 20 of its header.
+fn rgb_profile(icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    icc.filter(|icc| icc.get(16..20) == Some(b"RGB ".as_slice()))
 }
 
 #[cfg(test)]
@@ -177,27 +185,51 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn keeps_the_colour_profile_a_jpeg_or_png_has() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile: Vec<u8> = (0..3000).map(|i| (i % 253) as u8).collect();
-        let jpeg_path = dir.path().join("wide.jpg");
+    /// A JPEG and a PNG in `dir`, named after `name`, with the colour profile `profile`.
+    fn with_profile(dir: &Path, name: &str, profile: &[u8]) -> [std::path::PathBuf; 2] {
+        let jpeg_path = dir.join(format!("{name}.jpg"));
         let pixels = [120_u8, 60, 30].repeat(8 * 8);
-        let bytes = jpeg::encode(&pixels, (8, 8), Layout::Rgb, 90, None, Some(&profile)).unwrap();
+        let bytes = jpeg::encode(&pixels, (8, 8), Layout::Rgb, 90, None, Some(profile)).unwrap();
         fs::write(&jpeg_path, bytes).unwrap();
-        let png_path = dir.path().join("wide.png");
+        let png_path = dir.join(format!("{name}.png"));
         let mut png = Vec::new();
         let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-        encoder.set_icc_profile(profile.clone()).unwrap();
+        encoder.set_icc_profile(profile.to_vec()).unwrap();
         encoder
             .write_image(&pixels, 8, 8, image::ExtendedColorType::Rgb8)
             .unwrap();
         fs::write(&png_path, png).unwrap();
+        [jpeg_path, png_path]
+    }
 
-        for path in [&jpeg_path, &png_path] {
-            let picture = full_picture(path).unwrap();
+    /// A profile whose header says its colours are in `space`, as `RGB ` or `CMYK`.
+    fn profile_of(space: &[u8; 4]) -> Vec<u8> {
+        let mut profile: Vec<u8> = (0..3000).map(|i| (i % 253) as u8).collect();
+        profile[16..20].copy_from_slice(space);
+        profile
+    }
+
+    #[test]
+    fn keeps_the_colour_profile_a_jpeg_or_png_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile_of(b"RGB ");
+
+        for path in with_profile(dir.path(), "wide", &profile) {
+            let picture = full_picture(&path).unwrap();
             assert_eq!(picture.icc.as_ref(), Some(&profile), "{}", path.display());
             assert_eq!(picture.pixels.dimensions(), (8, 8));
+        }
+    }
+
+    #[test]
+    fn leaves_out_a_profile_of_colours_other_than_rgb() {
+        // The pixels are RGB once decoded: a CMYK or grey profile would mislabel them.
+        let dir = tempfile::tempdir().unwrap();
+        for space in [b"CMYK", b"GRAY"] {
+            let name = String::from_utf8_lossy(space).to_lowercase();
+            for path in with_profile(dir.path(), &name, &profile_of(space)) {
+                assert_eq!(full_picture(&path).unwrap().icc, None, "{}", path.display());
+            }
         }
     }
 

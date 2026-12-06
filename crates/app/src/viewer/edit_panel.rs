@@ -24,6 +24,7 @@
 //! Redo among them, reach the panel through its methods, and the looks strip's tiles through
 //! [`EditPanel::choose`] and [`EditPanel::preview`].
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -331,9 +332,15 @@ impl EditPanel {
         cx.notify();
     }
 
-    /// `adjustments`, the edit as it was, is being saved as a JPEG.
-    pub fn mark_saved(&mut self, adjustments: &Adjustments, cx: &mut Context<Self>) {
-        self.state.mark_saved(adjustments);
+    /// `adjustments`, the edit as it was, was saved for each of `photos`, as
+    /// [`EditState::mark_saved`] says.
+    pub fn mark_saved(
+        &mut self,
+        adjustments: &Adjustments,
+        photos: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        self.state.mark_saved(adjustments, photos);
         cx.emit(PanelEvent::Edited);
     }
 

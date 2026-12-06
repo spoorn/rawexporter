@@ -6,9 +6,11 @@
 //!
 //! Before it starts, the browser looks for the drives the action is on, so one taken out, as a
 //! card, keeps the action for when it's back, as does another card in the same reader, told by
-//! its serial number, read as the action was kept. For copies an undo removes, it looks whether
-//! their drive has a Recycle Bin: where it hasn't, the user is asked before they're deleted for
-//! good, and only those whose originals are there as they were are.
+//! its serial number, read as the action was kept. The job looks again as it starts, and before
+//! each copy it deletes for good, as the card could have been changed meanwhile, as while a
+//! dialog asked. For copies an undo removes, it looks whether their drive has a Recycle Bin:
+//! where it hasn't, the user is asked before they're deleted for good, and only those whose
+//! originals are there as they were are.
 
 use std::path::{Path, PathBuf};
 
@@ -85,31 +87,18 @@ impl Browser {
         });
         self.undoing = Some(cx.spawn_in(window, async move |browser, cx| {
             let (action, problem, no_bin) = check.await;
-            let _ =
-                browser.update_in(cx, |browser, window, cx| {
-                    browser.undoing = None;
-                    if let Some(problem) = problem {
-                        let label = action.kind.label(direction);
-                        let (title, detail) = match problem {
-                        DriveProblem::Missing(drive) => (
-                            format!("{label} needs {}", drive.display()),
-                            "Put the card or drive back, then try again".to_owned(),
-                        ),
-                        DriveProblem::Other(drive) => (
-                            format!("{label} needs the card or drive that was {}", drive.display()),
-                            "Another one has its letter now. Put back the one the files were on, \
-                             then try again"
-                                .to_owned(),
-                        ),
-                    };
-                        tell(NotificationType::Warning, title, Some(detail), window, cx);
-                    } else if no_bin {
-                        browser.ask_to_delete_copies(Way::NoRecycleBin, window, cx);
-                    } else {
-                        browser.run_history(direction, false, window, cx);
-                    }
-                    browser.update_menus(cx);
-                });
+            let _ = browser.update_in(cx, |browser, window, cx| {
+                browser.undoing = None;
+                if let Some(problem) = problem {
+                    let (title, detail) = drive_notice(action.kind.label(direction), problem);
+                    tell(NotificationType::Warning, title, Some(detail), window, cx);
+                } else if no_bin {
+                    browser.ask_to_delete_copies(Way::NoRecycleBin, window, cx);
+                } else {
+                    browser.run_history(direction, false, window, cx);
+                }
+                browser.update_menus(cx);
+            });
         }));
         self.update_menus(cx);
     }
@@ -136,7 +125,8 @@ impl Browser {
     }
 
     /// Asks about deleting for good the copies `found` offers, then undoes. With none to offer,
-    /// it undoes at once: the copies left say why they stayed.
+    /// it undoes at once: nothing is deleted for good then, and the copies left say why they
+    /// stayed.
     fn offer_copies(
         &mut self,
         way: Way,
@@ -144,15 +134,15 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(of) = found.of.filter(|_| !found.offered.is_empty()) else {
+        if found.offered.is_empty() {
             self.run_history(Direction::Undo, true, window, cx);
             return;
-        };
+        }
         let browser = cx.weak_entity();
         delete::open_copies_dialog(
             found.offered,
             way,
-            of,
+            found.of,
             found.kept,
             move |window, cx| {
                 let _ = browser.update(cx, |browser, cx| {
@@ -196,16 +186,32 @@ impl Browser {
         let bin = self.system.bin.clone();
         let task = cx.spawn_in(window, async move |browser, cx| {
             let mut results: Vec<Option<Ran>> = vec![None; total];
+            // The drives are looked at again now: the card checked before could have been changed
+            // for another since, as while a dialog asked about deleting copies for good.
+            let (changes, volumes) = (action.changes.clone(), action.volumes.clone());
+            let mut stopped = cx
+                .background_spawn(async move { undo::drive_problem(&changes, &volumes) })
+                .await;
             for at in order {
+                if stopped.is_some() {
+                    break;
+                }
                 let change = action.changes[at].clone();
                 let goes_on =
                     browser.update(cx, |browser, cx| browser.job_goes_on(change.path(), cx));
                 if !matches!(goes_on, Ok(true)) {
                     break;
                 }
-                let bin = bin.clone();
+                let (bin, volumes) = (bin.clone(), action.volumes.clone());
                 let ran = cx
                     .background_spawn(async move {
+                        // Deleting for good, each change's card is looked at again just before.
+                        if permanently
+                            && let Some(problem) =
+                                undo::drive_problem(std::slice::from_ref(&change), &volumes)
+                        {
+                            return Err(problem);
+                        }
                         let recycle = |path: &Path| delete::only(bin.recycle(&[path.to_owned()]));
                         let delete_permanently =
                             |path: &Path| delete::only(bin.delete_permanently(&[path.to_owned()]));
@@ -215,12 +221,19 @@ impl Browser {
                             delete_permanently: &delete_permanently,
                             restore: &restore,
                         };
-                        match direction {
+                        Ok(match direction {
                             Direction::Undo => undo::undo(&change, permanently, &recycle_bin),
                             Direction::Redo => undo::redo(&change, &recycle_bin),
-                        }
+                        })
                     })
                     .await;
+                let ran = match ran {
+                    Ok(ran) => ran,
+                    Err(problem) => {
+                        stopped = Some(problem);
+                        break;
+                    }
+                };
                 // Windows won't take the copies into the Recycle Bin: the rest waits for the user
                 // to say whether to delete them for good.
                 let refused = ran == Ran::Refused;
@@ -237,7 +250,7 @@ impl Browser {
             }
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.end_job(cx);
-                browser.finish_history(direction, action, results, window, cx);
+                browser.finish_history(direction, action, results, stopped, window, cx);
             });
         });
         self.start_job(job, task, cx);
@@ -246,13 +259,15 @@ impl Browser {
     /// Takes what became of each change of `action`, undone or redone: those that went can go
     /// the other way now, those the job didn't get to wait for the next try, and those that
     /// failed are dropped. The folder, the tree and the viewer show what changed, and a
-    /// notification says how it went. Copies Windows wouldn't take into the Recycle Bin are
-    /// offered for deleting for good.
+    /// notification says how it went, or, when the job `stopped` as a drive was gone or another
+    /// one, what the rest needs. Copies Windows wouldn't take into the Recycle Bin are offered
+    /// for deleting for good.
     fn finish_history(
         &mut self,
         direction: Direction,
         action: Action,
         results: Vec<Option<Ran>>,
+        stopped: Option<DriveProblem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -264,7 +279,22 @@ impl Browser {
             settled.left.clone(),
         );
         self.show_effects(&settled.effects, cx);
-        if let Some((tone, title, detail)) = undo_stack::notice(direction, &action, &settled) {
+        if let Some(problem) = stopped {
+            let (title, mut detail) = drive_notice(action.kind.label(direction), problem);
+            if settled.done > 0 {
+                let still = match direction {
+                    Direction::Undo => "to undo",
+                    Direction::Redo => "to redo",
+                };
+                let total = action.changes.len();
+                detail = format!(
+                    "{} of {total} done, the rest still {still}. {detail}",
+                    settled.done
+                );
+            }
+            tell(NotificationType::Warning, title, Some(detail), window, cx);
+        } else if let Some((tone, title, detail)) = undo_stack::notice(direction, &action, &settled)
+        {
             let kind = match tone {
                 Tone::Success => NotificationType::Success,
                 Tone::Info => NotificationType::Info,
@@ -362,7 +392,7 @@ struct ToDelete {
     /// made.
     offered: Vec<Offered>,
     /// What they're of, as the dialog says.
-    of: Option<CopiesOf>,
+    of: CopiesOf,
     /// How many copies stay, as their originals have gone or changed since.
     kept: usize,
 }
@@ -400,12 +430,33 @@ fn to_delete(changes: &[Change]) -> ToDelete {
             _ => {}
         }
     }
+    // Originals with no folder in common, as on two drives, are said to stay where they are: the
+    // dialog asks all the same.
     let of = if made {
-        Some(CopiesOf::Photos)
+        CopiesOf::Photos
     } else {
-        common_folder(&originals).map(CopiesOf::Originals)
+        CopiesOf::Originals(common_folder(&originals))
     };
     ToDelete { offered, of, kept }
+}
+
+/// What a notification says when `problem` keeps the action `label` names, as `Undo Move`, from
+/// running: its title and what to do.
+fn drive_notice(label: &str, problem: DriveProblem) -> (String, String) {
+    match problem {
+        DriveProblem::Missing(drive) => (
+            format!("{label} needs {}", drive.display()),
+            "Put the card or drive back, then try again".to_owned(),
+        ),
+        DriveProblem::Other(drive) => (
+            format!(
+                "{label} needs the card or drive that was {}",
+                drive.display()
+            ),
+            "Another one has its letter now. Put back the one the files were on, then try again"
+                .to_owned(),
+        ),
+    }
 }
 
 /// The deepest folder all of `folders` are, or are in.
@@ -442,5 +493,7 @@ mod tests {
             ]),
             Some(path("/Trip"))
         );
+        // On two drives, none: the dialog says they stay where they are.
+        assert_eq!(common_folder(&[path(r"C:\Trip"), path(r"D:\Trip")]), None);
     }
 }

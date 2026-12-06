@@ -423,12 +423,12 @@ impl Edit {
         }
     }
 
-    /// The grades it applies to each color, in order: the look's at its amount, then the panel's
-    /// settings.
+    /// The grades it applies to each color, in order: the look's at its amount, unless that's 0,
+    /// then the panel's settings. A look at 0% does nothing, the shape of its vignette and grain
+    /// included, as in [`Edit::as_look`].
     pub fn grades(&self) -> Vec<Grade> {
-        self.look
-            .iter()
-            .map(|grade| grade.scaled(self.amount))
+        let look = self.look.iter().filter(|_| self.amount != 0.0);
+        look.map(|grade| grade.scaled(self.amount))
             .chain(std::iter::once(self.settings.clone()))
             .collect()
     }
@@ -772,6 +772,51 @@ mod tests {
                 look.name
             );
         }
+    }
+
+    #[test]
+    fn a_look_at_nothing_shapes_nothing() {
+        // A look of coarse grain and a tight vignette, at 0%, under the panel's grain and
+        // vignette, which keep the shapes they start with.
+        let look = Grade {
+            vignette: Vignette {
+                amount: -60.0,
+                size: 90.0,
+                feather: 10.0,
+            },
+            grain: Grain {
+                amount: 40.0,
+                size: 100.0,
+            },
+            ..Grade::default()
+        };
+        let settings = Grade {
+            vignette: Vignette {
+                amount: -40.0,
+                ..Vignette::default()
+            },
+            grain: Grain {
+                amount: 30.0,
+                ..Grain::default()
+            },
+            ..Grade::default()
+        };
+        let edit = Edit {
+            look: vec![look],
+            amount: 0.0,
+            settings: settings.clone(),
+        };
+        let shaded = |pipeline: &Pipeline| {
+            let mut pixels = vec![128_u8; 64 * 48 * 4];
+            pipeline.add_effects(&mut pixels, 64, 48, ChannelOrder::Rgba, 1.0);
+            pixels
+        };
+
+        let alone = shaded(&Pipeline::of(std::slice::from_ref(&settings)));
+
+        assert_eq!(shaded(&Pipeline::new(&edit)), alone);
+        // Kept as a look, it does what the edit did.
+        assert_eq!(shaded(&Pipeline::of(&edit.as_look())), alone);
     }
 
     #[test]

@@ -54,6 +54,10 @@ pub const CHANGED_WHILE_MOVED: &str = "it changed while it was moved";
 /// streams of its own, which a card's FAT has no room for.
 pub const STREAMS_STAY: &str = "the drive it went to can't keep all of its data";
 
+/// Why a link isn't moved to another drive: it moves as itself on its drive, and isn't followed
+/// to the file it leads to, as a link in a folder isn't.
+pub const LINK_STAYS: &str = "it's a link, which isn't followed to another drive";
+
 /// How far apart two files' modified times can be for them to count as the same file: a card's
 /// FAT keeps times to two seconds.
 pub(crate) const SAME_TIME: Duration = Duration::from_secs(2);
@@ -540,12 +544,22 @@ impl Mover<'_> {
 
     /// Copies `source` into a temporary file in `folder`, with its named streams, reads the copy
     /// back to check it holds the same bytes, and gives it the original's times. A move holds the
-    /// original open until it's removed, so nothing else writes to it or takes its place
-    /// meanwhile. `None` once the move is cancelled, with the copy removed.
+    /// original and each of its streams open until it's removed, so nothing else writes to them
+    /// or takes its place meanwhile, and won't follow a link to another drive. `None` once the
+    /// move is cancelled, with the copy removed.
     fn copy(&self, source: &Path, folder: &Path, name: &OsStr) -> Result<Option<Staged>> {
         let moving = !self.keep_source;
+        // A link moves as itself, in a rename on its drive. Copied to another drive and removed
+        // through what was opened, it would take the file it leads to from where that is.
+        if moving && is_link(source) {
+            bail!(LINK_STAYS);
+        }
         let mut input = open_original(source, moving)
             .with_context(|| format!("unable to open {}", source.display()))?;
+        // Made a link meanwhile, it's the file it leads to that's open.
+        if moving && is_link(source) {
+            bail!(LINK_STAYS);
+        }
         let metadata = input
             .metadata()
             .with_context(|| format!("unable to read {}", source.display()))?;
@@ -564,10 +578,12 @@ impl Mover<'_> {
         }
         let streams = named_streams(&input, source)
             .with_context(|| format!("unable to read {}", source.display()))?;
+        // For a move, each stream copied is held from writes until the original goes.
+        let mut held = Vec::new();
         if streams_fit {
             for (stream, length) in &streams {
                 let (from, to) = (stream_of(source, stream), stream_of(&staged.path, stream));
-                let mut input = File::open(&from)
+                let mut input = open_stream(&from, moving)
                     .with_context(|| format!("unable to open {}", from.display()))?;
                 let output = OpenOptions::new()
                     .write(true)
@@ -576,6 +592,9 @@ impl Mover<'_> {
                     .with_context(|| format!("unable to make {}", to.display()))?;
                 if !self.copy_checked((&mut input, &from), (output, &to), *length, &mut buffer)? {
                     return Ok(None);
+                }
+                if moving {
+                    held.push(input);
                 }
             }
         } else if moving && loses_data(&streams) {
@@ -587,6 +606,8 @@ impl Mover<'_> {
             staged.original = Some(Original {
                 file: input,
                 metadata,
+                streams,
+                _held: held,
             });
         }
         Ok(Some(staged))
@@ -733,6 +754,36 @@ struct Original {
     file: File,
     /// What it was when it was copied.
     metadata: Metadata,
+    /// Its named streams and their sizes when it was copied.
+    streams: Vec<(OsString, u64)>,
+    /// The streams copied, held open from writes until it's removed.
+    _held: Vec<File>,
+}
+
+/// Opens the named stream at `path` to copy it. For a move, on Windows, nothing else can write to
+/// it while it's open.
+#[cfg(windows)]
+fn open_stream(path: &Path, moving: bool) -> io::Result<File> {
+    if moving {
+        windows::open_stream_to_move(path)
+    } else {
+        File::open(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn open_stream(path: &Path, _moving: bool) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Whether the original at `path` has the named streams it had when it was copied: one added
+/// since, which wasn't copied, keeps it.
+fn streams_as_copied(original: &Original, path: &Path) -> io::Result<()> {
+    if named_streams(&original.file, path)? == original.streams {
+        Ok(())
+    } else {
+        Err(io::Error::other(CHANGED_WHILE_MOVED))
+    }
 }
 
 /// Opens the file at `path` to copy it. For a move, on Windows, nothing else can write to it,
@@ -752,13 +803,15 @@ fn open_original(path: &Path, _moving: bool) -> io::Result<File> {
 }
 
 /// Removes `original`, the original of a move, at `path`, once its copy has taken its name. On
-/// Windows that's through its handle, which kept anything else from writing to it or taking its
-/// name, so it's the file that was copied that goes.
+/// Windows that's through its handle, which with those of its streams kept anything else from
+/// writing to it or taking its name, so it's the file that was copied that goes, unless a stream
+/// was added meanwhile.
 #[cfg(windows)]
-fn remove_original(original: &Original, _path: &Path) -> io::Result<()> {
+fn remove_original(original: &Original, path: &Path) -> io::Result<()> {
     if original.file.metadata()?.len() != original.metadata.len() {
         return Err(io::Error::other(CHANGED_WHILE_MOVED));
     }
+    streams_as_copied(original, path)?;
     windows::delete_open(&original.file)
 }
 
@@ -779,6 +832,7 @@ fn remove_original(original: &Original, path: &Path) -> io::Result<()> {
     if !same {
         return Err(io::Error::other(CHANGED_WHILE_MOVED));
     }
+    streams_as_copied(original, path)?;
     fs::remove_file(path)
 }
 
@@ -803,6 +857,11 @@ fn takes_streams(file: &File) -> bool {
 #[cfg(not(windows))]
 fn takes_streams(_file: &File) -> bool {
     true
+}
+
+/// Whether `path` is a link, as a symbolic link or a junction, rather than what it leads to.
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 /// The path of the stream `stream`, as `:Zone.Identifier:$DATA`, of the file at `path`.
@@ -981,6 +1040,26 @@ fn taken_by(source: &Path, target: &Path) -> Taken {
     match fs::metadata(source) {
         Ok(original) if there.is_file() && same_file(&original, &there) => Taken::Same,
         _ => Taken::Other,
+    }
+}
+
+/// Whether the paths `a` and `b` lead to one file, as when one's name leads to the other through a
+/// link: by the file system's own count of it, its volume and its index there on Windows, or its
+/// device and inode elsewhere. Fails when either can't be looked at.
+pub(crate) fn is_one_file(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        Ok(windows::file_id(a)? == windows::file_id(b)?)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
     }
 }
 
@@ -1868,6 +1947,44 @@ mod tests {
             itself.root_cause().to_string(),
             "it's the folder the photos are in"
         );
+    }
+
+    /// A link needs no privileges on Linux, as it does on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_rather_than_go_to_another_drive() {
+        let fixture = Fixture::new();
+        let real = fixture.folder("DCIM").join("real.ARW");
+        fs::rename(&fixture.photo, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &fixture.photo).unwrap();
+        let recycle = |_: &Path| delete::Outcome::NoRecycleBin;
+        let cancel = AtomicBool::new(false);
+        let mover = |rename: Rename| Mover {
+            rename,
+            on_conflict: OnConflict::Skip,
+            recycle: &recycle,
+            cancel: &cancel,
+            keep_source: false,
+        };
+
+        let error = mover(across_drives)
+            .run(&fixture.photo, &fixture.folder("ARW"))
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), LINK_STAYS);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "the photo");
+        assert!(is_link(&fixture.photo));
+        assert!(fixture.names("ARW").is_empty());
+        // On its drive, it moves as itself, and the file it leads to stays where it is.
+        let outcome = mover(rename_no_replace)
+            .run(&fixture.photo, &fixture.folder("ARW"))
+            .unwrap();
+        assert!(
+            matches!(outcome, Outcome::Moved { copied: false, .. }),
+            "{outcome:?}"
+        );
+        assert!(is_link(&fixture.folder("ARW").join("DSC00001.ARW")));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "the photo");
     }
 
     #[cfg(unix)]

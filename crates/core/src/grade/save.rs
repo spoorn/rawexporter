@@ -262,7 +262,9 @@ mod tests {
     fn a_jpegs_colour_profile_goes_with_its_edit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wide.jpg");
-        let profile: Vec<u8> = (0..2000).map(|i| (i % 241) as u8).collect();
+        // A profile of RGB colours, as its header says at bytes 16 to 20.
+        let mut profile: Vec<u8> = (0..2000).map(|i| (i % 241) as u8).collect();
+        profile[16..20].copy_from_slice(b"RGB ");
         let pixels = [150_u8, 90, 40].repeat(16 * 16);
         let bytes = jpeg::encode(&pixels, (16, 16), Layout::Rgb, 90, None, Some(&profile)).unwrap();
         fs::write(&path, bytes).unwrap();

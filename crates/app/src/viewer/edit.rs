@@ -11,6 +11,7 @@
 //! of their own. Each section of the panel says whether it changes the photo, and what it
 //! changes, for its header ([`Adjustments::section_summary`]).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
@@ -1024,8 +1025,8 @@ pub struct EditState {
     history: Vec<Step>,
     /// The step of `history` the edit was last committed at.
     at: usize,
-    /// What was last saved as a JPEG, if anything was.
-    saved: Option<Adjustments>,
+    /// What was last saved as JPEGs, if anything was, and the photos it was saved of.
+    saved: Option<(Adjustments, Vec<PathBuf>)>,
     /// The original shows in place of the edit.
     original: bool,
     /// A look tried before it's picked, as the pointer rests on its tile: the photo shows it in
@@ -1263,7 +1264,8 @@ impl EditState {
 
     /// Sets the gradient map's color at `at`, from dark to light, as the color picker does: a
     /// gradient map without colors takes those it starts with first, and shows at 100%. The
-    /// edit changes at once; commit once the color is picked. Says whether anything changed.
+    /// edit changes at once; commit once the color is picked. Says whether anything changed,
+    /// starting the gradient map too, as a color picked that's one it starts with does.
     pub fn set_gradient_color(&mut self, at: usize, color: [u8; 3]) -> bool {
         let started = self.now.start_gradient();
         let gradient = &mut self.now.grade.gradient;
@@ -1280,7 +1282,7 @@ impl EditState {
         if started || changed {
             self.changed();
         }
-        changed
+        started || changed
     }
 
     /// Adds a color to the gradient map, up to [`MAX_GRADIENT_COLORS`], before its lightest:
@@ -1400,14 +1402,29 @@ impl EditState {
         Some(self.history[self.at + 1].made_by.redo_label())
     }
 
-    /// `adjustments`, the edit as it was, is being saved as a JPEG.
-    pub fn mark_saved(&mut self, adjustments: &Adjustments) {
-        self.saved = Some(adjustments.clone());
+    /// `adjustments`, the edit as it was, was saved for each of `photos`, those the save offered,
+    /// as JPEGs of those the user ticked: with those saved for it before, as one format saved
+    /// alone, then another.
+    pub fn mark_saved(&mut self, adjustments: &Adjustments, photos: &[PathBuf]) {
+        match &mut self.saved {
+            Some((saved, of)) if saved == adjustments => {
+                for photo in photos {
+                    if !of.contains(photo) {
+                        of.push(photo.clone());
+                    }
+                }
+            }
+            _ => self.saved = Some((adjustments.clone(), photos.to_vec())),
+        }
     }
 
-    /// Whether the edit changes the photo in a way that hasn't been saved: leaving would lose it.
-    pub fn is_unsaved(&self) -> bool {
-        self.changes_anything() && self.saved.as_ref() != Some(&self.now)
+    /// Whether the edit changes the photo in a way that hasn't been saved for each of `photos`,
+    /// those it's of now: leaving would lose it.
+    pub fn is_unsaved(&self, photos: &[PathBuf]) -> bool {
+        let saved = self.saved.as_ref().is_some_and(|(adjustments, of)| {
+            *adjustments == self.now && photos.iter().all(|photo| of.contains(photo))
+        });
+        self.changes_anything() && !saved
     }
 
     /// Whether the original shows in place of the edit.
@@ -1444,7 +1461,7 @@ mod tests {
         let state = EditState::default();
 
         assert!(!state.changes_anything());
-        assert!(!state.is_unsaved());
+        assert!(!state.is_unsaved(&[PathBuf::from("DSC00001.ARW")]));
         assert!(!state.can_redo());
         assert_eq!(state.undo_label(), None);
         assert_eq!(
@@ -1627,22 +1644,47 @@ mod tests {
 
     #[test]
     fn an_edit_is_unsaved_until_saved_as_it_is() {
+        let photo = [PathBuf::from("DSC00001.ARW")];
         let mut state = EditState::default();
         state.set(Control::Temperature, 30.0);
         state.commit();
-        assert!(state.is_unsaved());
+        assert!(state.is_unsaved(&photo));
 
         let now = state.adjustments().clone();
-        state.mark_saved(&now);
-        assert!(!state.is_unsaved());
+        state.mark_saved(&now, &photo);
+        assert!(!state.is_unsaved(&photo));
 
         state.set(Control::Temperature, 35.0);
-        assert!(state.is_unsaved());
+        assert!(state.is_unsaved(&photo));
         state.undo();
-        assert!(!state.is_unsaved(), "back to what was saved");
+        assert!(!state.is_unsaved(&photo), "back to what was saved");
         // Nothing changed, nothing to lose.
         state.reset();
-        assert!(!state.is_unsaved());
+        assert!(!state.is_unsaved(&photo));
+    }
+
+    #[test]
+    fn an_edit_of_the_whole_shot_is_saved_once_each_format_is() {
+        let (arw, hif) = (PathBuf::from("DSC00001.ARW"), PathBuf::from("DSC00001.HIF"));
+        let shot = [arw.clone(), hif.clone()];
+        let mut state = EditState::default();
+        state.set(Control::Temperature, 30.0);
+        state.commit();
+        let now = state.adjustments().clone();
+
+        // Saved of the ARW alone: the HIF of the shot has no JPEG of it yet.
+        state.mark_saved(&now, std::slice::from_ref(&arw));
+        assert!(!state.is_unsaved(std::slice::from_ref(&arw)));
+        assert!(state.is_unsaved(&shot));
+        // Then of the HIF alone, the edit as it was: both have one.
+        state.mark_saved(&now, std::slice::from_ref(&hif));
+        assert!(!state.is_unsaved(&shot));
+        // Changed and saved of the ARW alone, the HIF's is of the edit before.
+        state.set(Control::Temperature, 40.0);
+        state.commit();
+        let changed = state.adjustments().clone();
+        state.mark_saved(&changed, std::slice::from_ref(&arw));
+        assert!(state.is_unsaved(&shot));
     }
 
     #[test]
@@ -1826,6 +1868,22 @@ mod tests {
     }
 
     #[test]
+    fn picking_the_color_a_gradient_map_starts_with_starts_it() {
+        let mut state = EditState::default();
+
+        // The color is the one it starts with, so only starting it changes anything: that's
+        // still a change, which the panel commits as a step.
+        assert!(state.set_gradient_color(0, GRADIENT_START[0]));
+
+        assert_eq!(state.adjustments().grade.gradient.amount, 100.0);
+        assert!(state.changes_anything());
+        assert!(state.commit());
+        assert_eq!(state.undo_label(), Some("Undo Gradient Map"));
+        // Picked again, it changes nothing.
+        assert!(!state.set_gradient_color(0, GRADIENT_START[0]));
+    }
+
+    #[test]
     fn curves_are_steps_of_their_own_and_a_straight_one_is_none() {
         let mut state = EditState::default();
         let s_curve = vec![[0.0, 0.0], [64.0, 52.0], [192.0, 204.0], [255.0, 255.0]];
@@ -1860,7 +1918,7 @@ mod tests {
         state.set(Control::Amount, 0.0);
 
         assert!(!state.changes_anything());
-        assert!(!state.is_unsaved());
+        assert!(!state.is_unsaved(&[PathBuf::from("DSC00001.ARW")]));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use imangoe_core::browse::{Entry, SortDirection, SortKey, SortOrder, shot_key};
 use imangoe_core::clipboard::{ClipboardFiles, MadeOf, Shared};
 use imangoe_core::format::ImageFormat;
 use imangoe_core::grade::{self, Edit};
-use imangoe_core::undo::{self, Change};
+use imangoe_core::undo::{self, Change, Stamp};
 use imangoe_core::{details, fileops};
 
 use super::Browser;
@@ -922,16 +922,22 @@ impl Browser {
         }
         let olds: Vec<PathBuf> = renames.iter().map(|(path, _)| path.clone()).collect();
         let first = entry.name.clone();
-        let work = cx.background_spawn(async move { fileops::rename_all(&renames) });
+        let work = cx.background_spawn(async move {
+            let news = fileops::rename_all(&renames)?;
+            // Each file as it is under its new name, so Undo can tell it from another given the
+            // name since.
+            let stamps: Vec<Option<Stamp>> = news.iter().map(|new| Stamp::read(new)).collect();
+            anyhow::Ok((news, stamps))
+        });
         self.renaming = Some(cx.spawn_in(window, async move |browser, cx| {
             let result = work.await;
             let _ = browser.update_in(cx, |browser, window, cx| {
                 browser.renaming = None;
                 match result {
-                    Ok(news) => {
-                        let renamed: Vec<(PathBuf, PathBuf)> = olds.into_iter().zip(news).collect();
-                        browser.renamed(&renamed, cx);
-                        let change = Change::Renamed(renamed);
+                    Ok((news, stamps)) => {
+                        let renames: Vec<(PathBuf, PathBuf)> = olds.into_iter().zip(news).collect();
+                        browser.renamed(&renames, cx);
+                        let change = Change::Renamed { renames, stamps };
                         browser.record(ActionKind::Rename, vec![change], cx);
                     }
                     Err(error) => tell(

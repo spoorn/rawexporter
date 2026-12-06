@@ -426,7 +426,7 @@ fn show_picture(data: &IDataObject, picture: &RgbaImage) -> Result<()> {
 }
 
 /// A bitmap of `picture`, as the shell takes one for a drag: 32 bits a pixel, top down, its
-/// colors premultiplied by their opacity.
+/// colors straight, as [`bgra`] has them.
 fn bitmap_of(picture: &RgbaImage) -> Result<HBITMAP> {
     let (width, height) = picture.dimensions();
     let info = BITMAPINFO {
@@ -458,16 +458,17 @@ fn bitmap_of(picture: &RgbaImage) -> Result<HBITMAP> {
     // which nothing else uses until it's handed over.
     let pixels = unsafe { slice::from_raw_parts_mut(bits.cast::<u8>(), length) };
     for (out, pixel) in pixels.chunks_exact_mut(4).zip(picture.pixels()) {
-        let [red, green, blue, alpha] = pixel.0;
-        let times_alpha = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
-        out.copy_from_slice(&[
-            times_alpha(blue),
-            times_alpha(green),
-            times_alpha(red),
-            alpha,
-        ]);
+        out.copy_from_slice(&bgra(*pixel));
     }
     Ok(bitmap)
+}
+
+/// A pixel as the drag's bitmap has it: blue, green, red and alpha, its colours straight.
+/// `InitializeFromBitmap` multiplies them by their opacity itself: premultiplied, those partly
+/// seen through would be darkened twice.
+fn bgra(pixel: image::Rgba<u8>) -> [u8; 4] {
+    let [red, green, blue, alpha] = pixel.0;
+    [blue, green, red, alpha]
 }
 
 /// Puts the app's drop target on `window`, in place of GPUI's.
@@ -925,13 +926,16 @@ mod tests {
     }
 
     #[test]
-    fn makes_the_drag_picture_premultiplied() {
-        let picture = RgbaImage::from_pixel(3, 2, image::Rgba([200, 100, 50, 128]));
+    fn makes_the_drag_picture_of_straight_colours() {
+        let half_seen = image::Rgba([200, 100, 50, 128]);
+        let picture = RgbaImage::from_pixel(3, 2, half_seen);
 
         let bitmap = bitmap_of(&picture).unwrap();
 
         // SAFETY: the bitmap was just made, and nothing else uses it.
         assert!(unsafe { DeleteObject(bitmap.into()) }.as_bool());
+        // Not multiplied by the opacity, which the shell does itself.
+        assert_eq!(bgra(half_seen), [50, 100, 200, 128]);
     }
 
     /// A drop handler that answers as the app would on the same drive, and remembers what it

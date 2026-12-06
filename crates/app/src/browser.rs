@@ -6946,6 +6946,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn copies_stay_if_another_card_goes_in_while_the_dialog_asks(cx: &mut TestAppContext) {
+        let (dir, _elsewhere, window, browser, doubles) = pasted_copies(cx);
+        doubles.bin.without_recycle_bin();
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert!(dialog_open(window, cx), "Ctrl+Z asks first");
+
+        // While it asks, another card takes the drive's letter: its serial number isn't the one
+        // the copies were made on.
+        let volumes = cx.read(|cx| {
+            let action = browser.read(cx).history.next(Direction::Undo).unwrap();
+            action.volumes.clone()
+        });
+        let [volume] = volumes.as_slice() else {
+            panic!("the drive of the paste: {volumes:?}");
+        };
+        let note = |volumes: &[imangoe_core::undo::Volume], cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                browser.update(cx, |browser, _| {
+                    let id = browser.history.next(Direction::Undo).unwrap().id;
+                    browser.history.note_volumes(id, volumes);
+                });
+            });
+        };
+        let another = imangoe_core::undo::Volume {
+            root: volume.root.clone(),
+            serial: volume.serial ^ 1,
+        };
+        note(slice::from_ref(&another), cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(dir.path().join("DSC00001.ARW").exists(), "nothing deleted");
+        assert!(dir.path().join("DSC00002.ARW").exists());
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!(
+                "Undo Copy needs the card or drive that was {}: Another one has its letter now. \
+                 Put back the one the files were on, then try again",
+                volume.root.display()
+            )
+        );
+        assert_eq!(menu("Edit", cx)[0], "Undo Copy", "kept for when it's back");
+
+        // With the card back, the undo deletes them.
+        note(&volumes, cx);
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!dir.path().join("DSC00001.ARW").exists());
+        assert!(!dir.path().join("DSC00002.ARW").exists());
+    }
+
+    #[gpui_kit::test]
     fn undoing_a_new_folder_removes_it_while_nothing_is_in_it(cx: &mut TestAppContext) {
         let dir = shoot();
         let folder = dir.path().join("New folder");
@@ -8036,7 +8087,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_format_can_be_left_out_of_the_shots_jpegs(cx: &mut TestAppContext) {
         let dir = two_formats();
-        let (window, _) = open(dir.path(), cx);
+        let (window, browser) = open(dir.path(), cx);
         act(window, cx, |window, cx| {
             window.double_click(("tile", 1_usize), cx)
         });
@@ -8056,6 +8107,63 @@ mod tests {
             says("file-notice", window, cx),
             format!("Saved DSC00001 edit PNG.jpg: in {}", dir.path().display())
         );
+        // Left out as the user chose, the JPEG's leaves nothing unsaved.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!dialog_open(window, cx));
+        assert!(!editing(&browser, cx));
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_saved_of_one_format_is_still_to_save_for_the_whole_shot(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Sepia", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dir.path().join("DSC00001 edit.jpg").exists());
+
+        // The same edit of the whole shot: the PNG has no JPEG of it, so leaving asks.
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(
+            says("unsaved-question", window, cx),
+            "Save your edit of DSC00001.jpg?"
+        );
+        // Saved of both, it's left.
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(says("name-title", window, cx), "Save as JPEG");
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(dir.path().join("DSC00001 edit PNG.jpg").exists());
+        assert!(!editing(&browser, cx));
+    }
+
+    #[gpui_kit::test]
+    fn copy_on_a_cell_copies_the_edit_of_the_format_in_it(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        pick_look("Mono", window, cx);
+
+        // The PNG's cell, while the JPEG is open: the PNG's edit.
+        let over_png = bounds_of(("viewer-cell", 1_usize), window, cx).center();
+        right_click_at(over_png, window, cx);
+        choose("Copy", window, cx);
+        let edited = doubles.clipboard.edited();
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].0, dir.path().join("DSC00001.png"));
+
+        // The keys copy the photo open's.
+        act(window, cx, |window, cx| window.press("ctrl-c", cx));
+        let edited = doubles.clipboard.edited();
+        assert_eq!(edited.len(), 2);
+        assert_eq!(edited[1].0, dir.path().join("DSC00001.jpg"));
     }
 
     #[gpui_kit::test]

@@ -349,7 +349,7 @@ fn title(direction: Direction, kind: ActionKind, went: &[Change]) -> Option<Stri
             let renames: Vec<&(PathBuf, PathBuf)> = went
                 .iter()
                 .filter_map(|change| match change {
-                    Change::Renamed(renames) => Some(renames),
+                    Change::Renamed { renames, .. } => Some(renames),
                     _ => None,
                 })
                 .flatten()
@@ -432,7 +432,7 @@ fn title(direction: Direction, kind: ActionKind, went: &[Change]) -> Option<Stri
 fn place(direction: Direction, kind: ActionKind, went: &[Change]) -> Option<String> {
     let undone = direction == Direction::Undo;
     let (word, path) = went.iter().find_map(|change| match change {
-        Change::Renamed(renames) => renames.first().map(|(old, _)| ("in", old)),
+        Change::Renamed { renames, .. } => renames.first().map(|(old, _)| ("in", old)),
         Change::MadeFolder(folder) if kind == ActionKind::NewFolder => Some(("in", folder)),
         Change::Recycled { from, .. } => Some((if undone { "to" } else { "from" }, from)),
         Change::Moved { from, to, .. } | Change::MovedFolder { from, to } => {
@@ -519,6 +519,7 @@ mod tests {
             from: path(&format!("/DCIM/{name}")),
             to: path(&format!("/DCIM/ARW/{name}")),
             replaced: None,
+            stamp: None,
         }
     }
 
@@ -650,10 +651,10 @@ mod tests {
 
         let rename = action(
             ActionKind::Rename,
-            vec![Change::Renamed(vec![(
-                path("/DCIM/DSC00001.ARW"),
-                path("/DCIM/Harbour.ARW"),
-            )])],
+            vec![Change::Renamed {
+                renames: vec![(path("/DCIM/DSC00001.ARW"), path("/DCIM/Harbour.ARW"))],
+                stamps: vec![None],
+            }],
         );
         let settled = Settled {
             went: rename.changes.clone(),
