@@ -13,6 +13,10 @@ dev:
 release:
     {{cargo}} run -p imangoe --release
 
+# Draw the icon from crates/app/resources/imangoe.svg into imangoe.ico, after changing the SVG.
+icon:
+    {{cargo}} run -p imangoe-icon
+
 # Delete the build artifacts in target, as cargo clean does.
 clean:
     {{cargo}} clean

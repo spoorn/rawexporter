@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/app"]
+members = ["crates/core", "crates/app", "tools/icon"]
 resolver = "3"
 
 [workspace.package]
@@ -32,6 +32,10 @@ jpeg-encoder = { version = "=0.6.1", features = ["simd"] }
 # The window's handle, for Windows' drag and drop. GPUI builds the same version.
 raw-window-handle = "0.6.2"
 imangoe-core = { path = "crates/core" }
+# Draws the app's icon from its SVG, in `tools/icon`, without text, which the icon has none of.
+# The version GPUI builds, so the two share it: keep them the same when GPUI Kit is upgraded, and
+# run `just icon` after, as the icon's test compares the ICO with what this draws.
+resvg = { version = "0.46.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
@@ -40,6 +44,9 @@ tempfile = "3.27.0"
 windows = "0.62.2"
 windows-core = "0.62.2"
 windows-sys = "0.61.2"
+# Puts the icon and the names Windows shows into the app's executable, from its build script,
+# through the Windows SDK's `rc.exe`. Without reading `Cargo.toml` for more.
+winresource = { version = "0.1.34", default-features = false }
 
 # Pictures take seconds unoptimized, so debug builds and tests optimize the code that makes them:
 # the HEVC and JPEG decoders, the JPEG encoder, `image`, which resizes, and core, which converts

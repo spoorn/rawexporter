@@ -1,5 +1,7 @@
 # imangoe
 
+<img src="crates/app/resources/imangoe.svg" alt="imangoe's icon: a camera lens whose blades are a mango's colors, with a leaf on its rim" width="96" align="right">
+
 A Windows desktop photo browser and viewer, written in Rust on GPUI, built
 around a Sony a6700 workflow. It shows ARW raws and HIF files next to JPEG and
 PNG in one place, like FastStone Image Viewer or XnView MP.
@@ -319,6 +321,14 @@ from WSL. Either way the app is built and opens on Windows: from WSL, the
 `justfile` calls Windows' cargo through `cmd.exe`. `just clean` deletes the
 build artifacts, as `cargo clean` does.
 
+The app's icon is drawn in `crates/app/resources/imangoe.svg`. The build puts
+`imangoe.ico`, beside it, into the executable, which gives the window, the
+taskbar and Explorer the icon. After changing the SVG, `just icon` (or
+`cargo run -p imangoe-icon`) draws it into the ICO again, at each size
+Windows shows icons at, from 16 to 256 pixels. Explorer may keep showing the
+old icon for an executable it has seen until its icon cache is refreshed,
+with `ie4uinit.exe -show`.
+
 Settings (Ctrl+,) picks the theme: light or dark as Windows is, or always one
 of them, and the dark theme: One Dark Pro, after Atom's One Dark, or Black.
 One Dark Pro's accent, the color of what's selected and of buttons and
@@ -343,6 +353,8 @@ the keys.
   formats, metadata and file operations. It builds and tests in WSL as well as
   on Windows.
 - `crates/app` (`imangoe`): the desktop app, built on GPUI Kit.
+- `tools/icon` (`imangoe-icon`): draws the app's icon from its SVG into the
+  ICO the executable takes.
 
 ## The former command-line tool
 

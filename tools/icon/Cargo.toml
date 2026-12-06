@@ -1,0 +1,11 @@
+[package]
+name = "imangoe-icon"
+description = "Draws imangoe's icon from its SVG into the ICO its executable takes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+resvg.workspace = true

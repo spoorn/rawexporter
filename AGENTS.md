@@ -28,7 +28,9 @@ bar, the open folder as a grid of thumbnails or in a Details table, with
 multi-selection and keyboard navigation in both, and a status bar, plus
 Settings and Keyboard Shortcuts dialogs. It's light or dark as Windows is, or
 always one of them, dark in One Dark Pro, in an accent of the user's, or
-Black, the title bar too on Windows 11. All four formats get thumbnails,
+Black, the title bar too on Windows 11. The window and the executable have the
+app's icon, a lens whose blades are a mango's colors, with a leaf on its rim,
+at each size Windows shows it. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
@@ -1061,6 +1063,17 @@ Update this section as code moves:
   dependencies, so it builds and tests in WSL.
 - `crates/app` (package `imangoe`): the desktop app. Views, UI state,
   actions and keybindings. All decoding and file I/O goes through `core`.
+  Its `build.rs` puts the icon, `resources/imangoe.ico`, and the name
+  Windows shows for the app into the executable (`winresource`).
+- `tools/icon` (package `imangoe-icon`): draws the icon,
+  `crates/app/resources/imangoe.svg`, at each size Windows shows it
+  (`SIDES`, the 14 Microsoft lists, 16 to 256 pixels) into `imangoe.ico`
+  beside it, with `resvg`, the version GPUI builds: `just icon`. Each size is
+  drawn from the SVG, not shrunk from another. The pictures below 256 pixels
+  are 32-bit bitmaps, with a mask set where they're wholly transparent, and
+  the 256-pixel one a PNG. Its test reads the ICO back and fails while it
+  isn't what the SVG draws. It builds and tests in WSL, where it draws the
+  same bytes as on Windows.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -1084,6 +1097,16 @@ mean rewriting `crates/app`.
   `gpui-kit-assets`. The app registers `AppAssets` from `assets.rs`, which
   adds the icons in its `icon_assets!` list; add any other icon there. Use
   `gpui_kit::assets::IconName` for the full Lucide catalog.
+- The app's own icon is the executable's icon resource 1, which GPUI loads
+  for its window class as it starts (`load_icon` in `gpui-pre-windows`'
+  `platform.rs`, at the system's icon size, `LR_SHARED`): the title bar,
+  the taskbar and Alt+Tab take it, and Explorer shows it for the executable.
+  Without one, the load fails without a word and Windows draws its generic
+  icon. `build.rs` puts `resources/imangoe.ico` there. GPUI's own build adds
+  its manifest, resource 1 of another type (`gpui-pre`'s
+  `windows-manifest`), so the app adds no manifest. Explorer keeps an
+  executable's icon in a cache, so after a change it may show the old one
+  until `ie4uinit.exe -show`.
 - Themes: GPUI Kit keeps a theme for each mode (`Theme::light_theme`,
   `dark_theme`), and `Theme::change` loads the mode's, the mode it's in too.
   A theme given in the same `Theme::update` as a change of mode is taken as
@@ -2201,14 +2224,15 @@ The checkout is on the Windows drive (`C:\workspace\rawexporter`); from WSL
 (Ubuntu 24.04) it is `/mnt/c/workspace/rawexporter`. The app targets Windows
 (`x86_64-pc-windows-msvc`).
 
-`core` builds and tests in WSL. Use a separate target dir: it keeps WSL builds
-out of the Windows `target/` and off the slow `/mnt/c` filesystem.
+`core` and the icon tool build and test in WSL. Use a separate target dir: it
+keeps WSL builds out of the Windows `target/` and off the slow `/mnt/c`
+filesystem.
 
 ```bash
 export CARGO_TARGET_DIR=~/.cache/cargo-target/imangoe
 cargo fmt --all --check
-cargo clippy -p imangoe-core --all-targets -- -D warnings
-cargo test -p imangoe-core
+cargo clippy -p imangoe-core -p imangoe-icon --all-targets -- -D warnings
+cargo test -p imangoe-core -p imangoe-icon
 ```
 
 The app builds on Windows. From a Windows shell, run `cargo` directly. From
@@ -2223,16 +2247,18 @@ the repo root:
 
 Plain `cargo build` or `cargo test` at the root builds every member, the app
 included, and the app is only built on Windows. In WSL, always pass
-`-p imangoe-core`. Code in `core` behind `cfg(windows)`, such as the drive
-list, the Recycle Bin and the rename that never replaces, only compiles in the
-Windows commands; the WSL checks never see it, so run the Windows ones too
-when changing it. From a Windows terminal,
+`-p imangoe-core` or `-p imangoe-icon`. Code in `core` behind
+`cfg(windows)`, such as the drive list, the Recycle Bin and the rename that
+never replaces, only compiles in the Windows commands; the WSL checks never
+see it, so run the Windows ones too when changing it. From a Windows terminal,
 `cargo run -p imangoe` builds and opens the app. The `justfile` does the same
 from a Windows terminal or WSL: `just dev` runs the debug build and
 `just release` the release build, always on Windows, through `cmd.exe` from
 WSL, and `just clean` runs Windows' `cargo clean`, which deletes `target/`
 but not the WSL target dir. `dev` and `release` are for the user: they take
-focus, so an agent's visual check uses the launch below instead.
+focus, so an agent's visual check uses the launch below instead. After a
+change to the icon's SVG, `just icon` draws `imangoe.ico` again, through
+Windows' cargo too; `cargo run -p imangoe-icon` in WSL draws the same bytes.
 
 Every dependency is Rust, HEIF included, so nothing needs installing besides
 the toolchains. Debug builds and tests optimize the code that makes pictures
@@ -2249,6 +2275,8 @@ second for a full-size photo in a debug build, where core's
 GPUI needed no extra setup on this machine: the MSVC toolchain and the Windows
 SDK (10.0.22621) were enough. Release builds compile GPUI's shaders with the
 SDK's `fxc.exe`, which is found automatically (`GPUI_FXC_PATH` overrides it).
+The app's build script compiles its icon and name with the SDK's `rc.exe`,
+which `winresource` finds through the registry (`RC_PATH` overrides it).
 From clean, the app's debug build takes about 2 minutes and its release build
 about 6 (the release profile uses full LTO).
 
@@ -2342,6 +2370,16 @@ entries stay until trimmed; say so, or clean up only what the check added.
   picker `open_settings` gives through its state, as its sliders and
   swatches do, checking when the settings wait to be written
   (`AppSettings::is_unsaved`), the last as the dialog closes.
+- The icon: `tools/icon`'s test reads the committed ICO by the format's
+  rules, checks it has `SIDES`, and compares each picture with the SVG drawn
+  at its size, each premultiplied channel within two levels: one for the
+  alpha taken out and put back, and one in case the C library's sines and
+  cosines round differently on another system. A change to the SVG fails it
+  until `just icon` has run. Another test checks a bitmap's bytes: its rows
+  bottom up, in BGRA, and the mask. That Windows reads the ICO, and the
+  executable's icon resource 1 at each size, its manifest and its version
+  information, is checked by hand, as with `LoadImageW` and `FindResourceW`
+  from PowerShell.
 - Edit mode: `viewer/edit.rs` tests the edit's model, its history and labels
   included. The browser's UI tests open a PNG of one color (`to_edit`) and
   press E; `open_to_edit` opens it in a window 1500 high, so the panel's
