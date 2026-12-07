@@ -13,6 +13,7 @@ mod path_bar;
 mod selection;
 mod state;
 mod status_bar;
+mod taskbar;
 mod thumbnail_grid;
 mod toolbar;
 mod undo;
@@ -44,6 +45,7 @@ use imangoe_core::browse::{
 };
 use imangoe_core::delete::Outcome;
 use imangoe_core::fileops;
+use imangoe_core::taskbar::Pinning;
 use imangoe_core::thumbnail::ThumbnailCache;
 use imangoe_core::title_bar;
 use imangoe_core::undo::Change;
@@ -53,11 +55,11 @@ use crate::commands::{
     CopyTo, CutFiles, DeleteAllPhotos, DeletePhoto, Exit, ExtendDown, ExtendFirst, ExtendLast,
     ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrevious, ExtendUp, FileAction, GoBack,
     GoForward, GoUp, MoveAllByFormat, MoveSelectedByFormat, MoveTo, NewFolder, OpenSelected,
-    OpenSettings, PasteFiles, Redo, Refresh, Rename, SelectAll, SelectDown, SelectFirst,
-    SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp, ShowDetails,
-    ShowInExplorer, ShowPhotoDetails, ShowProperties, ShowShortcuts, ShowThumbnails, SortAscending,
-    SortByModified, SortByName, SortBySize, SortByType, SortDescending, SquareThumbnails,
-    ThreeByTwoThumbnails, Undo,
+    OpenSettings, PasteFiles, PinToTaskbar, Redo, Refresh, Rename, SelectAll, SelectDown,
+    SelectFirst, SelectLast, SelectNext, SelectPageDown, SelectPageUp, SelectPrevious, SelectUp,
+    ShowDetails, ShowInExplorer, ShowPhotoDetails, ShowProperties, ShowShortcuts, ShowThumbnails,
+    SortAscending, SortByModified, SortByName, SortBySize, SortByType, SortDescending,
+    SquareThumbnails, ThreeByTwoThumbnails, Undo,
 };
 use crate::delete::{self, Offered, Way};
 use crate::dialogs;
@@ -228,6 +230,12 @@ pub struct Browser {
     window_handle: Option<isize>,
     /// Colors the title bar as the theme is, once the event that changed the theme is over.
     coloring_title_bar: Option<Task<()>>,
+    /// Whether the app can ask to be pinned to the taskbar, or is, as the taskbar last said.
+    pinning: Pinning,
+    /// Asks the taskbar that; a newer look takes its place.
+    looking_at_taskbar: Option<Task<()>>,
+    /// Waits for the user to answer Windows' question about pinning the app.
+    pinning_request: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -318,10 +326,12 @@ impl Browser {
                 settings::apply_theme(Some(window), cx);
                 browser.color_title_bar(cx);
             }),
-            // Another program may have put something on the clipboard meanwhile.
+            // Another program may have put something on the clipboard meanwhile, and the user may
+            // have pinned or unpinned the app on the taskbar.
             cx.observe_window_activation(window, |browser, window, cx| {
                 if window.is_window_active() {
                     browser.clipboard_may_have_changed(cx);
+                    browser.taskbar_may_have_changed(cx);
                 }
             }),
             cx.observe_global::<AppSettings>(Self::on_settings_changed),
@@ -387,10 +397,14 @@ impl Browser {
             undoing: None,
             window_handle: drag_drop::window_handle(window),
             coloring_title_bar: None,
+            pinning: Pinning::default(),
+            looking_at_taskbar: None,
+            pinning_request: None,
             _subscriptions: subscriptions,
         };
         browser.color_title_bar(cx);
         browser.update_menus(cx);
+        browser.taskbar_may_have_changed(cx);
         browser.focus_contents(window, cx);
         match launch.start {
             Some(Start::Folder(folder)) => browser.navigate(folder, cx),
@@ -1231,6 +1245,7 @@ impl Browser {
                 looks: edit.is_some_and(|edit| edit.looks),
                 edit_changes: edit.is_some_and(|edit| edit.changes),
                 edit_resettable: edit.is_some_and(|edit| edit.resettable),
+                can_pin: self.can_pin(),
                 ..Availability::default()
             };
         }
@@ -1260,6 +1275,7 @@ impl Browser {
             delete: selected_photos && !busy,
             undo,
             redo,
+            can_pin: self.can_pin(),
             ..Availability::default()
         }
     }
@@ -1874,6 +1890,9 @@ impl Render for Browser {
             .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| {
                 dialogs::open_shortcuts(window, cx);
             }))
+            .on_action(cx.listener(|browser, _: &PinToTaskbar, window, cx| {
+                browser.pin_to_taskbar(window, cx);
+            }))
             .on_action(cx.listener(|_, _: &Exit, window, _| window.remove_window()))
             .size_full()
             .bg(background)
@@ -1904,7 +1923,8 @@ mod tests {
         AnyWindowHandle, AppContext as _, Bounds, ElementId, Entity, InputEvent as _, Modifiers,
         MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
         OwnedMenuItem, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Size,
-        TestAppContext, TouchPhase, WindowBounds, WindowOptions, point, px, size,
+        TestAppContext, TouchPhase, VisualTestContext, WindowBounds, WindowOptions, point, px,
+        size,
     };
     use image::{Rgb, RgbImage, Rgba, RgbaImage};
     use tempfile::TempDir;
@@ -1915,6 +1935,7 @@ mod tests {
     use imangoe_core::grade::{GROUPS, looks};
     use imangoe_core::info::ImageInfo;
     use imangoe_core::shell::Opener;
+    use imangoe_core::taskbar::Pinning;
     use imangoe_core::thumbnail::ThumbnailCache;
     use imangoe_core::title_bar::{self, TitleBar};
 
@@ -1926,8 +1947,8 @@ mod tests {
     use super::undo_stack::Direction;
     use super::{Browser, ThumbnailShape};
     use crate::commands::{
-        self, CopyTo, OpenSettings, ShowDetails, ShowShortcuts, SortBySize, SortDescending,
-        SquareThumbnails, ThreeByTwoThumbnails,
+        self, CopyTo, OpenSettings, PinToTaskbar, ShowDetails, ShowShortcuts, SortBySize,
+        SortDescending, SquareThumbnails, ThreeByTwoThumbnails,
     };
     use crate::delete::tests::TestBin;
     use crate::dialogs;
@@ -1936,7 +1957,7 @@ mod tests {
         Accent, AppSettings, DarkTheme, SavedConflict, SavedSort, SortBy, ThemeChoice,
     };
     use crate::system::System;
-    use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell};
+    use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell, TestTaskbar};
     use crate::themes;
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
@@ -1997,6 +2018,7 @@ mod tests {
             clipboard: TestClipboard::new(),
             shell: TestShell::new(),
             drag: TestDrag::new(),
+            taskbar: TestTaskbar::new(),
         };
         open_window_on(start, cache, system, window_size, cx)
     }
@@ -5063,6 +5085,7 @@ mod tests {
             clipboard: TestClipboard::new(),
             shell: TestShell::new(),
             drag: TestDrag::new(),
+            taskbar: TestTaskbar::new(),
         };
         open_launched(launch, None, system, size(px(1000.), px(700.)), cx)
     }
@@ -5240,17 +5263,18 @@ mod tests {
         assert_eq!(names(&browser, cx), ["DSC00001.HIF"]);
     }
 
-    /// The Recycle Bin, clipboard, Explorer and drags a test's browser asks, for the test to look
-    /// at.
+    /// The Recycle Bin, clipboard, Explorer, drags and taskbar a test's browser asks, for the test
+    /// to look at.
     struct Doubles {
         bin: Arc<TestBin>,
         clipboard: Arc<TestClipboard>,
         shell: Arc<TestShell>,
         drag: Arc<TestDrag>,
+        taskbar: Arc<TestTaskbar>,
     }
 
-    /// Opens a browser on `start` as [`open`] does, with a Recycle Bin, clipboard and Explorer of
-    /// the test's.
+    /// Opens a browser on `start` as [`open`] does, with a Recycle Bin, clipboard, Explorer and
+    /// taskbar of the test's.
     fn open_doubled(
         start: &Path,
         cx: &mut TestAppContext,
@@ -5261,12 +5285,14 @@ mod tests {
             clipboard: TestClipboard::new(),
             shell: TestShell::new(),
             drag: TestDrag::new(),
+            taskbar: TestTaskbar::new(),
         };
         let system = System {
             bin: doubles.bin.clone(),
             clipboard: doubles.clipboard.clone(),
             shell: doubles.shell.clone(),
             drag: doubles.drag.clone(),
+            taskbar: doubles.taskbar.clone(),
         };
         let window_size = size(px(1000.), px(700.));
         let (window, browser) = open_window_on(start, None, system, window_size, cx);
@@ -6085,6 +6111,7 @@ mod tests {
             clipboard: clipboard.clone(),
             shell: TestShell::new(),
             drag: TestDrag::new(),
+            taskbar: TestTaskbar::new(),
         };
         cx.update(|cx| AppSettings::update(cx, |settings| settings.side_by_side = true));
         let (window, _) = open_window_on(dir.path(), None, system, size(px(1000.), px(700.)), cx);
@@ -6230,6 +6257,78 @@ mod tests {
         assert!(is_cut(&browser, &arw, cx));
         act(window, cx, |window, cx| window.press("alt-shift-c", cx));
         assert!(!is_cut(&browser, &arw, cx));
+    }
+
+    /// The window goes to the back and comes to the front again, as after the user went to
+    /// another program, which the browser hears of as from Windows.
+    fn come_back_to_front(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        VisualTestContext::from_window(window, cx).deactivate_window();
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .expect("bring the window to the front");
+        settle(window, cx);
+    }
+
+    fn pin(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(PinToTaskbar), cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pin_to_taskbar_asks_windows_where_it_takes_the_request(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, _, doubles) = open_doubled(dir.path(), cx);
+
+        // Run from where no installer put it, the app can't ask.
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "(Pin to Taskbar)"]);
+        pin(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 0);
+
+        // Installed, it can, as the taskbar says once the window comes back to the front.
+        doubles.taskbar.set_pinning(Pinning::Unpinned);
+        come_back_to_front(window, cx);
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "Pin to Taskbar"]);
+
+        // The user says no to Windows' question.
+        doubles.taskbar.answer(Ok(false));
+        pin(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 1);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "imangoe wasn't pinned to the taskbar"
+        );
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "Pin to Taskbar"]);
+
+        // Then yes. Windows takes one request at a time, so until it's answered, the command
+        // waits; once the app is pinned, it's greyed out.
+        doubles.taskbar.answer(Ok(true));
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(PinToTaskbar), cx);
+        })
+        .expect("ask to be pinned");
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "(Pin to Taskbar)"]);
+        settle(window, cx);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Pinned imangoe to the taskbar"
+        );
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "(Pin to Taskbar)"]);
+
+        // Unpinned on the taskbar, it's offered again as the window comes back to the front.
+        doubles.taskbar.set_pinning(Pinning::Unpinned);
+        come_back_to_front(window, cx);
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "Pin to Taskbar"]);
+
+        // Windows couldn't ask.
+        doubles
+            .taskbar
+            .answer(Err("the taskbar isn't there".to_owned()));
+        pin(window, cx);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't pin imangoe to the taskbar: The taskbar isn't there"
+        );
+        assert_eq!(doubles.taskbar.requests(), 3);
     }
 
     #[gpui_kit::test]

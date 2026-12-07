@@ -25,8 +25,10 @@ serde.workspace = true
 # are the item lists Explorer and the Properties window are given. ShellExecuteExW, which opens
 # them, takes a registry key, and the shell's thread wakes by its id. Dragging files in and out
 # is OLE: data objects in blocks of memory, drop targets given the keys held, the drag's picture
-# a GDI bitmap, and a window of the UI thread's that drags start from.
+# a GDI bitmap, and a window of the UI thread's that drags start from. The taskbar's pins are
+# a Windows Runtime class's.
 windows = { workspace = true, features = [
+    "UI_Shell",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",

@@ -1433,7 +1433,7 @@ fn tell_saving_waits(window: &mut Window, cx: &mut App) {
 
 /// Why something failed, as a notification says it: the words of what went wrong, without
 /// Windows' error number.
-fn reason(error: &anyhow::Error) -> String {
+pub(super) fn reason(error: &anyhow::Error) -> String {
     tidy(&error.root_cause().to_string())
 }
 

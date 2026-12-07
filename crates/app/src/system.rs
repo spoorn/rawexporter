@@ -1,9 +1,11 @@
 //! What the app asks of Windows besides its window: the Recycle Bin, the clipboard's files, with
-//! a picture of one, Explorer's own windows, the apps that open files, and dragging files out of
-//! the window. The app's are the system's. Tests have their own, which touch nothing outside the
-//! test and remember what they were asked.
+//! a picture of one, Explorer's own windows, the apps that open files, dragging files out of the
+//! window, and pinning the app to the taskbar. The app's are the system's. Tests have their own,
+//! which touch nothing outside the test and remember what they were asked.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -11,6 +13,7 @@ use imangoe_core::clipboard::{self, ClipboardFiles, Shared};
 use imangoe_core::dragdrop::{self, DragRequest, Ended};
 use imangoe_core::grade::Edit;
 use imangoe_core::shell::{self, Opener};
+use imangoe_core::taskbar::{self, Pinning};
 
 use crate::delete::{Bin, SystemBin};
 
@@ -70,6 +73,19 @@ pub trait Drag: Send + Sync {
     /// they're dropped, from the UI thread's next message. `ended` is called on the UI thread once
     /// the program they were dropped on is done with them. Call it on the UI thread.
     fn start(&self, request: DragRequest, ended: Ended) -> Result<()>;
+}
+
+/// Whether the app is pinned to the taskbar once the user has answered Windows' question.
+pub type PinAnswer = Pin<Box<dyn Future<Output = Result<bool>> + Send>>;
+
+/// Pins the app to the taskbar, as Windows lets an app ask the user to.
+pub trait Taskbar: Send + Sync {
+    /// Whether the app can ask to be pinned, and whether it is. Asks the shell, so call it off the
+    /// UI thread.
+    fn pinning(&self) -> Pinning;
+    /// Asks Windows to pin the app, which asks the user first, and gives the answer to wait for.
+    /// Call it on the UI thread, with the window in front: Windows takes the request from there.
+    fn request_pin(&self) -> Result<PinAnswer>;
 }
 
 /// The clipboard and Explorer of the system.
@@ -133,6 +149,18 @@ impl Drag for SystemDrag {
     }
 }
 
+pub struct SystemTaskbar;
+
+impl Taskbar for SystemTaskbar {
+    fn pinning(&self) -> Pinning {
+        taskbar::pinning()
+    }
+
+    fn request_pin(&self) -> Result<PinAnswer> {
+        Ok(Box::pin(taskbar::request_pin()?))
+    }
+}
+
 /// Everything the browser asks of the system.
 #[derive(Clone)]
 pub struct System {
@@ -140,6 +168,7 @@ pub struct System {
     pub clipboard: Arc<dyn Clipboard>,
     pub shell: Arc<dyn Shell>,
     pub drag: Arc<dyn Drag>,
+    pub taskbar: Arc<dyn Taskbar>,
 }
 
 impl System {
@@ -150,6 +179,7 @@ impl System {
             clipboard: Arc::new(SystemClipboard),
             shell: Arc::new(SystemShell),
             drag: Arc::new(SystemDrag),
+            taskbar: Arc::new(SystemTaskbar),
         }
     }
 }
@@ -420,6 +450,59 @@ pub mod tests {
             let shown = Shown::Opened(path.to_path_buf());
             self.shown.lock().unwrap().push(shown);
             Ok(())
+        }
+    }
+
+    /// The taskbar for tests: it says what a test says of it, that the app can't ask at first, as
+    /// a build run from where no installer put it, and counts the requests, each answered as a
+    /// test says: yes at first, which pins the app.
+    pub struct TestTaskbar {
+        pinning: Mutex<Pinning>,
+        answer: Mutex<Result<bool, String>>,
+        requests: AtomicU32,
+    }
+
+    impl TestTaskbar {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                pinning: Mutex::new(Pinning::Unavailable),
+                answer: Mutex::new(Ok(true)),
+                requests: AtomicU32::new(0),
+            })
+        }
+
+        /// From now on, the taskbar says `pinning`, as once the user has pinned or unpinned the
+        /// app themselves.
+        pub fn set_pinning(&self, pinning: Pinning) {
+            *self.pinning.lock().unwrap() = pinning;
+        }
+
+        /// From now on, a request is answered `answer`: whether the app is pinned, or why
+        /// Windows couldn't ask.
+        pub fn answer(&self, answer: Result<bool, String>) {
+            *self.answer.lock().unwrap() = answer;
+        }
+
+        /// How many requests it was given.
+        pub fn requests(&self) -> u32 {
+            self.requests.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Taskbar for TestTaskbar {
+        fn pinning(&self) -> Pinning {
+            *self.pinning.lock().unwrap()
+        }
+
+        fn request_pin(&self) -> Result<PinAnswer> {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            let answer = self.answer.lock().unwrap().clone();
+            if answer == Ok(true) {
+                self.set_pinning(Pinning::Pinned);
+            }
+            Ok(Box::pin(std::future::ready(
+                answer.map_err(anyhow::Error::msg),
+            )))
         }
     }
 }

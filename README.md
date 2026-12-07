@@ -355,7 +355,10 @@ saves, and the setting changed last is the one kept; a window shows what the
 others changed the next time it's opened. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
-the keys.
+the keys. Help > Pin to Taskbar has Windows ask whether to pin the app to the
+taskbar; Windows takes the request only from the installed app, which has a
+Start menu entry, on a build of Windows from 2026 or later, so elsewhere the
+item is greyed out, as it is once the app is pinned.
 
 ## Layout
 

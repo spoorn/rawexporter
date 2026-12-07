@@ -38,6 +38,12 @@ use system::System;
 
 const APP_NAME: &str = "imangoe";
 
+/// The app's AppUserModelID, which Windows knows its windows by on the taskbar, and which the
+/// installer gives its Start menu entry and file types too: Windows pins the app by it, and takes
+/// a request to pin it only with such an entry. A debug build keeps the ID Windows makes up from
+/// its path, so on the taskbar it's an app of its own, which can't ask to be pinned.
+const APP_ID: &str = "Spoorn.Imangoe";
+
 /// Set to `1` to open the window without activating it, so it doesn't take keyboard focus from
 /// the app in front. Meant for automated visual checks.
 const NO_FOCUS_ENV: &str = "IMANGOE_NO_FOCUS";
@@ -48,6 +54,10 @@ fn main() {
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .run(move |cx| {
+            // Before any window shows, as Windows wants it.
+            if !cfg!(debug_assertions) {
+                cx.set_app_identity(APP_ID, APP_NAME);
+            }
             gpui_kit::init(cx);
             themes::init(cx);
             AppSettings::init(settings::settings_file(), cx);

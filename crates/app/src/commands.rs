@@ -145,6 +145,8 @@ gpui_kit::actions!(
     [
         OpenSettings,
         ShowShortcuts,
+        /// Asks Windows to pin the app to the taskbar, which asks the user first.
+        PinToTaskbar,
         Exit,
         /// Stands behind the informational lines in the menus; they're disabled, so it's never
         /// dispatched.
@@ -292,6 +294,9 @@ pub struct Availability {
     /// Some setting of the edit isn't where it changes nothing, so Reset Edit has something to
     /// do.
     pub edit_resettable: bool,
+    /// Windows takes a request to pin the app to the taskbar, which isn't pinned, and none is
+    /// under way.
+    pub can_pin: bool,
 }
 
 /// The commands that act on files, for a view that chooses the files itself: the viewer's menu
@@ -928,6 +933,11 @@ fn every_command() -> Vec<Command> {
         Command::new::<ShowShortcuts>("Keyboard Shortcuts")
             .in_app()
             .menu(Help, 0),
+        // Windows takes the request only from the installed app, which has a Start menu entry.
+        Command::new::<PinToTaskbar>("Pin to Taskbar")
+            .in_app()
+            .menu(Help, 0)
+            .available_when(|available| available.can_pin),
         // Moving the selection has keys but no menu items; the Edit menu mentions them. Left and
         // Right only move it in Thumbnails mode, where entries sit side by side.
         Command::new::<SelectPrevious>("Select previous")
@@ -1333,6 +1343,7 @@ mod tests {
             delete: true,
             undo: Some("Undo Rename"),
             redo: Some("Redo Move"),
+            can_pin: true,
             ..Availability::default()
         }
     }
@@ -1458,7 +1469,10 @@ mod tests {
                 "(Last Photo)"
             ]
         );
-        assert_eq!(items(&menus, "Help"), ["Keyboard Shortcuts"]);
+        assert_eq!(
+            items(&menus, "Help"),
+            ["Keyboard Shortcuts", "Pin to Taskbar"]
+        );
     }
 
     #[test]
@@ -1555,7 +1569,11 @@ mod tests {
                 "Last Photo"
             ]
         );
-        assert_eq!(items(&menus, "Help"), ["Keyboard Shortcuts"]);
+        // Windows takes no request to pin here.
+        assert_eq!(
+            items(&menus, "Help"),
+            ["Keyboard Shortcuts", "(Pin to Taskbar)"]
+        );
     }
 
     #[test]

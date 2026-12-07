@@ -30,7 +30,8 @@ Settings and Keyboard Shortcuts dialogs. It's light or dark as Windows is, or
 always one of them, dark in One Dark Pro, in an accent of the user's, or
 Black, the title bar too on Windows 11. The window and the executable have the
 app's icon, a lens whose blades are a mango's colors, with a leaf on its rim,
-at each size Windows shows it. All four formats get thumbnails,
+at each size Windows shows it, and Help > Pin to Taskbar has Windows ask the
+user to pin the installed app. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
@@ -334,6 +335,22 @@ For the explorer, `core` also has:
   Window Manager (`DwmSetWindowAttribute`, in `title_bar/windows.rs`).
   Windows 10 takes only whether it's dark; the colors are Windows 11's, and
   Windows 10 refusing them isn't an error. Elsewhere it does nothing.
+- `crates/core/src/taskbar.rs`: pinning the app to the taskbar, as Windows
+  lets an app ask the user to, through the Windows Runtime's
+  `TaskbarManager` (`taskbar/windows.rs`, the `windows` crate's `UI_Shell`).
+  `pinning` says whether the app can ask now, or is pinned (`Pinning`), in
+  the order Microsoft's sample asks: whether this Windows takes a desktop
+  app's request (the `ITaskbarManagerDesktopAppSupportStatics` factory, and
+  no token wanted, `token_required`, read from the registry as Microsoft's
+  own check reads it: builds before 26100.7705 and 26200.7705 wanted one from
+  Microsoft), whether it's pinned (`IsCurrentAppPinnedAsync`, waited for),
+  then whether it may ask (`IsPinningAllowed`, false for an app without a
+  Start menu entry of its AppUserModelID). It asks the shell, off the UI
+  thread; the `windows` crate joins the process's multithreaded apartment
+  for it. `request_pin` makes the request, which Windows takes from the UI
+  thread alone, with the window in front, and gives the answer to `await`:
+  `IAsyncOperation` is `IntoFuture`. Elsewhere than on Windows the app can't
+  ask.
 - `crates/core/src/details.rs`: `photo_details`, for Photo Details…: the
   file's size, times and read-only attribute, `image_info`, and labelled EXIF
   lines (camera, lens, exposure, flash, time zone, GPS). An ARW's EXIF is
@@ -877,9 +894,13 @@ Around the explorer and the viewer, in `crates/app/src/`:
   JPEG makes and the JPEG of an edit (`edited_jpeg`, which the test's records
   in `edited` and names without making), a `Shell` for Explorer's windows and
   the apps that open files,
-  and `Drag`, which drags files out of the window. The app's call core; tests
-  have `TestClipboard`, `TestShell` and `TestDrag`, which remember what they
-  were asked and touch nothing. `TestClipboard` holds files as the system's
+  `Drag`, which drags files out of the window, and `Taskbar`, which pins the
+  app to the taskbar. The app's call core; tests have `TestClipboard`,
+  `TestShell`, `TestDrag` and `TestTaskbar`, which remember what they were
+  asked and touch nothing. `TestTaskbar` says what a test sets
+  (`set_pinning`), that the app can't ask at first, counts the requests and
+  answers each as a test says (`answer`), yes at first, which pins the app.
+  `TestClipboard` holds files as the system's
   would, and takes some as if from Explorer (`put_from_elsewhere`). Its
   `Jpegs` give each photo itself as its JPEG, unless a test says otherwise
   (`fail`, or `share_as`, as for an ARW's JPEG made of its HIF).
@@ -1141,6 +1162,15 @@ mean rewriting `crates/app`.
   `windows-manifest`), so the app adds no manifest. Explorer keeps an
   executable's icon in a cache, so after a change it may show the old one
   until `ie4uinit.exe -show`.
+- A release build has an AppUserModelID, `Spoorn.Imangoe` (`APP_ID` in
+  `main.rs`), set through GPUI's `App::set_app_identity` before any window
+  opens: Windows groups the app's windows on the taskbar by it, pins the app
+  by it, and takes a request to pin it only from an app whose ID a Start menu
+  entry has. So the installer gives its Start menu shortcut and its file
+  types the same ID. A debug build keeps the ID Windows makes up from its
+  path: on the taskbar it's an app of its own, apart from the installed one,
+  which can't ask to be pinned. A release build run from `target\release`
+  shares the installed app's.
 - Themes: GPUI Kit keeps a theme for each mode (`Theme::light_theme`,
   `dark_theme`), and `Theme::change` loads the mode's, the mode it's in too.
   A theme given in the same `Theme::update` as a change of mode is taken as
@@ -1515,6 +1545,18 @@ mean rewriting `crates/app`.
   A path it can't look at, as on a card in a reader that isn't ready, is
   opened all the same, so the browser says why it can't list it, with Try
   again.
+- Pin to Taskbar: Help > Pin to Taskbar, in the browser and the viewer, has
+  Windows ask the user whether to pin the app, and a notification says how it
+  went: `Pinned imangoe to the taskbar`, `imangoe wasn't pinned to the
+  taskbar` when the user says no, or why Windows couldn't ask. It's greyed
+  out where Windows takes no request: on a build of Windows before 26100.7705
+  and 26200.7705, for an app run from where no installer put it, as `just
+  dev`, which has no Start menu entry, and while the taskbar takes no pins.
+  It's greyed out too once the app is pinned, and while Windows asks, as it
+  takes one request at a time. The browser asks the taskbar at start, once a
+  request is answered, and as the window comes back to the front
+  (`taskbar_may_have_changed`, in `browser/taskbar.rs`), as the user may
+  have pinned or unpinned the app on the taskbar meanwhile.
 - Tree clicks: a click on a row highlights it, and if the open folder shows
   its entry, as a photo or folder in it, selects that alone there too and
   scrolls to it; it opens and expands nothing. The keyboard goes to the
@@ -2261,8 +2303,8 @@ These are original photos. Every action follows these rules:
   and drop, kept in platform modules such as `core/src/browse/windows.rs`,
   `core/src/delete/windows.rs`, `core/src/fileops/windows.rs`,
   `core/src/clipboard/windows.rs`, `core/src/shell/windows.rs`,
-  `core/src/dragdrop/windows.rs` and `core/src/title_bar/windows.rs`, each
-  with a `// SAFETY:` comment.
+  `core/src/dragdrop/windows.rs`, `core/src/title_bar/windows.rs` and
+  `core/src/taskbar/windows.rs`, each with a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -2555,6 +2597,14 @@ entries stay until trimmed; say so, or clean up only what the check added.
   `opener` aren't ignored: they read the machine's file types, and open
   nothing. Nothing tests `open` on a file that's there, which would start an
   app.
+- The taskbar: `core::taskbar`'s test asks the real taskbar on Windows, and
+  only asks: the tests have no Start menu entry, so they can't ask to be
+  pinned. The request itself, which shows Windows' question, is checked by
+  hand, from the installed app. The browser's test drives `TestTaskbar`
+  through Help > Pin to Taskbar, and has the window come back to the front as
+  Windows would (`come_back_to_front`: `VisualTestContext::deactivate_window`,
+  then `Window::activate_window`), which runs the browser's
+  `observe_window_activation`.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders. The card test's folder is the one exception, and it has to
   be empty.
