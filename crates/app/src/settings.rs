@@ -5,10 +5,15 @@
 //! and where Move by Format last moved each format; and the looks the user saved, My looks. They
 //! live in `%APPDATA%\imangoe\settings.json` and are saved whenever they change, or for an accent
 //! dragged in the color picker, once the picker closes.
+//!
+//! Several windows of the app may be open, each with settings of its own, which share the file:
+//! each writes what it changed since it last read or wrote the file, over what the file holds,
+//! which the others may have written meanwhile. A window shows what another changed once it's
+//! opened again.
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +24,7 @@ use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use imangoe_core::fileops::OnConflict;
 use imangoe_core::grade::Grade;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 use crate::browser::{ThumbnailShape, ViewMode};
 use crate::themes;
@@ -392,34 +398,6 @@ impl Settings {
         settings
     }
 
-    /// Writes the settings to `path` through a temporary file renamed into place, so a failed
-    /// write leaves the previous settings intact.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let folder = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("settings path has no folder: {}", path.display()))?;
-        fs::create_dir_all(folder)
-            .with_context(|| format!("unable to create {}", folder.display()))?;
-        let text = serde_json::to_string_pretty(self).context("unable to encode the settings")?;
-        let temporary = path.with_extension("json.tmp");
-        let write = || -> Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        };
-        if let Err(error) = write() {
-            let _ = fs::remove_file(&temporary);
-            return Err(error).with_context(|| format!("unable to write {}", temporary.display()));
-        }
-        fs::rename(&temporary, path)
-            .with_context(|| format!("unable to replace {}", path.display()))
-    }
-
     /// The folder to open at start-up: the last one if that's the setting and it's still there,
     /// or else the Pictures folder, or else the home folder.
     pub fn start_folder(&self) -> Option<PathBuf> {
@@ -439,12 +417,250 @@ pub fn settings_file() -> Option<PathBuf> {
     dirs::config_dir().map(|folder| folder.join("imangoe").join("settings.json"))
 }
 
+/// The keys of the settings file that are merged by rules of their own: My looks by their ids,
+/// the id the last look was given as the larger, and Move by Format's folders by format. Every
+/// other key is a setting, which takes a window's value where the window changed it.
+const MY_LOOKS: &str = "my_looks";
+const LOOK_ID: &str = "id";
+const LAST_LOOK_ID: &str = "last_look_id";
+const MOVE_BY_FORMAT: &str = "move_by_format";
+const DESTINATIONS: &str = "destinations";
+
+/// The settings file, which every window of the app open shares: each writes what it changed
+/// since it last read or wrote the file, over what the file holds, which the others may have
+/// written meanwhile.
+struct SharedFile {
+    path: PathBuf,
+    /// The settings as this window last read or wrote them, which tell what it has changed.
+    base: Settings,
+}
+
+impl SharedFile {
+    /// Locks the file against the other windows, as long as what this gives is kept, and reads
+    /// what it holds. A lock that can't be taken is said, and the file is read all the same.
+    fn hold(&self) -> Held {
+        let lock = lock(&self.path)
+            .map_err(|error| eprintln!("warning: unable to lock the settings: {error:#}"))
+            .ok();
+        Held {
+            _lock: lock,
+            saved: read_saved(&self.path),
+        }
+    }
+
+    /// Writes what `mine`, this window's settings, changed since it last read or wrote the file,
+    /// over what the file holds: as `held` read it, or else as it holds it now. A write that fails
+    /// leaves what was changed to be written with the next.
+    fn write(&mut self, mine: &Settings, held: Option<Held>) -> Result<()> {
+        let Held { _lock, saved } = held.unwrap_or_else(|| self.hold());
+        let written = merged(saved, &self.base, mine).context("unable to encode the settings")?;
+        let text = serde_json::to_string_pretty(&Value::Object(written))
+            .context("unable to encode the settings")?;
+        write_settings(&self.path, &text)?;
+        self.base = mine.clone();
+        Ok(())
+    }
+}
+
+/// The settings file, locked against the other windows while this is kept, with what it held.
+struct Held {
+    /// None when the lock couldn't be taken.
+    _lock: Option<File>,
+    saved: Map<String, Value>,
+}
+
+impl Held {
+    /// The highest id the file says a look was given, by any window: its `last_look_id`, or one
+    /// of My looks' own.
+    fn last_look_id(&self) -> u64 {
+        let last = self.saved.get(LAST_LOOK_ID).and_then(Value::as_u64);
+        let looks = self.saved.get(MY_LOOKS).and_then(Value::as_array);
+        let highest = looks.and_then(|looks| looks.iter().filter_map(look_id).max());
+        last.unwrap_or(0).max(highest.unwrap_or(0))
+    }
+}
+
+/// Locks the settings file at `path` against the other windows, until the lock this gives goes:
+/// a file of its own beside it, `settings.json.lock`, which stays. Makes their folder first.
+fn lock(path: &Path) -> Result<File> {
+    let beside = path.with_extension("json.lock");
+    if let Some(folder) = beside.parent() {
+        fs::create_dir_all(folder)
+            .with_context(|| format!("unable to create {}", folder.display()))?;
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&beside)
+        .with_context(|| format!("unable to open {}", beside.display()))?;
+    file.lock()
+        .with_context(|| format!("unable to lock {}", beside.display()))?;
+    Ok(file)
+}
+
+/// What the settings file at `path` holds, by key: nothing where it's missing or damaged.
+fn read_saved(path: &Path) -> Map<String, Value> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    match serde_json::from_str(&text) {
+        Ok(Value::Object(saved)) => saved,
+        _ => Map::new(),
+    }
+}
+
+/// Writes `text` to the settings file at `path` through a temporary file renamed into place, so
+/// a failed write leaves the settings as they were.
+fn write_settings(path: &Path, text: &str) -> Result<()> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("settings path has no folder: {}", path.display()))?;
+    fs::create_dir_all(folder).with_context(|| format!("unable to create {}", folder.display()))?;
+    let temporary = path.with_extension("json.tmp");
+    let write = || -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("unable to write {}", temporary.display()));
+    }
+    fs::rename(&temporary, path).with_context(|| format!("unable to replace {}", path.display()))
+}
+
+/// What the settings file is to hold once a window writes `mine`, its settings, having last read
+/// or written them as `base`, while the file holds `saved`, as other windows may have written it
+/// since: each setting the window changed takes its value, and every other keeps the file's,
+/// settings this version doesn't know or can't read among them, or where the file has none, takes
+/// the window's. My looks go by their ids, Move by Format's folders by format, and the id the last
+/// look was given is the larger.
+fn merged(
+    mut saved: Map<String, Value>,
+    base: &Settings,
+    mine: &Settings,
+) -> serde_json::Result<Map<String, Value>> {
+    let (mut base, mut mine) = (keys_of(base)?, keys_of(mine)?);
+    let looks = looks_merged(
+        saved.remove(MY_LOOKS),
+        base.remove(MY_LOOKS),
+        mine.remove(MY_LOOKS),
+    );
+    let id = |value: Option<Value>| value.as_ref().and_then(Value::as_u64).unwrap_or(0);
+    base.remove(LAST_LOOK_ID);
+    let last_look_id = id(saved.remove(LAST_LOOK_ID)).max(id(mine.remove(LAST_LOOK_ID)));
+    let moves = moves_merged(
+        saved.remove(MOVE_BY_FORMAT),
+        base.remove(MOVE_BY_FORMAT),
+        mine.remove(MOVE_BY_FORMAT),
+    );
+    let mut written = keys_merged(saved, &base, mine);
+    written.insert(MY_LOOKS.to_owned(), looks);
+    written.insert(LAST_LOOK_ID.to_owned(), Value::from(last_look_id));
+    written.insert(MOVE_BY_FORMAT.to_owned(), moves);
+    Ok(written)
+}
+
+/// The settings as the file keeps them, by key.
+fn keys_of(settings: &Settings) -> serde_json::Result<Map<String, Value>> {
+    Ok(object(Some(serde_json::to_value(settings)?)))
+}
+
+/// `value`'s keys, or none for anything but an object.
+fn object(value: Option<Value>) -> Map<String, Value> {
+    match value {
+        Some(Value::Object(keys)) => keys,
+        _ => Map::new(),
+    }
+}
+
+/// `saved`, keys the file holds, with each of `mine` that a window changed from `base` taking
+/// `mine`'s value, as does each the file lacks, and each the window took out going.
+fn keys_merged(
+    mut saved: Map<String, Value>,
+    base: &Map<String, Value>,
+    mine: Map<String, Value>,
+) -> Map<String, Value> {
+    for key in base.keys() {
+        if !mine.contains_key(key) {
+            saved.remove(key);
+        }
+    }
+    for (key, value) in mine {
+        if base.get(&key) != Some(&value) || !saved.contains_key(&key) {
+            saved.insert(key, value);
+        }
+    }
+    saved
+}
+
+/// My looks as the file holds them, `saved`, with what a window changed from `base` to `mine`,
+/// look by look, by their ids: one it added or changed is as it has it, in its place, or after the
+/// others where the file has none, as when another window deleted it; one it deleted goes. The
+/// others stay as the file has them, those other windows saved among them.
+fn looks_merged(saved: Option<Value>, base: Option<Value>, mine: Option<Value>) -> Value {
+    let list = |looks: Option<Value>| match looks {
+        Some(Value::Array(looks)) => looks,
+        _ => Vec::new(),
+    };
+    let (mut looks, base, mine) = (list(saved), list(base), list(mine));
+    let before: HashMap<u64, &Value> = base
+        .iter()
+        .filter_map(|look| Some((look_id(look)?, look)))
+        .collect();
+    let kept: HashSet<u64> = mine.iter().filter_map(look_id).collect();
+    looks.retain(|look| {
+        look_id(look).is_none_or(|id| !before.contains_key(&id) || kept.contains(&id))
+    });
+    for look in mine {
+        let Some(id) = look_id(&look) else {
+            continue;
+        };
+        if before.get(&id).is_some_and(|before| **before == look) {
+            continue;
+        }
+        match looks.iter_mut().find(|saved| look_id(saved) == Some(id)) {
+            Some(saved) => *saved = look,
+            None => looks.push(look),
+        }
+    }
+    Value::Array(looks)
+}
+
+/// The id of a look as the file keeps it.
+fn look_id(look: &Value) -> Option<u64> {
+    look.get(LOOK_ID)?.as_u64()
+}
+
+/// Move by Format's settings as the file holds them, `saved`, with what a window changed from
+/// `base` to `mine`: each format's folder on its own, so a move of ARWs in one window and of HIFs
+/// in another keeps both, and what's done with a file of the same name as a setting is.
+fn moves_merged(saved: Option<Value>, base: Option<Value>, mine: Option<Value>) -> Value {
+    let (mut saved, mut base, mut mine) = (object(saved), object(base), object(mine));
+    let destinations = keys_merged(
+        object(saved.remove(DESTINATIONS)),
+        &object(base.remove(DESTINATIONS)),
+        object(mine.remove(DESTINATIONS)),
+    );
+    let mut moves = keys_merged(saved, &base, mine);
+    moves.insert(DESTINATIONS.to_owned(), Value::Object(destinations));
+    Value::Object(moves)
+}
+
 /// The settings of the running app. Changing them through [`AppSettings::update`] saves them and
 /// notifies observers of this global; [`AppSettings::update_unsaved`] leaves saving them to
-/// [`AppSettings::save`].
+/// [`AppSettings::save`]. Saving them writes what changed, over what other windows of the app
+/// wrote meanwhile.
 pub struct AppSettings {
     settings: Settings,
-    file: Option<PathBuf>,
+    /// The settings file, which other windows of the app may share; none in tests, which keep the
+    /// settings in memory. Written through a shared borrow, as writing the settings isn't a
+    /// change their observers hear of.
+    file: Option<RefCell<SharedFile>>,
     /// Whether the settings have changed since they were last written.
     unsaved: Cell<bool>,
 }
@@ -455,6 +671,12 @@ impl AppSettings {
     /// Loads the settings from `file`. Without a file, as in tests, they're kept in memory only.
     pub fn init(file: Option<PathBuf>, cx: &mut App) {
         let settings = file.as_deref().map(Settings::load).unwrap_or_default();
+        let file = file.map(|path| {
+            RefCell::new(SharedFile {
+                path,
+                base: settings.clone(),
+            })
+        });
         cx.set_global(Self {
             settings,
             file,
@@ -479,14 +701,37 @@ impl AppSettings {
         Self::change(cx, change);
     }
 
-    /// Writes the settings, if they've changed since they were last written.
+    /// Changes the settings as [`Self::update`] does, giving `change` the highest id the settings
+    /// file says a look was given, by this window or another, for a look saved to take the next.
+    /// The file stays locked from before the change until it's written, so no other window gives
+    /// out that id meanwhile.
+    pub fn update_with_ids(cx: &mut App, change: impl FnOnce(&mut Settings, u64)) {
+        let held = cx
+            .global::<Self>()
+            .file
+            .as_ref()
+            .map(|file| file.borrow().hold());
+        let given = held.as_ref().map_or(0, Held::last_look_id);
+        if Self::change(cx, |settings| change(settings, given)) {
+            Self::write(cx, held);
+        }
+    }
+
+    /// Writes the settings, if they've changed since they were last written: what changed, over
+    /// what other windows of the app wrote meanwhile.
     pub fn save(cx: &App) {
+        Self::write(cx, None);
+    }
+
+    /// Writes the settings as [`Self::save`] does, with the file `held` already, or else held for
+    /// the write.
+    fn write(cx: &App, held: Option<Held>) {
         let this = cx.global::<Self>();
         if !this.unsaved.replace(false) {
             return;
         }
         if let Some(file) = &this.file
-            && let Err(error) = this.settings.save(file)
+            && let Err(error) = file.borrow_mut().write(&this.settings, held)
         {
             eprintln!("warning: unable to save the settings: {error:#}");
         }
@@ -627,12 +872,210 @@ mod tests {
     fn saves_and_loads_the_settings() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("imangoe").join("settings.json");
+        let mut shared = SharedFile {
+            path: file.clone(),
+            base: Settings::default(),
+        };
 
-        customized().save(&file).unwrap();
+        shared.write(&customized(), None).unwrap();
 
         assert_eq!(Settings::load(&file), customized());
-        // Only the settings file remains; the temporary file was renamed into place.
-        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        // The temporary file was renamed into place; the lock stays beside the settings.
+        let mut names: Vec<String> = fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["settings.json", "settings.json.lock"]);
+    }
+
+    /// The settings file's keys, as `settings` have them.
+    fn keys(settings: &Settings) -> Map<String, Value> {
+        keys_of(settings).unwrap()
+    }
+
+    /// What a window that read the settings as `base` and has `mine` now writes over a file
+    /// holding `saved`, read as the app reads the file.
+    fn merge(saved: &Settings, base: &Settings, mine: &Settings) -> Settings {
+        let written = merged(keys(saved), base, mine).unwrap();
+        serde_json::from_value(Value::Object(written)).unwrap()
+    }
+
+    fn look(id: u64, name: &str) -> SavedLook {
+        SavedLook {
+            id,
+            name: name.to_owned(),
+            grades: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_window_writes_only_what_it_changed() {
+        let base = Settings::default();
+        // Another window turned the theme dark and opened a folder since.
+        let saved = Settings {
+            theme: ThemeChoice::Dark,
+            last_folder: Some(PathBuf::from(r"D:\Photos")),
+            ..Settings::default()
+        };
+        // This one made the thumbnails larger.
+        let mine = Settings {
+            thumbnail_size: 224,
+            ..Settings::default()
+        };
+
+        let merged = merge(&saved, &base, &mine);
+
+        assert_eq!(merged.theme, ThemeChoice::Dark);
+        assert_eq!(merged.last_folder, Some(PathBuf::from(r"D:\Photos")));
+        assert_eq!(merged.thumbnail_size, 224);
+    }
+
+    #[test]
+    fn the_same_setting_changed_in_two_windows_takes_the_later_write() {
+        let purple = Accent([0xc6, 0x78, 0xdd]);
+        let green = Accent([0x98, 0xc3, 0x79]);
+        let saved = Settings {
+            accent: purple,
+            ..Settings::default()
+        };
+        let mine = Settings {
+            accent: green,
+            ..Settings::default()
+        };
+
+        assert_eq!(merge(&saved, &Settings::default(), &mine).accent, green);
+    }
+
+    #[test]
+    fn my_looks_go_by_their_ids() {
+        // This window read four looks.
+        let base = Settings {
+            my_looks: vec![
+                look(1, "Warm"),
+                look(2, "Night"),
+                look(3, "Dusk"),
+                look(5, "Mono"),
+            ],
+            last_look_id: 5,
+            ..Settings::default()
+        };
+        // Since, another renamed Night, deleted Dusk and saved Teal.
+        let saved = Settings {
+            my_looks: vec![
+                look(1, "Warm"),
+                look(2, "Night sky"),
+                look(5, "Mono"),
+                look(6, "Teal"),
+            ],
+            last_look_id: 6,
+            ..Settings::default()
+        };
+        // This one renamed Warm and Dusk, deleted Mono and saved Fog.
+        let mine = Settings {
+            my_looks: vec![
+                look(1, "Warm skin"),
+                look(2, "Night"),
+                look(3, "Dusk blue"),
+                look(7, "Fog"),
+            ],
+            last_look_id: 7,
+            ..Settings::default()
+        };
+
+        let merged = merge(&saved, &base, &mine);
+
+        // Dusk, renamed here and deleted there, comes back after the others.
+        assert_eq!(
+            merged.my_looks,
+            [
+                look(1, "Warm skin"),
+                look(2, "Night sky"),
+                look(6, "Teal"),
+                look(3, "Dusk blue"),
+                look(7, "Fog"),
+            ]
+        );
+        assert_eq!(merged.last_look_id, 7);
+    }
+
+    #[test]
+    fn move_by_format_keeps_each_formats_folder() {
+        let moved = |destinations: &[(&str, &str)], on_conflict| Settings {
+            move_by_format: MoveSettings {
+                destinations: destinations
+                    .iter()
+                    .map(|&(format, folder)| (format.to_owned(), folder.to_owned()))
+                    .collect(),
+                on_conflict,
+            },
+            ..Settings::default()
+        };
+        let base = moved(&[("heif", "HIF")], SavedConflict::Skip);
+        // Another window moved ARWs, keeping both of a name.
+        let saved = moved(&[("arw", "RAW"), ("heif", "HIF")], SavedConflict::KeepBoth);
+        // This one moved HIFs elsewhere.
+        let mine = moved(&[("heif", "HEIF")], SavedConflict::Skip);
+
+        assert_eq!(
+            merge(&saved, &base, &mine).move_by_format,
+            moved(&[("arw", "RAW"), ("heif", "HEIF")], SavedConflict::KeepBoth).move_by_format
+        );
+    }
+
+    #[test]
+    fn keeps_what_this_version_cannot_read() {
+        let mut saved = keys(&Settings::default());
+        saved.insert("from_a_newer_version".to_owned(), Value::from(1));
+        saved.insert("dark_theme".to_owned(), Value::from("solarized"));
+        let mine = Settings {
+            show_hidden: true,
+            ..Settings::default()
+        };
+
+        let written = merged(saved, &Settings::default(), &mine).unwrap();
+
+        assert_eq!(written["from_a_newer_version"], 1);
+        assert_eq!(written["dark_theme"], "solarized");
+        assert_eq!(written["show_hidden"], true);
+    }
+
+    #[test]
+    fn writes_all_a_window_has_where_the_file_has_nothing() {
+        let written = merged(Map::new(), &Settings::default(), &customized()).unwrap();
+
+        assert_eq!(written, keys(&customized()));
+    }
+
+    #[test]
+    fn the_keys_merged_by_rules_of_their_own_are_the_settings() {
+        let saved = keys(&customized());
+
+        for key in [MY_LOOKS, LAST_LOOK_ID, MOVE_BY_FORMAT] {
+            assert!(saved.contains_key(key), "{key}");
+        }
+        assert!(saved[MOVE_BY_FORMAT].get(DESTINATIONS).is_some());
+        assert_eq!(look_id(&saved[MY_LOOKS][0]), Some(1));
+    }
+
+    #[test]
+    fn the_id_a_look_was_given_last_is_the_highest_the_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let shared = SharedFile {
+            path: file.clone(),
+            base: Settings::default(),
+        };
+        assert_eq!(shared.hold().last_look_id(), 0);
+
+        fs::write(
+            &file,
+            r#"{ "last_look_id": 2, "my_looks": [{ "id": 5, "name": "Teal", "grades": [] }] }"#,
+        )
+        .unwrap();
+        assert_eq!(shared.hold().last_look_id(), 5);
+        fs::write(&file, r#"{ "last_look_id": 9 }"#).unwrap();
+        assert_eq!(shared.hold().last_look_id(), 9);
     }
 
     #[test]

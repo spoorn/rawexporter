@@ -349,7 +349,10 @@ the folder tree's width, so it opens the same way next time, whether the
 viewer shows formats side by side, the edit panel's width and whether the
 looks show under the photo, where Move by Format last moved each format, and
 the folders Move to… and Copy to… last used. The looks you save in the edit
-panel are kept there too. Thumbnails are kept in
+panel are kept there too. With several windows of the app open, each saves
+only what was changed in it, so a look saved in one isn't lost when another
+saves, and the setting changed last is the one kept; a window shows what the
+others changed the next time it's opened. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys.

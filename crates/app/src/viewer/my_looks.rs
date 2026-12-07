@@ -47,19 +47,22 @@ pub fn offered_name(taken: &[String]) -> String {
         .unwrap_or_else(|| FIRST_NAME.to_owned())
 }
 
-/// Saves `grades` as one of My looks called `name`, after the others, with an id no look has had.
-/// Returns the id.
+/// Saves `grades` as one of My looks called `name`, after the others, with an id no look has had,
+/// in this window or another. Returns the id.
 pub fn save(name: String, grades: Vec<Grade>, cx: &mut App) -> u64 {
     let mut id = 0;
-    AppSettings::update(cx, |settings| id = add(settings, name, grades));
+    AppSettings::update_with_ids(cx, |settings, given| {
+        id = add(settings, given, name, grades);
+    });
     id
 }
 
 /// Adds a look of `grades` called `name` to `settings`' My looks, with an id no look has had: a
-/// look deleted may still be picked in an edit, its history or Previous, by its id. Returns it.
-fn add(settings: &mut Settings, name: String, grades: Vec<Grade>) -> u64 {
+/// look deleted may still be picked in an edit, its history or Previous, by its id, and another
+/// window may have given ids up to `given`. Returns it.
+fn add(settings: &mut Settings, given: u64, name: String, grades: Vec<Grade>) -> u64 {
     let highest = settings.my_looks.iter().map(|look| look.id).max();
-    let id = settings.last_look_id.max(highest.unwrap_or(0)) + 1;
+    let id = settings.last_look_id.max(highest.unwrap_or(0)).max(given) + 1;
     settings.last_look_id = id;
     settings.my_looks.push(SavedLook { id, name, grades });
     id
@@ -180,18 +183,65 @@ mod tests {
     #[test]
     fn a_new_look_never_takes_the_id_of_one_deleted() {
         let mut settings = Settings::default();
-        let first = add(&mut settings, "Warm skin".to_owned(), Vec::new());
-        let second = add(&mut settings, "Night".to_owned(), Vec::new());
+        let first = add(&mut settings, 0, "Warm skin".to_owned(), Vec::new());
+        let second = add(&mut settings, 0, "Night".to_owned(), Vec::new());
         assert_ne!(first, second);
 
         // The newest deleted, as an edit may still have picked it.
         settings.my_looks.retain(|look| look.id != second);
-        let third = add(&mut settings, "Dusk".to_owned(), Vec::new());
+        let third = add(&mut settings, 0, "Dusk".to_owned(), Vec::new());
 
         assert!(
             third != first && third != second,
             "{first} {second} {third}"
         );
         assert_eq!(settings.last_look_id, third);
+
+        // After the ids another window gave.
+        let fourth = add(&mut settings, 7, "Teal".to_owned(), Vec::new());
+        assert_eq!(fourth, 8);
+        assert_eq!(settings.last_look_id, 8);
+    }
+
+    /// The settings as `file` has them, as a window opening now would read them.
+    fn saved_looks(file: &std::path::Path) -> Vec<(u64, String)> {
+        Settings::load(file)
+            .my_looks
+            .into_iter()
+            .map(|look| (look.id, look.name))
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn looks_saved_in_two_windows_each_get_an_id_of_their_own_and_stay(
+        one: &mut gpui_kit::TestAppContext,
+        other: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        one.update(|cx| AppSettings::init(Some(file.clone()), cx));
+        other.update(|cx| AppSettings::init(Some(file.clone()), cx));
+
+        let warm = one.update(|cx| save("Warm".to_owned(), Vec::new(), cx));
+        let night = other.update(|cx| save("Night".to_owned(), Vec::new(), cx));
+
+        assert_ne!(warm, night);
+        assert_eq!(
+            saved_looks(&file),
+            [(warm, "Warm".to_owned()), (night, "Night".to_owned())]
+        );
+        // Neither window shows the other's until it's opened again.
+        one.read(|cx| assert_eq!(mine(cx).len(), 1));
+
+        // A setting changed in one keeps the looks the other saved, and a look deleted in one
+        // stays deleted as the other changes a setting.
+        one.update(|cx| AppSettings::update(cx, |settings| settings.show_hidden = true));
+        assert_eq!(saved_looks(&file).len(), 2);
+        one.update(|cx| delete(warm, cx));
+        other.update(|cx| AppSettings::update(cx, |settings| settings.thumbnail_size = 200));
+        assert_eq!(saved_looks(&file), [(night, "Night".to_owned())]);
+        let saved = Settings::load(&file);
+        assert!(saved.show_hidden);
+        assert_eq!(saved.thumbnail_size, 200);
     }
 }

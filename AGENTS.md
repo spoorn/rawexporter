@@ -662,9 +662,12 @@ in `crates/app/src/viewer/`:
   `SummaryPart`s of `Swatch`es and words (`summary_text`, `Exposure +0.40 ·
   Contrast +12`), for its header while it's closed.
 - `my_looks.rs`: My looks, kept in the settings (`SavedLook`): `save`, which
-  gives a look an id no look has had (`last_look_id`), as a look deleted may
-  still be picked in an edit by its id, `rename` and `delete` through
-  `AppSettings::update`, the names a look
+  gives a look an id no look has had in this window or another, as a look
+  deleted may still be picked in an edit by its id: the next after the
+  highest this window gave (`last_look_id`) or the settings file names, which
+  `AppSettings::update_with_ids` gives with the file locked until the look is
+  written. `rename` and `delete` go through `AppSettings::update`. Also the
+  names a look
   can't take (`names_taken`: the built-in looks' and the others of My
   looks'), the one a new look is offered (`offered_name`, `My look`, then
   numbered), and the dialog that asks before deleting one (`ask_to_delete`).
@@ -1022,7 +1025,19 @@ Around the explorer and the viewer, in `crates/app/src/`:
   (`LAST_FOLDER_SAVE_DELAY`), and as the app quits. A look that
   can't be read is left out alone (`looks_that_read`), and the looks read are
   kept within their sliders, each with an id of its own (`tidy_looks`), the
-  last id given never lower than theirs (`last_look_id`). Tests
+  last id given never lower than theirs (`last_look_id`). Several windows of
+  the app may be open, each a process with settings of its own, which share
+  the file (`SharedFile`): a write takes the file's lock
+  (`settings.json.lock` beside it, `File::lock`), reads the file again, and
+  writes what this window changed since it last read or wrote the file
+  (`base`) over what it holds (`merged`, on the file's JSON): each key this
+  window changed takes its value, and every other keeps the file's, keys this
+  version doesn't know or values it can't read among them, so an older
+  version open beside a newer one drops nothing; a key the file lacks takes
+  the window's. My looks go by their ids (`looks_merged`), Move by Format's
+  folders by format (`moves_merged`), and `last_look_id` is the larger. A
+  write that fails leaves what changed for the next. A window doesn't take in
+  what another changed until it's opened again. Tests
   pass no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
   components, and the Keyboard Shortcuts dialog. Its Accent row
@@ -2388,6 +2403,10 @@ entries stay until trimmed; say so, or clean up only what the check added.
   vignette and grain are checked on grey pictures (`effects.rs`): grain
   larger than a pixel at half size against the full size's, shrunk, by
   correlation.
+- Settings from several windows: `settings.rs` tests the merge (`merged`)
+  on the file's JSON, a window's settings as it read them and as it has them,
+  and `my_looks.rs` two windows on one temp file: a `#[gpui_kit::test]` given
+  two `TestAppContext`s runs two apps.
 - Themes: `themes.rs` checks that One Dark Pro is a dark theme of colors
   alone and that GPUI Kit reads every key and color it has, by reading the
   file as GPUI Kit does and writing it back; that an accent, the 16 offered
