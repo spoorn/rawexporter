@@ -333,10 +333,10 @@ The app's icon is drawn in `crates/app/resources/imangoe.svg`. The build puts
 taskbar and Explorer the icon. After changing the SVG, `just icon` (or
 `cargo run -p imangoe-icon`) draws it into the ICO again, at each size
 Windows shows icons at, from 16 to 256 pixels, and into the pictures the
-installer shows in the corner of its pages, in `setup` beside it, at each
-size the installer takes, from 58 to 159 pixels. Explorer may keep showing the
-old icon for an executable it has seen until its icon cache is refreshed,
-with `ie4uinit.exe -show`.
+installer shows in the corner of its pages and down the left of its last one,
+in `setup` beside it, at each size the installer takes. Explorer may keep
+showing the old icon for an executable it has seen until its icon cache is
+refreshed, with `ie4uinit.exe -show`.
 
 Settings (Ctrl+,) picks the theme: light or dark as Windows is, or always one
 of them, and the dark theme: One Dark Pro, after Atom's One Dark, or Black.

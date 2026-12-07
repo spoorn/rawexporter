@@ -1128,15 +1128,20 @@ Update this section as code moves:
   beside it, with `resvg`, the version GPUI builds: `just icon`. Each size is
   drawn from the SVG, not shrunk from another. The pictures below 256 pixels
   are 32-bit bitmaps, with a mask set where they're wholly transparent, and
-  the 256-pixel one a PNG. It draws the installer's picture too, the one Inno
-  Setup's wizard shows at the top corner of its pages
-  (`WizardSmallImageFile`), at each size the wizard takes
-  (`WIZARD_SMALL_SIDES`, 58 to 159 pixels for 100% to 250% scale), into PNGs
-  with what's around the drawing transparent, so they're on the wizard's own
-  light or dark: `crates/app/resources/setup/wizard-small-58.png` and on.
-  Its tests read the ICO and the PNGs back and fail while they aren't what
-  the SVG draws, or while `setup` holds other pictures. It builds and tests
-  in WSL, where it draws the same bytes as on Windows.
+  the 256-pixel one a PNG. It draws the installer's pictures too, at each
+  size Inno Setup's wizard takes for 100% to 250% scale, into PNGs with
+  what's around the drawing transparent, so they're on the wizard's own light
+  or dark: the one at the top corner of its pages (`WizardSmallImageFile`,
+  `WIZARD_SMALL_SIDES`, 58 to 159 pixels square), as
+  `crates/app/resources/setup/wizard-small-58.png` and on, and the one down
+  the left of its last page (`WizardImageFile`, `WIZARD_LARGE_SIZES`, 202 by
+  386 to 534 by 1022, Inno's 164:314), as `wizard-large-202x386.png` and on,
+  the icon 60% of its width, in its middle across, with its middle 42% of
+  the way down, beside the page's text (`draw_large`, `LARGE_ICON_WIDTH`,
+  `LARGE_ICON_MIDDLE`). Its tests read the ICO and the PNGs back and fail
+  while they aren't what the SVG draws, or while `setup` holds other
+  pictures. It builds and tests in WSL, where it draws the same bytes as on
+  Windows.
 - `installer/imangoe.iss`: the installer, an Inno Setup 7 script, which
   ISCC compiles from the release build, `target/release/imangoe.exe`, into
   `target/installer/imangoe-setup.exe`. It reads the exe's version
@@ -1175,8 +1180,10 @@ Update this section as code moves:
   outside WSL's job (`IsProcessInJob`).
   `AllowSetForegroundWindow` lets it come to the front. The wizard is light
   or dark as Windows is (`WizardStyle=modern dynamic`), with the icon in its
-  corner (`setup/wizard-small-*.png`), the dark one's too
-  (`WizardSmallImageFileDynamicDark`), which would otherwise be Inno's own.
+  corner (`setup/wizard-small-*.png`) and down the left of its last page
+  (`setup/wizard-large-*.png`), on the wizard's own color, the dark wizard's
+  too (`WizardSmallImageFileDynamicDark`, `WizardImageFileDynamicDark`),
+  which would otherwise show Inno's own.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -2528,7 +2535,8 @@ entries stay until trimmed; say so, or clean up only what the check added.
   cosines round differently on another system. A change to the SVG fails it
   until `just icon` has run. Another compares the installer's pictures in
   `setup` with the SVG the same way, and checks the folder holds those of
-  `WIZARD_SMALL_SIDES` alone. Another checks a bitmap's bytes: its rows
+  `WIZARD_SMALL_SIDES` and `WIZARD_LARGE_SIZES` alone. Another checks a
+  bitmap's bytes: its rows
   bottom up, in BGRA, and the mask. That Windows reads the ICO, and the
   executable's icon resource 1 at each size, its manifest and its version
   information, is checked by hand, as with `LoadImageW` and `FindResourceW`

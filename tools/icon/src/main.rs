@@ -1,7 +1,8 @@
 //! Draws imangoe's icon, `crates/app/resources/imangoe.svg`, at each size Windows shows it, into
 //! `imangoe.ico` beside it, which the app's build script puts in the executable, and at each size
-//! the installer's wizard shows it in the top corner of its pages, into PNGs in `setup` beside
-//! it. Run it with `just icon` after changing the SVG: the tests below fail until then.
+//! the installer's wizard shows it, in the top corner of its pages and down the left of its last
+//! one, into PNGs in `setup` beside it. Run it with `just icon` after changing the SVG: the tests
+//! below fail until then.
 //!
 //! Each size is drawn from the SVG, not shrunk from a larger picture, so its edges are as sharp as
 //! that size allows. The ICO's pictures below 256 pixels are 32-bit bitmaps, which everything that
@@ -30,6 +31,24 @@ const PNG_SIDE: u32 = 256;
 /// with its default fonts. It takes the picture nearest the size it's after.
 const WIZARD_SMALL_SIDES: [u32; 7] = [58, 77, 97, 116, 124, 143, 159];
 
+/// The sizes of the picture the installer's wizard shows down the left of its last page, its
+/// `WizardImageFile`, in pixels, as Inno Setup lists them for 100% to 250% scale with its default
+/// fonts: 164 by 314, as near as whole pixels come.
+const WIZARD_LARGE_SIZES: [(u32, u32); 7] = [
+    (202, 386),
+    (269, 515),
+    (336, 643),
+    (403, 772),
+    (430, 824),
+    (498, 953),
+    (534, 1022),
+];
+
+/// How wide the icon is in the wizard's large picture, of its width, and where its middle is down
+/// it, of its height: a little above halfway, beside the page's text, which starts at the top.
+const LARGE_ICON_WIDTH: f32 = 0.6;
+const LARGE_ICON_MIDDLE: f32 = 0.42;
+
 fn main() -> Result<()> {
     let resources = resources();
     let svg = resources.join("imangoe.svg");
@@ -47,18 +66,24 @@ fn main() -> Result<()> {
     );
     let setup = resources.join("setup");
     fs::create_dir_all(&setup).with_context(|| format!("unable to create {}", setup.display()))?;
-    for side in WIZARD_SMALL_SIDES {
-        let png = setup.join(wizard_small_name(side));
-        let drawn =
-            draw(&tree, side).with_context(|| format!("unable to draw {}", png.display()))?;
+    let small = WIZARD_SMALL_SIDES
+        .iter()
+        .map(|&side| (wizard_small_name(side), draw(&tree, side)));
+    let large = WIZARD_LARGE_SIZES
+        .iter()
+        .map(|&size| (wizard_large_name(size), draw_large(&tree, size)));
+    for (name, drawn) in small.chain(large) {
+        let png = setup.join(name);
+        let drawn = drawn.with_context(|| format!("unable to draw {}", png.display()))?;
         let picture = drawn
             .encode_png()
             .with_context(|| format!("unable to encode {}", png.display()))?;
         fs::write(&png, picture).with_context(|| format!("unable to write {}", png.display()))?;
     }
     println!(
-        "Drew it at {} sizes into {} for the installer's wizard",
+        "Drew it at {} and {} sizes into {} for the installer's wizard",
         WIZARD_SMALL_SIDES.len(),
+        WIZARD_LARGE_SIZES.len(),
         setup.display()
     );
     Ok(())
@@ -76,6 +101,12 @@ fn resources() -> PathBuf {
 /// `setup`.
 fn wizard_small_name(side: u32) -> String {
     format!("wizard-small-{side}.png")
+}
+
+/// The name of the wizard's picture down the left of its last page, `width` by `height` pixels,
+/// in `setup`.
+fn wizard_large_name((width, height): (u32, u32)) -> String {
+    format!("wizard-large-{width}x{height}.png")
 }
 
 /// The drawing an SVG makes, which has to be square.
@@ -109,6 +140,21 @@ fn draw(tree: &usvg::Tree, side: u32) -> Result<Pixmap> {
     let size = tree.size();
     let scale = Transform::from_scale(side as f32 / size.width(), side as f32 / size.height());
     resvg::render(tree, scale, &mut pixmap.as_mut());
+    Ok(pixmap)
+}
+
+/// A picture `width` by `height` pixels, transparent but for the drawing, `LARGE_ICON_WIDTH` of
+/// its width across, in its middle across and with its middle `LARGE_ICON_MIDDLE` of the way
+/// down, on whole pixels.
+fn draw_large(tree: &usvg::Tree, (width, height): (u32, u32)) -> Result<Pixmap> {
+    let mut pixmap = Pixmap::new(width, height).context("a picture of no size")?;
+    let side = (width as f32 * LARGE_ICON_WIDTH).round();
+    let left = ((width as f32 - side) / 2.0).round();
+    let top = (height as f32 * LARGE_ICON_MIDDLE - side / 2.0).round();
+    let size = tree.size();
+    let (scale_x, scale_y) = (side / size.width(), side / size.height());
+    let place = Transform::from_row(scale_x, 0.0, 0.0, scale_y, left, top);
+    resvg::render(tree, place, &mut pixmap.as_mut());
     Ok(pixmap)
 }
 
@@ -204,7 +250,7 @@ mod tests {
         );
         for (side, pixels) in pictures {
             let what = format!("imangoe.ico's {side}-pixel picture");
-            assert_drawn(&what, &tree, side, &pixels);
+            assert_drawn(&what, &pixels, &draw(&tree, side).unwrap());
         }
     }
 
@@ -213,40 +259,47 @@ mod tests {
         let resources = resources();
         let tree = tree(&fs::read_to_string(resources.join("imangoe.svg")).unwrap());
         let setup = resources.join("setup");
+        let small = WIZARD_SMALL_SIDES
+            .iter()
+            .map(|&side| (wizard_small_name(side), draw(&tree, side).unwrap()));
+        let large = WIZARD_LARGE_SIZES
+            .iter()
+            .map(|&size| (wizard_large_name(size), draw_large(&tree, size).unwrap()));
+        let drawn: Vec<(String, Pixmap)> = small.chain(large).collect();
         let mut kept: Vec<String> = fs::read_dir(&setup)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        let mut drawn: Vec<String> = WIZARD_SMALL_SIDES
-            .iter()
-            .map(|&side| wizard_small_name(side))
-            .collect();
+        let mut names: Vec<String> = drawn.iter().map(|(name, _)| name.clone()).collect();
         kept.sort();
-        drawn.sort();
+        names.sort();
         assert_eq!(
-            kept, drawn,
+            kept, names,
             "setup has other pictures than the wizard's are drawn at: run `just icon`, and \
              delete those it doesn't draw"
         );
-        for side in WIZARD_SMALL_SIDES {
-            let name = wizard_small_name(side);
+        for (name, drawing) in drawn {
             let png = Pixmap::decode_png(&fs::read(setup.join(&name)).unwrap()).unwrap();
-            assert_eq!([png.width(), png.height()], [side, side], "{name}");
-            assert_drawn(&format!("setup/{name}"), &tree, side, png.pixels());
+            let sizes = [
+                [png.width(), png.height()],
+                [drawing.width(), drawing.height()],
+            ];
+            assert_eq!(sizes[0], sizes[1], "{name}");
+            assert_drawn(&format!("setup/{name}"), png.pixels(), &drawing);
         }
     }
 
-    /// Checks that `pixels`, of `what`, are the drawing's at `side` pixels square, each
-    /// premultiplied channel within [`TOLERANCE`].
-    fn assert_drawn(what: &str, tree: &usvg::Tree, side: u32, pixels: &[PremultipliedColorU8]) {
-        let drawing = draw(tree, side).unwrap();
+    /// Checks that `pixels`, of `what`, are `drawing`'s, each premultiplied channel within
+    /// [`TOLERANCE`].
+    fn assert_drawn(what: &str, pixels: &[PremultipliedColorU8], drawing: &Pixmap) {
         assert_eq!(pixels.len(), drawing.pixels().len(), "{what}'s size");
+        let width = drawing.width();
         for (at, (kept, drawn)) in pixels.iter().zip(drawing.pixels()).enumerate() {
             let close = channels(*kept)
                 .into_iter()
                 .zip(channels(*drawn))
                 .all(|(kept, drawn)| kept.abs_diff(drawn) <= TOLERANCE);
-            let (x, y) = (at as u32 % side, at as u32 / side);
+            let (x, y) = (at as u32 % width, at as u32 / width);
             assert!(
                 close,
                 "{what} has {kept:?} at ({x}, {y}), where imangoe.svg draws {drawn:?}: run \

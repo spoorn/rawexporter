@@ -45,12 +45,14 @@ DisableReadyPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-; Light or dark as Windows is, with the app's icon in the top corner of its pages, at the size
-; nearest the wizard's. The icon's pictures are transparent around it, so the dark wizard takes them
-; too, which would otherwise show its own.
+; Light or dark as Windows is, with the app's icon in the top corner of its pages and down the left
+; of its last one, at the size nearest the wizard's. The icon's pictures are transparent around it,
+; on the wizard's own color, so the dark wizard takes them too, which would otherwise show its own.
 WizardStyle=modern dynamic
 WizardSmallImageFile=..\crates\app\resources\setup\wizard-small-*.png
 WizardSmallImageFileDynamicDark=..\crates\app\resources\setup\wizard-small-*.png
+WizardImageFile=..\crates\app\resources\setup\wizard-large-*.png
+WizardImageFileDynamicDark=..\crates\app\resources\setup\wizard-large-*.png
 SetupIconFile=..\crates\app\resources\imangoe.ico
 ; imangoe open as the setup is opened by hand: Windows' page asks to close it first.
 CloseApplications=yes
