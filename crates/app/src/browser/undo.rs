@@ -353,12 +353,21 @@ impl Browser {
         if here.is_empty() {
             return;
         }
-        // In the viewer, a photo back in the folder shows, as after Delete and Undo there.
-        if self.viewer.is_some() {
-            if let Some(photo) = here
+        // In the viewer, a photo back in the folder shows, as after Delete and Undo there. Of the
+        // formats of a shot back together, the one in the format the viewer keeps, which it goes
+        // on keeping, so its steps open what they did.
+        if let Some(viewer) = &self.viewer {
+            let kept = viewer.read(cx).kept_format();
+            let photos: Vec<&PathBuf> = here
                 .iter()
-                .find(|path| ImageFormat::from_path(path).is_some())
-            {
+                .filter(|path| ImageFormat::from_path(path).is_some())
+                .collect();
+            let photo = photos
+                .iter()
+                .find(|path| ImageFormat::from_path(path) == kept)
+                .or(photos.first());
+            if let Some(&photo) = photo {
+                self.reopen_format = kept.map(|format| (photo.clone(), format));
                 self.state
                     .update(cx, |state, _| state.open_when_listed(photo.clone()));
             }

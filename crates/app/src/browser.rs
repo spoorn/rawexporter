@@ -47,6 +47,7 @@ use imangoe_core::browse::{
 };
 use imangoe_core::delete::Outcome;
 use imangoe_core::fileops::{self, Found};
+use imangoe_core::format::ImageFormat;
 use imangoe_core::taskbar::Pinning;
 use imangoe_core::thumbnail::ThumbnailCache;
 use imangoe_core::title_bar;
@@ -194,6 +195,9 @@ pub struct Browser {
     viewer_events: Vec<Subscription>,
     /// The version of the contents the viewer last got.
     viewer_contents: u64,
+    /// The photo an undo has the viewer open again once it's listed, with the format the viewer
+    /// kept, which it goes on keeping: a step to a shot opens the format it did before.
+    reopen_format: Option<(PathBuf, ImageFormat)>,
     /// Where deleted photos go, the clipboard and Explorer.
     system: System,
     /// Finds out whether photos to delete would go to the Recycle Bin, before the dialog asks, or
@@ -391,6 +395,7 @@ impl Browser {
             viewer: None,
             viewer_events: Vec::new(),
             viewer_contents: 0,
+            reopen_format: None,
             system,
             deleting: None,
             renaming: None,
@@ -604,6 +609,11 @@ impl Browser {
             return;
         };
         photo.set_by_shot(settings.step_by_shot);
+        // Opened again by an undo, it steps to the format the viewer kept then.
+        let reopened = self.reopen_format.take();
+        if let Some((_, format)) = reopened.filter(|(reopened, _)| reopened == path) {
+            photo.keep_format(format);
+        }
         self.viewer_contents = state.contents_version();
         // Quick pictures larger than the window aren't worth having.
         let window_size = window.viewport_size();
@@ -7413,6 +7423,46 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn undoing_a_delete_in_the_viewer_keeps_the_format_steps_open(cx: &mut TestAppContext) {
+        let dir = three_shots();
+        let bin = TestBin::new();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        let window_size = size(px(1000.), px(700.));
+        let (window, _) = open_window_with(dir.path(), None, bin.clone(), window_size, cx);
+        // Entries: DSC00001.jpg, DSC00001.png, DSC00002.png, DSC00003.jpg, DSC00003.png. The last
+        // PNG is opened, and its shot deleted, the JPEG listed first: the name before shows.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 4_usize), cx)
+        });
+        delete_and_press("enter", window, cx);
+        assert_eq!(bin.recycled(), ["DSC00003.jpg", "DSC00003.png"]);
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+
+        // Both come back, and the PNG shows again, not the JPEG listed before it: steps go on
+        // opening PNGs.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.png");
+        act(window, cx, |window, cx| window.press("home", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
+
+        // Stepping JPEGs, the name without one shows its PNG. Deleted and back, that shows again,
+        // and steps still open JPEGs.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+        delete_and_press("enter", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.jpg");
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.jpg");
+    }
+
+    #[gpui_kit::test]
     fn undoing_move_by_format_moves_the_photos_back_and_removes_the_folders_it_made(
         cx: &mut TestAppContext,
     ) {
@@ -9213,6 +9263,36 @@ mod tests {
         act(window, cx, |window, cx| window.press("escape", cx));
         assert!(!editing(&browser, cx));
         assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_edited_alone_stays_the_one_edited_when_it_goes(cx: &mut TestAppContext) {
+        let dir = pair();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        let (window, browser) = open_window(dir.path(), None, cx);
+        // Entries: Selects, DSC00001.ARW, DSC00001.HIF, DSC00002.png. The HIF is edited alone.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 2_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        assert!(editing(&browser, cx));
+
+        // The HIF goes, as through another window, and the folder is listed again: the edit stays
+        // of the HIF, which the viewer says is gone, rather than moving to the ARW stepping by
+        // shot would show in its place.
+        fs::remove_file(dir.path().join("DSC00001.HIF")).unwrap();
+        act(window, cx, |_, cx| {
+            let tree = browser.read(cx).tree.clone();
+            let drive = vec![dir.path().to_path_buf()];
+            tree.update(cx, |_, cx| cx.emit(FolderTreeEvent::DrivesChanged(drive)));
+        });
+        assert!(editing(&browser, cx));
+        assert_eq!(open_photo(&browser, cx), dir.path().join("DSC00001.HIF"));
+        assert_eq!(
+            label("notice", window, cx),
+            "This photo is no longer in the folder."
+        );
     }
 
     #[gpui_kit::test]

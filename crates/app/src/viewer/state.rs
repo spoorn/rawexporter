@@ -144,6 +144,9 @@ pub struct ViewerState {
     /// The format a step to a shot opens, when the shot has a photo in it: that of the photo
     /// opened, stepped to photo by photo, or made the one open side by side.
     format: Option<ImageFormat>,
+    /// The photo open stays the one open, gone or not: another of its name doesn't take its
+    /// place, as while it's edited alone.
+    held: bool,
     /// The photo open: the one opened, or the one of the shot stepped to.
     path: PathBuf,
     /// The current shot's index, or its former place if it went away.
@@ -175,6 +178,7 @@ impl ViewerState {
             side_by_side,
             by_shot: false,
             format: ImageFormat::from_path(path),
+            held: false,
             path: path.to_owned(),
             index: 0,
             sizes: HashMap::new(),
@@ -225,13 +229,37 @@ impl ViewerState {
         self.regroup();
     }
 
+    /// The format a step to a shot opens, when the shot has a photo in it.
+    pub fn kept_format(&self) -> Option<ImageFormat> {
+        self.format
+    }
+
+    /// Has steps to a shot open its photo in `format`, whatever the photo open's format, as
+    /// the viewer did before it was opened again.
+    pub fn keep_format(&mut self, format: ImageFormat) {
+        self.format = Some(format);
+    }
+
+    /// Holds the photo open, with `held`, as while it's edited alone: should it go, no other
+    /// photo of its name takes its place, as one otherwise does side by side or stepping by shot.
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
+    }
+
     /// Puts the photos in what's stepped through again, after either way of stepping changed,
-    /// keeping the photo open.
+    /// keeping the photo open, or if it went, its place among the others.
     fn regroup(&mut self) {
+        // A photo gone was before the first photo of what Next would open, or past the end.
+        let next = self
+            .shots
+            .get(self.index)
+            .map_or(self.photos.len(), |shot| shot[0]);
         self.shots = shots(&self.keys, self.steps_by_shot());
-        if let Some(index) = self.shot_of(&self.path) {
-            self.index = index;
-        }
+        self.index = match self.shot_of(&self.path) {
+            Some(index) => index,
+            // After every shot whose first photo comes before that one.
+            None => self.shots.iter().filter(|shot| shot[0] < next).count(),
+        };
         self.forget_others();
         self.relayout();
     }
@@ -369,8 +397,8 @@ impl ViewerState {
 
     /// A refresh or re-sort keeps the current photo by path. If it disappeared, side by side or
     /// stepping by shot, another photo of its name takes its place, fitted: the one a step there
-    /// would open. Otherwise its old place is kept: Next takes the shot that moved into that slot,
-    /// Previous the one before it.
+    /// would open, unless the photo is held. Otherwise its old place is kept: Next takes the shot
+    /// that moved into that slot, Previous the one before it.
     pub fn update_entries(&mut self, entries: &[Entry]) {
         self.photos = photo_paths(entries);
         self.keys = self.photos.iter().map(|photo| shot_key(photo)).collect();
@@ -378,6 +406,7 @@ impl ViewerState {
         if let Some(index) = self.shot_of(&self.path) {
             self.index = index;
         } else if self.steps_by_shot()
+            && !self.held
             && let Some(index) = self.shot_named(&shot_key(&self.path))
         {
             self.index = index;
@@ -1781,5 +1810,70 @@ mod tests {
         state.set_side_by_side(false);
         assert_eq!(state.shot(), paths(&["DSC2.HIF"]));
         assert_eq!(state.position(), Some((2, 2)));
+    }
+
+    #[test]
+    fn switching_how_it_steps_after_the_photo_went_keeps_its_place() {
+        let listing = entries(&["A.ARW", "A.HIF", "B.jpg", "C.jpg"]);
+        let mut state = ViewerState::open(&listing, Path::new("B.jpg"), false).unwrap();
+        state.update_entries(&entries(&["A.ARW", "A.HIF", "C.jpg"]));
+        assert_eq!(state.position(), None);
+        assert_eq!(state.destination(Step::Next), Some(Path::new("C.jpg")));
+
+        // By shot, its place is still between A's photos and C.
+        state.set_by_shot(true);
+        assert_eq!(state.destination(Step::Next), Some(Path::new("C.jpg")));
+        assert_eq!(state.destination(Step::Previous), Some(Path::new("A.ARW")));
+        // So it is photo by photo again, and side by side.
+        state.set_by_shot(false);
+        assert_eq!(state.destination(Step::Next), Some(Path::new("C.jpg")));
+        assert_eq!(state.destination(Step::Previous), Some(Path::new("A.HIF")));
+        state.set_side_by_side(true);
+        assert_eq!(state.destination(Step::Next), Some(Path::new("C.jpg")));
+        assert_eq!(state.destination(Step::Previous), Some(Path::new("A.ARW")));
+
+        // Past the last photo, it stays past it.
+        let mut state = ViewerState::open(&listing, Path::new("C.jpg"), false).unwrap();
+        state.update_entries(&entries(&["A.ARW", "A.HIF", "B.jpg"]));
+        state.set_by_shot(true);
+        assert_eq!(state.destination(Step::Next), None);
+        assert_eq!(state.destination(Step::Previous), Some(Path::new("B.jpg")));
+    }
+
+    #[test]
+    fn a_photo_held_isnt_replaced_by_another_of_its_name() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF", "DSC2.ARW"]);
+        let (arw, hif) = (Path::new("DSC1.ARW"), Path::new("DSC1.HIF"));
+        let mut state = ViewerState::open(&listing, hif, false).unwrap();
+        state.set_by_shot(true);
+        state.hold(true);
+
+        // Gone, it stays the photo open, as an edit of it alone is of it.
+        state.update_entries(&entries(&["DSC1.ARW", "DSC2.ARW"]));
+        assert_eq!(state.path(), hif);
+        assert_eq!(state.position(), None);
+        assert!(state.shot().is_empty());
+        // Next goes to what took its place in the folder.
+        assert_eq!(state.destination(Step::Next), Some(arw));
+
+        // Back, it's open again; let go, another of its name takes its place once it's gone.
+        state.update_entries(&listing);
+        assert_eq!(state.position(), Some((1, 2)));
+        state.hold(false);
+        state.update_entries(&entries(&["DSC1.ARW", "DSC2.ARW"]));
+        assert_eq!(state.path(), arw);
+    }
+
+    #[test]
+    fn a_format_kept_is_what_steps_open_whatever_the_photo_open() {
+        let listing = entries(&["DSC1.ARW", "DSC2.ARW", "DSC2.HIF"]);
+        let mut state = ViewerState::open(&listing, Path::new("DSC1.ARW"), false).unwrap();
+        state.set_by_shot(true);
+        assert_eq!(state.kept_format(), Some(ImageFormat::Arw));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
+
+        state.keep_format(ImageFormat::Heif);
+        assert_eq!(state.path(), Path::new("DSC1.ARW"));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.HIF")));
     }
 }

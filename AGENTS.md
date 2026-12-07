@@ -589,7 +589,9 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   result: renames through `renamed`, a folder moved through `follow_moved`,
   what's gone through `forget_deleted`, and what came back by listing the
   open folder again with it selected (`refresh_selecting_all`), or in the
-  viewer, opening the photo that came back (`open_when_listed`). The browser
+  viewer, opening the photo that came back (`open_when_listed`): of a shot's
+  formats back together, the one in the format the viewer keeps, which the
+  viewer opened again goes on keeping (`reopen_format`). The browser
   stays in its folder, unless that folder went: then it goes up to the
   nearest folder above it that the action didn't remove too.
 - `folder_tree.rs`, `path_bar.rs`, `toolbar.rs` and `status_bar.rs`: the
@@ -651,7 +653,11 @@ in `crates/app/src/viewer/`:
   shown alone. `whole_shot` is what the commands for the photos shown take:
   the shot, side by side or stepping by shot, whether its photos are shown or
   not, or else the photo open. Either way too, a photo gone from the listing
-  gives way to the one of its name a step there would open.
+  gives way to the one of its name a step there would open, unless it's held
+  (`hold`), as while it's edited alone. `kept_format` and `keep_format` read
+  and set the format kept, for the viewer an undo opens again. Switching
+  either way of stepping while the photo open is gone keeps its place among
+  the others (`regroup`), counted by the first photo of each shot.
 - `pictures.rs`: making a photo's pictures in the background, `wanted`,
   which decides what to make next for a photo shown, `wanted_ahead`, what to
   make ahead for the photos next to them, and `best`, which picks the one to
@@ -831,7 +837,9 @@ browser select the photo of its name that takes the place of one gone;
 shown alone, that one wasn't shown, so what was on screen stays there
 (`stale`) until it has a picture, as through a step.
 `toggle_step_by_shot` turns Step by Shot on or off, with the setting, but
-not side by side or while editing.
+not side by side or while editing. While a photo is edited alone, the state
+holds it (`hold_edited_photo`), so an edit never moves to another format of
+its name: gone, the photo says so, as photo by photo.
 
 While editing, the viewer holds an `Editing`: the panel, the looks strip and
 the looks' thumbnails, made together in `start_editing`, the name of the look
@@ -2232,10 +2240,11 @@ mean rewriting `crates/app`.
 - In the viewer, the file commands' keys act on the photo open (Copy, Copy
   as JPEG, Rename…, Properties, Photo Details…) or on the photos shown, or
   stepping by shot, every photo of the name (the others), and its right-click
-  menu, on the photo under the pointer, has them with Fit to Window, 100%,
-  Formats Side by Side, Full Screen and Close Photo. Ctrl+C copies the photo
-  open there, with its picture. A photo renamed stays on screen under its new
-  name; one moved away goes, as a deleted one does.
+  menu has them with Fit to Window, 100%, Formats Side by Side, Full Screen
+  and Close Photo: those for the photo open act on the photo under the
+  pointer, the others as their keys do. Ctrl+C copies the photo open there,
+  with its picture. A photo renamed stays on screen under its new name; one
+  moved away goes, as a deleted one does.
 - The camera writes RAW+HEIF pairs with the same base name (`DSC01234.ARW`,
   `DSC01234.HIF`). Keep it possible to treat a pair as one item later, by
   `shot_key` in `core`, as the viewer's Formats Side by Side, Step by Shot

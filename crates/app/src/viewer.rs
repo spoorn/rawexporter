@@ -72,6 +72,7 @@ use gpui_kit::{
     Window, black, canvas, div, point, px, size, white,
 };
 use imangoe_core::browse::Entry;
+use imangoe_core::format::ImageFormat;
 use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
 
 use crate::browser::{Job, job_status, notice};
@@ -542,6 +543,11 @@ impl Viewer {
     /// Whether stepping goes from one name to the next: with Step by Shot, or side by side.
     pub fn steps_by_shot(&self) -> bool {
         self.state.steps_by_shot()
+    }
+
+    /// The format a step to a name opens, where the name has a photo in it.
+    pub fn kept_format(&self) -> Option<ImageFormat> {
+        self.state.kept_format()
     }
 
     /// Whether the photos shown are still in the folder, for the file commands. Those that change
@@ -1102,11 +1108,20 @@ impl Viewer {
             counting: None,
             _subscriptions: subscriptions,
         });
+        self.hold_edited_photo();
         if side_by_side != shot {
             self.show_side_by_side(shot, cx);
         }
         self.update_grading(cx);
         cx.notify();
+    }
+
+    /// Holds the photo open while it's edited alone: should it go, as through another window,
+    /// another format of its name doesn't take its place, as the edit is of that photo. Editing
+    /// the whole shot, or not editing, one does.
+    fn hold_edited_photo(&mut self) {
+        let alone = self.editing.as_ref().is_some_and(|editing| !editing.shot);
+        self.state.hold(alone);
     }
 
     /// Goes from editing the photo alone to editing the whole shot, with `shot`, or back to the
@@ -1126,6 +1141,7 @@ impl Viewer {
         if let Some(editing) = &mut self.editing {
             editing.shot = shot;
         }
+        self.hold_edited_photo();
         self.show_side_by_side(shot, cx);
         // What was graded of the photos no longer shown goes.
         self.prune_graded();
@@ -1230,6 +1246,7 @@ impl Viewer {
         let Some(editing) = self.editing.take() else {
             return;
         };
+        self.hold_edited_photo();
         let images = editing
             .thumbnails
             .update(cx, |thumbnails, _| thumbnails.take_images());

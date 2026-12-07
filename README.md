@@ -307,10 +307,13 @@ Explorer, so portraits show as large as landscapes, and View > 3:2 Thumbnails
 goes back. The slider on the toolbar makes the thumbnails larger or smaller,
 and so does the mouse wheel over them with Ctrl held, as in Explorer, or two
 fingers on a touchpad. In the viewer, right-click a photo for the same file
-commands, which then act on the photo under the pointer, side by side too,
-along with Fit to Window, 100%, Edit Photo, Edit Whole Shot, Formats Side by
-Side, Full Screen and Close Photo; Cut and Paste are the folder's. Ctrl+C
-there copies the photo shown, with its picture.
+commands, along with Fit to Window, 100%, Edit Photo, Edit Whole Shot, Formats
+Side by Side, Full Screen and Close Photo; Cut and Paste are the folder's.
+Copy, Copy as JPEG, Rename…, Properties and Photo Details… act on the photo
+under the pointer, side by side too. Delete…, Move to…, Copy to…, Copy Path
+and Show in Explorer act on the photo shown, or side by side or stepping by
+shot, on every format of its name. Ctrl+C there copies the photo shown, with
+its picture.
 
 `AGENTS.md` describes the goal, the layout and the conventions.
 
