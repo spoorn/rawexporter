@@ -339,3 +339,38 @@ Ways to do it:
 
 To decide: from which zoom pixels show as squares, and whether it's a
 setting.
+
+## Pin to Start through package identity
+
+Help > Pin to Taskbar, and the installer's tick, pin the app to the taskbar,
+but nothing pins it to Start: the user right-clicks it in Start's list of
+apps.
+
+What's known:
+
+- An app asks to be pinned to Start through `StartScreenManager`
+  (`RequestAddAppListEntryAsync`), which takes the request only from an app
+  with package identity. Unlike `TaskbarManager`, it has nothing for a
+  desktop app known by its AppUserModelID alone.
+- A desktop app gets package identity from a sparse package: an MSIX that
+  names the exe and installs nothing of its own, registered with the folder
+  the exe is in (`Add-AppxPackage -Register ... -ExternalLocation`). Windows
+  takes it only signed with a certificate the PC trusts: one of the user's
+  own, added to the machine's Trusted People once, as an administrator, or
+  one bought from a certificate authority.
+- The exe's manifest has to name the package (its `msix` element: the
+  publisher, the package's name and the app's ID in it). GPUI embeds a
+  manifest of its own (`gpui-pre`'s `windows-manifest` feature, on by default,
+  which GPUI Kit gives the app no way to turn off), so the element would be
+  merged in after linking, with the Windows SDK's `mt.exe`.
+- The package's app gets an entry of its own in Start, besides the
+  installer's shortcut, and an app ID of its own, the package's: Pin to
+  Taskbar and Open with, which go by `Spoorn.Imangoe`, would go by that.
+
+Ways to do it:
+
+1. A sparse package the installer registers, signed with the user's own
+   certificate, with Help > Pin to Start asking `StartScreenManager` as Pin to
+   Taskbar asks `TaskbarManager`, and the installer's Start menu shortcut
+   dropped for the package's entry.
+2. The whole app packaged as an MSIX, in place of the Inno Setup installer.
