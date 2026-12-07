@@ -1197,6 +1197,21 @@ Update this section as code moves:
   (`setup/wizard-large-*.png`), on the wizard's own color, the dark wizard's
   too (`WizardSmallImageFileDynamicDark`, `WizardImageFileDynamicDark`),
   which would otherwise show Inno's own.
+- `installer/local-deploy.ps1`: makes the setup, for `just installer` and,
+  with `-Open`, `just local-deploy`, in Windows PowerShell 5.1, the one every
+  Windows has, so it's ASCII: 5.1 reads a UTF-8 file without a byte order
+  mark in the ANSI code page. It finds `ISCC.exe` through `ISCC`, the PATH,
+  Inno Setup's key under Installed apps, for the user or everyone, or Program
+  Files, and passes the commit (`-Build`) as `--define=AppBuild=`. With
+  `-Open`, it stops first if the installed imangoe is open, found by its exe's
+  path under the setup's key (`InstallLocation`), so `just dev` and `just
+  release` don't count; makes the setup uncompressed (`--no-compression`);
+  opens it with its log in `target\installer\imangoe-setup.log`; waits for it
+  alone (`WaitForExit`: `Start-Process -Wait` would wait for the app its last
+  page launches too); and says how it went by its exit code, 2 and 5 being a
+  cancel. It sets no `$ErrorActionPreference = 'Stop'`: run with its output
+  redirected, as from WSL, 5.1 takes each line a program writes to stderr for
+  an error.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -2451,9 +2466,13 @@ JRSoftware.InnoSetup.7 --exact` installs for the user, in
 `target\installer\imangoe-setup.exe` from `installer\imangoe.iss` once the
 release build is there: `ISCC installer\imangoe.iss`, about 7 seconds for a
 setup of 10 MB, or with `-nc`, uncompressed, about 3 seconds for one of 42 MB,
-and `/DAppBuild=...` for the commit. Compiling touches nothing outside
-`target\installer`; running the setup installs the app, which is the user's to
-do, as it opens a wizard and changes their Start menu and Explorer.
+and `/DAppBuild=...` for the commit. `just installer` builds the release build
+and makes the compressed setup, with the commit `git describe --always
+--dirty` gives, through `installer/local-deploy.ps1`; `just local-deploy`
+makes it uncompressed and opens it. Compiling touches nothing outside
+`target\installer`, so an agent may run `just installer`; running the setup
+installs the app, which is the user's to do, as it opens a wizard and changes
+their Start menu and Explorer, so `just local-deploy` is the user's.
 
 Running the app opens a window. Check UI behavior with GPUI Kit's headless
 test windows, and ask before launching the app for a visual check. For such a

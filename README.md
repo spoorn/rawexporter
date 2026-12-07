@@ -319,7 +319,10 @@ With [just](https://just.systems) installed, `just dev` builds and runs the
 debug build and `just release` the optimized one, from a Windows terminal or
 from WSL. Either way the app is built and opens on Windows: from WSL, the
 `justfile` calls Windows' cargo through `cmd.exe`. `just clean` deletes the
-build artifacts, as `cargo clean` does.
+build artifacts, as `cargo clean` does. `just local-deploy` builds the
+optimized build and opens its setup, to install it, and `just installer` makes
+the setup alone, in `target\installer`; both take Inno Setup 7
+(`winget install --id JRSoftware.InnoSetup.7 --exact`).
 
 Given a photo, a folder or a drive, the app opens there: a folder in the
 browser, and a photo in the viewer, with its folder behind it, as in
