@@ -319,10 +319,8 @@ With [just](https://just.systems) installed, `just dev` builds and runs the
 debug build and `just release` the optimized one, from a Windows terminal or
 from WSL. Either way the app is built and opens on Windows: from WSL, the
 `justfile` calls Windows' cargo through `cmd.exe`. `just clean` deletes the
-build artifacts, as `cargo clean` does. `just local-deploy` builds the
-optimized build and opens its setup, to install it, and `just installer` makes
-the setup alone, in `target\installer`; both take Inno Setup 7
-(`winget install --id JRSoftware.InnoSetup.7 --exact`).
+build artifacts, as `cargo clean` does. `just local-deploy` installs the app,
+and `just installer` makes its setup: see [Install](#install).
 
 Given a photo, a folder or a drive, the app opens there: a folder in the
 browser, and a photo in the viewer, with its folder behind it, as in
@@ -360,12 +358,72 @@ saves, and the setting changed last is the one kept; a window shows what the
 others changed the next time it's opened. Thumbnails are kept in
 `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
 theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
-the keys. Help > Pin to Taskbar has Windows ask whether to pin the app to the
-taskbar; Windows takes the request only from the installed app, which has a
-Start menu entry, on a build of Windows from 2026 or later, so elsewhere the
-item is greyed out, as it is once the app is pinned. The installer's last page
-has a tick for the same, Pin imangoe to the taskbar, ticked for a first
-install: the app asks Windows as it opens, then or the next time it's started.
+the keys.
+
+## Install
+
+imangoe installs for you alone, without asking for an administrator, in
+`%LOCALAPPDATA%\Programs\imangoe`, from a setup made with
+[Inno Setup](https://jrsoftware.org/isinfo.php) 7. Install Inno Setup once:
+
+```powershell
+winget install --id JRSoftware.InnoSetup.7 --exact
+```
+
+Then build the app and install it, from a Windows terminal or WSL:
+
+```bash
+just local-deploy
+```
+
+It builds the optimized build, makes its setup and opens it. The first time,
+the setup asks where to install the app; after that, it installs over it, in
+the same folder, with the options ticked as they were, and your settings and
+looks stay as they are. Run it again after a change to install the new build
+the same way: once nothing needs building, the setup opens in seconds. If the
+installed imangoe is open, `just local-deploy` stops and says so, for you to
+close it first; builds started with `just dev` or `just release` don't count.
+Opened by hand while imangoe is open, the setup offers to close it. Installed
+apps, in Windows' Settings, shows the version with the commit it was built
+from, as `0.1.0+fd72137`, ending in `-dirty` when the build had changes not
+committed yet. `just installer` makes the setup without opening it,
+compressed to about 10 MB, as `target\installer\imangoe-setup.exe`, to install
+on another PC.
+
+The setup's options:
+
+- A desktop shortcut, off at first. The Start menu entry is always made, and
+  the Run box (Win+R) finds `imangoe`.
+- Open with, on at first: Explorer offers imangoe in Open with for ARW, HIF,
+  HEIF, HEIC, JPEG and PNG photos, one at a time, and it opens the photo in
+  the viewer, with its folder behind it. Settings > Apps > Default apps lists
+  imangoe, where you can make it the app that opens them on a double-click;
+  the setup never makes it the default itself.
+- Browse with imangoe, on at first: on a folder, in a folder's empty space,
+  and on a drive, such as a camera's card, it opens the app there. On Windows
+  11 it's under Show more options.
+- On the last page, Launch imangoe, and Pin imangoe to the taskbar, which is
+  ticked for a first install only. With that ticked, the app asks Windows to
+  pin it as it opens, then or the next time it starts, and Windows asks you;
+  Help > Pin to Taskbar does the same at any time. Windows takes the request
+  on a build from 2026 or later, and only from the installed app: on an
+  earlier build the setup leaves the tick out, and the menu item is greyed
+  out there, in builds that aren't installed, and once the app is pinned.
+  Nothing can ask Windows to pin the app to Start: right-click it in Start's
+  list of apps instead.
+
+An option unticked when installing again removes what it added the time
+before.
+
+Each time the app is opened, from Start, Explorer or the Run box, it opens a
+window of its own, beside any already open. Their settings combine: each
+window saves only what was changed in it, as said above.
+
+To uninstall, use Settings > Apps > Installed apps. That removes the app, its
+shortcuts, what it added to Explorer, its thumbnails and the JPEGs Copy as
+JPEG left to paste; other apps' file types stay as they were. Your settings
+and looks, in `%APPDATA%\imangoe`, stay for an install to come: delete that
+folder to remove them too.
 
 ## Layout
 
@@ -375,6 +433,8 @@ install: the app asks Windows as it opens, then or the next time it's started.
 - `crates/app` (`imangoe`): the desktop app, built on GPUI Kit.
 - `tools/icon` (`imangoe-icon`): draws the app's icon from its SVG into the
   ICO the executable takes and the pictures the installer shows.
+- `installer`: the setup's Inno Setup script, and the PowerShell script
+  `just local-deploy` and `just installer` make the setup with.
 
 ## The former command-line tool
 

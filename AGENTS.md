@@ -34,10 +34,13 @@ at each size Windows shows it, and Help > Pin to Taskbar has Windows ask the
 user to pin the installed app. An Inno Setup installer installs it for the
 user, with a Start menu entry, Open with for its photos and Browse with
 imangoe on folders and drives in Explorer, and on its last page a tick that
-has the app ask to be pinned as it opens. All four formats get thumbnails,
-which are kept on disk, so a folder shown before shows them at once. The
-Details table also shows each image's dimensions and date taken, the tree
-follows cards put in and taken out, and the browser opens the way it was
+has the app ask to be pinned as it opens: `just local-deploy` builds the
+working tree's release build and opens its setup, to install it over the
+install there. Several windows of the app may be open at once, each a process
+of its own, and each saves only the settings changed in it. All four formats
+get thumbnails, which are kept on disk, so a folder shown before shows them at
+once. The Details table also shows each image's dimensions and date taken, the
+tree follows cards put in and taken out, and the browser opens the way it was
 left, or on what its command line names: a folder or drive, or a photo in
 the viewer with its folder behind it. The tree lists each folder's files
 under its folders, every file, and highlights the entry selected in the

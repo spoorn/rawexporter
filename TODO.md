@@ -340,6 +340,36 @@ Ways to do it:
 To decide: from which zoom pixels show as squares, and whether it's a
 setting.
 
+## A log of the installed app's panics
+
+A panic in the installed app ends it without a word: the window goes, and
+nothing says why or where.
+
+What's known:
+
+- Release builds are Windows programs without a console
+  (`windows_subsystem = "windows"` in `crates/app/src/main.rs`), so what they
+  write to stderr, a panic's message included, goes nowhere. Debug builds
+  print it to the terminal that started them.
+- A release build's function names are in its PDB, beside the build in
+  `target\release\imangoe.pdb` (4 MB with `strip = true`), which the setup
+  doesn't install: a backtrace of the installed app would have addresses
+  alone once that build's PDB is gone.
+- GPUI reports its own errors through the `log` crate, and the app sets no
+  logger, so those go nowhere in either build.
+
+Ways to do it:
+
+1. A panic hook (`std::panic::set_hook`) that appends the message, where it
+   happened and a backtrace to a log in `%LOCALAPPDATA%\imangoe\logs`, kept
+   small, and a notification at the next start that offers to show it. The
+   uninstaller would remove the folder, as it does the thumbnails.
+2. A logger for the `log` crate writing to the same file, warnings and errors
+   alone in a release build, so GPUI's errors are there too.
+3. Function names in the backtrace: the setup installs the PDB beside the
+   exe, or `just local-deploy` keeps each build's, to read the addresses with
+   later.
+
 ## Pin to Start through package identity
 
 Help > Pin to Taskbar, and the installer's tick, pin the app to the taskbar,
