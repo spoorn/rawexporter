@@ -3,11 +3,13 @@
 //!
 //! A [`Grade`] holds every setting of the panel; the default changes nothing. An [`Edit`] is a
 //! look at an amount, with the panel's settings on top: a built-in look is a grade of its own,
-//! and a look the user saved the grades of the edit it was saved from, applied in turn. A
-//! [`Pipeline`] works out what each color becomes under an edit: through a [`Lut`] for the
-//! picture on screen, which is quick, or pixel by pixel for a JPEG, which is exact. Vignette and
-//! grain, which depend on where a pixel is, come after either. A grade goes to and from JSON with
-//! `serde`, as the app keeps the looks the user saves.
+//! and a look the user saved the grades of the edit it was saved from, applied in turn. It has
+//! the photo's [`Geometry`] too: how it's turned, mirrored and cropped, which a look never
+//! carries. A [`Pipeline`] works out what each color becomes under an edit: through a [`Lut`]
+//! for the picture on screen, which is quick, or pixel by pixel for a JPEG, which is exact.
+//! Vignette and grain, which depend on where a pixel is in the frame, the photo turned and
+//! cropped, come after either. A grade goes to and from JSON with `serde`, as the app keeps the
+//! looks the user saves.
 //!
 //! Each color goes through these in order: white balance, in linear light; exposure, contrast,
 //! highlights and shadows, on its luminance, keeping its hue and saturation; the color mixer, the
@@ -25,6 +27,7 @@ mod stage;
 
 use serde::{Deserialize, Serialize};
 
+use crate::geometry::Geometry;
 use crate::parallel;
 
 pub use looks::{GROUPS, Look, looks};
@@ -401,7 +404,8 @@ impl Grade {
     }
 }
 
-/// What the edit panel says: a look at an amount, and the panel's own settings on top of it.
+/// What the edit panel says: a look at an amount, the panel's own settings on top of it, and how
+/// the photo is turned, mirrored and cropped.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Edit {
     /// The look picked, as it's made: the grades it applies in turn, none without a look. A
@@ -411,6 +415,8 @@ pub struct Edit {
     pub amount: f32,
     /// The panel's own settings.
     pub settings: Grade,
+    /// How the photo is turned, mirrored and cropped: the frame the colors are worked out in.
+    pub geometry: Geometry,
 }
 
 impl Edit {
@@ -420,6 +426,7 @@ impl Edit {
             look: vec![look],
             amount: 1.0,
             settings: Grade::default(),
+            geometry: Geometry::default(),
         }
     }
 
@@ -433,8 +440,9 @@ impl Edit {
             .collect()
     }
 
-    /// Its grades as a look of their own, which at 100% does what it does: the look's at its
-    /// amount, unless that's 0, and the panel's settings, unless they change nothing.
+    /// Its grades as a look of their own, which at 100% does what it does to the colors: the
+    /// look's at its amount, unless that's 0, and the panel's settings, unless they change
+    /// nothing. The geometry stays with the photo.
     pub fn as_look(&self) -> Vec<Grade> {
         let look = self.look.iter().filter(|_| self.amount != 0.0);
         let settings = (self.settings != Grade::default()).then_some(&self.settings);
@@ -651,7 +659,7 @@ mod tests {
         let again = Edit {
             look: saved,
             amount: 1.0,
-            settings: Grade::default(),
+            ..Edit::default()
         };
         assert_eq!(
             Pipeline::new(&again).color([0.3, 0.5, 0.7]),
@@ -805,6 +813,7 @@ mod tests {
             look: vec![look],
             amount: 0.0,
             settings: settings.clone(),
+            ..Edit::default()
         };
         let shaded = |pipeline: &Pipeline| {
             let mut pixels = vec![128_u8; 64 * 48 * 4];

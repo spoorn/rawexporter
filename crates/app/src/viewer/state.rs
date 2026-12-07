@@ -11,6 +11,11 @@
 //! With Step by Shot on, the photo shows alone, and stepping goes from shot to shot as side by
 //! side does. Either way, a step opens the shot's photo in the format kept, that of the photo
 //! opened or stepped to photo by photo, or the shot's first photo when it has none in that format.
+//!
+//! While it's edited, the photo may be turned, mirrored and cropped: the zoom fits, places and
+//! pans its frame, the part shown, turned, as [`ViewerState::set_frame`] says, while the pictures
+//! made of it are still of the whole photo, upright, as large as the frame needs them. The crop
+//! tool keeps room around the frame for its handles.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
@@ -18,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, shot_key};
 use imangoe_core::format::ImageFormat;
+use imangoe_core::geometry::Geometry;
 
 /// Longest side the Windows renderer can upload in one texture.
 const MAX_TEXTURE_SIDE: u32 = 16_384;
@@ -118,11 +124,15 @@ struct Viewport {
     width: f64,
     height: f64,
     display_scale: f64,
+    /// The room Fit keeps clear on each side, in logical pixels.
+    margin: f64,
 }
 
 impl Viewport {
     fn fit(self, (width, height): (u32, u32)) -> f64 {
-        let logical_scale = (self.width / f64::from(width)).min(self.height / f64::from(height));
+        let room = |length: f64| (length - 2.0 * self.margin).max(1.0);
+        let logical_scale =
+            (room(self.width) / f64::from(width)).min(room(self.height) / f64::from(height));
         (logical_scale * self.display_scale).min(1.0)
     }
 }
@@ -162,6 +172,12 @@ pub struct ViewerState {
     /// Displacement of the photo's center from the viewport's center, in original photo
     /// pixels. A resize or DPI change thus keeps the same photo pixel at the center.
     pan: (f64, f64),
+    /// How the photos shown are turned, mirrored and cropped, as they're edited: the zoom fits
+    /// their frames.
+    geometry: Geometry,
+    /// The room Fit keeps around the photos in their cells, in logical pixels, as for the crop's
+    /// handles.
+    margin: f64,
 }
 
 impl ViewerState {
@@ -186,9 +202,36 @@ impl ViewerState {
             viewport: None,
             zoom: Zoom::Fit,
             pan: (0.0, 0.0),
+            geometry: Geometry::default(),
+            margin: 0.0,
         };
         state.index = state.shot_of(path)?;
         Some(state)
+    }
+
+    /// Shows the photos turned, mirrored and cropped as `geometry` says, with `margin` logical
+    /// pixels kept clear around them at Fit. A frame of another shape or size starts at Fit.
+    /// Says whether anything changed.
+    pub fn set_frame(&mut self, geometry: Geometry, margin: f64) -> bool {
+        let margin = if margin.is_finite() {
+            margin.max(0.0)
+        } else {
+            0.0
+        };
+        if geometry == self.geometry && margin == self.margin {
+            return false;
+        }
+        self.geometry = geometry;
+        self.margin = margin;
+        self.zoom = Zoom::Fit;
+        self.pan = (0.0, 0.0);
+        self.relayout();
+        true
+    }
+
+    /// The frame of a photo of the upright size `size`: as it shows, turned and cropped.
+    fn frame_of(&self, size: (u32, u32)) -> (u32, u32) {
+        self.geometry.frame(size)
     }
 
     pub fn path(&self) -> &Path {
@@ -311,7 +354,9 @@ impl ViewerState {
         }
         // Worked out with the photo open before, which the new one is drawn in.
         let before = self.logical_scale();
-        let scale = self.size_of(path).and_then(|size| self.scale_for(size));
+        let scale = self
+            .size_of(path)
+            .and_then(|size| self.scale_for(self.frame_of(size)));
         self.path = path.to_owned();
         // Steps open its format from now on.
         self.format = ImageFormat::from_path(path);
@@ -372,9 +417,16 @@ impl ViewerState {
         self.shots.iter().position(|shot| self.keys[shot[0]] == key)
     }
 
-    /// The upright size of the photo the zoom follows: the one open, or if its size can't be
-    /// read, the first of the others shown whose size can.
+    /// The size of the frame of the photo the zoom follows, as it shows, turned and cropped as
+    /// it's edited: the one open, or if its size can't be read, the first of the others shown
+    /// whose size can.
     pub fn dimensions(&self) -> Option<(u32, u32)> {
+        self.whole_dimensions().map(|size| self.frame_of(size))
+    }
+
+    /// The upright size of the photo the zoom follows, whole, as [`ViewerState::dimensions`]
+    /// picks it.
+    pub fn whole_dimensions(&self) -> Option<(u32, u32)> {
         match self.sizes.get(&self.path)? {
             Some(size) => Some(*size),
             None => self.shot().into_iter().find_map(|path| self.size_of(path)),
@@ -508,14 +560,21 @@ impl ViewerState {
                 width: f64::from(width),
                 height: f64::from(height),
                 display_scale: f64::from(display_scale),
+                margin: 0.0,
             });
         self.relayout();
     }
 
-    /// Fits the photos in a cell of the pane, as many as are shown.
+    /// Fits the photos in a cell of the pane, as many as are shown, keeping the margin clear.
     fn relayout(&mut self) {
         let photos = self.members().map_or(1, <[usize]>::len);
-        self.viewport = self.pane.and_then(|pane| cell_viewport(pane, photos));
+        self.viewport = self
+            .pane
+            .and_then(|pane| cell_viewport(pane, photos))
+            .map(|cell| Viewport {
+                margin: self.margin,
+                ..cell
+            });
         self.clamp_pan();
     }
 
@@ -618,16 +677,16 @@ impl ViewerState {
         })
     }
 
-    /// Where a photo shown is drawn in its cell: in the rectangle of the photo the zoom follows,
-    /// as large as it fits there, in the middle.
+    /// Where a photo shown is drawn in its cell, its frame as it's edited: in the rectangle of
+    /// the photo the zoom follows, as large as it fits there, in the middle.
     pub fn bounds_of(&self, path: &Path) -> Option<ImageBounds> {
-        let size = self.size_of(path)?;
+        let frame = self.frame_of(self.size_of(path)?);
         let lead = self.bounds()?;
-        if Some(size) == self.dimensions() {
+        if Some(frame) == self.dimensions() {
             return Some(lead);
         }
-        let scale = self.scale_for(size)? / self.viewport?.display_scale;
-        let (width, height) = (f64::from(size.0) * scale, f64::from(size.1) * scale);
+        let scale = self.scale_for(frame)? / self.viewport?.display_scale;
+        let (width, height) = (f64::from(frame.0) * scale, f64::from(frame.1) * scale);
         Some(ImageBounds {
             left: lead.left + (lead.width - width) / 2.0,
             top: lead.top + (lead.height - height) / 2.0,
@@ -636,26 +695,26 @@ impl ViewerState {
         })
     }
 
-    /// Physical pixels per pixel of a photo of `size` shown: the zoom for one the size of the
-    /// photo it follows, and for another, what fits it in that photo's rectangle.
-    fn scale_for(&self, size: (u32, u32)) -> Option<f64> {
+    /// Physical pixels per pixel of a photo shown whose frame is `frame` in size: the zoom for one
+    /// the size of the frame it follows, and for another, what fits it in that frame's rectangle.
+    fn scale_for(&self, frame: (u32, u32)) -> Option<f64> {
         let lead = self.dimensions()?;
         let scale = self.scale()?;
-        Some(if size == lead {
+        Some(if frame == lead {
             scale
         } else {
-            fitted_into(lead, scale, size)
+            fitted_into(lead, scale, frame)
         })
     }
 
     /// The same, at Fit.
-    fn fit_for(&self, size: (u32, u32)) -> Option<f64> {
+    fn fit_for(&self, frame: (u32, u32)) -> Option<f64> {
         let lead = self.dimensions()?;
         let fit = self.viewport?.fit(lead);
-        Some(if size == lead {
+        Some(if frame == lead {
             fit
         } else {
-            fitted_into(lead, fit, size)
+            fitted_into(lead, fit, frame)
         })
     }
 
@@ -791,23 +850,26 @@ impl ViewerState {
     /// [`picture_size_of`](Self::picture_size_of).
     #[cfg(test)]
     pub fn picture_size(&self) -> Option<PictureSize> {
-        self.picture_size_for(self.dimensions()?)
+        self.picture_size_for(self.whole_dimensions()?)
     }
 
     /// At or below fit, request just the displayed size of a photo shown. Zooming past fit asks
     /// for full detail rather than a fresh decode at every wheel step. Compare whole device
-    /// pixels: rounding a Fit scale to the input's precision needn't trigger a full decode.
+    /// pixels: rounding a Fit scale to the input's precision needn't trigger a full decode. The
+    /// picture is of the whole photo, upright, at the scale its frame is drawn at, so the part a
+    /// crop keeps is as sharp as the frame needs.
     pub fn picture_size_of(&self, path: &Path) -> Option<PictureSize> {
         self.picture_size_for(self.size_of(path)?)
     }
 
-    fn picture_size_for(&self, dimensions: (u32, u32)) -> Option<PictureSize> {
-        let fitted = long_side_at(dimensions, self.fit_for(dimensions)?);
-        let scale = self.scale_for(dimensions)?;
-        let drawn = long_side_at(dimensions, scale);
+    fn picture_size_for(&self, whole: (u32, u32)) -> Option<PictureSize> {
+        let frame = self.frame_of(whole);
+        let fitted = long_side_at(whole, self.fit_for(frame)?);
+        let scale = self.scale_for(frame)?;
+        let drawn = long_side_at(whole, scale);
         if self.zoom != Zoom::Fit && (drawn > fitted || scale >= 1.0) {
             return Some(PictureSize::Full(
-                dimensions.0.max(dimensions.1).min(MAX_TEXTURE_SIDE),
+                whole.0.max(whole.1).min(MAX_TEXTURE_SIDE),
             ));
         }
         Some(PictureSize::Fitted(drawn.min(MAX_TEXTURE_SIDE)))
@@ -817,17 +879,18 @@ impl ViewerState {
     /// [`drawn_side_of`](Self::drawn_side_of).
     #[cfg(test)]
     pub fn drawn_side(&self) -> Option<u32> {
-        self.drawn_side_for(self.dimensions()?)
+        self.drawn_side_for(self.whole_dimensions()?)
     }
 
-    /// The screen pixels a photo shown takes on its longer side as drawn, up to its own pixels:
-    /// what a picture of it needs to look sharp.
+    /// The screen pixels the longer side of a photo shown, whole and upright, takes at the scale
+    /// its frame is drawn at, up to its own pixels: what a picture of it needs to look sharp.
     pub fn drawn_side_of(&self, path: &Path) -> Option<u32> {
         self.drawn_side_for(self.size_of(path)?)
     }
 
-    fn drawn_side_for(&self, dimensions: (u32, u32)) -> Option<u32> {
-        Some(long_side_at(dimensions, self.scale_for(dimensions)?).min(MAX_TEXTURE_SIDE))
+    fn drawn_side_for(&self, whole: (u32, u32)) -> Option<u32> {
+        let scale = self.scale_for(self.frame_of(whole))?;
+        Some(long_side_at(whole, scale).min(MAX_TEXTURE_SIDE))
     }
 
     /// The screen pixels the longer side of another photo of `dimensions` would take at Fit in a
@@ -922,6 +985,7 @@ fn cell_viewport(pane: Viewport, count: usize) -> Option<Viewport> {
         width: cell.width,
         height: cell.height,
         display_scale: pane.display_scale,
+        margin: 0.0,
     })
 }
 
@@ -1209,6 +1273,51 @@ mod tests {
     }
 
     #[test]
+    fn an_edits_frame_is_fitted_and_its_pictures_are_of_the_whole_photo() {
+        use imangoe_core::geometry::{Crop, Turn};
+
+        let mut state = viewing(6192, 4128, 1.0);
+        state.resize(1920.0, 1080.0, 1.0);
+        state.set_zoom(Zoom::Scale(0.5), None);
+        // Turned a quarter and cropped to the middle half each way: 2064 by 3096.
+        let geometry = Geometry {
+            turn: Turn::new(1, false),
+            crop: Crop {
+                left: 0.25,
+                top: 0.25,
+                right: 0.75,
+                bottom: 0.75,
+            },
+        };
+
+        assert!(state.set_frame(geometry, 0.0));
+
+        assert_eq!(state.zoom(), Zoom::Fit, "a new frame starts at Fit");
+        assert_eq!(state.dimensions(), Some((2064, 3096)));
+        assert_eq!(state.whole_dimensions(), Some((6192, 4128)));
+        // The frame fills the pane's height: 1080 of its 3096.
+        let bounds = state.bounds().unwrap();
+        close(bounds.height, 1080.0);
+        close(bounds.width, 720.0);
+        close(bounds.left, 600.0);
+        // At that scale the whole photo would be 2160 long, which its pictures are made for.
+        assert_eq!(state.picture_size(), Some(PictureSize::Fitted(2160)));
+        assert_eq!(state.drawn_side(), Some(2160));
+        assert!(!state.set_frame(geometry, 0.0), "the same again");
+
+        // A margin keeps room around it, the frame staying in the middle.
+        assert!(state.set_frame(geometry, 40.0));
+        let bounds = state.bounds().unwrap();
+        close(bounds.height, 1000.0);
+        close(bounds.top, 40.0);
+        assert!(!state.can_pan());
+        // Back to the whole photo.
+        state.set_frame(Geometry::default(), 0.0);
+        assert_eq!(state.dimensions(), Some((6192, 4128)));
+        assert_eq!(state.picture_size(), Some(PictureSize::Fitted(1620)));
+    }
+
+    #[test]
     fn texture_limit_does_not_change_the_original_photo_geometry() {
         let mut state = viewing(40_000, 20_000, 1.5);
         state.set_zoom(Zoom::Scale(1.0), None);
@@ -1475,6 +1584,7 @@ mod tests {
             width,
             height,
             display_scale: scale,
+            margin: 0.0,
         };
         layout(pane, count)
     }

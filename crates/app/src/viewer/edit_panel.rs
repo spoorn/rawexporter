@@ -23,6 +23,12 @@
 //! on its name, puts it back where it changes nothing, but for a hue. The viewer's keys, Undo and
 //! Redo among them, reach the panel through its methods, and the looks strip's tiles through
 //! [`EditPanel::choose`] and [`EditPanel::preview`].
+//!
+//! While the crop tool is open, the crop's settings show under the header: the aspect ratio it
+//! keeps, its orientation, the photo's turns and mirrors, its size in pixels, Reset, Cancel and
+//! Done. The rest of the panel is dimmed and takes no input until the tool closes, so what's done
+//! in it stays one step of the history. The crop itself is dragged on the photo, which the
+//! viewer does through [`EditPanel::set_geometry`].
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -49,8 +55,10 @@ use gpui_kit::{
     SharedString, Subscription, TestSupportExt as _, Window, canvas, div, fill, hsla, img,
     linear_color_stop, linear_gradient, point, px, quad, relative, size,
 };
+use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Band, Curve, Histogram};
 
+use super::crop::{self, Aspect};
 use super::curves;
 use super::edit::{
     Adjustments, Channel, Control, EditState, MAX_GRADIENT_COLORS, MIN_GRADIENT_COLORS, MixSetting,
@@ -60,6 +68,7 @@ use super::edit::{
 use super::look_thumbnails::LookThumbnails;
 use super::looks_strip::{self, LooksStrip, Tile};
 use super::my_looks;
+use super::tools::RAIL_WIDTH;
 use crate::commands;
 use crate::name_dialog::{self, Request, Rules};
 use crate::settings::{AppSettings, DEFAULT_EDIT_PANEL_WIDTH, EDIT_PANEL_WIDTHS};
@@ -172,7 +181,8 @@ impl Render for PanelResize {
 }
 
 /// The width the panel is drawn at, wanting `width`, in a window `window` wide: within its range,
-/// and leaving the photo [`MIN_PHOTO_WIDTH`], but never narrower than its least.
+/// and leaving the photo [`MIN_PHOTO_WIDTH`] beside the rail of tools, but never narrower than its
+/// least.
 pub fn drawn_width(width: f32, window: f32) -> f32 {
     let (least, most) = (
         *EDIT_PANEL_WIDTHS.start() as f32,
@@ -180,7 +190,7 @@ pub fn drawn_width(width: f32, window: f32) -> f32 {
     );
     width
         .clamp(least, most)
-        .min((window - MIN_PHOTO_WIDTH).max(least))
+        .min((window - MIN_PHOTO_WIDTH - RAIL_WIDTH).max(least))
         .round()
 }
 
@@ -212,6 +222,9 @@ pub struct EditPanel {
     drawn: f32,
     /// Its edge is being dragged.
     resizing: bool,
+    /// The upright size of the photo open, as the viewer says, which the crop is chosen in pixels
+    /// of.
+    photo_size: Option<(u32, u32)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -302,12 +315,120 @@ impl EditPanel {
             width,
             drawn: width,
             resizing: false,
+            photo_size: None,
             _subscriptions: subscriptions,
         }
     }
 
     pub fn state(&self) -> &EditState {
         &self.state
+    }
+
+    /// Takes the upright size of the photo open, once it's read, for the crop's pixels.
+    pub fn set_photo_size(&mut self, size: Option<(u32, u32)>, cx: &mut Context<Self>) {
+        if self.photo_size != size {
+            self.photo_size = size;
+            cx.notify();
+        }
+    }
+
+    /// Opens the crop tool, as Crop does: the photo shows whole, turned as the edit says, with the
+    /// crop over it, and the crop's settings show here. Says whether it opened.
+    pub fn start_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // A curve being dragged is let go: what it changed is a step before the tool's.
+        self.curve_drag = None;
+        if !self.state.start_crop() {
+            return false;
+        }
+        self.edited(window, cx);
+        true
+    }
+
+    /// Closes the crop tool, keeping what was done in it as a step of the edit's history. Says
+    /// whether it was open.
+    pub fn apply_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.state.apply_crop() {
+            return false;
+        }
+        self.edited(window, cx);
+        true
+    }
+
+    /// Closes the crop tool, taking back what was done in it.
+    pub fn cancel_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.cancel_crop() {
+            self.edited(window, cx);
+        }
+    }
+
+    /// Turns, mirrors and crops the photo as `geometry` says, as a drag of the crop does.
+    pub fn set_geometry(&mut self, geometry: Geometry, cx: &mut Context<Self>) {
+        if self.state.set_geometry(geometry) {
+            cx.emit(PanelEvent::Edited);
+            cx.notify();
+        }
+    }
+
+    /// Turns what the photo shows a quarter clockwise, with `clockwise`, or anticlockwise.
+    pub fn rotate(&mut self, clockwise: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.rotate(clockwise) {
+            self.edited(window, cx);
+        }
+    }
+
+    /// Mirrors what the photo shows, left to right with `horizontally`, or top to bottom.
+    pub fn flip(&mut self, horizontally: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.flip(horizontally) {
+            self.edited(window, cx);
+        }
+    }
+
+    /// Turns the photo upright and uncrops it, as Reset Crop does.
+    pub fn reset_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.reset_geometry() {
+            self.edited(window, cx);
+        }
+    }
+
+    /// The crop in pixels of the frame it's chosen in, once the photo's size is known.
+    fn crop_rect(&self) -> Option<crop::Framed> {
+        let size = self.photo_size?;
+        Some(crop::Framed::of(&self.state.geometry(), size))
+    }
+
+    /// Keeps the crop to `aspect` from now on, in this window and the next time, and gives it that
+    /// shape at once, as large, around the same middle.
+    pub fn pick_aspect(&mut self, aspect: Aspect, cx: &mut Context<Self>) {
+        AppSettings::update(cx, |settings| settings.crop_aspect = aspect);
+        cx.notify();
+        let Some(framed) = self.crop_rect() else {
+            return;
+        };
+        let portrait = framed.rect.is_portrait();
+        let Some(ratio) = aspect.ratio(framed.frame, portrait) else {
+            return;
+        };
+        let made = crop::with_ratio(&framed.rect, ratio, framed.frame_size());
+        let pixels = crop::snapped(&made, aspect.whole(framed.frame, portrait), framed.frame);
+        let geometry = crop::cropped_to(&self.state.geometry(), pixels, framed.size);
+        self.set_geometry(geometry, cx);
+    }
+
+    /// Makes the crop taller than wide if it's wider, or the other way round, as Swap Crop
+    /// Orientation does: as large, around the same middle, the aspect kept turned with it.
+    pub fn swap_orientation(&mut self, cx: &mut Context<Self>) {
+        let Some(framed) = self.crop_rect() else {
+            return;
+        };
+        let aspect = AppSettings::get(cx).crop_aspect;
+        let portrait = !framed.rect.is_portrait();
+        let mut made = crop::swapped(&framed.rect, framed.frame_size());
+        if let Some(ratio) = aspect.ratio(framed.frame, portrait) {
+            made = crop::with_ratio(&made.rect, ratio, framed.frame_size());
+        }
+        let pixels = crop::snapped(&made, aspect.whole(framed.frame, portrait), framed.frame);
+        let geometry = crop::cropped_to(&self.state.geometry(), pixels, framed.size);
+        self.set_geometry(geometry, cx);
     }
 
     /// Names what the panel edits in its header.
@@ -403,7 +524,11 @@ impl EditPanel {
             None => None,
             Some(Tile::NoLook) => Some(now.with_look(None)),
             Some(Tile::Look(look)) => Some(now.with_look(Some(look.clone()))),
-            Some(Tile::Previous) => self.previous.clone(),
+            // Its colors, the photo staying as it lies.
+            Some(Tile::Previous) => self.previous.as_ref().map(|previous| Adjustments {
+                geometry: now.geometry,
+                ..previous.clone()
+            }),
         };
         if self.state.preview(preview) {
             cx.emit(PanelEvent::Edited);
@@ -413,7 +538,8 @@ impl EditPanel {
     /// Asks for a name, then saves the edit as one of My looks, as a look of its own: what it
     /// does at 100% is what the edit does. The looks strip shows My looks then.
     pub fn save_as_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.changes_anything() {
+        // A look is of colors alone: a crop or a turn stays with the photo.
+        if !self.state.changes_colors() {
             return;
         }
         let grades = self.state.edit().as_look();
@@ -847,6 +973,7 @@ impl EditPanel {
                     .flex_none()
                     .gap_1()
                     .children(whole_shot)
+                    // Both wait while the crop is chosen, which needs the photo as edited.
                     .child(
                         Button::new("edit-original")
                             .icon(Lucide::Eye)
@@ -854,6 +981,7 @@ impl EditPanel {
                             .small()
                             .tooltip(commands::tooltip("Show Original"))
                             .selected(self.state.shows_original())
+                            .disabled(self.state.is_cropping())
                             .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
                                 panel.toggle_original(cx);
                             })),
@@ -864,9 +992,183 @@ impl EditPanel {
                             .ghost()
                             .small()
                             .tooltip(commands::tooltip("Reset Edit"))
-                            .disabled(*self.state.adjustments() == Adjustments::default())
+                            .disabled(
+                                *self.state.adjustments() == Adjustments::default()
+                                    || self.state.is_cropping(),
+                            )
                             .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
                                 panel.reset(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    /// The crop's settings, while the crop tool is open: its aspect ratio, its orientation, the
+    /// photo's turns and mirrors, its size, and Reset, Cancel and Done.
+    fn render_crop(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let aspect = AppSettings::get(cx).crop_aspect;
+        let geometry = self.state.geometry();
+        let portrait = self
+            .crop_rect()
+            .is_some_and(|framed| framed.rect.is_portrait());
+        let size = self.photo_size.map(|size| {
+            let (width, height) = geometry.frame(size);
+            SharedString::from(format!("{width} × {height} px"))
+        });
+        let aspects =
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .children(Aspect::ALL.into_iter().enumerate().map(|(at, each)| {
+                    Button::new(("crop-aspect", at))
+                        .label(each.label(portrait))
+                        .outline()
+                        .xsmall()
+                        .selected(each == aspect)
+                        .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                            panel.pick_aspect(each, cx);
+                        }))
+                }));
+        let orientation = |id: &'static str, icon: Lucide, tooltip: &'static str, on: bool| {
+            Button::new(id)
+                .icon(icon)
+                .ghost()
+                .small()
+                .tooltip(tooltip)
+                .selected(on)
+                .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                    if !on {
+                        panel.swap_orientation(cx);
+                    }
+                }))
+        };
+        let turn = |id: &'static str, icon: Lucide, command: &'static str| {
+            Button::new(id)
+                .icon(icon)
+                .ghost()
+                .small()
+                .tooltip(commands::tooltip(command))
+        };
+        let turns = h_flex()
+            .gap_0p5()
+            .child(
+                turn("crop-rotate-left", Lucide::RotateCcwSquare, "Rotate Left").on_click(
+                    cx.listener(|panel, _: &ClickEvent, window, cx| {
+                        panel.rotate(false, window, cx)
+                    }),
+                ),
+            )
+            .child(
+                turn("crop-rotate-right", Lucide::RotateCwSquare, "Rotate Right").on_click(
+                    cx.listener(|panel, _: &ClickEvent, window, cx| panel.rotate(true, window, cx)),
+                ),
+            )
+            .child(
+                turn(
+                    "crop-flip-horizontal",
+                    Lucide::FlipHorizontal2,
+                    "Flip Horizontal",
+                )
+                .on_click(
+                    cx.listener(|panel, _: &ClickEvent, window, cx| panel.flip(true, window, cx)),
+                ),
+            )
+            .child(
+                turn("crop-flip-vertical", Lucide::FlipVertical2, "Flip Vertical").on_click(
+                    cx.listener(|panel, _: &ClickEvent, window, cx| panel.flip(false, window, cx)),
+                ),
+            );
+        let size = size.unwrap_or_default();
+        v_flex()
+            .id("edit-crop")
+            .test_support()
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Crop"),
+                    )
+                    .child(
+                        Button::new("crop-reset")
+                            .icon(Lucide::RotateCcw)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(commands::tooltip("Reset Crop"))
+                            .disabled(geometry.is_identity())
+                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                panel.reset_geometry(window, cx);
+                            })),
+                    ),
+            )
+            .child(aspects)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .child(orientation(
+                                        "crop-landscape",
+                                        Lucide::RectangleHorizontal,
+                                        "Wider than tall (X)",
+                                        !portrait,
+                                    ))
+                                    .child(orientation(
+                                        "crop-portrait",
+                                        Lucide::RectangleVertical,
+                                        "Taller than wide (X)",
+                                        portrait,
+                                    )),
+                            )
+                            .child(turns),
+                    )
+                    .child(
+                        div()
+                            .id("crop-size")
+                            .test_support()
+                            .aria_label(size.clone())
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
+                            .child(size),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("crop-cancel")
+                            .label("Cancel")
+                            .ghost()
+                            .small()
+                            .tooltip(commands::tooltip("Cancel Crop"))
+                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                panel.cancel_crop(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("crop-done")
+                            .label("Done")
+                            .primary()
+                            .small()
+                            .tooltip(commands::tooltip("Apply Crop"))
+                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                panel.apply_crop(window, cx);
                             })),
                     ),
             )
@@ -1616,6 +1918,16 @@ impl Render for EditPanel {
                 .text_color(theme.foreground)
                 .child(text)
         });
+        let cropping = self.state.is_cropping();
+        let body = div()
+            .id("edit-panel-body")
+            .flex_1()
+            .min_h_0()
+            // Clear of the scrollbar, 16 pixels over the content's right, as the sections pad
+            // it by 12: a slider's end stays within reach.
+            .pr_3()
+            .overflow_y_scrollbar()
+            .child(v_flex().child(self.render_look(cx)).child(sections));
         v_flex()
             .id("edit-panel")
             .test_support()
@@ -1625,16 +1937,26 @@ impl Render for EditPanel {
             .h_full()
             .bg(theme.background)
             .child(self.render_header(cx))
+            .when(cropping, |panel| panel.child(self.render_crop(cx)))
+            // While the crop is chosen, the rest waits, dimmed, taking no presses or wheel.
             .child(
-                div()
-                    .id("edit-panel-body")
+                v_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    // Clear of the scrollbar, 16 pixels over the content's right, as the
-                    // sections pad it by 12: a slider's end stays within reach.
-                    .pr_3()
-                    .overflow_y_scrollbar()
-                    .child(v_flex().child(self.render_look(cx)).child(sections)),
+                    .child(body)
+                    .when(cropping, |rest| {
+                        rest.opacity(0.4).child(
+                            div()
+                                .id("edit-panel-waits")
+                                .test_support()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .occlude(),
+                        )
+                    }),
             )
             .child(self.render_footer(cx))
             .child(self.render_grip(cx))
@@ -1953,9 +2275,10 @@ mod tests {
         assert_eq!(drawn_width(100., 2560.), 300.);
         assert_eq!(drawn_width(900., 2560.), 640.);
         assert_eq!(drawn_width(355.4, 2560.), 355.);
-        // A narrow window keeps the photo 320 wide, down to the panel's least.
+        // A narrow window keeps the photo 320 wide beside the rail of tools, 40 wide, down to
+        // the panel's least.
         assert_eq!(drawn_width(640., 1000.), 640.);
-        assert_eq!(drawn_width(640., 800.), 480.);
+        assert_eq!(drawn_width(640., 800.), 440.);
         assert_eq!(drawn_width(640., 500.), 300.);
     }
 }

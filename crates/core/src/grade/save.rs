@@ -48,16 +48,17 @@ pub fn edit_name_in(folder: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 /// A JPEG of the photo at `path` as `edit` grades it, at the app's JPEG quality: its full picture,
-/// the right way up, from every bit the file has, 16 for a HIF's 10, each pixel's color worked
-/// out exactly, then the vignette and grain, then over white where it's transparent, as a PNG
-/// can be, rounded to 8 bits once, at the end, as [`Pipeline::render`] makes it. It has the
-/// photo's standard EXIF, GPS included, with Orientation 1 and the JPEG's size, when that can be
-/// read; without, it has none. A JPEG or PNG's colour profile goes with it. Reads and grades the
-/// whole photo, a second or two for a full-size one, so call it off the UI thread.
+/// the right way up, then turned, mirrored and cropped as the edit's geometry says, from every
+/// bit the file has, 16 for a HIF's 10, each pixel's color worked out exactly, then the vignette
+/// and grain, measured from that frame, then over white where it's transparent, as a PNG can be,
+/// rounded to 8 bits once, at the end, as [`Pipeline::render`] makes it. It has the photo's
+/// standard EXIF, GPS included, with Orientation 1 and the JPEG's size, when that can be read;
+/// without, it has none. A JPEG or PNG's colour profile goes with it. Reads and grades the whole
+/// photo, a second or two for a full-size one, so call it off the UI thread.
 pub fn edited_jpeg(path: &Path, edit: &Edit) -> Result<Vec<u8>> {
     let FullPicture { pixels, icc } = full_picture(path)?;
-    let (width, height) = pixels.dimensions();
-    let graded = Pipeline::new(edit).render(&pixels);
+    let (width, height) = edit.geometry.frame(pixels.dimensions());
+    let graded = Pipeline::new(edit).render(&pixels, &edit.geometry);
     drop(pixels);
     let exif = exif_for(path, width, height);
     jpeg::encode(
@@ -193,6 +194,48 @@ mod tests {
         );
         // Only the photo and the edit: the temp file took the name.
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn saves_the_photo_turned_and_cropped_with_the_size_in_its_exif() {
+        use crate::geometry::{Crop, Geometry, Turn};
+
+        let dir = tempfile::tempdir().unwrap();
+        // 64 by 48 as stored, which its EXIF turns upright to 48 by 64.
+        let path = photo(dir.path(), 64, 48);
+        let output = edit_name(&path).unwrap();
+        // Upright, turned a quarter anticlockwise, which shows it 64 wide, and cropped to its
+        // right half's top three quarters.
+        let geometry = Geometry {
+            turn: Turn::new(3, false),
+            crop: Crop::of_pixels([32, 0, 64, 36], (64, 48)),
+        };
+        let edit = Edit {
+            geometry,
+            ..Edit::default()
+        };
+
+        save_jpeg(&path, &edit, &output).unwrap();
+
+        let saved = image::open(&output).unwrap().to_rgb8();
+        assert_eq!(saved.dimensions(), (32, 36));
+        // The stored picture's red rises to its right and its green down it. Turned upright, a
+        // quarter clockwise, then back a quarter: as stored, so the crop's right half is red.
+        let [r, g, _] = saved.get_pixel(28, 2).0;
+        assert!(r > 220 && g < 30, "the stored top right: {r} {g}");
+        let [r, g, _] = saved.get_pixel(2, 33).0;
+        assert!(
+            r > 120 && r < 140 && g > 170 && g < 200,
+            "lower down: {r} {g}"
+        );
+        let exif = exif_of(&output);
+        let number = |tag| {
+            exif.get_field(tag, In::PRIMARY)
+                .and_then(|field| field.value.get_uint(0))
+        };
+        assert_eq!(number(Tag::Orientation), Some(1));
+        assert_eq!(number(Tag::PixelXDimension), Some(32));
+        assert_eq!(number(Tag::PixelYDimension), Some(36));
     }
 
     #[test]

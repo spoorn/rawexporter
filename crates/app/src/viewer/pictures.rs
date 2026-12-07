@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{RenderImage, SharedString};
 use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
+use imangoe_core::geometry::{Geometry, gather};
 use imangoe_core::grade::{ChannelOrder, Histogram, Lut, Pipeline, looks};
 use imangoe_core::info::image_info;
 use imangoe_core::thumbnail::{preview, thumbnail};
@@ -204,24 +205,75 @@ pub fn graded(
     table: &Lut,
     scale: f64,
 ) -> Option<(Picture, Histogram)> {
+    edited(
+        source,
+        &Geometry::default(),
+        Some((pipeline, table)),
+        true,
+        scale,
+    )
+}
+
+/// A copy of `source`, a picture of the whole photo, as an edit shows it, for the screen: the
+/// part `geometry` keeps, turned as it says, then, with `grading`, graded through its table, with
+/// the grain, and the vignette with `vignette`, as they look on a picture `scale` of the photo's
+/// full size, measured from that frame. Its pixels are BGRA, as the source's are. Comes with how
+/// many of its pixels have each level, before the vignette and grain.
+pub fn edited(
+    source: &Picture,
+    geometry: &Geometry,
+    grading: Option<(&Pipeline, &Lut)>,
+    vignette: bool,
+    scale: f64,
+) -> Option<(Picture, Histogram)> {
+    let (mut pixels, width, height) = framed_pixels(source, geometry)?;
+    let histogram = match grading {
+        Some((pipeline, table)) => {
+            let histogram = table.apply(&mut pixels, ChannelOrder::Bgra);
+            let (across, down) = (width as usize, height as usize);
+            if vignette {
+                pipeline.add_effects(&mut pixels, across, down, ChannelOrder::Bgra, scale);
+            } else {
+                pipeline.add_grain(&mut pixels, across, down, ChannelOrder::Bgra, scale);
+            }
+            histogram
+        }
+        None => Histogram::of(&pixels, ChannelOrder::Bgra),
+    };
+    let edited = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
+    let picture = Picture {
+        side: width.max(height),
+        image: Arc::new(RenderImage::new([Frame::new(edited)])),
+    };
+    Some((picture, histogram))
+}
+
+/// A copy of the part of `source` that `geometry` keeps, turned as it says, as it is otherwise.
+pub fn framed(source: &Picture, geometry: &Geometry) -> Option<Picture> {
+    if geometry.is_identity() {
+        return Some(source.clone());
+    }
+    let (pixels, width, height) = framed_pixels(source, geometry)?;
+    let framed = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
+    Some(Picture {
+        side: width.max(height),
+        image: Arc::new(RenderImage::new([Frame::new(framed)])),
+    })
+}
+
+/// The pixels of the part of `source` that `geometry` keeps, turned as it says, with their width
+/// and height.
+fn framed_pixels(source: &Picture, geometry: &Geometry) -> Option<(Vec<u8>, u32, u32)> {
     let size = source.image.size(0);
     let width = u32::try_from(size.width.0).ok()?;
     let height = u32::try_from(size.height.0).ok()?;
-    let mut pixels = source.image.as_bytes(0)?.to_vec();
-    let histogram = table.apply(&mut pixels, ChannelOrder::Bgra);
-    pipeline.add_effects(
-        &mut pixels,
-        width as usize,
-        height as usize,
-        ChannelOrder::Bgra,
-        scale,
-    );
-    let graded = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
-    let picture = Picture {
-        side: width.max(height),
-        image: Arc::new(RenderImage::new([Frame::new(graded)])),
-    };
-    Some((picture, histogram))
+    let bytes = source.image.as_bytes(0)?;
+    if geometry.is_identity() {
+        return Some((bytes.to_vec(), width, height));
+    }
+    let mapping = geometry.mapping((width, height));
+    let (framed_width, framed_height) = mapping.size();
+    Some((gather(bytes, 4, &mapping), framed_width, framed_height))
 }
 
 /// How many of `picture`'s pixels have each level, as it is.

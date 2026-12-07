@@ -1294,6 +1294,9 @@ impl Browser {
                 looks: edit.is_some_and(|edit| edit.looks),
                 edit_changes: edit.is_some_and(|edit| edit.changes),
                 edit_resettable: edit.is_some_and(|edit| edit.resettable),
+                edit_colors: edit.is_some_and(|edit| edit.colors),
+                cropping: edit.is_some_and(|edit| edit.cropping),
+                cropped: edit.is_some_and(|edit| edit.cropped),
                 can_pin: self.can_pin(),
                 ..Availability::default()
             };
@@ -2028,8 +2031,8 @@ mod tests {
     use super::undo_stack::Direction;
     use super::{Browser, ThumbnailShape};
     use crate::commands::{
-        self, CopyTo, OpenSettings, PinToTaskbar, ShowDetails, ShowShortcuts, SortBySize,
-        SortDescending, SquareThumbnails, ThreeByTwoThumbnails,
+        self, CopyTo, FlipVertical, OpenSettings, PinToTaskbar, ShowDetails, ShowShortcuts,
+        SortBySize, SortDescending, SquareThumbnails, ThreeByTwoThumbnails,
     };
     use crate::delete::tests::TestBin;
     use crate::dialogs;
@@ -2043,9 +2046,10 @@ mod tests {
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
     use crate::viewer::{
-        Adjustments, Control, MAX_CURVE_SIDE, MixSetting, PanelSection, Picked, ROWS_FROM,
+        Adjustments, Aspect, Control, MAX_CURVE_SIDE, MixSetting, PanelSection, Picked, ROWS_FROM,
         TintSetting, ToneRange, open_sections,
     };
+    use imangoe_core::geometry::Geometry;
     use imangoe_core::grade::Band;
 
     /// Sets up what the app sets up before its window opens. The settings are kept in memory, so
@@ -7884,12 +7888,20 @@ mod tests {
         dir
     }
 
-    /// Opens the first photo of `to_edit` in the edit panel, in a window tall enough for the
-    /// panel's sections to show without scrolling.
+    /// The size of the window edit mode's tests open in: tall enough for the panel's sections to
+    /// show without scrolling, and wide enough for the looks strip, beside the rail of tools and
+    /// a panel 340 wide, to show a group's first four looks whole and every group's button but
+    /// the last's right edge.
+    const EDITING_WINDOW: Size<Pixels> = Size {
+        width: px(1040.),
+        height: px(1500.),
+    };
+
+    /// Opens the first photo of `to_edit` in the edit panel, in a window of [`EDITING_WINDOW`].
     fn open_to_edit(cx: &mut TestAppContext) -> (TempDir, AnyWindowHandle, Entity<Browser>) {
         let dir = to_edit();
         init(cx);
-        let (window, browser) = open_window_sized(dir.path(), None, size(px(1000.), px(1500.)), cx);
+        let (window, browser) = open_window_sized(dir.path(), None, EDITING_WINDOW, cx);
         act(window, cx, |window, cx| {
             window.double_click(("tile", 0_usize), cx)
         });
@@ -8586,7 +8598,7 @@ mod tests {
         let dir = to_edit();
         init(cx);
         cx.update(|cx| open_sections(sections, cx));
-        let (window, browser) = open_window_sized(dir.path(), None, size(px(1000.), px(1500.)), cx);
+        let (window, browser) = open_window_sized(dir.path(), None, EDITING_WINDOW, cx);
         act(window, cx, |window, cx| {
             window.double_click(("tile", 0_usize), cx)
         });
@@ -9689,5 +9701,221 @@ mod tests {
         settle(window, cx);
         press_and_move(over_tile(1, window, cx), window, cx);
         assert_eq!(doubles.drag.started().len(), 1);
+    }
+
+    /// Saves a PNG `width` by `height`, its left half red and its right half blue.
+    fn halves(path: &Path, width: u32, height: u32) {
+        RgbaImage::from_fn(width, height, |x, _| {
+            if x < width / 2 {
+                Rgba([220, 30, 30, 255])
+            } else {
+                Rgba([30, 30, 220, 255])
+            }
+        })
+        .save(path)
+        .unwrap();
+    }
+
+    fn is_red([r, g, b]: [u8; 3]) -> bool {
+        r > 150 && g < 90 && b < 90
+    }
+
+    fn is_blue([r, g, b]: [u8; 3]) -> bool {
+        b > 150 && r < 90 && g < 90
+    }
+
+    /// The size of a picture the viewer draws.
+    fn size_of(image: &RenderImage) -> (u32, u32) {
+        let size = image.size(0);
+        (size.width.0 as u32, size.height.0 as u32)
+    }
+
+    /// How the edit turns, mirrors and crops the photo.
+    fn geometry(browser: &Entity<Browser>, cx: &TestAppContext) -> Geometry {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).geometry(cx).expect("the edit panel open")
+        })
+    }
+
+    /// Where the crop is over each photo shown, in the window, while it's chosen.
+    fn crops_on_screen(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<Bounds<Pixels>> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).crops_on_screen(cx)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn c_opens_the_crop_tool_and_a_corner_dragged_then_enter_crops_the_photo(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("a.png"), 1200, 800);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        let original = viewer_picture(&browser, cx);
+
+        // From the viewer, C opens the edit panel with the crop tool.
+        act(window, cx, |window, cx| window.press("c", cx));
+
+        assert!(editing(&browser, cx));
+        assert!(shows("edit-crop", window, cx));
+        assert!(shows("edit-panel-waits", window, cx), "the rest waits");
+        assert_eq!(menu("Tools", cx)[0], "✓ Crop");
+        assert!(menu("View", cx).contains(&"(Zoom In)".to_owned()));
+        assert!(menu("Edit", cx).contains(&"(Show Original)".to_owned()));
+        assert_eq!(says("crop-size", window, cx), "1200 × 800 px");
+        let whole = crops_on_screen(&browser, cx)[0];
+
+        // The bottom right corner dragged to the middle keeps the top left quarter.
+        let corner = point(whole.right() - px(1.), whole.bottom() - px(1.));
+        drag_between(corner, whole.center(), window, cx);
+
+        let (width, height) = geometry(&browser, cx).frame((1200, 800));
+        assert!(
+            width.abs_diff(600) <= 6 && height.abs_diff(400) <= 6,
+            "{width} × {height}"
+        );
+        assert_eq!(
+            says("crop-size", window, cx),
+            format!("{width} × {height} px")
+        );
+        // Not a step yet: what the tool does is one once it's applied.
+        assert_eq!(menu("Edit", cx)[0], "Undo Crop");
+
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        assert!(!shows("edit-crop", window, cx));
+        assert!(!shows("edit-panel-waits", window, cx));
+        assert!(editing(&browser, cx), "Enter applies the crop alone");
+        assert_eq!(size_of(&drawn(&browser, cx)), (width, height));
+        assert_eq!(
+            label("viewer-dimensions", window, cx),
+            format!("{width} × {height} of 1200 × 800")
+        );
+        assert_eq!(menu("Edit", cx)[0], "Undo Crop");
+        // A crop is saved, but kept as no look.
+        assert_eq!(menu("File", cx)[2..4], ["Save as JPEG…", "(Save as Look…)"]);
+
+        // Ctrl+Z takes it back: the photo shows whole, as it is.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert!(geometry(&browser, cx).is_identity());
+        assert_eq!(drawn(&browser, cx).id, original.id);
+        assert_eq!(label("viewer-dimensions", window, cx), "1200 × 800");
+        assert_eq!(menu("Edit", cx)[1], "Redo Crop");
+    }
+
+    #[gpui_kit::test]
+    fn esc_cancels_the_crop_and_leaving_asks_about_a_crop_applied(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        act(window, cx, |window, cx| window.click("edit-tool-crop", cx));
+        assert!(shows("edit-crop", window, cx));
+        let whole = crops_on_screen(&browser, cx)[0];
+        let corner = point(whole.left() + px(1.), whole.top() + px(1.));
+        drag_between(corner, whole.center(), window, cx);
+        assert!(!geometry(&browser, cx).crop.is_whole());
+
+        // Esc takes the crop back, and stays in edit mode.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!shows("edit-crop", window, cx));
+        assert!(editing(&browser, cx));
+        assert!(geometry(&browser, cx).is_identity());
+        assert_eq!(menu("Edit", cx)[0], "(Undo)");
+
+        // Applied with the rail's button, a crop is an edit that leaving asks about.
+        act(window, cx, |window, cx| window.click("edit-tool-crop", cx));
+        let whole = crops_on_screen(&browser, cx)[0];
+        let corner = point(whole.left() + px(1.), whole.top() + px(1.));
+        drag_between(corner, whole.center(), window, cx);
+        act(window, cx, |window, cx| window.click("edit-tool-crop", cx));
+        assert!(!shows("edit-crop", window, cx));
+        assert_eq!(menu("Edit", cx)[0], "Undo Crop");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(dialog_open(window, cx));
+        assert_eq!(
+            says("unsaved-question", window, cx),
+            "Save your edit of a.png?"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn rotating_turns_the_photo_and_its_jpeg_and_flipping_mirrors_them(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        halves(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        assert_eq!(size_of(&drawn(&browser, cx)), (300, 200));
+
+        // Ctrl+] turns it a quarter clockwise: its left half, red, is its top now.
+        act(window, cx, |window, cx| window.press("ctrl-]", cx));
+
+        let turned = drawn(&browser, cx);
+        assert_eq!(size_of(&turned), (200, 300));
+        assert!(
+            is_red(pixel_at(&turned, 100, 20)),
+            "{:?}",
+            pixel_at(&turned, 100, 20)
+        );
+        assert!(is_blue(pixel_at(&turned, 100, 280)));
+        assert_eq!(menu("Edit", cx)[0], "Undo Rotate");
+        assert_eq!(label("viewer-dimensions", window, cx), "200 × 300");
+
+        // Flip Vertical, from the Tools menu, mirrors it top to bottom.
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(FlipVertical), cx)
+        });
+        let flipped = drawn(&browser, cx);
+        assert!(is_blue(pixel_at(&flipped, 100, 20)));
+        assert_eq!(menu("Edit", cx)[0], "Undo Flip");
+
+        // Saved, the JPEG is turned and mirrored as it shows.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let saved = image::open(dir.path().join("a edit.jpg"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(saved.dimensions(), (200, 300));
+        assert!(is_blue(saved.get_pixel(100, 20).0));
+        assert!(is_red(saved.get_pixel(100, 280).0));
+    }
+
+    #[gpui_kit::test]
+    fn the_whole_shot_is_cropped_alike_and_each_format_saved_cropped(cx: &mut TestAppContext) {
+        let dir = two_formats();
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        act(window, cx, |window, cx| window.press("c", cx));
+        assert_eq!(crops_on_screen(&browser, cx).len(), 2, "a crop over each");
+
+        // 1:1 makes the crop square, as large as it can be, in the middle, and is kept.
+        act(window, cx, |window, cx| {
+            window.click(("crop-aspect", 2_usize), cx)
+        });
+
+        assert_eq!(geometry(&browser, cx).frame((300, 200)), (200, 200));
+        assert_eq!(
+            cx.read(|cx| AppSettings::get(cx).crop_aspect),
+            Aspect::Square
+        );
+        act(window, cx, |window, cx| window.click("crop-done", cx));
+        for (name, picture) in drawn_shown(&browser, cx) {
+            assert_eq!(size_of(&picture), (200, 200), "{name}");
+        }
+
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        for name in ["DSC00001 edit JPG.jpg", "DSC00001 edit PNG.jpg"] {
+            let size = image::image_dimensions(dir.path().join(name)).unwrap();
+            assert_eq!(size, (200, 200), "{name}");
+        }
     }
 }

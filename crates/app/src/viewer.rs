@@ -32,6 +32,14 @@
 //! JPEG, Save as JPEG… has the browser save it in a folder it asks for, and Save as Look… keeps it
 //! as one of My looks. Esc leaves edit mode, asking first about an edit that hasn't been saved.
 //!
+//! A rail of tools on the photo's left has Crop, which C opens too, from the viewer as well. While
+//! it's open, the photo shows whole, turned as the edit says, with the crop over it to drag: its
+//! handles, its middle to move it, or outside it to draw a new one. Enter or Done applies it, and
+//! Esc or Cancel takes back what was done in it. Once applied, the photo shows cropped, and the
+//! zoom, the status bar and the panel's histogram go by the crop. Its pictures are still of the
+//! whole photo, cut out and turned in the background like the grading, the last picture staying on
+//! screen until one for the new frame is made.
+//!
 //! A photo shows first as the quick picture built into it, if it has one, then as a picture the
 //! size it's fitted at. Zoomed in, it's drawn from its full picture, or below 50% from a copy of
 //! that shrunk to the zoom. All are made in the background. Meanwhile the photos before and after
@@ -40,6 +48,7 @@
 //! between, and a held key decodes only the photos it stops on. Only the pictures the last frame
 //! drew have copies on the GPU.
 
+mod crop;
 mod curves;
 mod edit;
 mod edit_panel;
@@ -48,6 +57,7 @@ mod looks_strip;
 mod my_looks;
 mod pictures;
 mod state;
+mod tools;
 mod unsaved;
 
 use std::mem;
@@ -66,26 +76,31 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, ImageId, MouseButton,
+    Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, Hitbox, ImageId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point,
     RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, TestSupportExt as _,
     Window, black, canvas, div, point, px, size, white,
 };
 use imangoe_core::browse::Entry;
 use imangoe_core::format::ImageFormat;
+use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
-    self, ActualSize, Availability, ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles,
-    CopyPath, CopyTo, DeletePhoto, DoneEditing, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
-    FitToWindow, LastPhoto, MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetEdit, SaveAsJpeg,
-    SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties,
-    ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, VIEWER_CONTEXT,
-    VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
+    self, ActualSize, ApplyCrop, Availability, CancelCrop, ClosePhoto, ContextItem, ContextMenu,
+    CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto, DeletePhoto, DoneEditing, EditPhoto,
+    EditWholeShot, FileAction, FirstPhoto, FitToWindow, FlipHorizontal, FlipVertical, LastPhoto,
+    MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight,
+    SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails,
+    ShowProperties, SwapCropOrientation, ToggleFullScreen, ToggleSideBySide, ToggleStepByShot,
+    Undo, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
+pub use crop::Aspect;
+use crop::Grip;
 pub use edit::Adjustments;
+use edit::Showing;
 #[cfg(test)]
 pub use edit::{Control, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
 use edit_panel::{EditPanel, PanelEvent, Subject};
@@ -97,6 +112,7 @@ use pictures::{First, Have, Picture, Wanted};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
+use tools::{CROP_MARGIN, CropOverlay, DRAW_AFTER, HANDLE_REACH, LEAST_CROP};
 use unsaved::Answer;
 
 /// How long a photo may take to show before "Loading…" does, as in the browser.
@@ -180,6 +196,12 @@ pub struct EditAvailability {
     pub resettable: bool,
     /// The whole shot is edited, rather than the photo open alone.
     pub whole_shot: bool,
+    /// The edit changes the photo's colors, which a look keeps.
+    pub colors: bool,
+    /// The crop tool is open.
+    pub cropping: bool,
+    /// The edit turns, mirrors or crops the photo.
+    pub cropped: bool,
 }
 
 /// What the viewer does once an edit is saved, or left without saving.
@@ -199,22 +221,75 @@ struct PreviousEdit(Option<Adjustments>);
 
 impl Global for PreviousEdit {}
 
-/// A picture of a photo shown, graded as the edit says.
-struct Graded {
+/// What a picture of a photo is made to show of the edit: its colors, its vignette, and how it's
+/// turned and cropped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EditKey {
+    /// The version of the colors it's graded with, or none when they change nothing.
+    colors: Option<u64>,
+    /// It has the vignette.
+    vignette: bool,
+    geometry: Geometry,
+}
+
+impl EditKey {
+    fn of(showing: &Showing) -> Self {
+        Self {
+            colors: showing.graded.then_some(showing.colors),
+            vignette: showing.graded && showing.vignette,
+            geometry: showing.geometry,
+        }
+    }
+}
+
+/// A picture of a photo shown, as the edit shows it: graded, turned and cropped.
+struct Edited {
     /// The photo it's of.
     photo: PathBuf,
-    /// The picture it was made of, by its image's id.
+    /// The picture it was made of, by its image's id, and that picture's longer side, which tells
+    /// how sharp it is.
     source: ImageId,
-    /// The version of the edit it shows.
+    source_side: u32,
+    /// What it shows.
+    key: EditKey,
+    /// The version of the edit it was made for, later for a later edit.
     version: u64,
     picture: Picture,
 }
 
-/// Which picture a grade is of: the photo, the picture's image, and the edit's version.
-struct GradeOf {
+/// Which picture an edited picture is of: the photo, the picture's image and longer side, what
+/// it shows and the edit's version.
+struct EditOf {
     photo: PathBuf,
     source: ImageId,
+    source_side: u32,
+    key: EditKey,
     version: u64,
+}
+
+/// Where a photo is drawn while the crop is chosen, whole and turned, in the window, with the size
+/// of that frame in pixels and the photo's upright size.
+struct CropFrame {
+    photo: Bounds<Pixels>,
+    frame: (u32, u32),
+    whole: (u32, u32),
+}
+
+/// A drag of the crop, while the crop tool is open.
+struct CropDrag {
+    /// What the press took.
+    grip: Grip,
+    /// The photo whose crop it is, side by side one of several, all cropped alike.
+    photo: PathBuf,
+    /// The crop as the press found it, in pixels of the frame it's chosen in.
+    start: crop::Rect,
+    /// Where the press was, in the frame's pixels.
+    from: (f64, f64),
+    /// Where the pointer was pressed, in the window: a drag outside starts once it goes further
+    /// than [`DRAW_AFTER`].
+    pressed_at: Point<Pixels>,
+    /// It's under way: the pointer went far enough.
+    moving: bool,
 }
 
 /// Edit mode, while it's on.
@@ -232,12 +307,14 @@ struct Editing {
     shot: bool,
     /// Whether side by side was on as editing began: it's so again once editing ends.
     side_by_side: bool,
-    /// The pictures of the photos shown graded, the newest of each.
-    graded: Vec<Graded>,
-    /// The grade being made: of which picture, for which version of the edit.
+    /// The pictures of the photos shown as the edit shows them, the newest of each.
+    edited: Vec<Edited>,
+    /// The picture being made: of which picture, for which version of the edit.
     grading: Option<(ImageId, u64, Task<()>)>,
-    /// The edit as last worked out, for its version, to grade more pictures with.
+    /// The edit's colors as last worked out, for their version, to grade more pictures with.
     worked_out: Option<(u64, Arc<Pipeline>, Arc<Lut>)>,
+    /// The crop being dragged, while the crop tool is open.
+    crop_drag: Option<CropDrag>,
     /// Waits for the edit to keep still before the picture zoomed in past Fit is graded.
     settle: Option<Task<()>>,
     settled: bool,
@@ -253,13 +330,28 @@ struct Editing {
 }
 
 /// What the edit panel last said of the edit, for drawing the photo.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Seen {
     version: u64,
     /// The original shows in place of the edit.
     original: bool,
-    /// What the photo shows, the edit or a look tried in its place, changes it.
-    changes: bool,
+    /// What the photo shows: the edit, or a look tried in its place, or the photo whole while
+    /// the crop is chosen.
+    showing: Showing,
+    /// The crop tool is open.
+    cropping: bool,
+}
+
+impl Seen {
+    /// Whether the photo shows otherwise than as it is, so its pictures are made anew.
+    fn changes(&self) -> bool {
+        self.showing.changes()
+    }
+
+    /// What a picture made of the photo now shows.
+    fn key(&self) -> EditKey {
+        EditKey::of(&self.showing)
+    }
 }
 
 /// What the commands can do right now, which the browser knows, for the right-click menu.
@@ -268,9 +360,21 @@ pub type AvailabilityOf = Rc<dyn Fn(&App) -> Availability>;
 /// A picture as a frame draws it: where in the pane, and the cell whose edges cut it off.
 #[derive(Clone)]
 struct PlacedPicture {
+    /// The photo it's of.
+    photo: PathBuf,
     image: Arc<RenderImage>,
     bounds: ImageBounds,
     cell: Cell,
+}
+
+/// What a frame of the picture pane draws: the pictures, and while the crop tool is open, the crop
+/// over them, with the hitboxes that give the pointer its shape over each part, or its shape while
+/// the crop is dragged.
+struct Drawing {
+    pictures: Vec<PlacedPicture>,
+    crops: Vec<CropOverlay>,
+    hitboxes: Vec<(Hitbox, CursorStyle)>,
+    dragging: Option<CursorStyle>,
 }
 
 /// The photos shown before a step, kept on screen where they were until the next ones have
@@ -403,6 +507,9 @@ pub struct Viewer {
     stale: Option<Stale>,
     /// The pictures the last frame drew, the only ones with copies on the GPU.
     drawn: Vec<Arc<RenderImage>>,
+    /// Where the last frame drew them: a photo whose frame changed shape, as when its crop is
+    /// applied, stays so until a picture of the new frame is made.
+    last_drawing: Vec<PlacedPicture>,
     /// Pictures let go of that may have copies on the GPU, as the edit panel's thumbnails, which
     /// go as the next frame is drawn.
     retired: Vec<Arc<RenderImage>>,
@@ -460,6 +567,7 @@ impl Viewer {
             shown: Vec::new(),
             stale: None,
             drawn: Vec::new(),
+            last_drawing: Vec::new(),
             retired: Vec::new(),
             neighbors: Vec::new(),
             loads: Vec::new(),
@@ -518,12 +626,20 @@ impl Viewer {
         !self.is_editing() && self.state.destination(step).is_some()
     }
 
+    /// Whether Zoom In goes further. The crop is chosen at Fit.
     pub fn can_zoom_in(&self) -> bool {
-        self.state.can_zoom_in()
+        !self.is_cropping() && self.state.can_zoom_in()
     }
 
     pub fn can_zoom_out(&self) -> bool {
-        self.state.can_zoom_out()
+        !self.is_cropping() && self.state.can_zoom_out()
+    }
+
+    /// Whether the crop tool is open.
+    pub fn is_cropping(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| editing.seen.cropping)
     }
 
     /// Whether the photo is fitted to the pane.
@@ -584,25 +700,36 @@ impl Viewer {
             changes: state.changes_anything(),
             resettable: *state.adjustments() != Adjustments::default(),
             whole_shot: editing.shot,
+            colors: state.changes_colors(),
+            cropping: state.is_cropping(),
+            cropped: !state.geometry().is_identity(),
         })
     }
 
     /// Asks to delete the photo open, or side by side or stepping by shot, the photos of its name.
-    fn delete_shown(&mut self, cx: &mut Context<Self>) {
-        self.act(FileAction::Delete, None, cx);
+    fn delete_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.act(FileAction::Delete, None, window, cx);
     }
 
     /// Asks the browser for a file command: on the photo `target` names, which is one of those
     /// shown, or on the photo open, for a command that takes one photo, and for the others, as
     /// Delete, on the photo open, or side by side or stepping by shot, on every photo of its name.
-    fn act(&mut self, action: FileAction, target: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn act(
+        &mut self,
+        action: FileAction,
+        target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_delete() {
             return;
         }
         match action {
             // While editing, a copy is of the edit, as a JPEG, once it changes the photo: of the
             // photo the menu was opened on, or else the photo open.
-            FileAction::Copy | FileAction::CopyAsJpeg if self.copy_edit(target.as_deref(), cx) => {
+            FileAction::Copy | FileAction::CopyAsJpeg
+                if self.copy_edit(target.as_deref(), window, cx) =>
+            {
                 return;
             }
             // The photo being edited stays where it is, under its name.
@@ -673,7 +800,23 @@ impl Viewer {
                     let any = action.as_any();
                     let edit = (any.is::<EditPhoto>() || any.is::<EditWholeShot>())
                         .then(|| any.is::<EditWholeShot>());
+                    let crop = any.is::<CropPhoto>();
                     match (FileAction::of(action.as_ref()), edit, checked) {
+                        // Crop opens the tool on the photo under the pointer.
+                        (None, None, checked) if crop => {
+                            let (viewer, target) = (viewer.clone(), target.clone());
+                            menu.item(
+                                PopupMenuItem::new(label)
+                                    .action(action)
+                                    .checked(checked.unwrap_or(false))
+                                    .disabled(disabled)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = viewer.update(cx, |viewer, cx| {
+                                            viewer.crop_command(target.clone(), window, cx);
+                                        });
+                                    }),
+                            )
+                        }
                         // The action stays with the item for its key; the click does the rest.
                         (Some(file_action), _, _) => {
                             let (viewer, target) = (viewer.clone(), target.clone());
@@ -681,9 +824,9 @@ impl Viewer {
                                 PopupMenuItem::new(label)
                                     .action(action)
                                     .disabled(disabled)
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         let _ = viewer.update(cx, |viewer, cx| {
-                                            viewer.act(file_action, target.clone(), cx);
+                                            viewer.act(file_action, target.clone(), window, cx);
                                         });
                                     }),
                             )
@@ -810,6 +953,7 @@ impl Viewer {
         self.shown.clear();
         self.neighbors.clear();
         self.stale = None;
+        self.last_drawing.clear();
         self.resize_settle = None;
         self.zoom_settle = None;
         self.step_settle = None;
@@ -1045,7 +1189,59 @@ impl Viewer {
             Some(editing_shot) if editing_shot == shot => {
                 self.done_editing(Then::StopEditing, window, cx);
             }
-            Some(_) => self.switch_editing(shot, target, cx),
+            Some(_) => self.switch_editing(shot, target, window, cx),
+        }
+    }
+
+    /// Crop, as its key, its menu item or the rail's button asks: opens the crop tool, opening the
+    /// edit panel first on the photo `target` names, one of those shown, or else the photo open;
+    /// with the tool open, applies the crop.
+    fn crop_command(
+        &mut self,
+        target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_none() {
+            self.start_editing(false, target, window, cx);
+        } else if self.is_cropping() {
+            self.finish_crop(true, window, cx);
+            return;
+        }
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        let opened = editing
+            .panel
+            .update(cx, |panel, cx| panel.start_crop(window, cx));
+        if opened {
+            self.drag = None;
+            // Off a slider, whose keys would move it.
+            window.focus(&self.focus_handle, cx);
+            self.edited(cx);
+        }
+    }
+
+    /// Closes the crop tool, if it's open: keeping the crop, with `apply`, as Done, Enter and
+    /// whatever leaves edit mode, saves or copies do first, or taking back what was done in it.
+    fn finish_crop(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing.crop_drag = None;
+        let closed = editing.panel.update(cx, |panel, cx| {
+            if !panel.state().is_cropping() {
+                return false;
+            }
+            if apply {
+                panel.apply_crop(window, cx);
+            } else {
+                panel.cancel_crop(window, cx);
+            }
+            true
+        });
+        if closed {
+            self.edited(cx);
         }
     }
 
@@ -1091,6 +1287,15 @@ impl Viewer {
             cx.subscribe_in(&panel, window, Self::on_panel_event),
             cx.subscribe_in(&strip, window, Self::on_strip_event),
         ];
+        let seen = {
+            let state = panel.read(cx).state();
+            Seen {
+                version: state.version(),
+                original: state.shows_original(),
+                showing: state.showing(),
+                cropping: state.is_cropping(),
+            }
+        };
         self.editing = Some(Editing {
             panel,
             strip,
@@ -1098,12 +1303,13 @@ impl Viewer {
             previewing: None,
             shot,
             side_by_side,
-            graded: Vec::new(),
+            edited: Vec::new(),
             grading: None,
             worked_out: None,
+            crop_drag: None,
             settle: None,
             settled: true,
-            seen: Seen::default(),
+            seen,
             histogram_of: None,
             counting: None,
             _subscriptions: subscriptions,
@@ -1127,7 +1333,13 @@ impl Viewer {
     /// Goes from editing the photo alone to editing the whole shot, with `shot`, or back to the
     /// photo `target` names alone, one of those shown, or else the photo open. The edit and its
     /// history stay.
-    fn switch_editing(&mut self, shot: bool, target: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn switch_editing(
+        &mut self,
+        shot: bool,
+        target: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = target.filter(|target| target.as_path() != self.state.path());
         if self.editing.is_none()
             || (shot && !self.has_formats())
@@ -1135,6 +1347,8 @@ impl Viewer {
         {
             return;
         }
+        // The crop is chosen for the photos shown: it's applied before others are.
+        self.finish_crop(true, window, cx);
         if target.is_some_and(|target| self.state.open_shown(&target)) {
             cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
         }
@@ -1196,6 +1410,8 @@ impl Viewer {
     /// says: at once if the edit has nothing unsaved to lose, else once the user has said what to
     /// do with it. Not editing, Close Photo closes the photo.
     fn done_editing(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+        // The crop being chosen is kept, and asked about with the rest.
+        self.finish_crop(true, window, cx);
         let unsaved = match &self.editing {
             Some(editing) => {
                 let photos = self.edited_photos(editing);
@@ -1212,7 +1428,7 @@ impl Viewer {
             &file_name(self.state.path()),
             move |answer, window, cx| {
                 let _ = viewer.update(cx, |viewer, cx| match answer {
-                    Answer::Save => viewer.save_edit(then, cx),
+                    Answer::Save => viewer.save_edit(then, window, cx),
                     Answer::Discard => viewer.finish(then, window, cx),
                 });
             },
@@ -1251,9 +1467,15 @@ impl Viewer {
             .thumbnails
             .update(cx, |thumbnails, _| thumbnails.take_images());
         self.retired.extend(images);
-        let adjustments = editing.panel.read(cx).state().adjustments().clone();
+        // Its colors alone: a crop or a turn stays with the photo it was made for.
+        let adjustments = editing.panel.read(cx).state().adjustments().colors();
         if adjustments.changes_anything() {
             cx.set_global(PreviousEdit(Some(adjustments)));
+        }
+        // The photo shows whole again, upright.
+        if self.state.set_frame(Geometry::default(), 0.0) {
+            self.prune();
+            self.update_loading(cx);
         }
         if self.state.is_side_by_side() != editing.side_by_side {
             self.show_side_by_side(editing.side_by_side, cx);
@@ -1263,8 +1485,9 @@ impl Viewer {
 
     /// Asks the browser to save the edit as a JPEG, which asks where and under which name first,
     /// then to do as `then` says: of the photo open, or while the whole shot is edited, of each
-    /// format shown that can be.
-    fn save_edit(&mut self, then: Then, cx: &mut Context<Self>) {
+    /// format shown that can be. A crop being chosen is applied first.
+    fn save_edit(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_crop(true, window, cx);
         let Some(editing) = &self.editing else {
             return;
         };
@@ -1316,8 +1539,15 @@ impl Viewer {
 
     /// Asks the browser to put a JPEG of the edit on the clipboard, while editing, if the edit
     /// changes the photo: of the photo `target` names, one of those shown, as a cell's right-click
-    /// menu does, or else of the photo open, as the keys do. Says whether it asked.
-    fn copy_edit(&mut self, target: Option<&Path>, cx: &mut Context<Self>) -> bool {
+    /// menu does, or else of the photo open, as the keys do. A crop being chosen is applied first.
+    /// Says whether it asked.
+    fn copy_edit(
+        &mut self,
+        target: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.finish_crop(true, window, cx);
         let Some(editing) = &self.editing else {
             return false;
         };
@@ -1375,12 +1605,12 @@ impl Viewer {
             PanelEvent::Edited => self.edited(cx),
             PanelEvent::Done => self.done_editing(Then::StopEditing, window, cx),
             PanelEvent::Copy => {
-                self.copy_edit(None, cx);
+                self.copy_edit(None, window, cx);
             }
-            PanelEvent::Save => self.save_edit(Then::KeepEditing, cx),
+            PanelEvent::Save => self.save_edit(Then::KeepEditing, window, cx),
             PanelEvent::WholeShot => {
                 let shot = self.editing.as_ref().is_some_and(|editing| editing.shot);
-                self.switch_editing(!shot, None, cx);
+                self.switch_editing(!shot, None, window, cx);
             }
             PanelEvent::Browse => self.browse_looks(cx),
             PanelEvent::LookSaved => {
@@ -1468,7 +1698,9 @@ impl Viewer {
     }
 
     /// The edit, or its history, changed: the photo's fitted picture is graded again at once,
-    /// and the one zoomed in past Fit once the edit keeps still. The menus follow.
+    /// and the one zoomed in past Fit once the edit keeps still. The zoom fits the frame it shows,
+    /// as it's turned and cropped, and while the crop is chosen, the whole photo turned inside a
+    /// margin. The menus follow.
     fn edited(&mut self, cx: &mut Context<Self>) {
         let Some(editing) = &mut self.editing else {
             return;
@@ -1477,20 +1709,25 @@ impl Viewer {
         let seen = Seen {
             version: state.version(),
             original: state.shows_original(),
-            changes: state.shows_changes(),
+            showing: state.showing(),
+            cropping: state.is_cropping(),
         };
-        let (look, changes) = (state.look().cloned(), state.changes_anything());
+        // Save as Look… keeps the colors alone.
+        let (look, colors) = (state.look().cloned(), state.changes_colors());
         if !state.is_previewing() {
             editing.previewing = None;
         }
         editing
             .strip
-            .update(cx, |strip, cx| strip.show_edit(look, changes, cx));
-        if !seen.changes {
+            .update(cx, |strip, cx| strip.show_edit(look, colors, cx));
+        if !seen.changes() {
             // The photo shows as it is. What was graded, or is being graded, goes, so it never
             // stands in for the next edit.
-            editing.graded.clear();
+            editing.edited.clear();
             editing.grading = None;
+        }
+        if !seen.cropping {
+            editing.crop_drag = None;
         }
         if seen.version != editing.seen.version {
             editing.settled = false;
@@ -1506,24 +1743,35 @@ impl Viewer {
             }));
         }
         editing.seen = seen;
-        self.update_grading(cx);
+        let margin = if seen.cropping { CROP_MARGIN } else { 0.0 };
+        if self.state.set_frame(seen.showing.geometry, margin) {
+            // Another frame may want pictures of other sizes, and its pictures made anew.
+            self.prune();
+            self.update_loading(cx);
+        } else {
+            self.update_grading(cx);
+        }
         cx.notify();
     }
 
-    /// Names what the edit panel edits, in its header, as it is now.
+    /// Names what the edit panel edits, in its header, as it is now, and tells it the size of the
+    /// photo open, which the crop is chosen in pixels of.
     fn update_subject(&self, cx: &mut Context<Self>) {
         if let Some(editing) = &self.editing {
             let subject = self.subject();
-            editing
-                .panel
-                .update(cx, |panel, cx| panel.set_subject(subject, cx));
+            let size = self.state.whole_dimensions();
+            editing.panel.update(cx, |panel, cx| {
+                panel.set_subject(subject, cx);
+                panel.set_photo_size(size, cx);
+            });
         }
     }
 
-    /// Grades what the photos shown need next while editing, unless a grade is under way: the
-    /// fitted pictures as the edit is now, the photo open's first, then, once the edit keeps
-    /// still, the pictures zoomed in past Fit, where those are others. The looks' thumbnails are
-    /// made of the photo open's fitted picture.
+    /// Makes what the photos shown need next while editing, unless a picture is being made: the
+    /// fitted pictures as the edit shows the photos now, graded, turned and cropped, the photo
+    /// open's first, then, once the edit keeps still, the pictures zoomed in past Fit, where those
+    /// are others. The looks' thumbnails are made of the photo open's fitted picture, as the edit
+    /// turns and crops it, but not while the crop is chosen.
     fn update_grading(&mut self, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
@@ -1540,13 +1788,16 @@ impl Viewer {
         let full_side = |photo: &Photo| photo.dimensions.map(|(width, height)| width.max(height));
         let lead = photos.first().copied().filter(|photo| photo.path == open);
         let fitted = lead.and_then(|photo| photo.fitted.clone());
-        if let (Some(fitted), Some(full)) = (&fitted, lead.and_then(full_side)) {
+        let seen = editing.seen;
+        if !seen.cropping
+            && let (Some(fitted), Some(full)) = (&fitted, lead.and_then(|photo| photo.dimensions))
+        {
+            let geometry = editing.panel.read(cx).state().geometry();
             editing.thumbnails.update(cx, |thumbnails, cx| {
-                thumbnails.set_source(open, fitted, full, cx);
+                thumbnails.set_source(open, fitted, full, geometry, cx);
             });
         }
-        let seen = editing.seen;
-        if !seen.changes {
+        if !seen.changes() {
             // Curves draw the histogram of the photo as it is.
             self.count_histogram(fitted, cx);
             return;
@@ -1554,11 +1805,12 @@ impl Viewer {
         if editing.grading.is_some() {
             return;
         }
-        let graded = |picture: &Picture| {
+        let key = seen.key();
+        let made = |picture: &Picture| {
             editing
-                .graded
+                .edited
                 .iter()
-                .any(|graded| graded.source == picture.image.id && graded.version == seen.version)
+                .any(|edited| edited.source == picture.image.id && edited.key == key)
         };
         let fitted = photos
             .iter()
@@ -1569,7 +1821,7 @@ impl Viewer {
             .filter_map(|&photo| self.current(photo).map(|(picture, _)| (photo, picture)));
         let Some((photo, source)) = fitted
             .chain(drawn)
-            .find(|(_, picture)| !graded(picture))
+            .find(|(_, picture)| !made(picture))
             .map(|(photo, picture)| (photo, picture.clone()))
         else {
             return;
@@ -1582,30 +1834,37 @@ impl Viewer {
         let worked_out = editing
             .worked_out
             .clone()
-            .filter(|(version, ..)| *version == seen.version);
+            .filter(|(colors, ..)| Some(*colors) == key.colors);
         let id = source.image.id;
+        let source_side = source.side;
         let version = seen.version;
         let make = cx.background_spawn(async move {
-            let (pipeline, table) = match worked_out {
+            // The colors are worked out once a version, if they change anything.
+            let grading = key.colors.map(|_| match worked_out {
                 Some((_, pipeline, table)) => (pipeline, table),
                 None => {
                     let pipeline = Pipeline::new(&edit);
                     let table = pipeline.lut();
                     (Arc::new(pipeline), Arc::new(table))
                 }
-            };
-            let picture = pictures::graded(&source, &pipeline, &table, scale);
-            (pipeline, table, picture)
+            });
+            let colors = grading
+                .as_ref()
+                .map(|(pipeline, table)| (pipeline.as_ref(), table.as_ref()));
+            let picture = pictures::edited(&source, &key.geometry, colors, key.vignette, scale);
+            (grading, picture)
         });
         let task = cx.spawn(async move |viewer, cx| {
-            let (pipeline, table, picture) = make.await;
+            let (grading, picture) = make.await;
             let _ = viewer.update(cx, |viewer, cx| {
-                let made = GradeOf {
+                let made = EditOf {
                     photo: path,
                     source: id,
+                    source_side,
+                    key,
                     version,
                 };
-                viewer.graded(made, (pipeline, table), picture, cx);
+                viewer.made_edited(made, grading, picture, cx);
             });
         });
         if let Some(editing) = &mut self.editing {
@@ -1632,7 +1891,7 @@ impl Viewer {
                 };
                 editing.counting = None;
                 // An edit begun meanwhile has a histogram of its own.
-                if let Some(histogram) = histogram.filter(|_| !editing.seen.changes) {
+                if let Some(histogram) = histogram.filter(|_| !editing.seen.changes()) {
                     editing.histogram_of = Some((id, None));
                     editing
                         .panel
@@ -1642,13 +1901,13 @@ impl Viewer {
         }));
     }
 
-    /// Takes the picture graded of a photo's picture, with its histogram, `made` says which and
-    /// for which version of the edit, which was worked out as `worked_out`. The histogram of the
-    /// photo open's fitted picture is for Curves.
-    fn graded(
+    /// Takes the picture made of a photo's picture as the edit shows it, with its histogram,
+    /// `made` says which and for what, its colors worked out as `grading`, if it's graded. The
+    /// histogram of the photo open's fitted picture is for Curves: of the part a crop keeps.
+    fn made_edited(
         &mut self,
-        made: GradeOf,
-        worked_out: (Arc<Pipeline>, Arc<Lut>),
+        made: EditOf,
+        grading: Option<(Arc<Pipeline>, Arc<Lut>)>,
         picture: Option<(Picture, Histogram)>,
         cx: &mut Context<Self>,
     ) {
@@ -1662,18 +1921,20 @@ impl Viewer {
             return;
         };
         editing.grading = None;
-        let GradeOf {
+        let EditOf {
             photo,
             source,
+            source_side,
+            key,
             version,
         } = made;
-        if editing
-            .worked_out
-            .as_ref()
-            .is_none_or(|(kept, ..)| *kept < version)
+        if let (Some(colors), Some((pipeline, table))) = (key.colors, grading)
+            && editing
+                .worked_out
+                .as_ref()
+                .is_none_or(|(kept, ..)| *kept < colors)
         {
-            let (pipeline, table) = worked_out;
-            editing.worked_out = Some((version, pipeline, table));
+            editing.worked_out = Some((colors, pipeline, table));
         }
         if let Some((picture, histogram)) = picture {
             let newer = editing
@@ -1685,16 +1946,18 @@ impl Viewer {
                     .panel
                     .update(cx, |panel, cx| panel.set_histogram(histogram, cx));
             }
-            // Only the newest grade of each picture is kept.
+            // Only the newest made of each picture is kept.
             if !editing
-                .graded
+                .edited
                 .iter()
-                .any(|graded| graded.source == source && graded.version > version)
+                .any(|edited| edited.source == source && edited.version > version)
             {
-                editing.graded.retain(|graded| graded.source != source);
-                editing.graded.push(Graded {
+                editing.edited.retain(|edited| edited.source != source);
+                editing.edited.push(Edited {
                     photo,
                     source,
+                    source_side,
+                    key,
                     version,
                     picture,
                 });
@@ -1705,9 +1968,9 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Lets go of what was graded of the photos no longer shown, and of the pictures a photo no
-    /// longer has, as its full picture back at Fit, once one of a picture it has is graded to
-    /// stand in.
+    /// Lets go of what was made of the photos no longer shown, and of the pictures a photo no
+    /// longer has, as its full picture back at Fit, once one of a picture it has is made to stand
+    /// in.
     fn prune_graded(&mut self) {
         let pictures: Vec<(PathBuf, Vec<ImageId>)> = self
             .shown
@@ -1724,64 +1987,66 @@ impl Viewer {
         let Some(editing) = &mut self.editing else {
             return;
         };
-        // Whether it was graded of a picture its photo has now.
-        let current = |graded: &Graded| {
+        // Whether it was made of a picture its photo has now.
+        let current = |edited: &Edited| {
             pictures
                 .iter()
-                .any(|(path, ids)| *path == graded.photo && ids.contains(&graded.source))
+                .any(|(path, ids)| *path == edited.photo && ids.contains(&edited.source))
         };
         let stood_in_for: Vec<PathBuf> = editing
-            .graded
+            .edited
             .iter()
-            .filter(|graded| current(graded))
-            .map(|graded| graded.photo.clone())
+            .filter(|edited| current(edited))
+            .map(|edited| edited.photo.clone())
             .collect();
-        editing.graded.retain(|graded| {
-            let shown = pictures.iter().any(|(path, _)| *path == graded.photo);
-            shown && (current(graded) || !stood_in_for.contains(&graded.photo))
+        editing.edited.retain(|edited| {
+            let shown = pictures.iter().any(|(path, _)| *path == edited.photo);
+            shown && (current(edited) || !stood_in_for.contains(&edited.photo))
         });
     }
 
-    /// The graded picture to draw of `photo` in place of its own, while editing: the sharpest of
-    /// those graded for the edit as it is now, or else the newest of the photo's. `None` while
-    /// the original shows, when the edit changes nothing, or before the photo is graded.
-    fn graded_picture(&self, photo: &Photo) -> Option<&Picture> {
+    /// The picture to draw of `photo` in place of its own, as the edit shows it: the sharpest of
+    /// those made for what the edit shows now, or else the newest made of the photo in the same
+    /// frame, which has its shape. `None` while the original shows, when the edit changes
+    /// nothing, or before one is made.
+    fn edited_picture(&self, photo: &Photo) -> Option<&Picture> {
         let editing = self.editing.as_ref()?;
         let seen = editing.seen;
-        if seen.original || !seen.changes {
+        if !seen.changes() {
             return None;
         }
+        let key = seen.key();
         let drawn = self.state.drawn_side_of(&photo.path)?;
         let has: Vec<ImageId> = [&photo.scaled, &photo.full, &photo.fitted]
             .into_iter()
             .flatten()
             .map(|picture| picture.image.id)
             .collect();
-        /// The sharpest of `graded` to draw `drawn` pixels long.
-        fn sharpest(graded: Vec<&Graded>, drawn: u32) -> Option<&Picture> {
-            let sides: Vec<Option<u32>> = graded
+        /// The sharpest of `edited` for the whole photo drawn `drawn` pixels long, by the
+        /// pictures they were made of.
+        fn sharpest(edited: Vec<&Edited>, drawn: u32) -> Option<&Picture> {
+            let sides: Vec<Option<u32>> = edited
                 .iter()
-                .map(|graded| Some(graded.picture.side))
+                .map(|edited| Some(edited.source_side))
                 .collect();
             let at = pictures::best(drawn, &sides)?;
-            graded.get(at).copied().map(|graded| &graded.picture)
+            edited.get(at).copied().map(|edited| &edited.picture)
         }
         let of_photo = || {
             editing
-                .graded
+                .edited
                 .iter()
-                .filter(|graded| graded.photo == photo.path)
+                .filter(|edited| edited.photo == photo.path)
         };
-        let now: Vec<&Graded> = of_photo()
-            .filter(|graded| graded.version == seen.version && has.contains(&graded.source))
+        let now: Vec<&Edited> = of_photo()
+            .filter(|edited| edited.key == key && has.contains(&edited.source))
             .collect();
         if !now.is_empty() {
             return sharpest(now, drawn);
         }
-        let newest = of_photo().map(|graded| graded.version).max()?;
-        let newest = of_photo()
-            .filter(|graded| graded.version == newest)
-            .collect();
+        let framed = || of_photo().filter(|edited| edited.key.geometry == key.geometry);
+        let newest = framed().map(|edited| edited.version).max()?;
+        let newest = framed().filter(|edited| edited.version == newest).collect();
         sharpest(newest, drawn)
     }
 
@@ -1789,8 +2054,12 @@ impl Viewer {
         self.shown.iter().any(Photo::has_picture)
     }
 
-    /// Changes the zoom, as a command does.
+    /// Changes the zoom, as a command does; not while the crop is chosen, which shows the photo
+    /// fitted.
     fn zoom(&mut self, change: impl FnOnce(&mut ViewerState), cx: &mut Context<Self>) {
+        if self.is_cropping() {
+            return;
+        }
         change(&mut self.state);
         self.zoomed(cx);
     }
@@ -1831,9 +2100,11 @@ impl Viewer {
     }
 
     /// A press starts a drag, if the photo is larger than its cell; a double-click switches
-    /// between Fit and 100% at its point.
-    fn mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if event.click_count == 2 {
+    /// between Fit and 100% at its point. While the crop is chosen, it takes the crop.
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_cropping() {
+            self.crop_pressed(event, window, cx);
+        } else if event.click_count == 2 {
             self.drag = None;
             let anchor = self.local(event.position);
             self.zoom(|state| state.toggle_actual_size(anchor), cx);
@@ -1843,8 +2114,16 @@ impl Viewer {
         }
     }
 
-    /// Moves the picture with the pointer while it's dragged.
+    /// Moves the picture with the pointer while it's dragged, or the crop.
     fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.crop_drag.is_some())
+        {
+            self.crop_dragged(event, cx);
+            return;
+        }
         let Some(from) = self.drag else {
             return;
         };
@@ -1860,13 +2139,165 @@ impl Viewer {
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
+        let cropped = self
+            .editing
+            .as_mut()
+            .and_then(|editing| editing.crop_drag.take())
+            .is_some();
+        if self.drag.take().is_some() || cropped {
             cx.notify();
         }
     }
 
-    /// The mouse wheel zooms around the pointer; two fingers on a touchpad pan.
+    /// Where the photo at `path`, one of those shown, is drawn while the crop is chosen, whole
+    /// and turned, in the window, with that frame's size and the photo's.
+    fn crop_frame(&self, path: &Path, cx: &App) -> Option<CropFrame> {
+        let editing = self.editing.as_ref()?;
+        let (pane, scale) = self.pane?;
+        let cell = self
+            .state
+            .shot()
+            .into_iter()
+            .zip(self.state.cells())
+            .find(|(shown, _)| *shown == path)
+            .map(|(_, cell)| cell)?;
+        let at = self.state.bounds_of(path)?;
+        let bounds = placed(
+            pane,
+            ImageBounds {
+                left: cell.left + at.left,
+                top: cell.top + at.top,
+                ..at
+            },
+            scale,
+        );
+        let whole = self.state.size_of(path)?;
+        let turn = editing.panel.read(cx).state().geometry().turn;
+        Some(CropFrame {
+            photo: bounds,
+            frame: turn.size(whole),
+            whole,
+        })
+    }
+
+    /// A press while the crop is chosen: on a handle, inside the crop or outside it, a drag
+    /// begins, which moves the handle's sides, moves the crop, or draws a new one; a double-click
+    /// inside the crop applies it.
+    fn crop_pressed(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.photo_at(event.position) else {
+            return;
+        };
+        let Some(CropFrame {
+            photo: bounds,
+            frame,
+            whole,
+        }) = self.crop_frame(&path, cx)
+        else {
+            return;
+        };
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let geometry = editing.panel.read(cx).state().geometry();
+        let on_screen = tools::rect_of(crop_over(bounds, &geometry));
+        let at = (
+            f64::from(event.position.x.as_f32()),
+            f64::from(event.position.y.as_f32()),
+        );
+        let grip = crop::grip_at(&on_screen, at, HANDLE_REACH);
+        if event.click_count >= 2 {
+            editing.crop_drag = None;
+            if grip == Grip::Inside {
+                self.finish_crop(true, window, cx);
+            }
+            return;
+        }
+        editing.crop_drag = Some(CropDrag {
+            grip,
+            photo: path,
+            start: crop::rect_of(&geometry, whole),
+            from: in_frame(bounds, frame, event.position),
+            pressed_at: event.position,
+            moving: grip != Grip::Outside,
+        });
+        cx.notify();
+    }
+
+    /// The pointer moved while the crop is dragged: the crop follows it, as the crop tool's rules
+    /// say, on whole pixels, keeping the aspect ratio picked, or with Shift its own shape, and
+    /// with Alt resizing around its middle.
+    fn crop_dragged(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // Let go of outside the window, the button can come up without an event to say so.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_drag(cx);
+            return;
+        }
+        let Some(drag) = self
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.crop_drag.as_ref())
+        else {
+            return;
+        };
+        let Some(CropFrame {
+            photo: bounds,
+            frame,
+            whole,
+        }) = self.crop_frame(&drag.photo, cx)
+        else {
+            return;
+        };
+        let moved = event.position - drag.pressed_at;
+        let far = |length: Pixels| f64::from(length.as_f32().abs()) >= DRAW_AFTER;
+        let moving = drag.moving || far(moved.x) || far(moved.y);
+        if !moving {
+            return;
+        }
+        let aspect = AppSettings::get(cx).crop_aspect;
+        let portrait = drag.start.is_portrait();
+        let frame_size = (f64::from(frame.0), f64::from(frame.1));
+        // As small as handles a little apart on screen allow, and no larger than the frame.
+        let per_point = frame_size.0 / f64::from(bounds.size.width.as_f32()).max(1.0);
+        let limits = crop::Limits {
+            frame: frame_size,
+            least: (LEAST_CROP * per_point).min(frame_size.0.min(frame_size.1)),
+            ratio: aspect.ratio(frame, portrait),
+        };
+        let modifiers = event.modifiers;
+        let dragged = crop::dragged(
+            drag.grip,
+            &drag.start,
+            drag.from,
+            in_frame(bounds, frame, event.position),
+            &limits,
+            modifiers.shift,
+            modifiers.alt,
+        );
+        let pixels = crop::snapped(&dragged, aspect.whole(frame, portrait), frame);
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let geometry = crop::cropped_to(&editing.panel.read(cx).state().geometry(), pixels, whole);
+        if let Some(drag) = &mut editing.crop_drag {
+            drag.moving = true;
+        }
+        editing
+            .panel
+            .update(cx, |panel, cx| panel.set_geometry(geometry, cx));
+        cx.notify();
+    }
+
+    /// The mouse wheel zooms around the pointer; two fingers on a touchpad pan. Neither does
+    /// while the crop is chosen.
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.is_cropping() {
+            return;
+        }
         match event.delta {
             ScrollDelta::Lines(lines) => {
                 if lines.y != 0.0 {
@@ -2160,16 +2591,37 @@ impl Viewer {
         }
     }
 
-    /// The picture of each photo shown to draw at the zoom, in its cell: graded as the edit
-    /// says, while editing.
+    /// The picture of each photo shown to draw at the zoom, in its cell: as the edit shows it,
+    /// graded, turned and cropped, while editing. Until one is made, a photo graded but neither
+    /// turned nor cropped shows as it is, and one in a frame of another shape stays as the last
+    /// frame drew it.
     fn placed_pictures(&self) -> Vec<PlacedPicture> {
+        let edited = self
+            .editing
+            .as_ref()
+            .filter(|editing| editing.seen.changes())
+            .map(|editing| editing.seen.showing.geometry);
         self.shown
             .iter()
             .zip(self.state.cells())
             .filter_map(|(photo, cell)| {
                 let (picture, at) = self.current(photo)?;
-                let picture = self.graded_picture(photo).unwrap_or(picture);
+                let picture = match edited {
+                    None => picture,
+                    Some(geometry) => match self.edited_picture(photo) {
+                        Some(made) => made,
+                        None if geometry.is_identity() => picture,
+                        None => {
+                            return self
+                                .last_drawing
+                                .iter()
+                                .find(|placed| placed.photo == photo.path)
+                                .cloned();
+                        }
+                    },
+                };
                 Some(PlacedPicture {
+                    photo: photo.path.clone(),
                     image: picture.image.clone(),
                     bounds: ImageBounds {
                         left: cell.left + at.left,
@@ -2192,6 +2644,46 @@ impl Viewer {
             pictures,
             names: self.names(),
         })
+    }
+
+    /// The crop over each photo shown that can be, while the crop is chosen, in the window, with
+    /// the pane at `pane` on a display of `scale`.
+    fn crop_overlays(&self, pane: Bounds<Pixels>, scale: f32, cx: &App) -> Vec<CropOverlay> {
+        let Some(editing) = self
+            .editing
+            .as_ref()
+            .filter(|editing| editing.seen.cropping)
+        else {
+            return Vec::new();
+        };
+        let geometry = editing.panel.read(cx).state().geometry();
+        let thirds = editing.crop_drag.as_ref().is_some_and(|drag| drag.moving);
+        self.shown
+            .iter()
+            .zip(self.state.cells())
+            .filter(|(photo, _)| photo.error.is_none())
+            .filter_map(|(photo, cell)| {
+                let at = self.state.bounds_of(&photo.path)?;
+                let bounds = ImageBounds {
+                    left: cell.left + at.left,
+                    top: cell.top + at.top,
+                    ..at
+                };
+                let photo = placed(pane, bounds, scale);
+                Some(CropOverlay {
+                    cell: cell_in(pane, cell),
+                    photo,
+                    crop: crop_over(photo, &geometry),
+                    thirds,
+                })
+            })
+            .collect()
+    }
+
+    /// The pointer's shape while the crop is dragged, wherever it goes.
+    fn crop_drag_cursor(&self) -> Option<CursorStyle> {
+        let drag = self.editing.as_ref()?.crop_drag.as_ref()?;
+        drag.moving.then(|| tools::cursor_for(drag.grip, true))
     }
 
     /// The name of each photo shown with its cell, when there's more than one.
@@ -2217,9 +2709,10 @@ impl Viewer {
         Some((best, bounds))
     }
 
-    /// Notes the pictures this frame draws, and gives back those the last frame drew that it
-    /// doesn't: their copies on the GPU can go.
+    /// Notes the pictures this frame draws, and where, and gives back those the last frame drew
+    /// that it doesn't: their copies on the GPU can go.
     fn swap_drawn(&mut self, now: &[PlacedPicture]) -> Vec<Arc<RenderImage>> {
+        self.last_drawing = now.to_vec();
         let now: Vec<Arc<RenderImage>> = now.iter().map(|picture| picture.image.clone()).collect();
         let before = mem::replace(&mut self.drawn, now);
         before
@@ -2243,25 +2736,50 @@ impl Viewer {
             .map(|(picture, _)| picture.image.clone())
     }
 
-    /// The picture the photo open is drawn with, graded while editing, for a test.
+    /// The picture the photo open is drawn with, as the edit shows it while editing, for a test.
     #[cfg(test)]
     pub fn drawn_picture(&self) -> Option<Arc<RenderImage>> {
-        let photo = self.open_photo()?;
-        let (picture, _) = self.current(photo)?;
-        Some(self.graded_picture(photo).unwrap_or(picture).image.clone())
+        let open = self.state.path();
+        self.placed_pictures()
+            .into_iter()
+            .find(|placed| placed.photo == open)
+            .map(|placed| placed.image)
     }
 
-    /// The picture each photo shown is drawn with, graded while editing, by file name, for a test.
+    /// The picture each photo shown is drawn with, as the edit shows it while editing, by file
+    /// name, for a test.
     #[cfg(test)]
     pub fn drawn_pictures(&self) -> Vec<(String, Option<Arc<RenderImage>>)> {
+        let placed = self.placed_pictures();
         self.shown
             .iter()
             .map(|photo| {
-                let picture = self.current(photo).map(|(picture, _)| {
-                    self.graded_picture(photo).unwrap_or(picture).image.clone()
-                });
+                let picture = placed
+                    .iter()
+                    .find(|placed| placed.photo == photo.path)
+                    .map(|placed| placed.image.clone());
                 (file_name(&photo.path), picture)
             })
+            .collect()
+    }
+
+    /// The crop as the edit has it, while editing, for a test.
+    #[cfg(test)]
+    pub fn geometry(&self, cx: &App) -> Option<Geometry> {
+        let editing = self.editing.as_ref()?;
+        Some(editing.panel.read(cx).state().geometry())
+    }
+
+    /// Where the crop is over each photo shown while it's chosen, in the window, as the last
+    /// frame drew it, for a test.
+    #[cfg(test)]
+    pub fn crops_on_screen(&self, cx: &App) -> Vec<Bounds<Pixels>> {
+        let Some((pane, scale)) = self.pane else {
+            return Vec::new();
+        };
+        self.crop_overlays(pane, scale, cx)
+            .into_iter()
+            .map(|overlay| overlay.crop)
             .collect()
     }
 
@@ -2389,6 +2907,8 @@ impl Viewer {
         let theme = cx.theme();
         let zoom = SharedString::from(self.state.scale().map(zoom_label).unwrap_or_default());
         let editing = self.editing.is_some();
+        // The crop is chosen at Fit.
+        let cropping = self.is_cropping();
         h_flex()
             .flex_none()
             .justify_between()
@@ -2434,7 +2954,7 @@ impl Viewer {
                         "Delete…",
                         self.can_delete() && !editing,
                         cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                            viewer.delete_shown(cx);
+                            viewer.delete_shown(window, cx);
                             window.focus(&viewer.focus_handle, cx);
                         }),
                     )))
@@ -2481,28 +3001,38 @@ impl Viewer {
                             viewer.zoom_from_toolbar(|state| state.zoom_in(None), window, cx);
                         }),
                     ))
-                    .child(text_button(
-                        "viewer-fit",
-                        "Fit",
-                        "Fit to Window",
-                        self.is_fitted(),
-                        cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                            viewer.zoom_from_toolbar(
-                                |state| state.set_zoom(Zoom::Fit, None),
-                                window,
-                                cx,
-                            );
-                        }),
-                    ))
-                    .child(text_button(
-                        "viewer-actual-size",
-                        "100%",
-                        "100%",
-                        self.is_actual_size(),
-                        cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                            viewer.zoom_from_toolbar(|state| state.zoom_to(1.0, None), window, cx);
-                        }),
-                    ))
+                    .child(
+                        text_button(
+                            "viewer-fit",
+                            "Fit",
+                            "Fit to Window",
+                            self.is_fitted(),
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.zoom_from_toolbar(
+                                    |state| state.set_zoom(Zoom::Fit, None),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .disabled(cropping),
+                    )
+                    .child(
+                        text_button(
+                            "viewer-actual-size",
+                            "100%",
+                            "100%",
+                            self.is_actual_size(),
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.zoom_from_toolbar(
+                                    |state| state.zoom_to(1.0, None),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .disabled(cropping),
+                    )
                     .child(
                         tool_button(
                             "viewer-side-by-side",
@@ -2553,8 +3083,8 @@ impl Viewer {
                 let scale = window.scale_factor();
                 let (drawing, dropped) = viewer.update(cx, |viewer, cx| {
                     viewer.measure(bounds, scale, cx);
-                    let drawing = viewer.drawing();
-                    let mut dropped = viewer.swap_drawn(&drawing);
+                    let pictures = viewer.drawing();
+                    let mut dropped = viewer.swap_drawn(&pictures);
                     dropped.append(&mut viewer.retired);
                     // The looks' thumbnails let go of, as of a look deleted.
                     if let Some(editing) = &viewer.editing {
@@ -2563,15 +3093,34 @@ impl Viewer {
                             .update(cx, |thumbnails, _| thumbnails.take_retired());
                         dropped.extend(retired);
                     }
+                    let crops = viewer.crop_overlays(bounds, scale, cx);
+                    let dragging = viewer.crop_drag_cursor();
+                    let drawing = Drawing {
+                        pictures,
+                        crops,
+                        hitboxes: Vec::new(),
+                        dragging,
+                    };
                     (drawing, dropped)
                 });
                 for image in dropped {
                     let _ = window.drop_image(image);
                 }
-                drawing
+                // The pointer takes the shape of what a press would take of the crop.
+                let hitboxes = tools::crop_hitboxes(&drawing.crops, window);
+                Drawing {
+                    hitboxes,
+                    ..drawing
+                }
             },
             move |bounds, drawing, window, _| {
                 let scale = window.scale_factor();
+                let Drawing {
+                    pictures: drawing,
+                    crops,
+                    hitboxes,
+                    dragging,
+                } = drawing;
                 for picture in drawing {
                     let at = placed(bounds, picture.bounds, scale);
                     // The whole picture is drawn, and the content mask of its cell, inside the
@@ -2585,6 +3134,16 @@ impl Viewer {
                         let _ =
                             window.paint_image(at, at, Corners::default(), picture.image, 0, false);
                     });
+                }
+                tools::paint_crop(&crops, window);
+                match dragging {
+                    // Wherever the pointer goes while the crop is dragged.
+                    Some(cursor) => window.set_window_cursor_style(cursor),
+                    None => {
+                        for (hitbox, cursor) in &hitboxes {
+                            window.set_cursor_style(*cursor, hitbox);
+                        }
+                    }
                 }
                 // A drag goes on wherever the pointer goes, until the button is let go.
                 let viewer = dragged.clone();
@@ -2604,7 +3163,10 @@ impl Viewer {
         .top_0()
         .left_0()
         .size_full();
-        let cursor = if self.drag.is_some() {
+        // While the crop is chosen, the crop's parts give the pointer its shape.
+        let cursor = if self.is_cropping() {
+            CursorStyle::Arrow
+        } else if self.drag.is_some() {
             CursorStyle::ClosedHand
         } else if self.state.can_pan() {
             CursorStyle::OpenHand
@@ -2625,7 +3187,9 @@ impl Viewer {
             .cursor(cursor)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|viewer, event: &MouseDownEvent, _, cx| viewer.mouse_down(event, cx)),
+                cx.listener(|viewer, event: &MouseDownEvent, window, cx| {
+                    viewer.mouse_down(event, window, cx);
+                }),
             )
             // Before the menu opens: its file commands are for the photo under the pointer.
             .on_mouse_down(
@@ -2695,7 +3259,10 @@ impl Viewer {
     /// While the pointer rests on a look's tile in the strip, what the photo shows meanwhile, at
     /// its top: `Previewing Mono · click to apply`.
     fn render_previewing(&self, cx: &App) -> Option<AnyElement> {
-        let editing = self.editing.as_ref()?;
+        let editing = self
+            .editing
+            .as_ref()
+            .filter(|editing| !editing.seen.cropping)?;
         // The original shows in the preview's place too.
         if editing.panel.read(cx).state().shows_original() {
             return None;
@@ -2786,10 +3353,26 @@ impl Viewer {
             .position()
             .map(|(at, of)| format!("{at} / {of}"))
             .unwrap_or_default();
+        // While editing, the size of the frame the edit makes, which a crop dragged changes, of
+        // the photo turned; the photo's own while the original shows.
+        let geometry = self
+            .editing
+            .as_ref()
+            .filter(|editing| !editing.seen.original)
+            .map(|editing| editing.panel.read(cx).state().geometry())
+            .unwrap_or_default();
         let dimensions = self
             .state
-            .dimensions()
-            .map(|(width, height)| format!("{width} × {height}"))
+            .whole_dimensions()
+            .map(|whole| {
+                let (width, height) = geometry.frame(whole);
+                if geometry.crop.is_whole() {
+                    format!("{width} × {height}")
+                } else {
+                    let (all_width, all_height) = geometry.turn.size(whole);
+                    format!("{width} × {height} of {all_width} × {all_height}")
+                }
+            })
             .unwrap_or_default();
         let zoom = self.state.scale().map(zoom_label).unwrap_or_default();
         // The browser's job under way shows in place of the names, as in the browser.
@@ -2844,12 +3427,45 @@ impl Render for Viewer {
             .as_ref()
             .map(|editing| (editing.panel.clone(), editing.strip.clone()))
             .unzip();
-        // While editing, edit mode's keys take over from the viewer's where both have one.
-        let context = if panel.is_some() {
+        let cropping = self.is_cropping();
+        // While editing, edit mode's keys take over from the viewer's where both have one, and
+        // while the crop is chosen, the crop tool's from edit mode's.
+        let context = if cropping {
+            VIEWER_CROPPING_CONTEXT
+        } else if panel.is_some() {
             VIEWER_EDITING_CONTEXT
         } else {
             VIEWER_CONTEXT
         };
+        // The rail of tools, on the photo's left while editing.
+        let rail = panel.is_some().then(|| {
+            tools::rail(
+                cropping,
+                cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                    viewer.crop_command(None, window, cx);
+                }),
+                cx,
+            )
+        });
+        // The looks wait, dimmed, while the crop is chosen.
+        let strip = strip.map(|strip| {
+            div()
+                .relative()
+                .w_full()
+                .child(strip)
+                .when(cropping, |strip| {
+                    strip.opacity(0.4).child(
+                        div()
+                            .id("looks-waits")
+                            .test_support()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .occlude(),
+                    )
+                })
+        });
         v_flex()
             .id("viewer")
             .key_context(context)
@@ -2887,8 +3503,8 @@ impl Render for Viewer {
             .on_action(cx.listener(|viewer, _: &ResetEdit, window, cx| {
                 viewer.with_panel(|panel, window, cx| panel.reset(window, cx), window, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &SaveAsJpeg, _, cx| {
-                viewer.save_edit(Then::KeepEditing, cx);
+            .on_action(cx.listener(|viewer, _: &SaveAsJpeg, window, cx| {
+                viewer.save_edit(Then::KeepEditing, window, cx);
             }))
             .on_action(cx.listener(|viewer, _: &SaveAsLook, window, cx| {
                 viewer.with_panel(
@@ -2897,33 +3513,78 @@ impl Render for Viewer {
                     cx,
                 );
             }))
-            .on_action(cx.listener(|viewer, _: &DeletePhoto, _, cx| viewer.delete_shown(cx)))
-            .on_action(cx.listener(|viewer, _: &CopyFiles, _, cx| {
-                viewer.act(FileAction::Copy, None, cx);
+            .on_action(cx.listener(|viewer, _: &CropPhoto, window, cx| {
+                viewer.crop_command(None, window, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &CopyAsJpeg, _, cx| {
-                viewer.act(FileAction::CopyAsJpeg, None, cx);
+            .on_action(cx.listener(|viewer, _: &ApplyCrop, window, cx| {
+                viewer.finish_crop(true, window, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &CopyPath, _, cx| {
-                viewer.act(FileAction::CopyPath, None, cx);
+            .on_action(cx.listener(|viewer, _: &CancelCrop, window, cx| {
+                viewer.finish_crop(false, window, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &Rename, _, cx| {
-                viewer.act(FileAction::Rename, None, cx);
+            .on_action(cx.listener(|viewer, _: &SwapCropOrientation, window, cx| {
+                viewer.with_panel(|panel, _, cx| panel.swap_orientation(cx), window, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &MoveTo, _, cx| {
-                viewer.act(FileAction::MoveTo, None, cx);
+            .on_action(cx.listener(|viewer, _: &ResetCrop, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.reset_geometry(window, cx),
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|viewer, _: &CopyTo, _, cx| {
-                viewer.act(FileAction::CopyTo, None, cx);
+            .on_action(cx.listener(|viewer, _: &RotateLeft, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.rotate(false, window, cx),
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|viewer, _: &ShowInExplorer, _, cx| {
-                viewer.act(FileAction::ShowInExplorer, None, cx);
+            .on_action(cx.listener(|viewer, _: &RotateRight, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.rotate(true, window, cx),
+                    window,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|viewer, _: &ShowProperties, _, cx| {
-                viewer.act(FileAction::ShowProperties, None, cx);
+            .on_action(cx.listener(|viewer, _: &FlipHorizontal, window, cx| {
+                viewer.with_panel(|panel, window, cx| panel.flip(true, window, cx), window, cx);
             }))
-            .on_action(cx.listener(|viewer, _: &ShowPhotoDetails, _, cx| {
-                viewer.act(FileAction::ShowPhotoDetails, None, cx);
+            .on_action(cx.listener(|viewer, _: &FlipVertical, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.flip(false, window, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|viewer, _: &DeletePhoto, window, cx| {
+                viewer.delete_shown(window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyFiles, window, cx| {
+                viewer.act(FileAction::Copy, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyAsJpeg, window, cx| {
+                viewer.act(FileAction::CopyAsJpeg, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyPath, window, cx| {
+                viewer.act(FileAction::CopyPath, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &Rename, window, cx| {
+                viewer.act(FileAction::Rename, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &MoveTo, window, cx| {
+                viewer.act(FileAction::MoveTo, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &CopyTo, window, cx| {
+                viewer.act(FileAction::CopyTo, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowInExplorer, window, cx| {
+                viewer.act(FileAction::ShowInExplorer, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowProperties, window, cx| {
+                viewer.act(FileAction::ShowProperties, None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ShowPhotoDetails, window, cx| {
+                viewer.act(FileAction::ShowPhotoDetails, None, window, cx);
             }))
             // Whatever the last change was, as in the folder: the browser keeps the history.
             // While editing, the edit's own.
@@ -2972,6 +3633,7 @@ impl Render for Viewer {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
+                    .children(rail)
                     .child(
                         v_flex()
                             .flex_1()
@@ -3098,6 +3760,34 @@ fn placed(pane: Bounds<Pixels>, at: ImageBounds, scale: f32) -> Bounds<Pixels> {
             snap(f64::from(pane.origin.y.as_f32()) + at.top),
         ),
         size(px(at.width as f32), px(at.height as f32)),
+    )
+}
+
+/// Where the crop of `geometry` is over a photo drawn whole and turned at `photo`, in the window.
+fn crop_over(photo: Bounds<Pixels>, geometry: &Geometry) -> Bounds<Pixels> {
+    let crop = geometry.crop;
+    let (width, height) = (photo.size.width, photo.size.height);
+    Bounds::from_corners(
+        point(
+            photo.left() + width * crop.left as f32,
+            photo.top() + height * crop.top as f32,
+        ),
+        point(
+            photo.left() + width * crop.right as f32,
+            photo.top() + height * crop.bottom as f32,
+        ),
+    )
+}
+
+/// Where `position`, a point of the window, is in the pixels of a frame `frame` in size drawn at
+/// `photo`.
+fn in_frame(photo: Bounds<Pixels>, frame: (u32, u32), position: Point<Pixels>) -> (f64, f64) {
+    let part = |at: Pixels, start: Pixels, length: Pixels| {
+        f64::from((at - start).as_f32()) / f64::from(length.as_f32()).max(1e-6)
+    };
+    (
+        part(position.x, photo.left(), photo.size.width) * f64::from(frame.0),
+        part(position.y, photo.top(), photo.size.height) * f64::from(frame.1),
     )
 }
 

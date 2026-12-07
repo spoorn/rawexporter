@@ -1,19 +1,23 @@
 //! Edit mode's model: the look picked, built in or one of My looks, and its Amount, and the
 //! panel's own settings, from Light and Color to the color mixer, the palette, color grading, the
-//! gradient map, curves, the vignette and grain; the edit's own history, which Undo and Redo go
-//! through while editing, whether the edit has been saved, and whether the original shows in its
-//! place, or a look tried before it's picked. It has no UI code: the panel shows it, and the
-//! viewer grades the photo as it says.
+//! gradient map, curves, the vignette and grain; how the photo is turned, mirrored and cropped;
+//! the edit's own history, which Undo and Redo go through while editing, whether the edit has
+//! been saved, the tool open over the photo, and whether the original shows in its place, or a
+//! look tried before it's picked. It has no UI code: the panel shows it, and the viewer grades
+//! the photo as it says.
 //!
 //! A slider or a curve dragged changes the edit at once, so the photo follows, and the edit's
 //! history takes a step once it's let go ([`EditState::commit`]). Picking a look, Previous, Reset,
 //! a section's reset, and adding or removing a color of the palette or the gradient map are steps
-//! of their own. Each section of the panel says whether it changes the photo, and what it
-//! changes, for its header ([`Adjustments::section_summary`]).
+//! of their own, and so is a turn or a mirror outside the crop tool. What's done in the crop tool
+//! is one step once it's applied, and goes once it's cancelled. Each section of the panel says
+//! whether it changes the photo, and what it changes, for its header
+//! ([`Adjustments::section_summary`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
 
 /// The most colors a palette has.
@@ -547,8 +551,8 @@ impl Picked {
     }
 }
 
-/// Everything the panel says: the look picked, its Amount, and the panel's own settings. A step
-/// of the edit's history.
+/// Everything the panel says: the look picked, its Amount, the panel's own settings, and how the
+/// photo is turned, mirrored and cropped. A step of the edit's history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adjustments {
     pub look: Option<Picked>,
@@ -556,6 +560,9 @@ pub struct Adjustments {
     pub amount: f32,
     /// The panel's own settings.
     pub grade: Grade,
+    /// How the photo is turned, mirrored and cropped. It stays with the photo: Previous and a
+    /// look saved carry only the rest.
+    pub geometry: Geometry,
 }
 
 impl Default for Adjustments {
@@ -564,6 +571,7 @@ impl Default for Adjustments {
             look: None,
             amount: Control::Amount.default_value(),
             grade: Grade::default(),
+            geometry: Geometry::default(),
         }
     }
 }
@@ -575,18 +583,28 @@ impl Adjustments {
             look: self.look.as_ref().map(Picked::grades).unwrap_or_default(),
             amount: self.amount / 100.0,
             settings: self.grade.clone(),
+            geometry: self.geometry,
         }
     }
 
-    /// Whether it changes the photo: a look at more than 0%, or a setting that changes colors,
-    /// as a palette with a color and a pull does, not one with colors alone, or a vignette or
-    /// grain.
+    /// Whether it changes the photo: its colors, or how it's turned, mirrored or cropped.
     pub fn changes_anything(&self) -> bool {
-        let mut edit = self.edit();
-        if self.amount == 0.0 {
-            edit.look.clear();
+        self.changes_colors() || !self.geometry.is_identity()
+    }
+
+    /// Whether it changes the photo's colors: a look at more than 0%, or a setting that changes
+    /// colors, as a palette with a color and a pull does, not one with colors alone, or a
+    /// vignette or grain.
+    pub fn changes_colors(&self) -> bool {
+        Pipeline::new(&self.edit()).changes_anything()
+    }
+
+    /// The edit's colors alone, with the photo as it lies: what Previous carries to another photo.
+    pub fn colors(&self) -> Self {
+        Self {
+            geometry: Geometry::default(),
+            ..self.clone()
         }
-        Pipeline::new(&edit).changes_anything()
     }
 
     pub fn value(&self, control: Control) -> f32 {
@@ -663,7 +681,7 @@ impl Adjustments {
     }
 
     /// The edit with `look` picked, as picking it makes it: at 100%, with the panel's settings
-    /// kept. The look it has already keeps its Amount.
+    /// and the photo's geometry kept. The look it has already keeps its Amount.
     pub fn with_look(&self, look: Option<Picked>) -> Self {
         if look == self.look {
             return self.clone();
@@ -672,6 +690,7 @@ impl Adjustments {
             look,
             amount: Control::Amount.default_value(),
             grade: self.grade.clone(),
+            geometry: self.geometry,
         }
     }
 
@@ -922,6 +941,42 @@ fn is_straight(points: &[[f32; 2]]) -> bool {
     points.iter().all(|&[x, y]| (x - y).abs() < 0.5)
 }
 
+/// How a step changed the photo's geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shaping {
+    /// It's cropped otherwise, turned or not.
+    Crop,
+    /// It's turned a quarter, or more, with its crop.
+    Rotate,
+    /// It's mirrored, with its crop, turned or not.
+    Flip,
+}
+
+impl Shaping {
+    /// How `after` shapes the photo otherwise than `before`: a turn that carries the crop with
+    /// it is a Rotate, or with a mirror a Flip; anything else a Crop.
+    fn between(before: &Geometry, after: &Geometry) -> Self {
+        if before.turn == after.turn {
+            return Self::Crop;
+        }
+        let carried = before.with_turn(after.turn).crop;
+        let crop = after.crop;
+        let same = [
+            (carried.left, crop.left),
+            (carried.top, crop.top),
+            (carried.right, crop.right),
+            (carried.bottom, crop.bottom),
+        ]
+        .iter()
+        .all(|(a, b)| (a - b).abs() < 1e-9);
+        match (same, before.turn.is_mirrored() == after.turn.is_mirrored()) {
+            (false, _) => Self::Crop,
+            (true, true) => Self::Rotate,
+            (true, false) => Self::Flip,
+        }
+    }
+}
+
 /// What a step of the history changed, for the Edit menu's Undo and Redo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Changed {
@@ -930,10 +985,14 @@ enum Changed {
     Control(Control),
     /// Settings of one section, as the color mixer's.
     Section(Section),
+    /// How the photo is turned, mirrored or cropped.
+    Shape(Shaping),
     /// Reset put everything back where it changes nothing.
     Reset,
     /// A section's reset put its settings back where they start.
     ResetSection(PanelSection),
+    /// Reset Crop turned the photo upright and uncropped it.
+    ResetCrop,
     /// Several things at once, as Previous moves them.
     Several,
 }
@@ -943,11 +1002,12 @@ enum Changed {
 enum Part {
     Control(Control),
     Section(Section),
+    Shape(Shaping),
 }
 
 impl Changed {
-    /// What changed from `before` to `after`: the look, if it's another, else the slider moved
-    /// or the section changed, or several.
+    /// What changed from `before` to `after`: the look, if it's another, else the slider moved,
+    /// the section changed or the photo's geometry, or several.
     fn between(before: &Adjustments, after: &Adjustments) -> Self {
         if before.look != after.look {
             return Self::Look;
@@ -973,6 +1033,10 @@ impl Changed {
         if was.curves != is.curves {
             parts.push(Part::Section(Section::Curves));
         }
+        if before.geometry != after.geometry {
+            let shaping = Shaping::between(&before.geometry, &after.geometry);
+            parts.push(Part::Shape(shaping));
+        }
         let mut different: Vec<Part> = Vec::new();
         for part in parts {
             if !different.contains(&part) {
@@ -982,6 +1046,7 @@ impl Changed {
         match different.as_slice() {
             [Part::Control(control)] => Self::Control(*control),
             [Part::Section(section)] => Self::Section(*section),
+            [Part::Shape(shaping)] => Self::Shape(*shaping),
             _ => Self::Several,
         }
     }
@@ -991,8 +1056,12 @@ impl Changed {
             Self::Look => "Undo Look",
             Self::Control(control) => control.labels().0,
             Self::Section(section) => section.undo_label(),
+            Self::Shape(Shaping::Crop) => "Undo Crop",
+            Self::Shape(Shaping::Rotate) => "Undo Rotate",
+            Self::Shape(Shaping::Flip) => "Undo Flip",
             Self::Reset => "Undo Reset",
             Self::ResetSection(section) => section.reset_labels().0,
+            Self::ResetCrop => "Undo Reset Crop",
             Self::Several => "Undo Edit",
         }
     }
@@ -1002,9 +1071,62 @@ impl Changed {
             Self::Look => "Redo Look",
             Self::Control(control) => control.labels().1,
             Self::Section(section) => section.redo_label(),
+            Self::Shape(Shaping::Crop) => "Redo Crop",
+            Self::Shape(Shaping::Rotate) => "Redo Rotate",
+            Self::Shape(Shaping::Flip) => "Redo Flip",
             Self::Reset => "Redo Reset",
             Self::ResetSection(section) => section.reset_labels().1,
+            Self::ResetCrop => "Redo Reset Crop",
             Self::Several => "Redo Edit",
+        }
+    }
+}
+
+/// A tool of edit mode, open over the photo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// The photo shows whole, turned as the edit says, with the crop over it to drag.
+    Crop,
+}
+
+/// What the photo shows while it's edited, for the viewer to make its pictures by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Showing {
+    /// Goes up whenever the colors shown change, the look tried in the edit's place among them,
+    /// but not when the geometry does: a picture graded for one shows them in any frame.
+    pub colors: u64,
+    /// The colors shown change the photo, or its grain does, or its vignette while it shows: its
+    /// pictures are graded.
+    pub graded: bool,
+    /// The vignette shows: not while the crop is chosen, as it's measured from the crop.
+    pub vignette: bool,
+    /// How the photo is turned and cropped as it shows: whole and turned while the crop is
+    /// chosen, and as it is while the original shows.
+    pub geometry: Geometry,
+}
+
+impl Showing {
+    /// Whether the photo shows otherwise than as it is.
+    pub fn changes(&self) -> bool {
+        self.graded || !self.geometry.is_identity()
+    }
+}
+
+/// What the colors of an edit do, besides the geometry: worked out once a change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shades {
+    colors: bool,
+    vignette: bool,
+    grain: bool,
+}
+
+impl Shades {
+    fn of(adjustments: &Adjustments) -> Self {
+        let pipeline = Pipeline::new(&adjustments.edit());
+        Self {
+            colors: pipeline.changes_colors(),
+            vignette: pipeline.adds_vignette(),
+            grain: pipeline.adds_grain(),
         }
     }
 }
@@ -1032,13 +1154,22 @@ pub struct EditState {
     /// A look tried before it's picked, as the pointer rests on its tile: the photo shows it in
     /// place of the edit, which stays as it is.
     preview: Option<Adjustments>,
+    /// The tool open over the photo, if one is.
+    tool: Option<Tool>,
     /// Goes up at every change of what the photo shows, the edit or a preview, so a picture
     /// graded for an older one can be told from one graded for this one.
     version: u64,
+    /// Goes up at every change of the colors the photo shows: see [`Showing::colors`].
+    colors_version: u64,
+    /// The colors the photo shows, as [`Adjustments::colors`] has them, which `colors_version`
+    /// is of.
+    colors_of: Adjustments,
+    /// What those colors do.
+    shades: Shades,
     /// Whether the edit changes the photo, worked out at every change.
     changes: bool,
-    /// Whether what the photo shows, the preview or else the edit, changes it.
-    shown_changes: bool,
+    /// Whether the edit changes the photo's colors.
+    colors_change: bool,
 }
 
 impl Default for EditState {
@@ -1053,9 +1184,13 @@ impl Default for EditState {
             saved: None,
             original: false,
             preview: None,
+            tool: None,
             version: 0,
+            colors_version: 0,
+            colors_of: Adjustments::default(),
+            shades: Shades::default(),
             changes: false,
-            shown_changes: false,
+            colors_change: false,
         }
     }
 }
@@ -1074,9 +1209,14 @@ impl EditState {
         self.version
     }
 
-    /// Whether the edit changes the photo.
+    /// Whether the edit changes the photo, its colors or how it's turned, mirrored or cropped.
     pub fn changes_anything(&self) -> bool {
         self.changes
+    }
+
+    /// Whether the edit changes the photo's colors, which a look saved of it keeps.
+    pub fn changes_colors(&self) -> bool {
+        self.colors_change
     }
 
     pub fn value(&self, control: Control) -> f32 {
@@ -1087,13 +1227,30 @@ impl EditState {
         self.now.look.as_ref()
     }
 
+    /// How the edit turns, mirrors and crops the photo.
+    pub fn geometry(&self) -> Geometry {
+        self.now.geometry
+    }
+
     /// The edit changed: a preview made of it goes, its version goes up, and whether it changes
     /// the photo is worked out again.
     fn changed(&mut self) {
         self.preview = None;
         self.version += 1;
         self.changes = self.now.changes_anything();
-        self.shown_changes = self.changes;
+        self.colors_change = self.now.changes_colors();
+        self.note_colors();
+    }
+
+    /// The edit or the preview changed: if the colors the photo shows are others now, their
+    /// version goes up and what they do is worked out again.
+    fn note_colors(&mut self) {
+        let shown = self.preview.as_ref().unwrap_or(&self.now).colors();
+        if shown != self.colors_of {
+            self.shades = Shades::of(&shown);
+            self.colors_of = shown;
+            self.colors_version += 1;
+        }
     }
 
     /// Shows `preview` in place of the edit, as a look tried before it's picked, or the edit
@@ -1104,12 +1261,9 @@ impl EditState {
         if preview == self.preview {
             return false;
         }
-        self.shown_changes = match &preview {
-            Some(preview) => preview.changes_anything(),
-            None => self.changes,
-        };
         self.preview = preview;
         self.version += 1;
+        self.note_colors();
         true
     }
 
@@ -1124,9 +1278,132 @@ impl EditState {
         self.preview.as_ref().unwrap_or(&self.now).edit()
     }
 
-    /// Whether what the photo shows, the preview or else the edit, changes it.
-    pub fn shows_changes(&self) -> bool {
-        self.shown_changes
+    /// What the photo shows now, for the viewer: the original while it shows; while the crop is
+    /// chosen, the whole photo turned, without the vignette; and otherwise the preview or the
+    /// edit.
+    pub fn showing(&self) -> Showing {
+        if self.original {
+            return Showing {
+                colors: self.colors_version,
+                graded: false,
+                vignette: true,
+                geometry: Geometry::default(),
+            };
+        }
+        let shown = self.preview.as_ref().unwrap_or(&self.now);
+        let cropping = self.is_cropping();
+        let Shades {
+            colors,
+            vignette,
+            grain,
+        } = self.shades;
+        Showing {
+            colors: self.colors_version,
+            graded: colors || grain || (vignette && !cropping),
+            vignette: !cropping,
+            geometry: if cropping {
+                shown.geometry.uncropped()
+            } else {
+                shown.geometry
+            },
+        }
+    }
+
+    /// Whether the crop tool is open.
+    pub fn is_cropping(&self) -> bool {
+        self.tool == Some(Tool::Crop)
+    }
+
+    /// Opens the crop tool: the photo shows whole, turned as the edit says, with the crop over
+    /// it, and what's done until the tool closes is one step of the history. A look tried, or the
+    /// original, no longer shows in the edit's place. Says whether it opened.
+    pub fn start_crop(&mut self) -> bool {
+        if self.is_cropping() {
+            return false;
+        }
+        self.commit();
+        self.tool = Some(Tool::Crop);
+        self.original = false;
+        self.preview = None;
+        self.version += 1;
+        self.note_colors();
+        true
+    }
+
+    /// Closes the crop tool, keeping what was done in it as a step of the history, named by what
+    /// it changed: `Undo Crop`, `Undo Rotate` or `Undo Flip`. Says whether it was open.
+    pub fn apply_crop(&mut self) -> bool {
+        if !self.is_cropping() {
+            return false;
+        }
+        self.tool = None;
+        self.commit();
+        self.version += 1;
+        true
+    }
+
+    /// Closes the crop tool, putting back what was done in it since the edit's last step. Says
+    /// whether it was open.
+    pub fn cancel_crop(&mut self) -> bool {
+        if !self.is_cropping() {
+            return false;
+        }
+        self.tool = None;
+        let committed = &self.history[self.at].adjustments;
+        if self.now == *committed {
+            self.version += 1;
+        } else {
+            self.now = committed.clone();
+            self.changed();
+        }
+        true
+    }
+
+    /// Turns, mirrors and crops the photo as `geometry` says, as the crop tool does: while it's
+    /// open, part of its step; otherwise a step of its own, named by what changed, as
+    /// `Undo Rotate`. Says whether anything changed.
+    pub fn set_geometry(&mut self, geometry: Geometry) -> bool {
+        if self.now.geometry == geometry {
+            return false;
+        }
+        let cropping = self.is_cropping();
+        if !cropping {
+            self.commit();
+        }
+        self.now.geometry = geometry;
+        self.changed();
+        if !cropping {
+            self.commit();
+        }
+        true
+    }
+
+    /// Turns what the photo shows a quarter clockwise, with `clockwise`, or anticlockwise, its
+    /// crop with it, as [`EditState::set_geometry`] does.
+    pub fn rotate(&mut self, clockwise: bool) -> bool {
+        self.set_geometry(self.now.geometry.rotated(clockwise))
+    }
+
+    /// Mirrors what the photo shows, left to right with `horizontally` or top to bottom, its
+    /// crop with it, as [`EditState::set_geometry`] does.
+    pub fn flip(&mut self, horizontally: bool) -> bool {
+        self.set_geometry(self.now.geometry.flipped(horizontally))
+    }
+
+    /// Turns the photo upright and uncrops it: while the crop tool is open, part of its step;
+    /// otherwise a step of its own, `Undo Reset Crop`. Says whether anything changed.
+    pub fn reset_geometry(&mut self) -> bool {
+        if self.now.geometry.is_identity() {
+            return false;
+        }
+        if self.is_cropping() {
+            return self.set_geometry(Geometry::default());
+        }
+        self.commit();
+        self.now.geometry = Geometry::default();
+        self.changed();
+        self.push(Changed::ResetCrop);
+        true
     }
 
     /// Moves a slider to `value`, as a drag does, on its step and within its range. Undo goes
@@ -1189,11 +1466,16 @@ impl EditState {
         self.push(Changed::Look);
     }
 
-    /// Takes `adjustments` whole, as Previous does. A step of its own.
+    /// Takes the colors of `adjustments` whole, as Previous does, the photo staying turned,
+    /// mirrored and cropped as it is. A step of its own.
     pub fn apply(&mut self, adjustments: &Adjustments) {
         self.commit();
-        if self.now != *adjustments {
-            self.now = adjustments.clone();
+        let adjustments = Adjustments {
+            geometry: self.now.geometry,
+            ..adjustments.clone()
+        };
+        if self.now != adjustments {
+            self.now = adjustments;
             self.changed();
             self.commit();
         }
@@ -1432,13 +1714,18 @@ impl EditState {
         self.original
     }
 
+    /// Shows the original in place of the edit, or the edit again; not while the crop is chosen,
+    /// which needs the photo as the edit turns it.
     pub fn toggle_original(&mut self) {
-        self.original = !self.original;
+        if !self.is_cropping() {
+            self.original = !self.original;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use imangoe_core::geometry::{Crop, Turn};
     use imangoe_core::grade::GROUPS;
 
     use super::*;
@@ -1605,6 +1892,7 @@ mod tests {
                 exposure: -0.3,
                 ..Grade::default()
             },
+            ..Adjustments::default()
         };
         state.apply(&previous);
         assert_eq!(state.undo_label(), Some("Undo Look"));
@@ -2247,14 +2535,181 @@ mod tests {
         state.pick_look(built_in("Sepia"));
         assert!(state.preview(Some(state.adjustments().with_look(None))));
         assert!(state.changes_anything());
-        assert!(!state.shows_changes());
+        assert!(!state.showing().changes());
         assert!(state.preview(None));
-        assert!(state.shows_changes());
+        assert!(state.showing().changes());
 
         // Any change to the edit ends the preview.
         state.preview(Some(state.adjustments().with_look(built_in("Vivid"))));
         state.set(Control::Tint, 10.0);
         assert!(!state.is_previewing());
         assert_eq!(state.shown_edit(), state.edit());
+    }
+
+    /// The left half of the photo kept, turned as it is.
+    fn left_half(geometry: Geometry) -> Geometry {
+        Geometry {
+            crop: Crop {
+                right: 0.5,
+                ..Crop::WHOLE
+            },
+            ..geometry
+        }
+    }
+
+    #[test]
+    fn what_the_crop_tool_does_is_one_step_once_applied() {
+        let mut state = EditState::default();
+        state.set(Control::Exposure, 0.5);
+        state.commit();
+
+        assert!(state.start_crop());
+        assert!(state.is_cropping());
+        state.set_geometry(left_half(Geometry::default()));
+        state.rotate(true);
+        // Nothing is a step yet: Undo would take back what the tool did so far.
+        assert_eq!(state.undo_label(), Some("Undo Crop"));
+        assert!(state.changes_anything());
+        assert!(state.apply_crop());
+
+        assert!(!state.is_cropping());
+        assert_eq!(state.undo_label(), Some("Undo Crop"));
+        assert_eq!(state.geometry().turn, Turn::new(1, false));
+        assert_eq!(state.value(Control::Exposure), 0.5, "the rest stays");
+        state.undo();
+        assert!(state.geometry().is_identity());
+        assert_eq!(state.undo_label(), Some("Undo Exposure"));
+        assert_eq!(state.redo_label(), Some("Redo Crop"));
+    }
+
+    #[test]
+    fn cancelling_the_crop_tool_takes_back_what_it_did() {
+        let mut state = EditState::default();
+        state.rotate(true);
+        let rotated = state.geometry();
+        assert_eq!(state.undo_label(), Some("Undo Rotate"));
+
+        state.start_crop();
+        state.set_geometry(left_half(rotated));
+        state.flip(true);
+        assert!(state.cancel_crop());
+
+        assert!(!state.is_cropping());
+        assert_eq!(state.geometry(), rotated);
+        assert_eq!(state.undo_label(), Some("Undo Rotate"));
+        assert!(!state.can_redo());
+        // Closed without a change, it takes no step.
+        state.start_crop();
+        assert!(state.apply_crop());
+        assert_eq!(state.undo_label(), Some("Undo Rotate"));
+    }
+
+    #[test]
+    fn a_turn_or_a_mirror_outside_the_tool_is_a_step_named_for_it() {
+        let mut state = EditState::default();
+        state.set_geometry(left_half(Geometry::default()));
+        state.commit();
+        assert_eq!(state.undo_label(), Some("Undo Crop"));
+
+        state.rotate(false);
+        assert_eq!(state.undo_label(), Some("Undo Rotate"));
+        // The crop turns with the photo: what was its left half is its bottom half now.
+        let crop = state.geometry().crop;
+        assert!(
+            (crop.top - 0.5).abs() < 1e-12 && crop.bottom == 1.0,
+            "{crop:?}"
+        );
+        state.flip(false);
+        assert_eq!(state.undo_label(), Some("Undo Flip"));
+        assert!(state.reset_geometry());
+        assert_eq!(state.undo_label(), Some("Undo Reset Crop"));
+        assert!(state.geometry().is_identity());
+        assert!(!state.reset_geometry(), "nothing to reset");
+        state.undo();
+        assert!(state.geometry().turn.is_mirrored());
+    }
+
+    #[test]
+    fn the_geometry_changes_the_photo_but_not_its_colors() {
+        let mut state = EditState::default();
+        let colors = state.showing().colors;
+
+        state.rotate(true);
+
+        assert!(state.changes_anything());
+        assert!(!state.changes_colors(), "nothing to save as a look");
+        assert!(state.is_unsaved(&[PathBuf::from("DSC00001.ARW")]));
+        let showing = state.showing();
+        assert!(!showing.graded);
+        assert_eq!(showing.colors, colors, "the colors are as they were");
+        assert_eq!(showing.geometry, state.geometry());
+        assert!(showing.changes());
+        assert!(state.showing().changes());
+        // The look and the sliders leave it as it is.
+        state.pick_look(built_in("Mono"));
+        assert_eq!(state.geometry().turn, Turn::new(1, false));
+        assert!(state.showing().colors > colors);
+        // Reset Edit puts it back upright with the rest.
+        state.reset();
+        assert!(state.geometry().is_identity());
+    }
+
+    #[test]
+    fn while_the_crop_is_chosen_the_photo_shows_whole_without_its_vignette() {
+        let mut state = EditState::default();
+        state.set(Control::VignetteAmount, -40.0);
+        state.commit();
+        state.set_geometry(left_half(Geometry::default()).rotated(true));
+        state.toggle_original();
+        assert!(!state.showing().changes(), "the original");
+        let colors = state.showing().colors;
+
+        state.start_crop();
+
+        let showing = state.showing();
+        assert!(!state.shows_original(), "the photo as edited, to crop");
+        assert_eq!(showing.geometry, state.geometry().uncropped());
+        assert!(
+            !showing.vignette && !showing.graded,
+            "a vignette alone hides"
+        );
+        // A drag of the crop changes neither the colors nor what the photo is made of.
+        state.set_geometry(Geometry {
+            crop: Crop {
+                left: 0.25,
+                ..state.geometry().crop
+            },
+            ..state.geometry()
+        });
+        assert_eq!(state.showing().geometry, showing.geometry);
+        assert_eq!(state.showing().colors, colors);
+        // The original waits for the crop.
+        state.toggle_original();
+        assert!(!state.shows_original());
+        state.apply_crop();
+        let showing = state.showing();
+        assert!(showing.vignette && showing.graded);
+        assert_eq!(showing.geometry, state.geometry());
+    }
+
+    #[test]
+    fn previous_carries_the_colors_and_leaves_the_photo_as_it_lies() {
+        let mut state = EditState::default();
+        state.rotate(true);
+        let previous = Adjustments {
+            look: built_in("Mono"),
+            geometry: left_half(Geometry::default()),
+            ..Adjustments::default()
+        };
+
+        state.apply(&previous);
+
+        assert_eq!(state.look(), built_in("Mono").as_ref());
+        assert_eq!(state.geometry().turn, Turn::new(1, false));
+        assert!(state.geometry().crop.is_whole());
+        assert_eq!(previous.colors().geometry, Geometry::default());
+        // A look tried keeps it too.
+        let tried = state.adjustments().with_look(built_in("Vivid"));
+        assert_eq!(tried.geometry, state.geometry());
     }
 }

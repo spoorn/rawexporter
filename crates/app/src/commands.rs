@@ -140,6 +140,25 @@ gpui_kit::actions!(
         SaveAsJpeg,
         /// Saves the edit as one of My looks, under a name asked for, to use on other photos.
         SaveAsLook,
+        /// Opens the crop tool over the photo, opening the edit panel first if it isn't, or while
+        /// it's open, applies the crop.
+        CropPhoto,
+        /// Turns what the photo shows a quarter anticlockwise, its crop with it.
+        RotateLeft,
+        /// Turns what the photo shows a quarter clockwise, its crop with it.
+        RotateRight,
+        /// Mirrors what the photo shows left to right, its crop with it.
+        FlipHorizontal,
+        /// Mirrors what the photo shows top to bottom, its crop with it.
+        FlipVertical,
+        /// Closes the crop tool, keeping the crop as a step of the edit.
+        ApplyCrop,
+        /// Closes the crop tool, taking back what was done in it.
+        CancelCrop,
+        /// Makes the crop taller than wide if it's wider, or the other way round.
+        SwapCropOrientation,
+        /// Turns the photo upright and uncrops it.
+        ResetCrop,
     ]
 );
 
@@ -170,6 +189,12 @@ pub const VIEWER_CONTEXT: &str = "Viewer";
 pub const EDIT_CONTEXT: &str = "Editing";
 /// The viewer's key context while editing: both the viewer's and edit mode's.
 pub const VIEWER_EDITING_CONTEXT: &str = "Viewer Editing";
+/// The key context of the crop tool, which the viewer adds to edit mode's while the tool is open.
+/// Its keys are bound after edit mode's, so Esc cancels the crop rather than leaving edit mode.
+pub const CROP_CONTEXT: &str = "Cropping";
+/// The viewer's key context while the crop tool is open: the viewer's, edit mode's and the
+/// tool's.
+pub const VIEWER_CROPPING_CONTEXT: &str = "Viewer Editing Cropping";
 /// The key context of the table inside the browser. The table binds the arrow, Home, End and
 /// page keys to its own selection, which is off; bindings here are added after it, so they win.
 pub const TABLE_CONTEXT: &str = "Browser > DataTable";
@@ -190,18 +215,28 @@ pub enum MenuName {
     File,
     Edit,
     View,
+    /// Edit mode's tools, as the rail beside the photo has them.
+    Tools,
     Go,
     Help,
 }
 
 impl MenuName {
-    pub const ALL: [Self; 5] = [Self::File, Self::Edit, Self::View, Self::Go, Self::Help];
+    pub const ALL: [Self; 6] = [
+        Self::File,
+        Self::Edit,
+        Self::View,
+        Self::Tools,
+        Self::Go,
+        Self::Help,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::File => "File",
             Self::Edit => "Edit",
             Self::View => "View",
+            Self::Tools => "Tools",
             Self::Go => "Go",
             Self::Help => "Help",
         }
@@ -299,6 +334,13 @@ pub struct Availability {
     /// Some setting of the edit isn't where it changes nothing, so Reset Edit has something to
     /// do.
     pub edit_resettable: bool,
+    /// The edit changes the photo's colors, which Save as Look… keeps; a crop stays with the
+    /// photo.
+    pub edit_colors: bool,
+    /// The crop tool is open.
+    pub cropping: bool,
+    /// The edit turns, mirrors or crops the photo, so Reset Crop has something to do.
+    pub cropped: bool,
     /// Windows takes a request to pin the app to the taskbar, which isn't pinned, and none is
     /// under way.
     pub can_pin: bool,
@@ -422,6 +464,12 @@ impl Command {
         self
     }
 
+    /// The keys work while the crop tool is open, in place of edit mode's.
+    fn in_cropping(mut self) -> Self {
+        self.contexts = &[CROP_CONTEXT];
+        self
+    }
+
     /// The keys work everywhere in the window.
     fn in_app(mut self) -> Self {
         self.contexts = &[APP_CONTEXT];
@@ -520,7 +568,7 @@ pub fn commands() -> &'static [Command] {
 /// Every command, in menu order, as [`commands`] has them.
 fn every_command() -> Vec<Command> {
     use ContextMenu::{Folder, Selection, Viewer};
-    use MenuName::{Edit, File, Go, Help, View};
+    use MenuName::{Edit, File, Go, Help, Tools, View};
     vec![
         Command::new::<OpenSelected>("Open")
             .keys(&["enter"])
@@ -542,10 +590,11 @@ fn every_command() -> Vec<Command> {
                 available.editing && available.edit_changes && !available.busy
             }),
         // No key: a look is saved now and then, and Ctrl+Shift+S is Save As elsewhere.
+        // A look is of colors: a crop or a turn alone stays with the photo.
         Command::new::<SaveAsLook>("Save as Look…")
             .in_editing()
             .menu(File, 0)
-            .available_when(|available| available.editing && available.edit_changes),
+            .available_when(|available| available.editing && available.edit_colors),
         // Esc leaves edit mode rather than the photo: bound after Close Photo, it takes Esc from
         // it while editing.
         Command::new::<DoneEditing>("Done Editing")
@@ -783,12 +832,65 @@ fn every_command() -> Vec<Command> {
                 (available.editable || available.editing) && available.formats
             })
             .checked_when(|available| available.whole_shot),
-        // Lightroom's key for before and after.
+        // The tools of edit mode, in a menu of their own, as more come. C for crop, as Photoshop
+        // has it; from the viewer it opens the edit panel with the tool, and with the tool open,
+        // applies it.
+        Command::new::<CropPhoto>("Crop")
+            .keys(&["c"])
+            .in_viewer()
+            .menu(Tools, 0)
+            .in_context_menus(&[(Viewer, 5)])
+            .available_when(|available| available.editable || available.editing)
+            .checked_when(|available| available.cropping),
+        // Lightroom's keys for turning. GPUI on Windows reads the key by its character without
+        // the modifiers, which is `[` on a US keyboard.
+        Command::new::<RotateLeft>("Rotate Left")
+            .keys(&["ctrl-["])
+            .in_editing()
+            .menu(Tools, 1)
+            .available_when(|available| available.editing),
+        Command::new::<RotateRight>("Rotate Right")
+            .keys(&["ctrl-]"])
+            .in_editing()
+            .menu(Tools, 1)
+            .available_when(|available| available.editing),
+        Command::new::<FlipHorizontal>("Flip Horizontal")
+            .in_editing()
+            .menu(Tools, 1)
+            .available_when(|available| available.editing),
+        Command::new::<FlipVertical>("Flip Vertical")
+            .in_editing()
+            .menu(Tools, 1)
+            .available_when(|available| available.editing),
+        Command::new::<ApplyCrop>("Apply Crop")
+            .keys(&["enter"])
+            .in_cropping()
+            .menu(Tools, 2)
+            .available_when(|available| available.cropping),
+        // Bound after Done Editing, so while the tool is open Esc cancels it instead.
+        Command::new::<CancelCrop>("Cancel Crop")
+            .keys(&["escape"])
+            .in_cropping()
+            .menu(Tools, 2)
+            .available_when(|available| available.cropping),
+        // X, as Lightroom swaps a crop's orientation.
+        Command::new::<SwapCropOrientation>("Swap Crop Orientation")
+            .keys(&["x"])
+            .in_cropping()
+            .menu(Tools, 2)
+            .available_when(|available| available.cropping),
+        Command::new::<ResetCrop>("Reset Crop")
+            .in_editing()
+            .menu(Tools, 2)
+            .available_when(|available| {
+                available.editing && (available.cropping || available.cropped)
+            }),
+        // Lightroom's key for before and after. The crop waits for neither.
         Command::new::<ShowOriginal>("Show Original")
             .keys(&["\\"])
             .in_editing()
             .menu(Edit, 3)
-            .available_when(|available| available.editing)
+            .available_when(|available| available.editing && !available.cropping)
             .checked_when(|available| available.original),
         // L for looks: folded, the strip under the photo gives the photo its room.
         Command::new::<ShowLooks>("Show Looks")
@@ -799,7 +901,9 @@ fn every_command() -> Vec<Command> {
             .checked_when(|available| available.looks),
         Command::new::<ResetEdit>("Reset Edit")
             .menu(Edit, 3)
-            .available_when(|available| available.editing && available.edit_resettable),
+            .available_when(|available| {
+                available.editing && available.edit_resettable && !available.cropping
+            }),
         // Not Explorer's Ctrl+Shift+2 and Ctrl+Shift+6: GPUI on Windows reads Shift with a digit as
         // the character it types, such as `@`, which depends on the keyboard layout.
         Command::new::<ShowThumbnails>("Thumbnails")
@@ -1397,6 +1501,7 @@ mod tests {
             looks: true,
             edit_changes: true,
             edit_resettable: true,
+            edit_colors: true,
             ..viewing()
         }
     }
@@ -1424,7 +1529,7 @@ mod tests {
         let menus = menus(&everything_available());
 
         let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(names, ["File", "Edit", "View", "Go", "Help"]);
+        assert_eq!(names, ["File", "Edit", "View", "Tools", "Go", "Help"]);
         assert_eq!(
             items(&menus, "File"),
             [
@@ -1690,15 +1795,19 @@ mod tests {
 
     #[test]
     fn the_viewer_gets_its_own_keys_and_the_app_wide_ones_only() {
-        // While editing, Esc leaves edit mode rather than the photo.
-        assert_eq!(contexts_of("escape"), [EDIT_CONTEXT, VIEWER_CONTEXT]);
+        // While editing, Esc leaves edit mode rather than the photo, and while cropping, cancels
+        // the crop.
+        assert_eq!(
+            contexts_of("escape"),
+            [CROP_CONTEXT, EDIT_CONTEXT, VIEWER_CONTEXT]
+        );
         assert_eq!(
             contexts_of("pagedown"),
             [TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT]
         );
         // Up a folder, and opening, are the browser's alone.
         assert_eq!(contexts_of("backspace"), [BROWSER_CONTEXT]);
-        assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT]);
+        assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT, CROP_CONTEXT]);
         assert_eq!(contexts_of("ctrl-,"), [APP_CONTEXT]);
         assert_eq!(contexts_of("alt-f4"), [APP_CONTEXT]);
         // Zooming is the viewer's, and so is showing a photo's formats side by side, or stepping
@@ -1924,6 +2033,81 @@ mod tests {
         assert!(
             position("Done Editing") > position("Close Photo"),
             "bound later, Done Editing takes Esc at the same depth"
+        );
+    }
+
+    #[test]
+    fn the_tools_menu_crops_from_the_viewer_and_turns_while_editing() {
+        let tools = |availability: &Availability| items(&menus(availability), "Tools");
+        assert_eq!(
+            tools(&everything_available()),
+            [
+                "(Crop)",
+                "---",
+                "(Rotate Left)",
+                "(Rotate Right)",
+                "(Flip Horizontal)",
+                "(Flip Vertical)",
+                "---",
+                "(Apply Crop)",
+                "(Cancel Crop)",
+                "(Swap Crop Orientation)",
+                "(Reset Crop)"
+            ]
+        );
+        // From the viewer, Crop opens the edit panel with the tool.
+        assert_eq!(tools(&viewing())[0], "Crop");
+        assert_eq!(tools(&editing())[..3], ["Crop", "---", "Rotate Left"]);
+        assert_eq!(tools(&editing())[10], "(Reset Crop)");
+        let cropping = Availability {
+            cropping: true,
+            ..editing()
+        };
+        assert_eq!(
+            tools(&cropping)[6..],
+            [
+                "---",
+                "Apply Crop",
+                "Cancel Crop",
+                "Swap Crop Orientation",
+                "Reset Crop"
+            ]
+        );
+        assert_eq!(tools(&cropping)[0], "✓ Crop");
+        // Meanwhile the original and Reset Edit wait.
+        let edit = items(&menus(&cropping), "Edit");
+        assert!(edit.contains(&"(Show Original)".to_owned()));
+        assert!(edit.contains(&"(Reset Edit)".to_owned()));
+        let cropped = Availability {
+            cropped: true,
+            edit_colors: false,
+            ..editing()
+        };
+        assert_eq!(tools(&cropped)[10], "Reset Crop");
+        // A crop alone is saved, but isn't a look.
+        let file = items(&menus(&cropped), "File");
+        assert_eq!(file[2..4], ["Save as JPEG…", "(Save as Look…)"]);
+        assert_eq!(
+            context_items(ContextMenu::Viewer, &editing())[17..20],
+            ["✓ Edit Photo", "(Edit Whole Shot)", "Crop"]
+        );
+
+        assert_eq!(command_of("c", VIEWER_CONTEXT), Some("Crop"));
+        assert_eq!(command_of("escape", CROP_CONTEXT), Some("Cancel Crop"));
+        assert_eq!(command_of("enter", CROP_CONTEXT), Some("Apply Crop"));
+        assert_eq!(command_of("x", CROP_CONTEXT), Some("Swap Crop Orientation"));
+        assert_eq!(command_of("ctrl-]", EDIT_CONTEXT), Some("Rotate Right"));
+        assert_eq!(tooltip("Crop"), "Crop (C)");
+        assert_eq!(tooltip("Rotate Left"), "Rotate Left (Ctrl+[)");
+        let position = |label: &str| {
+            commands()
+                .iter()
+                .position(|command| command.label == label)
+                .unwrap()
+        };
+        assert!(
+            position("Cancel Crop") > position("Done Editing"),
+            "bound later, Cancel Crop takes Esc at the same depth"
         );
     }
 
@@ -2158,6 +2342,7 @@ mod tests {
                 "---",
                 "Edit Photo",
                 "(Edit Whole Shot)",
+                "Crop",
                 "Formats Side by Side",
                 "Full Screen",
                 "---",

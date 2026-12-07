@@ -71,7 +71,8 @@ a delete the next photo shows, and the viewer closes once no photo is left.
 
 E, or the sliders button on the viewer's toolbar, opens the edit panel beside
 the photo, to change its colors: darker, warmer, greener, or another mood
-altogether, and the looks in a strip under the photo. Pick a look from 38, in
+altogether, and the looks in a strip under the photo. A rail of tools on the
+photo's left has Crop, below. Pick a look from 38, in
 groups such as Everyday, Cinematic, Moody, Film, Black & white and Duotone, each
 shown as a thumbnail of your photo; rest the pointer on one and the photo shows
 it until the pointer moves off, and click to keep it. The mouse wheel scrolls
@@ -125,6 +126,28 @@ name. Your looks show there, newest first, and apply like the built-in ones,
 Amount included. Right-click one to rename or delete it. They're kept with the
 app's settings, so they're there next time.
 
+To crop, press C, click the crop button on the rail, or choose Tools > Crop;
+from the viewer, C opens the edit panel with it. The whole photo shows, with
+the crop over it and what's outside dimmed: drag a corner's or a side's handle
+to resize it, its middle to move it, or outside it to draw a new one. Shift
+keeps the crop's shape and Alt resizes it around its middle. Under the panel's
+header, the crop's settings pick an aspect ratio it keeps, Free, Original (the
+photo's own), 1:1, 5:4, 7:5, 3:2, 4:3 or 16:9, remembered for next time, and
+its orientation, wider or taller, which X swaps; turn the photo a quarter
+(Ctrl+[ and Ctrl+]) or mirror it, the crop turning with it; and show its size
+in pixels. The crop always takes whole pixels, so a ratio comes out exact.
+Enter, C, Done or a double-click inside the crop applies it; Esc or Cancel
+takes back everything done since the tool opened. Meanwhile the rest of the
+panel and the looks wait, the zoom stays at Fit, and the vignette hides, as
+it's measured from the crop. Once applied, the photo shows cropped, the status
+bar says its size, as `4128 × 2752 of 6192 × 4128`, and Ctrl+Z takes back what
+the tool did in one step, named for it: Undo Crop, Undo Rotate or Undo Flip.
+Rotate and flip work from the Tools menu outside the tool too, and Tools >
+Reset Crop puts the photo back upright and uncropped. Editing the whole shot,
+every format is cropped alike. The crop is saved with the edit, but a look
+saved doesn't keep it, nor does Previous: it stays with the photo it was made
+for.
+
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG, named as `DSC01234 edit.jpg` unless you type another name, in the folder
 under Save in: beside the photo the first time, then wherever you last saved.
@@ -135,9 +158,9 @@ save there, such as a name already taken. On a network drive that's slow to
 answer, it says it's still looking at the folder, and Save waits for it. A
 folder in the photo's is remembered by its name, so the next shoot's edits go
 to its own `Edits`; any other is remembered as it is, while it's there. The
-JPEG is the whole photo at
-full size, at quality 95 with every colour detail kept, with its
-camera details, and never over a file that's there. A HIF's edit is worked out
+JPEG is the photo at full size, turned and cropped as you chose, at quality 95
+with every colour detail kept, with its camera details, and never over a file
+that's there. A HIF's edit is worked out
 from all 10 bits the camera recorded, so skies and shadows pushed hard stay
 smooth rather than banding. A JPEG's or PNG's colour profile goes with its
 edit. A PNG's transparent parts come out white. Ctrl+Z after editing
@@ -307,8 +330,9 @@ Explorer, so portraits show as large as landscapes, and View > 3:2 Thumbnails
 goes back. The slider on the toolbar makes the thumbnails larger or smaller,
 and so does the mouse wheel over them with Ctrl held, as in Explorer, or two
 fingers on a touchpad. In the viewer, right-click a photo for the same file
-commands, along with Fit to Window, 100%, Edit Photo, Edit Whole Shot, Formats
-Side by Side, Full Screen and Close Photo; Cut and Paste are the folder's.
+commands, along with Fit to Window, 100%, Edit Photo, Edit Whole Shot, Crop,
+Formats Side by Side, Full Screen and Close Photo; Cut and Paste are the
+folder's.
 Copy, Copy as JPEG, Rename…, Properties and Photo Details… act on the photo
 under the pointer, side by side too. Delete…, Move to…, Copy to…, Copy Path
 and Show in Explorer act on the photo shown, or side by side or stepping by

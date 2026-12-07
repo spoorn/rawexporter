@@ -16,6 +16,7 @@ use imangoe_core::clipboard::{MadeOf, jpeg_for};
 use imangoe_core::details::photo_details;
 use imangoe_core::export::{Exported, Job, Outcome, export_embedded_jpeg};
 use imangoe_core::format::ImageFormat;
+use imangoe_core::geometry::{Crop, Geometry, Turn};
 use imangoe_core::grade::{
     ChannelOrder, Edit, Grade, Grain, Pipeline, Vignette, edit_name_in, looks, save_jpeg,
 };
@@ -432,8 +433,27 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
     });
     assert_eq!(picture.pixels.dimensions(), (width, height));
     timed(path, "grading: the full picture exactly", || {
-        Ok(pipeline.render(&picture.pixels))
+        Ok(pipeline.render(&picture.pixels, &Geometry::default()))
     });
+    // Turned a quarter, which reads the picture down its columns, and cropped to a third of it.
+    let turned = Geometry {
+        turn: Turn::new(1, false),
+        crop: Crop {
+            left: 0.2,
+            top: 0.2,
+            right: 0.8,
+            bottom: 0.75,
+        },
+    };
+    let framed = timed(path, "grading: the full picture turned and cropped", || {
+        Ok(pipeline.render(&picture.pixels, &turned))
+    });
+    let (framed_width, framed_height) = turned.frame((width, height));
+    assert_eq!(
+        framed.len(),
+        framed_width as usize * framed_height as usize * 3
+    );
+    drop(framed);
     // The finest grain is each pixel's own; any larger is smoothed from a lattice.
     for (grain_size, what) in [
         (0.0, "grading: vignette and fine grain on the full picture"),
@@ -453,7 +473,9 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
             },
             ..Grade::default()
         }]);
-        timed(path, what, || Ok(effects.render(&picture.pixels)));
+        timed(path, what, || {
+            Ok(effects.render(&picture.pixels, &Geometry::default()))
+        });
     }
     drop(picture);
 

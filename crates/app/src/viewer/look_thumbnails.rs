@@ -1,9 +1,9 @@
 //! The looks' thumbnails, for the looks strip under the photo and the look at the top of the edit
 //! panel: each look alone on a small picture of the photo edited, the photo as it is for None,
 //! and the last edit left for Previous. They're made in the background of the photo's fitted
-//! picture shrunk to [`THUMBNAIL_SIDE`], which is kept, so a look saved later gets its own; a
-//! look deleted lets go of its. Another photo, as another format of the shot edited alone, gets
-//! thumbnails of its own.
+//! picture, turned and cropped as the edit says, shrunk to [`THUMBNAIL_SIDE`], which is kept, so
+//! a look saved later gets its own; a look deleted lets go of its. Another photo, as another
+//! format of the shot edited alone, gets thumbnails of its own, and so does a crop or a turn.
 //!
 //! The strip and the panel observe it, and draw what's made so far. Thumbnails let go of may have
 //! copies on the GPU, which the viewer frees as it next draws ([`LookThumbnails::take_retired`]).
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::{App, AppContext as _, Context, ImageId, RenderImage, Task};
+use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Edit, Grade, Pipeline};
 
 use super::edit::Picked;
@@ -63,8 +64,9 @@ fn grades_of_mine(cx: &App) -> Vec<(u64, Vec<Grade>)> {
 pub struct LookThumbnails {
     /// The last edit left, which Previous's thumbnail shows.
     previous_edit: Option<Edit>,
-    /// The photo they're made of, and the picture of it, by its image's id, and its longer side.
-    source: Option<(PathBuf, ImageId, u32)>,
+    /// The photo they're made of, and the picture of it, by its image's id, the longer side of
+    /// the part of it they show, and how the edit turned and cropped it.
+    source: Option<(PathBuf, ImageId, u32, Geometry)>,
     /// That picture shrunk, which the thumbnails are made of, and its scale of the photo's full
     /// size: kept for the looks saved later.
     small: Option<(Picture, f64)>,
@@ -137,28 +139,43 @@ impl LookThumbnails {
             .collect()
     }
 
-    /// Makes the thumbnails of `source`, a picture of the photo at `photo`, whose full size has
-    /// `full_side` pixels on its longer side, unless they're made of a picture of it as good
-    /// already. Another photo, as another format of the shot, gets thumbnails of its own.
+    /// Makes the thumbnails of `source`, a picture of the photo at `photo`, whose full size is
+    /// `full`, upright, of the part of it `geometry` keeps, turned as it says, unless they're
+    /// made of a picture of it as good already. Another photo, as another format of the shot,
+    /// gets thumbnails of its own, and so does another crop or turn.
     pub fn set_source(
         &mut self,
         photo: &Path,
         source: &Picture,
-        full_side: u32,
+        full: (u32, u32),
+        geometry: Geometry,
         cx: &mut Context<Self>,
     ) {
-        if let Some((made_of, id, side)) = &self.source
+        // The longer side of the part kept, in the picture's pixels.
+        let shown = {
+            let (width, height) = full;
+            let (kept_width, kept_height) = geometry.frame(full);
+            let part = f64::from(kept_width.max(kept_height)) / f64::from(width.max(height).max(1));
+            (f64::from(source.side) * part).round() as u32
+        };
+        if let Some((made_of, id, side, made_with)) = &self.source
             && made_of == photo
-            && (*id == source.image.id || *side >= THUMBNAIL_SIDE || source.side <= *side)
+            && *made_with == geometry
+            && (*id == source.image.id || *side >= THUMBNAIL_SIDE || shown <= *side)
         {
             return;
         }
-        self.source = Some((photo.to_path_buf(), source.image.id, source.side));
+        self.source = Some((photo.to_path_buf(), source.image.id, shown, geometry));
         let source = source.clone();
         let previous = self.previous_edit.clone();
         let mine = grades_of_mine(cx);
         let make = cx.background_spawn(async move {
-            let small = pictures::shrink(&source, THUMBNAIL_SIDE)?;
+            let framed = pictures::framed(&source, &geometry)?;
+            let small = pictures::shrink(&framed, THUMBNAIL_SIDE)?;
+            // The frame at full size, of which the small picture is a part as large as the
+            // pictures' scale.
+            let (width, height) = geometry.frame(full);
+            let full_side = width.max(height);
             let scale = f64::from(small.side) / f64::from(full_side.max(1));
             let previous = previous.and_then(|edit| {
                 let pipeline = Pipeline::new(&edit);

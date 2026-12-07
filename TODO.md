@@ -238,6 +238,27 @@ simply than it could:
   each on the photo, nor from group to group. Its row scrolls with the wheel
   or a touchpad, without a scrollbar to show there's more of it.
 
+## The crop tool, further
+
+What the crop tool left out, in `crates/app/src/viewer/crop.rs`,
+`viewer/tools.rs` and `core::geometry`:
+
+- Straightening by any angle, as a slider or by dragging outside the crop, as
+  Lightroom does. `Geometry` turns a quarter at a time; any angle needs the
+  frame resampled, and a crop kept inside the turned photo's corners.
+- Keys to nudge the crop, or a handle, a pixel or ten at a time; the tool
+  takes the mouse alone.
+- Zooming while the crop is chosen: the photo shows at Fit, so a crop is
+  placed to a pixel only on a photo shown at 100% or more. The crop is never
+  drawn smaller than 24 pixels on screen, so a tight crop of a full-size
+  photo needs a second pass.
+- Ratios of the user's own, as `2.35:1`, beside the eight offered.
+- Guides besides the thirds while dragging, as a grid, the golden ratio or
+  diagonals, and the thirds shown while the pointer is over the crop.
+- Formats of a shot of different shapes cropped alike: the crop is kept as
+  parts of each photo's frame, so the same part of a 3:2 ARW and of a 4:3 JPEG
+  of the shot isn't the same ratio. An a6700's ARW and HIF are the same size.
+
 ## The colour profile of a HEIF file
 
 A JPEG's or PNG's ICC profile goes with its saved edit, but a HEIF file's

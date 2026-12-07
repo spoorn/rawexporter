@@ -2,7 +2,8 @@
 //! the folder to start in, plus how the browser was last left: the folder, the view, the sort
 //! order, the thumbnail size and shape and the folder tree's width, whether the viewer showed
 //! photos side by side, how wide the edit panel was and whether the looks showed under the photo,
-//! and where Move by Format last moved each format; and the looks the user saved, My looks. They
+//! the aspect ratio the crop tool last kept, and where Move by Format last moved each format; and
+//! the looks the user saved, My looks. They
 //! live in `%APPDATA%\imangoe\settings.json` and are saved whenever they change, or for an accent
 //! dragged in the color picker, once the picker closes.
 //!
@@ -28,6 +29,7 @@ use serde_json::{Map, Value};
 
 use crate::browser::{ThumbnailShape, ViewMode};
 use crate::themes;
+use crate::viewer::Aspect;
 
 /// The thumbnail size the grid starts with, in logical pixels, and the range it may have.
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 160;
@@ -342,6 +344,8 @@ pub struct Settings {
     /// folder by its path from there, as `Edits`, so the next photos' edits go to the folder of
     /// that name in theirs; any other by its full path; nothing for the photos' own folder.
     pub save_jpeg_folder: String,
+    /// The aspect ratio the crop tool keeps, as it was last picked.
+    pub crop_aspect: Aspect,
     pub move_by_format: MoveSettings,
     /// The looks the user saved, My looks, in the order they were saved.
     #[serde(deserialize_with = "looks_that_read")]
@@ -370,6 +374,7 @@ impl Default for Settings {
             edit_panel_width: DEFAULT_EDIT_PANEL_WIDTH,
             looks_strip: true,
             save_jpeg_folder: String::new(),
+            crop_aspect: Aspect::default(),
             move_by_format: MoveSettings::default(),
             my_looks: Vec::new(),
             last_look_id: 0,
@@ -848,6 +853,7 @@ mod tests {
             edit_panel_width: 420,
             looks_strip: false,
             save_jpeg_folder: "Edits".to_owned(),
+            crop_aspect: Aspect::ThreeByTwo,
             move_by_format: MoveSettings {
                 destinations: BTreeMap::from([
                     ("arw".to_owned(), "RAW".to_owned()),
@@ -1188,6 +1194,7 @@ mod tests {
                 "sort": { "by": "rating", "descending": true },
                 "thumbnail_size": "large",
                 "looks_strip": "folded",
+                "crop_aspect": "65:24",
                 "move_by_format": { "on_conflict": "ask" },
                 "tree_width": 320,
                 "my_looks": [{ "id": 2, "name": "Teal", "grades": [] }]
@@ -1202,6 +1209,7 @@ mod tests {
         assert_eq!(settings.sort, Settings::default().sort);
         assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
         assert!(settings.looks_strip);
+        assert_eq!(settings.crop_aspect, Aspect::Free);
         assert_eq!(settings.move_by_format, MoveSettings::default());
         // The others stay as the file has them.
         assert_eq!(settings.theme, ThemeChoice::Dark);
@@ -1247,6 +1255,7 @@ mod tests {
             "the looks show under the photo at first"
         );
         assert_eq!(settings.save_jpeg_folder, "", "beside the photo at first");
+        assert_eq!(settings.crop_aspect, Aspect::Free, "any shape at first");
         assert_eq!(settings.move_by_format, MoveSettings::default());
     }
 

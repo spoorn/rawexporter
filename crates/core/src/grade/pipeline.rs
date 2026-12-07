@@ -8,6 +8,7 @@ use super::effects::{self, Effects, Shading, exact_level, exact_light};
 use super::lut::{ChannelOrder, LUT_SIZE, Lut};
 use super::stage::Stage;
 use super::{Edit, Grade, in_parallel};
+use crate::geometry::Geometry;
 use crate::thumbnail::FullPixels;
 
 /// The linear light of each level an 8-bit channel has: what the first stage starts from.
@@ -76,6 +77,16 @@ impl Pipeline {
         self.changes_colors() || self.effects.add_anything()
     }
 
+    /// Whether it has a vignette.
+    pub fn adds_vignette(&self) -> bool {
+        self.effects.vignette != 0.0
+    }
+
+    /// Whether it has grain.
+    pub fn adds_grain(&self) -> bool {
+        self.effects.grain != 0.0
+    }
+
     /// What the display color `rgb`, each channel 0 to 1, becomes.
     pub fn color(&self, rgb: [f64; 3]) -> [f64; 3] {
         self.stages
@@ -117,12 +128,15 @@ impl Pipeline {
         Lut { size, data }
     }
 
-    /// `picture`, a photo's full picture, as this grades it, for a JPEG: each pixel's color worked
-    /// out exactly, rather than through a table, from every bit it has, then the vignette and
-    /// grain, also exactly, then over white where it isn't opaque, as a JPEG has no transparency,
-    /// rounded to 8 bits once, at the end. RGB, row by row. Uses up to a thread per core.
-    pub fn render(&self, picture: &FullPixels) -> Vec<u8> {
-        let (width, height) = picture.dimensions();
+    /// `picture`, a photo's full picture, as this grades it in the frame `geometry` makes of it,
+    /// for a JPEG: the picture turned and cropped, each pixel's color worked out exactly, rather
+    /// than through a table, from every bit it has, then the vignette and grain, also exactly and
+    /// measured from the frame, then over white where it isn't opaque, as a JPEG has no
+    /// transparency, rounded to 8 bits once, at the end. RGB, row by row, the frame's size,
+    /// [`Geometry::frame`]. Uses up to a thread per core.
+    pub fn render(&self, picture: &FullPixels, geometry: &Geometry) -> Vec<u8> {
+        let mapping = geometry.mapping(picture.dimensions());
+        let (width, height) = mapping.size();
         let (width, height) = (width as usize, height as usize);
         let mut rgb = vec![0; width * height * 3];
         if width == 0 || height == 0 {
@@ -134,47 +148,72 @@ impl Pipeline {
             for (y, line) in (first_row..).zip(rows.chunks_exact_mut(width * 3)) {
                 let row = shading.as_mut().map(|shading| shading.row(y));
                 let out = line.chunks_exact_mut(3);
+                let y = y as u32;
                 match picture {
                     FullPixels::Rgba8(image) => {
-                        let pixels = image.as_raw()[y * width * 4..][..width * 4]
-                            .chunks_exact(4)
-                            .map(|pixel| {
-                                let levels = [pixel[0], pixel[1], pixel[2]];
-                                let alpha = f64::from(pixel[3]) / 255.0;
-                                (
-                                    levels.map(|level| f64::from(level) / 255.0),
-                                    levels.map(|level| DECODED[usize::from(level)]),
-                                    alpha,
-                                )
-                            });
-                        self.render_row(out, pixels, row.as_ref());
+                        let pixel = |pixel: &[u8]| {
+                            let levels = [pixel[0], pixel[1], pixel[2]];
+                            let alpha = f64::from(pixel[3]) / 255.0;
+                            (
+                                levels.map(|level| f64::from(level) / 255.0),
+                                levels.map(|level| DECODED[usize::from(level)]),
+                                alpha,
+                            )
+                        };
+                        let raw = image.as_raw();
+                        match mapping.run(y) {
+                            Some(start) => {
+                                let run = raw[start * 4..][..width * 4].chunks_exact(4);
+                                self.render_row(out, run.map(pixel), row.as_ref());
+                            }
+                            None => {
+                                let each = mapping.row(y).map(|at| pixel(&raw[at * 4..][..4]));
+                                self.render_row(out, each, row.as_ref());
+                            }
+                        }
                     }
                     FullPixels::Rgb16(image) => {
-                        let pixels = image.as_raw()[y * width * 3..][..width * 3]
-                            .chunks_exact(3)
-                            .map(|pixel| {
-                                let levels = [pixel[0], pixel[1], pixel[2]];
-                                (
-                                    levels.map(|level| f64::from(level) / 65535.0),
-                                    levels.map(|level| DECODED_16[usize::from(level)]),
-                                    1.0,
-                                )
-                            });
-                        self.render_row(out, pixels, row.as_ref());
+                        let pixel = |pixel: &[u16]| {
+                            let levels = [pixel[0], pixel[1], pixel[2]];
+                            (
+                                levels.map(|level| f64::from(level) / 65535.0),
+                                levels.map(|level| DECODED_16[usize::from(level)]),
+                                1.0,
+                            )
+                        };
+                        let raw = image.as_raw();
+                        match mapping.run(y) {
+                            Some(start) => {
+                                let run = raw[start * 3..][..width * 3].chunks_exact(3);
+                                self.render_row(out, run.map(pixel), row.as_ref());
+                            }
+                            None => {
+                                let each = mapping.row(y).map(|at| pixel(&raw[at * 3..][..3]));
+                                self.render_row(out, each, row.as_ref());
+                            }
+                        }
                     }
                     FullPixels::Rgba16(image) => {
-                        let pixels = image.as_raw()[y * width * 4..][..width * 4]
-                            .chunks_exact(4)
-                            .map(|pixel| {
-                                let levels = [pixel[0], pixel[1], pixel[2]];
-                                let alpha = f64::from(pixel[3]) / 65535.0;
-                                (
-                                    levels.map(|level| f64::from(level) / 65535.0),
-                                    levels.map(|level| DECODED_16[usize::from(level)]),
-                                    alpha,
-                                )
-                            });
-                        self.render_row(out, pixels, row.as_ref());
+                        let pixel = |pixel: &[u16]| {
+                            let levels = [pixel[0], pixel[1], pixel[2]];
+                            let alpha = f64::from(pixel[3]) / 65535.0;
+                            (
+                                levels.map(|level| f64::from(level) / 65535.0),
+                                levels.map(|level| DECODED_16[usize::from(level)]),
+                                alpha,
+                            )
+                        };
+                        let raw = image.as_raw();
+                        match mapping.run(y) {
+                            Some(start) => {
+                                let run = raw[start * 4..][..width * 4].chunks_exact(4);
+                                self.render_row(out, run.map(pixel), row.as_ref());
+                            }
+                            None => {
+                                let each = mapping.row(y).map(|at| pixel(&raw[at * 4..][..4]));
+                                self.render_row(out, each, row.as_ref());
+                            }
+                        }
                     }
                 }
             }
@@ -217,6 +256,24 @@ impl Pipeline {
     ) {
         effects::apply(pixels, width, height, order, &self.effects, scale);
     }
+
+    /// Adds the grain alone to `pixels`, as [`Pipeline::add_effects`] adds it, leaving out the
+    /// vignette: for a picture of the whole photo while a crop is being chosen, which the vignette
+    /// is measured from.
+    pub fn add_grain(
+        &self,
+        pixels: &mut [u8],
+        width: usize,
+        height: usize,
+        order: ChannelOrder,
+        scale: f64,
+    ) {
+        let grain = Effects {
+            vignette: 0.0,
+            ..self.effects
+        };
+        effects::apply(pixels, width, height, order, &grain, scale);
+    }
 }
 
 #[cfg(test)]
@@ -246,7 +303,7 @@ mod tests {
     fn rendered(pipeline: &Pipeline, pixels: &[u8]) -> Vec<u8> {
         let width = (pixels.len() / 4) as u32;
         let picture = RgbaImage::from_raw(width, 1, pixels.to_vec()).unwrap();
-        pipeline.render(&FullPixels::Rgba8(picture))
+        pipeline.render(&FullPixels::Rgba8(picture), &Geometry::default())
     }
 
     /// The red, green and blue of `pixels`, RGBA.
@@ -359,8 +416,9 @@ mod tests {
             (first..=last).filter(|level| !reds.contains(level)).count()
         };
 
-        let from_deep = skipped(brighter.render(&FullPixels::Rgb16(deep)));
-        let from_shallow = skipped(brighter.render(&FullPixels::Rgba8(shallow)));
+        let from_deep = skipped(brighter.render(&FullPixels::Rgb16(deep), &Geometry::default()));
+        let from_shallow =
+            skipped(brighter.render(&FullPixels::Rgba8(shallow), &Geometry::default()));
 
         // Two stops spread each 8-bit level of the shadows over two or three: some are never
         // reached, as bands in a sky. Sixteen bits reach them all.
@@ -376,11 +434,11 @@ mod tests {
         let deep = Rgba16Image::from_raw(2, 1, vec![0, 0, 0, 0, 0, 0, 0, 32768]).unwrap();
 
         assert_eq!(
-            none.render(&FullPixels::Rgba8(shallow)),
+            none.render(&FullPixels::Rgba8(shallow), &Geometry::default()),
             [10, 20, 30, 255, 255, 255, 127, 127, 127]
         );
         assert_eq!(
-            none.render(&FullPixels::Rgba16(deep)),
+            none.render(&FullPixels::Rgba16(deep), &Geometry::default()),
             [255, 255, 255, 127, 127, 127]
         );
     }
@@ -409,7 +467,7 @@ mod tests {
             1.0,
         );
 
-        let saved = pipeline.render(&FullPixels::Rgba8(picture));
+        let saved = pipeline.render(&FullPixels::Rgba8(picture), &Geometry::default());
 
         // The same math, through tables on screen and exactly for a JPEG.
         let worst = rgb_of(&on_screen)
@@ -420,6 +478,43 @@ mod tests {
             .unwrap();
         assert!(worst <= 1, "{worst} levels apart");
         assert!(saved[..3] != [180, 120, 60], "a corner is shaded");
+    }
+
+    #[test]
+    fn renders_the_frame_the_geometry_makes_with_the_vignette_measured_from_it() {
+        use crate::geometry::{Crop, Turn};
+
+        let pipeline = Pipeline::of(&[Grade {
+            saturation: -40.0,
+            vignette: Vignette {
+                amount: -70.0,
+                ..Vignette::default()
+            },
+            ..Grade::default()
+        }]);
+        // A gradient, so each pixel tells where it was.
+        let picture = RgbaImage::from_fn(60, 40, |x, y| Rgba([x as u8 * 4, y as u8 * 6, 90, 255]));
+        let geometry = Geometry {
+            turn: Turn::new(1, true),
+            crop: Crop::of_pixels([5, 10, 35, 50], (40, 60)),
+        };
+        // The part kept, turned, as a picture of its own.
+        let mapping = geometry.mapping(picture.dimensions());
+        let (width, height) = mapping.size();
+        let turned = RgbaImage::from_fn(width, height, |x, y| {
+            let (source_x, source_y) = mapping.source_of(x, y);
+            *picture.get_pixel(source_x, source_y)
+        });
+
+        let framed = pipeline.render(&FullPixels::Rgba8(picture), &geometry);
+
+        assert_eq!((width, height), (30, 40));
+        assert_eq!(framed.len(), 30 * 40 * 3);
+        assert_eq!(
+            framed,
+            pipeline.render(&FullPixels::Rgba8(turned), &Geometry::default()),
+            "the frame graded as a picture of its own, its corners shaded"
+        );
     }
 
     #[test]
