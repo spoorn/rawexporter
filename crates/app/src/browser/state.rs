@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, EntryKind, Listing, SortOrder, sort_entries};
+use imangoe_core::fileops;
 use imangoe_core::format::ImageFormat;
 use serde::{Deserialize, Serialize};
 
@@ -220,21 +221,26 @@ impl BrowserState {
             return false;
         }
         self.contents_version += 1;
-        let select = std::mem::take(&mut self.select_on_load);
+        let mut select = std::mem::take(&mut self.select_on_load);
         let open = self.open_on_load.take();
         self.contents = match result {
             Ok(listing) => {
                 let mut entries = listing.entries;
                 sort_entries(&mut entries, self.sort);
+                // Gone since, or never a photo the folder shows, it isn't opened. One named in
+                // another case, as typed after `imangoe` in a terminal, is the photo Windows
+                // would open for it, selected as the folder lists it.
+                self.open = open.and_then(|photo| {
+                    let listed = listed_photo(&entries, &photo)?;
+                    for path in select.iter_mut().filter(|path| **path == photo) {
+                        path.clone_from(&listed);
+                    }
+                    Some(listed)
+                });
                 self.selection.retain(&entries);
                 if self.selection.select_paths(&entries, &select) {
                     self.reveal = self.selection.focus_index(&entries);
                 }
-                // Gone since, or never a photo the folder shows, it isn't opened.
-                self.open = open.filter(|photo| {
-                    let listed = |entry: &Entry| entry.is_image() && entry.path == *photo;
-                    entries.iter().any(listed)
-                });
                 Contents::Loaded {
                     entries,
                     unreadable: listing.unreadable,
@@ -440,6 +446,17 @@ impl BrowserState {
             generation: self.generation,
         }
     }
+}
+
+/// Where `entries` list the photo at `photo`: there, or else at its name in another case, which
+/// Windows takes for the same name. A folder that keeps case, as one made for Linux can, may hold
+/// both, so the one named comes first.
+fn listed_photo(entries: &[Entry], photo: &Path) -> Option<PathBuf> {
+    let photos = || entries.iter().filter(|entry| entry.is_image());
+    photos()
+        .find(|entry| entry.path == photo)
+        .or_else(|| photos().find(|entry| fileops::same_path(&entry.path, photo)))
+        .map(|entry| entry.path.clone())
 }
 
 #[cfg(test)]
@@ -813,6 +830,31 @@ mod tests {
 
         assert_eq!(selected(&state), ["a.jpg"]);
         assert_eq!(state.take_open(), Some(path(r"C:\Photos\a.jpg")));
+    }
+
+    #[test]
+    fn opens_a_photo_named_in_another_case_as_its_folder_lists_it() {
+        let mut state = BrowserState::default();
+
+        // As typed after `imangoe` in a terminal.
+        let request = state.navigate_to_photo(path(r"c:\photos\B.JPG")).unwrap();
+        state.finish_load(
+            request.generation,
+            listing(vec![image("a.jpg", 1), image("b.jpg", 2)]),
+        );
+
+        assert_eq!(selected(&state), ["b.jpg"]);
+        assert_eq!(state.take_reveal(), Some(1));
+        assert_eq!(state.take_open(), Some(path(r"C:\Photos\b.jpg")));
+
+        // Of two names in a folder that keeps case, the one named.
+        let request = state.navigate_to_photo(path(r"C:\Photos\B.jpg")).unwrap();
+        state.finish_load(
+            request.generation,
+            listing(vec![image("b.jpg", 1), image("B.jpg", 2)]),
+        );
+        assert_eq!(selected(&state), ["B.jpg"]);
+        assert_eq!(state.take_open(), Some(path(r"C:\Photos\B.jpg")));
     }
 
     #[test]

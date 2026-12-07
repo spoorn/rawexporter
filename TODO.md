@@ -52,6 +52,25 @@ Ways to do it:
    and list one again when it changes. With the open folder watched, as in
    the entry above, the same watcher would serve both.
 
+## A photo to open that its folder doesn't list
+
+A photo the app is started on, as from Explorer's Open with, opens its folder
+without the photo, and without a word, when the folder doesn't list it: a
+hidden photo while hidden files are off, or a `._` file a Mac leaves on a
+card, which has a photo's extension. A photo double-clicked in the folder
+tree that's gone by the time its folder is listed does the same.
+
+What's known:
+
+- `BrowserState::finish_load` drops the photo to open (`open_on_load`) when
+  the listing doesn't have it.
+
+Ways to do it:
+
+1. Have `finish_load` keep the photo it couldn't find, for the browser to
+   say so in a notification, as it says why for what the command line names
+   that can't be opened.
+
 ## Open the right-click menu from the keyboard
 
 Shift+F10 and the Menu key don't open the menus: GPUI Kit's `ContextMenu`

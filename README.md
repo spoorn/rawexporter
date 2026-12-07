@@ -321,6 +321,13 @@ from WSL. Either way the app is built and opens on Windows: from WSL, the
 `justfile` calls Windows' cargo through `cmd.exe`. `just clean` deletes the
 build artifacts, as `cargo clean` does.
 
+Given a photo, a folder or a drive, the app opens there: a folder in the
+browser, and a photo in the viewer, with its folder behind it, as in
+`imangoe.exe D:\Photos\DSC00001.ARW`, or from a Windows terminal
+`cargo run -p imangoe -- D:\Photos`. A relative path is taken from the folder
+the command is run in. Given a file that isn't a photo, or a path where
+nothing is, it opens where it would have with nothing given and says why.
+
 The app's icon is drawn in `crates/app/resources/imangoe.svg`. The build puts
 `imangoe.ico`, beside it, into the executable, which gives the window, the
 taskbar and Explorer the icon. After changing the SVG, `just icon` (or

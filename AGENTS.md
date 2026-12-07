@@ -34,8 +34,10 @@ at each size Windows shows it. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
-left. The tree lists each folder's files under its folders, every file, and
-highlights the entry selected in the folder where it shows it; a
+left, or on what its command line names: a folder or drive, or a photo in
+the viewer with its folder behind it. The tree lists each folder's files
+under its folders, every file, and highlights the entry selected in the
+folder where it shows it; a
 double-click there opens a folder, a photo in the viewer, or another file in
 its app once a dialog has asked. Double-click or Enter on a photo opens it in
 the viewer, fitted to the window, which zooms and pans, steps through the
@@ -435,7 +437,9 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   which selects the entry that takes the place of the one focused), or gives
   renamed ones their new names (`rename_entries`). A photo double-clicked in
   the tree before its folder is listed opens once it is
-  (`navigate_to_photo`, `open_when_listed`, then `take_open`). It has no UI
+  (`navigate_to_photo`, `open_when_listed`, then `take_open`), and so does
+  one the command line names, found in the listing by its name in any case,
+  as Windows takes it, the one named first (`listed_photo`). It has no UI
   code and is unit-tested. `finish_load` sorts a listing, which takes a
   single pass for one sorted already. What takes many paths at once, as
   `remove_entries` and `Selection::select_paths`, looks each up in a set
@@ -957,6 +961,21 @@ Around the explorer and the viewer, in `crates/app/src/`:
   `same_folder` compares two worked out, `inside` gives a folder's path from
   one it's in, and `full` makes a relative path, as one typed in the path
   bar, a full one, from the folder the app was started in.
+- `launch.rs`: what the app opens as it starts (`launch`, from `main.rs`),
+  UI-free and unit-tested: what the first argument on its command line names,
+  looked at before the window opens (`fileops::what_is_at`), as the folder
+  the settings say is, or else that folder (`AppSettings::start_folder`),
+  only looked at then. A folder or drive opens in the browser, and a photo,
+  by its extension, in the viewer once its folder is listed (`Start`), as one
+  double-clicked in the folder tree does. One that couldn't be looked at, as
+  on a card in a reader that isn't ready, is opened all the same, so the
+  browser says why it can't list it. A file that isn't a photo, nothing
+  there, or no drive (`Unopened`, `Why`) opens the folder the settings say,
+  and `Browser::new` has a notification say why once the window's root is
+  made (`defer_in`). A drive in quotes, `"E:\"`, comes as `E:"`, as the
+  rules for a command line take `\"` for a quote in the argument, so a quote
+  at the end is a `\` (`path_of`); a relative path is from the folder the app
+  was started in (`destination::full`).
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `themes.rs`: One Dark Pro, the dark theme besides GPUI Kit's own, which
   the settings call Black, in GPUI Kit's theme format
@@ -1469,6 +1488,18 @@ mean rewriting `crates/app`.
   type; multi-select with mouse and keyboard. The browser opens with the
   view, sort order, thumbnail size and shape and tree width it was left
   with.
+- Command line: a photo, folder or drive named after `imangoe.exe`, as
+  Explorer's Open with gives one, or typed in a terminal, from the folder
+  it's typed in, opens as the app starts: a folder or drive in the browser,
+  and a photo in the viewer, with its folder behind it and selected there.
+  The photo's name may be in any case, and of several, the first opens. What
+  it can't open, a file that isn't a photo or a path with nothing there or no
+  drive, leaves the app opening where it would have with nothing named, and
+  a notification says why, as `Couldn't open notes.txt: It isn't an ARW,
+  HEIF, JPEG or PNG photo` or `Couldn't open DSC00001.ARW: E:\ isn't there`.
+  A path it can't look at, as on a card in a reader that isn't ready, is
+  opened all the same, so the browser says why it can't list it, with Try
+  again.
 - Tree clicks: a click on a row highlights it, and if the open folder shows
   its entry, as a photo or folder in it, selects that alone there too and
   scrolls to it; it opens and expands nothing. The keyboard goes to the

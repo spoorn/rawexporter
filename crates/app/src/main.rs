@@ -10,6 +10,7 @@ mod commands;
 mod delete;
 mod destination;
 mod dialogs;
+mod launch;
 mod move_by_format;
 mod name_dialog;
 mod open_file;
@@ -22,6 +23,7 @@ mod thumbnails;
 mod transfer;
 mod viewer;
 
+use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,9 +43,11 @@ const APP_NAME: &str = "imangoe";
 const NO_FOCUS_ENV: &str = "IMANGOE_NO_FOCUS";
 
 fn main() {
+    // A photo, folder or drive to open, as Explorer's Open with gives one.
+    let argument = std::env::args_os().nth(1);
     gpui_kit::application()
         .with_assets(assets::AppAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             themes::init(cx);
             AppSettings::init(settings::settings_file(), cx);
@@ -64,7 +68,7 @@ fn main() {
                 async {}
             })
             .detach();
-            if let Err(error) = open_main_window(cx) {
+            if let Err(error) = open_main_window(argument, cx) {
                 eprintln!("error: unable to open the main window: {error:#}");
                 cx.quit();
             }
@@ -74,7 +78,9 @@ fn main() {
     clipboard::shutdown();
 }
 
-fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
+/// Opens the window on what `argument`, the first on the command line, names, or else on the
+/// folder the settings say.
+fn open_main_window(argument: Option<OsString>, cx: &mut App) -> gpui_kit::Result<()> {
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -86,11 +92,12 @@ fn open_main_window(cx: &mut App) -> gpui_kit::Result<()> {
         window_min_size: Some(size(px(640.), px(400.))),
         ..Default::default()
     };
-    let start = AppSettings::get(cx).start_folder();
+    let launch = launch::launch(argument, || AppSettings::get(cx).start_folder());
     let thumbnail_cache = thumbnails::cache_dir()
         .map(|dir| Arc::new(ThumbnailCache::new(dir, thumbnails::DISK_CACHE_LIMIT)));
     gpui_kit::open_window(options, cx, |window, cx| {
-        let browser = cx.new(|cx| Browser::new(start, thumbnail_cache, System::real(), window, cx));
+        let browser =
+            cx.new(|cx| Browser::new(launch, thumbnail_cache, System::real(), window, cx));
         // Files dropped on the window go where the browser says, as in Explorer.
         browser::take_drops(&browser, window, cx);
         browser

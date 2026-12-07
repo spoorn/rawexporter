@@ -61,6 +61,7 @@ use crate::commands::{
 };
 use crate::delete::{self, Offered, Way};
 use crate::dialogs;
+use crate::launch::{Launch, Start};
 use crate::move_by_format::{self, MoveByFormat, MoveEvent, Scope};
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::system::System;
@@ -231,11 +232,13 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// Opens the browser on `start`, keeping thumbnails on disk in `thumbnail_cache`, and asking
-    /// `system` for the Recycle Bin, the clipboard and Explorer. The settings and key bindings
-    /// have to be set up first: [`AppSettings::init`] and [`commands::init`].
+    /// Opens the browser on what `launch` says, a folder, or a photo's folder with the photo in
+    /// the viewer once that's listed, keeping thumbnails on disk in `thumbnail_cache`, and asking
+    /// `system` for the Recycle Bin, the clipboard and Explorer. What the command line named that
+    /// can't be opened, a notification says. The settings and key bindings have to be set up
+    /// first: [`AppSettings::init`] and [`commands::init`].
     pub fn new(
-        start: Option<PathBuf>,
+        launch: Launch,
         thumbnail_cache: Option<Arc<ThumbnailCache>>,
         system: System,
         window: &mut Window,
@@ -389,8 +392,23 @@ impl Browser {
         browser.color_title_bar(cx);
         browser.update_menus(cx);
         browser.focus_contents(window, cx);
-        if let Some(start) = start {
-            browser.navigate(start, cx);
+        match launch.start {
+            Some(Start::Folder(folder)) => browser.navigate(folder, cx),
+            Some(Start::Photo(photo)) => browser.navigate_to_photo(photo, cx),
+            None => {}
+        }
+        // Once the window is open: notifications are drawn on its root, which is made after the
+        // browser.
+        if let Some(unopened) = launch.unopened {
+            cx.defer_in(window, move |_, window, cx| {
+                file_commands::tell(
+                    NotificationType::Error,
+                    unopened.title(),
+                    Some(unopened.detail()),
+                    window,
+                    cx,
+                );
+            });
         }
         browser
     }
@@ -411,6 +429,18 @@ impl Browser {
             state.navigate(path)
         });
         self.load(request, cx);
+    }
+
+    /// Opens the folder of the photo at `photo`, a step in the history, and the photo in the
+    /// viewer once that's listed.
+    fn navigate_to_photo(&mut self, photo: PathBuf, cx: &mut Context<Self>) {
+        let request = self.state.update(cx, |state, cx| {
+            cx.notify();
+            state.navigate_to_photo(photo)
+        });
+        if let Some(request) = request {
+            self.load(request, cx);
+        }
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
@@ -1491,13 +1521,7 @@ impl Browser {
             })
             .map(Path::to_path_buf);
         let Some(folder) = folder else {
-            let request = self.state.update(cx, |state, cx| {
-                cx.notify();
-                state.navigate_to_photo(path.to_path_buf())
-            });
-            if let Some(request) = request {
-                self.load(request, cx);
-            }
+            self.navigate_to_photo(path.to_path_buf(), cx);
             return;
         };
         let listed = state
@@ -1907,6 +1931,7 @@ mod tests {
     };
     use crate::delete::tests::TestBin;
     use crate::dialogs;
+    use crate::launch::{self, Launch, Start};
     use crate::settings::{
         Accent, AppSettings, DarkTheme, SavedConflict, SavedSort, SortBy, ThemeChoice,
     };
@@ -1985,7 +2010,22 @@ mod tests {
         window_size: Size<Pixels>,
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<Browser>) {
-        let start = start.to_path_buf();
+        let launch = Launch {
+            start: Some(Start::Folder(start.to_path_buf())),
+            unopened: None,
+        };
+        open_launched(launch, cache, system, window_size, cx)
+    }
+
+    /// Opens another window, as [`open_window_on`] does, on what `launch` says, as the app opens
+    /// on what its command line names.
+    fn open_launched(
+        launch: Launch,
+        cache: Option<Arc<ThumbnailCache>>,
+        system: System,
+        window_size: Size<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
         let (window, browser) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -1995,7 +2035,7 @@ mod tests {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Browser::new(Some(start), cache, system, window, cx))
+                cx.new(|cx| Browser::new(launch, cache, system, window, cx))
             })
             .expect("open the browser in a test window")
         });
@@ -5006,6 +5046,67 @@ mod tests {
         // Opening it was a step in the history.
         act(window, cx, |window, cx| window.press("alt-left", cx));
         assert_eq!(location(&browser, cx), Some(dir.path().join("Selects")));
+    }
+
+    /// Opens a browser as the app does with `argument` on its command line, and `usual` the
+    /// folder the settings say.
+    fn open_named(
+        argument: &Path,
+        usual: Option<&Path>,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Browser>) {
+        init(cx);
+        let usual = usual.map(Path::to_path_buf);
+        let launch = launch::launch(Some(argument.as_os_str().to_owned()), || usual);
+        let system = System {
+            bin: TestBin::new(),
+            clipboard: TestClipboard::new(),
+            shell: TestShell::new(),
+            drag: TestDrag::new(),
+        };
+        open_launched(launch, None, system, size(px(1000.), px(700.)), cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_photo_named_on_the_command_line_opens_in_the_viewer(cx: &mut TestAppContext) {
+        let dir = files();
+
+        // In another case than its folder has it, as typed after `imangoe` in a terminal.
+        let (window, browser) = open_named(&dir.path().join("B.PNG"), None, cx);
+
+        assert!(viewing(&browser, cx));
+        assert_eq!(label("viewer-name", window, cx), "b.png");
+        // Its folder is behind it, with the photo selected.
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(location(&browser, cx).as_deref(), Some(dir.path()));
+        assert_eq!(selected(&browser, cx), ["b.png"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_named_on_the_command_line_opens_in_the_browser(cx: &mut TestAppContext) {
+        let dir = files();
+
+        let (_, browser) = open_named(&dir.path().join("Selects"), None, cx);
+
+        assert!(!viewing(&browser, cx));
+        assert_eq!(location(&browser, cx), Some(dir.path().join("Selects")));
+        assert_eq!(names(&browser, cx), ["pick.png"]);
+    }
+
+    #[gpui_kit::test]
+    fn what_the_command_line_names_that_cannot_be_opened_is_said(cx: &mut TestAppContext) {
+        let dir = files();
+        let usual = dir.path().join("Selects");
+
+        let (window, browser) = open_named(&dir.path().join("notes.txt"), Some(&usual), cx);
+
+        // The app opens where it would have with nothing named.
+        assert_eq!(location(&browser, cx), Some(usual));
+        assert!(!viewing(&browser, cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't open notes.txt: It isn't an ARW, HEIF, JPEG or PNG photo"
+        );
     }
 
     #[gpui_kit::test]
