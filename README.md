@@ -23,7 +23,10 @@ other file, such as a `.psd`, opens in the app Windows has for it, the way a
 double-click in Explorer opens it, after a dialog asks first: it names the
 app, or says that a program will run, or that Windows will ask which app to
 use. The tree highlights the photo selected, wherever it shows it, so it
-follows along as you move through the folder.
+follows along as you move through the folder. Drag the line beside the tree
+to make it wider or narrower. It keeps that width when the window is
+maximized or resized, as Explorer's does, and narrows only in a window too
+narrow for both it and the folder.
 
 Double-click a photo, or press Enter, to open it in the viewer, fitted to the
 window. It shows the camera's built-in preview at once, then a sharper picture

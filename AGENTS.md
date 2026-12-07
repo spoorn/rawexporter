@@ -1478,7 +1478,15 @@ mean rewriting `crates/app`.
 - Resizable panes: pass a `ResizableState` with `h_resizable(..)
   .with_state(..)`. A panel's `.size()` is only its starting size. The state
   emits `ResizablePanelEvent::Resized` when a drag ends; read the widths from
-  `sizes()`.
+  `sizes()`. As the group is resized, as with the window, each panel keeps
+  its share of it, unless it's `.fixed()`: that one keeps its width, and the
+  others share what changed. A fixed panel never shrinks to make room for
+  the others; only its `size_range` narrows it. So the folder tree's range
+  ends where it leaves the folder `MIN_FOLDER_WIDTH` (`tree_widths`, from
+  `Window::viewport_size`: the panes are as wide as the window). Narrowed so,
+  the tree is drawn narrower than its size in `sizes()`, which keeps the
+  width it had for when there's room again; a drag goes from the widths
+  drawn.
 - An edge no `ResizablePanelGroup` owns, as the edit panel's, takes
   `resize_handle(id, Axis::Horizontal)` (`gpui_kit::component`): a band 9
   pixels wide straddling its container's left edge, or inside it with
@@ -1583,6 +1591,12 @@ mean rewriting `crates/app`.
   its own `notice`: scope it with `window.within(("viewer-cell", n))`.
 - Test windows have a display scale of 2.0, so a test's 1000x700 window is
   2000x1400 screen pixels.
+- A test resizes its window with `cx.simulate_window_resize`. A test window
+  is drawn whenever it's marked changed, once the effects of the update that
+  marked it are done, and drawn again for a notify raised while it's drawn
+  (`App::flush_effects`). So a resize's first frame, and the one the
+  resizable panes settle in, are drawn before the test can look: it sees the
+  resize settled.
 - Drag and drop on Windows: GPUI's own drop target (`gpui-pre-windows`'
   `window.rs`) answers every drag with `DROPEFFECT_COPY`, ignores the keys
   and can't refuse one, and GPUI drags nothing out of a window on Windows
@@ -1644,7 +1658,10 @@ mean rewriting `crates/app`.
   nothing in it, it shows nothing under it. Sort by name, date, size or
   type; multi-select with mouse and keyboard. The browser opens with the
   view, sort order, thumbnail size and shape and tree width it was left
-  with.
+  with. The tree keeps its width as the window is resized, as Explorer's
+  does: maximized or restored, the window's width changes the folder's alone.
+  A window too narrow for the tree beside 100 pixels of the folder narrows
+  the tree, which is as wide as before once there's room again.
 - Command line: a photo, folder or drive named after `imangoe.exe`, as
   Explorer's Open with gives one, or typed in a terminal, from the folder
   it's typed in, opens as the app starts: a folder or drive in the browser,

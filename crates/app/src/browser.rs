@@ -21,6 +21,7 @@ mod undo_stack;
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,7 +39,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, MouseButton, MouseDownEvent,
-    ScrollStrategy, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div, px,
+    Pixels, ScrollStrategy, SharedString, Subscription, Task, TestSupportExt as _, Window, canvas,
+    div, px,
 };
 use imangoe_core::browse::{
     Entry, EntryKind, ListOptions, SortDirection, SortKey, list_folder, sort_entries,
@@ -117,6 +119,10 @@ const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(300);
 /// How many photos a delete takes out of the folder at a time, as they go. One at a time, the
 /// viewer would show each format of a shot alone as the others went; a shot's few go together.
 const FORGET_EVERY: usize = 8;
+
+/// The narrowest the folder gets beside the folder tree, in logical pixels: a drag of the line
+/// between them stops there, and a narrow window narrows the tree for it.
+const MIN_FOLDER_WIDTH: f32 = 100.;
 
 /// A job under way, with the task that runs it, which stops when dropped.
 struct Running {
@@ -1764,10 +1770,20 @@ pub(crate) fn notice(
         .into_any_element()
 }
 
+/// The widths the folder tree may be drawn at beside the folder, in panes `width` wide: what
+/// [`TREE_WIDTHS`] allows, as far as it leaves the folder [`MIN_FOLDER_WIDTH`]. The tree keeps its
+/// width as the window is resized, so in a narrow window it gives way, rather than pushing the
+/// folder past the window's edge, and it's as wide as before once there's room again.
+fn tree_widths(width: Pixels) -> Range<Pixels> {
+    let (narrowest, widest) = (*TREE_WIDTHS.start() as f32, *TREE_WIDTHS.end() as f32);
+    let widest = widest.min(width.as_f32() - MIN_FOLDER_WIDTH).max(narrowest);
+    px(narrowest)..px(widest)
+}
+
 impl Browser {
     /// The folder: the toolbar, the tree and the contents, and the status bar, where the
     /// browser's keys work. The viewer takes their place while a photo is open.
-    fn render_browsing(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_browsing(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("browsing")
             .key_context(BROWSER_CONTEXT)
@@ -1903,12 +1919,18 @@ impl Browser {
                         .child(
                             resizable_panel()
                                 .size(px(self.tree_width))
-                                .size_range(
-                                    px(*TREE_WIDTHS.start() as f32)..px(*TREE_WIDTHS.end() as f32),
-                                )
+                                // The panes are as wide as the window.
+                                .size_range(tree_widths(window.viewport_size().width))
+                                // As in Explorer, resizing the window resizes the folder alone:
+                                // without this, the tree would keep its share of the window.
+                                .fixed()
                                 .child(self.tree.clone()),
                         )
-                        .child(resizable_panel().child(self.render_contents(cx))),
+                        .child(
+                            resizable_panel()
+                                .size_range(px(MIN_FOLDER_WIDTH)..Pixels::MAX)
+                                .child(self.render_contents(cx)),
+                        ),
                 ),
             )
             .child(self.render_status_bar(cx))
@@ -1944,7 +1966,7 @@ impl Render for Browser {
             .when(menu_bar, |root| root.child(self.render_menu_bar(cx)))
             .map(|root| match &self.viewer {
                 Some(viewer) => root.child(div().flex_1().min_h_0().child(viewer.clone())),
-                None => root.child(self.render_browsing(cx)),
+                None => root.child(self.render_browsing(window, cx)),
             })
     }
 }
@@ -3199,6 +3221,54 @@ mod tests {
         );
         assert_eq!(settings.thumbnail_size, 232);
         assert_eq!(settings.tree_width, 300);
+    }
+
+    /// Draws a frame, then gives the folder tree's width and where the folder's pane ends.
+    fn panes(window: AnyWindowHandle, cx: &mut TestAppContext) -> (Pixels, Pixels) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let tree = window.find("folder-tree").bounds();
+            let folder = window.find("thumbnail-grid").bounds();
+            (tree.size.width, folder.right())
+        })
+        .expect("measure the panes")
+    }
+
+    #[gpui_kit::test]
+    fn the_folder_tree_keeps_its_width_as_the_window_is_resized(cx: &mut TestAppContext) {
+        let dir = folder();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.tree_width = 300));
+        let (window, _) = open_window(dir.path(), None, cx);
+        assert_eq!(panes(window, cx), (px(300.), px(1000.)));
+
+        // As when the window is maximized, then restored: the folder takes what changed.
+        for width in [1600., 1000.] {
+            cx.simulate_window_resize(window, size(px(width), px(700.)));
+            settle(window, cx);
+            assert_eq!(panes(window, cx), (px(300.), px(width)), "at {width}");
+        }
+        assert_eq!(cx.read(|cx| AppSettings::get(cx).tree_width), 300);
+    }
+
+    #[gpui_kit::test]
+    fn a_window_too_narrow_for_the_folder_tree_narrows_it(cx: &mut TestAppContext) {
+        let dir = folder();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.tree_width = 600));
+        let (window, _) = open_window(dir.path(), None, cx);
+        assert_eq!(panes(window, cx), (px(600.), px(1000.)));
+
+        // The narrowest the window goes: the folder keeps 100 pixels, inside the window.
+        cx.simulate_window_resize(window, size(px(640.), px(700.)));
+        settle(window, cx);
+        assert_eq!(panes(window, cx), (px(540.), px(640.)));
+
+        // With room again, the tree is as wide as it was.
+        cx.simulate_window_resize(window, size(px(1000.), px(700.)));
+        settle(window, cx);
+        assert_eq!(panes(window, cx), (px(600.), px(1000.)));
+        assert_eq!(cx.read(|cx| AppSettings::get(cx).tree_width), 600);
     }
 
     #[gpui_kit::test]

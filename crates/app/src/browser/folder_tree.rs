@@ -1035,6 +1035,7 @@ impl Render for FolderTree {
         let rows = self.model.rows().len();
         v_flex()
             .id("folder-tree")
+            .test_support()
             .size_full()
             .p_1()
             .bg(background)
