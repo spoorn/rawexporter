@@ -332,7 +332,9 @@ The app's icon is drawn in `crates/app/resources/imangoe.svg`. The build puts
 `imangoe.ico`, beside it, into the executable, which gives the window, the
 taskbar and Explorer the icon. After changing the SVG, `just icon` (or
 `cargo run -p imangoe-icon`) draws it into the ICO again, at each size
-Windows shows icons at, from 16 to 256 pixels. Explorer may keep showing the
+Windows shows icons at, from 16 to 256 pixels, and into the pictures the
+installer shows in the corner of its pages, in `setup` beside it, at each
+size the installer takes, from 58 to 159 pixels. Explorer may keep showing the
 old icon for an executable it has seen until its icon cache is refreshed,
 with `ie4uinit.exe -show`.
 
@@ -367,7 +369,7 @@ item is greyed out, as it is once the app is pinned.
   on Windows.
 - `crates/app` (`imangoe`): the desktop app, built on GPUI Kit.
 - `tools/icon` (`imangoe-icon`): draws the app's icon from its SVG into the
-  ICO the executable takes.
+  ICO the executable takes and the pictures the installer shows.
 
 ## The former command-line tool
 

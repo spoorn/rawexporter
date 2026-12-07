@@ -1,6 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
   <!-- imangoe's icon: a lens whose iris blades are a mango's colors, with a leaf on its rim.
-       `just icon` draws it into imangoe.ico, which the build puts in the executable. -->
+       `just icon` draws it into imangoe.ico, which the build puts in the executable, and into the
+       installer's pictures in setup/. -->
   <defs>
     <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#565F71"/>

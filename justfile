@@ -13,7 +13,8 @@ dev:
 release:
     {{cargo}} run -p imangoe --release
 
-# Draw the icon from crates/app/resources/imangoe.svg into imangoe.ico, after changing the SVG.
+# Draw the icon from crates/app/resources/imangoe.svg into imangoe.ico and the installer's
+# pictures in setup/, after changing the SVG.
 icon:
     {{cargo}} run -p imangoe-icon
 

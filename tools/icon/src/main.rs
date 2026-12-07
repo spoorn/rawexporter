@@ -1,10 +1,13 @@
 //! Draws imangoe's icon, `crates/app/resources/imangoe.svg`, at each size Windows shows it, into
-//! `imangoe.ico` beside it, which the app's build script puts in the executable. Run it with
-//! `just icon` after changing the SVG: the test below fails until then.
+//! `imangoe.ico` beside it, which the app's build script puts in the executable, and at each size
+//! the installer's wizard shows it in the top corner of its pages, into PNGs in `setup` beside
+//! it. Run it with `just icon` after changing the SVG: the tests below fail until then.
 //!
 //! Each size is drawn from the SVG, not shrunk from a larger picture, so its edges are as sharp as
-//! that size allows. The pictures below 256 pixels are 32-bit bitmaps, which everything that
-//! reads an ICO takes, and the 256-pixel one a PNG, as in Windows' own icons.
+//! that size allows. The ICO's pictures below 256 pixels are 32-bit bitmaps, which everything that
+//! reads an ICO takes, and the 256-pixel one a PNG, as in Windows' own icons. The wizard's are PNGs
+//! with what's around the drawing transparent, so they're on the wizard's own color, light or
+//! dark.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,19 +25,41 @@ const SIDES: [u32; 14] = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 25
 /// The side of the picture kept as a PNG, the largest an ICO can have.
 const PNG_SIDE: u32 = 256;
 
+/// The sides of the square the installer's wizard shows a picture in, at the top corner of its
+/// pages, in pixels, as Inno Setup lists them for its `WizardSmallImageFile` at 100% to 250% scale
+/// with its default fonts. It takes the picture nearest the size it's after.
+const WIZARD_SMALL_SIDES: [u32; 7] = [58, 77, 97, 116, 124, 143, 159];
+
 fn main() -> Result<()> {
     let resources = resources();
     let svg = resources.join("imangoe.svg");
     let ico = resources.join("imangoe.ico");
     let drawing =
         fs::read_to_string(&svg).with_context(|| format!("unable to read {}", svg.display()))?;
-    let icon = icon(&drawing).with_context(|| format!("unable to draw {}", svg.display()))?;
+    let tree = drawing_of(&drawing).with_context(|| format!("unable to read {}", svg.display()))?;
+    let icon = icon(&tree).with_context(|| format!("unable to draw {}", svg.display()))?;
     fs::write(&ico, icon).with_context(|| format!("unable to write {}", ico.display()))?;
     println!(
         "Drew {} at {} sizes into {}",
         svg.display(),
         SIDES.len(),
         ico.display()
+    );
+    let setup = resources.join("setup");
+    fs::create_dir_all(&setup).with_context(|| format!("unable to create {}", setup.display()))?;
+    for side in WIZARD_SMALL_SIDES {
+        let png = setup.join(wizard_small_name(side));
+        let drawn =
+            draw(&tree, side).with_context(|| format!("unable to draw {}", png.display()))?;
+        let picture = drawn
+            .encode_png()
+            .with_context(|| format!("unable to encode {}", png.display()))?;
+        fs::write(&png, picture).with_context(|| format!("unable to write {}", png.display()))?;
+    }
+    println!(
+        "Drew it at {} sizes into {} for the installer's wizard",
+        WIZARD_SMALL_SIDES.len(),
+        setup.display()
     );
     Ok(())
 }
@@ -47,15 +72,26 @@ fn resources() -> PathBuf {
     workspace.join("crates").join("app").join("resources")
 }
 
-/// An ICO of a drawing, with a picture of it at each of `SIDES`.
-fn icon(svg: &str) -> Result<Vec<u8>> {
+/// The name of the wizard's picture for the top corner of its pages, `side` pixels square, in
+/// `setup`.
+fn wizard_small_name(side: u32) -> String {
+    format!("wizard-small-{side}.png")
+}
+
+/// The drawing an SVG makes, which has to be square.
+fn drawing_of(svg: &str) -> Result<usvg::Tree> {
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default())?;
     let size = tree.size();
     ensure!(size.width() == size.height(), "the drawing isn't square");
+    Ok(tree)
+}
+
+/// An ICO of a drawing, with a picture of it at each of `SIDES`.
+fn icon(tree: &usvg::Tree) -> Result<Vec<u8>> {
     let pictures = SIDES
         .iter()
         .map(|&side| {
-            let drawn = draw(&tree, side)?;
+            let drawn = draw(tree, side)?;
             let picture = if side == PNG_SIDE {
                 drawn.encode_png()?
             } else {
@@ -150,10 +186,10 @@ mod tests {
 
     use super::*;
 
-    /// How far each premultiplied channel of the ICO's pictures may be from the drawing's: a level
-    /// for the alpha taken out of the colors and put back, and one for the sines and cosines of
-    /// the drawing's turns and arcs, which come from the system's C library and may round
-    /// differently on Windows and Linux.
+    /// How far each premultiplied channel of the ICO's pictures and the wizard's may be from the
+    /// drawing's: a level for the alpha taken out of the colors and put back, and one for the
+    /// sines and cosines of the drawing's turns and arcs, which come from the system's C library
+    /// and may round differently on Windows and Linux.
     const TOLERANCE: u8 = 2;
 
     #[test]
@@ -167,20 +203,55 @@ mod tests {
             "imangoe.ico has other sizes than it's drawn at: run `just icon`"
         );
         for (side, pixels) in pictures {
-            let drawing = draw(&tree, side).unwrap();
-            assert_eq!(pixels.len(), drawing.pixels().len());
-            for (at, (kept, drawn)) in pixels.iter().zip(drawing.pixels()).enumerate() {
-                let close = channels(*kept)
-                    .into_iter()
-                    .zip(channels(*drawn))
-                    .all(|(kept, drawn)| kept.abs_diff(drawn) <= TOLERANCE);
-                let (x, y) = (at as u32 % side, at as u32 / side);
-                assert!(
-                    close,
-                    "imangoe.ico's {side}-pixel picture has {kept:?} at ({x}, {y}), where \
-                     imangoe.svg draws {drawn:?}: run `just icon`"
-                );
-            }
+            let what = format!("imangoe.ico's {side}-pixel picture");
+            assert_drawn(&what, &tree, side, &pixels);
+        }
+    }
+
+    #[test]
+    fn the_wizards_pictures_are_what_the_svg_draws() {
+        let resources = resources();
+        let tree = tree(&fs::read_to_string(resources.join("imangoe.svg")).unwrap());
+        let setup = resources.join("setup");
+        let mut kept: Vec<String> = fs::read_dir(&setup)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut drawn: Vec<String> = WIZARD_SMALL_SIDES
+            .iter()
+            .map(|&side| wizard_small_name(side))
+            .collect();
+        kept.sort();
+        drawn.sort();
+        assert_eq!(
+            kept, drawn,
+            "setup has other pictures than the wizard's are drawn at: run `just icon`, and \
+             delete those it doesn't draw"
+        );
+        for side in WIZARD_SMALL_SIDES {
+            let name = wizard_small_name(side);
+            let png = Pixmap::decode_png(&fs::read(setup.join(&name)).unwrap()).unwrap();
+            assert_eq!([png.width(), png.height()], [side, side], "{name}");
+            assert_drawn(&format!("setup/{name}"), &tree, side, png.pixels());
+        }
+    }
+
+    /// Checks that `pixels`, of `what`, are the drawing's at `side` pixels square, each
+    /// premultiplied channel within [`TOLERANCE`].
+    fn assert_drawn(what: &str, tree: &usvg::Tree, side: u32, pixels: &[PremultipliedColorU8]) {
+        let drawing = draw(tree, side).unwrap();
+        assert_eq!(pixels.len(), drawing.pixels().len(), "{what}'s size");
+        for (at, (kept, drawn)) in pixels.iter().zip(drawing.pixels()).enumerate() {
+            let close = channels(*kept)
+                .into_iter()
+                .zip(channels(*drawn))
+                .all(|(kept, drawn)| kept.abs_diff(drawn) <= TOLERANCE);
+            let (x, y) = (at as u32 % side, at as u32 / side);
+            assert!(
+                close,
+                "{what} has {kept:?} at ({x}, {y}), where imangoe.svg draws {drawn:?}: run \
+                 `just icon`"
+            );
         }
     }
 

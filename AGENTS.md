@@ -1126,9 +1126,15 @@ Update this section as code moves:
   beside it, with `resvg`, the version GPUI builds: `just icon`. Each size is
   drawn from the SVG, not shrunk from another. The pictures below 256 pixels
   are 32-bit bitmaps, with a mask set where they're wholly transparent, and
-  the 256-pixel one a PNG. Its test reads the ICO back and fails while it
-  isn't what the SVG draws. It builds and tests in WSL, where it draws the
-  same bytes as on Windows.
+  the 256-pixel one a PNG. It draws the installer's picture too, the one Inno
+  Setup's wizard shows at the top corner of its pages
+  (`WizardSmallImageFile`), at each size the wizard takes
+  (`WIZARD_SMALL_SIDES`, 58 to 159 pixels for 100% to 250% scale), into PNGs
+  with what's around the drawing transparent, so they're on the wizard's own
+  light or dark: `crates/app/resources/setup/wizard-small-58.png` and on.
+  Its tests read the ICO and the PNGs back and fail while they aren't what
+  the SVG draws, or while `setup` holds other pictures. It builds and tests
+  in WSL, where it draws the same bytes as on Windows.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -2345,8 +2351,9 @@ from a Windows terminal or WSL: `just dev` runs the debug build and
 WSL, and `just clean` runs Windows' `cargo clean`, which deletes `target/`
 but not the WSL target dir. `dev` and `release` are for the user: they take
 focus, so an agent's visual check uses the launch below instead. After a
-change to the icon's SVG, `just icon` draws `imangoe.ico` again, through
-Windows' cargo too; `cargo run -p imangoe-icon` in WSL draws the same bytes.
+change to the icon's SVG, `just icon` draws `imangoe.ico` and the installer's
+pictures again, through Windows' cargo too; `cargo run -p imangoe-icon` in
+WSL draws the same bytes.
 
 Every dependency is Rust, HEIF included, so nothing needs installing besides
 the toolchains. Debug builds and tests optimize the code that makes pictures
@@ -2467,7 +2474,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
   at its size, each premultiplied channel within two levels: one for the
   alpha taken out and put back, and one in case the C library's sines and
   cosines round differently on another system. A change to the SVG fails it
-  until `just icon` has run. Another test checks a bitmap's bytes: its rows
+  until `just icon` has run. Another compares the installer's pictures in
+  `setup` with the SVG the same way, and checks the folder holds those of
+  `WIZARD_SMALL_SIDES` alone. Another checks a bitmap's bytes: its rows
   bottom up, in BGRA, and the mask. That Windows reads the ICO, and the
   executable's icon resource 1 at each size, its manifest and its version
   information, is checked by hand, as with `LoadImageW` and `FindResourceW`

@@ -1,6 +1,6 @@
 [package]
 name = "imangoe-icon"
-description = "Draws imangoe's icon from its SVG into the ICO its executable takes"
+description = "Draws imangoe's icon from its SVG into the ICO its executable takes and the pictures its installer shows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
