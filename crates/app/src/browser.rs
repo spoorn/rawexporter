@@ -236,6 +236,12 @@ pub struct Browser {
     looking_at_taskbar: Option<Task<()>>,
     /// Waits for the user to answer Windows' question about pinning the app.
     pinning_request: Option<Task<()>>,
+    /// The installer's note asked for the app to be pinned to the taskbar, which it will ask
+    /// Windows once it may: how many more looks at the taskbar it waits for Windows to take the
+    /// request.
+    asked_to_pin: Option<u32>,
+    /// Waits to look at the taskbar again for that.
+    looking_again_to_pin: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -331,7 +337,7 @@ impl Browser {
             cx.observe_window_activation(window, |browser, window, cx| {
                 if window.is_window_active() {
                     browser.clipboard_may_have_changed(cx);
-                    browser.taskbar_may_have_changed(cx);
+                    browser.taskbar_may_have_changed(window, cx);
                 }
             }),
             cx.observe_global::<AppSettings>(Self::on_settings_changed),
@@ -400,11 +406,13 @@ impl Browser {
             pinning: Pinning::default(),
             looking_at_taskbar: None,
             pinning_request: None,
+            asked_to_pin: launch.pin_to_taskbar.then_some(taskbar::PIN_LOOKS),
+            looking_again_to_pin: None,
             _subscriptions: subscriptions,
         };
         browser.color_title_bar(cx);
         browser.update_menus(cx);
-        browser.taskbar_may_have_changed(cx);
+        browser.taskbar_may_have_changed(window, cx);
         browser.focus_contents(window, cx);
         match launch.start {
             Some(Start::Folder(folder)) => browser.navigate(folder, cx),
@@ -1944,6 +1952,7 @@ mod tests {
     use super::drag_drop;
     use super::folder_tree::FolderTreeEvent;
     use super::state::ViewMode;
+    use super::taskbar;
     use super::undo_stack::Direction;
     use super::{Browser, ThumbnailShape};
     use crate::commands::{
@@ -2035,6 +2044,7 @@ mod tests {
         let launch = Launch {
             start: Some(Start::Folder(start.to_path_buf())),
             unopened: None,
+            pin_to_taskbar: false,
         };
         open_launched(launch, cache, system, window_size, cx)
     }
@@ -5280,6 +5290,15 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<Browser>, Doubles) {
         init(cx);
+        let (doubles, system) = doubled();
+        let window_size = size(px(1000.), px(700.));
+        let (window, browser) = open_window_on(start, None, system, window_size, cx);
+        (window, browser, doubles)
+    }
+
+    /// A Recycle Bin, clipboard, Explorer, drags and taskbar of the test's, and the system of
+    /// them a browser asks.
+    fn doubled() -> (Doubles, System) {
         let doubles = Doubles {
             bin: TestBin::new(),
             clipboard: TestClipboard::new(),
@@ -5294,9 +5313,7 @@ mod tests {
             drag: doubles.drag.clone(),
             taskbar: doubles.taskbar.clone(),
         };
-        let window_size = size(px(1000.), px(700.));
-        let (window, browser) = open_window_on(start, None, system, window_size, cx);
-        (window, browser, doubles)
+        (doubles, system)
     }
 
     /// The names of the entries selected, in the order shown.
@@ -6329,6 +6346,106 @@ mod tests {
             "Couldn't pin imangoe to the taskbar: The taskbar isn't there"
         );
         assert_eq!(doubles.taskbar.requests(), 3);
+    }
+
+    /// Opens a browser on `start` as the installed app opens once the user ticked the installer's
+    /// Pin to the taskbar, with doubles of the test's, the taskbar saying `pinning`. A test's
+    /// window isn't in front at first.
+    fn open_asked_to_pin(
+        start: &Path,
+        pinning: Pinning,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Doubles) {
+        init(cx);
+        let (doubles, system) = doubled();
+        doubles.taskbar.set_pinning(pinning);
+        let launch = Launch {
+            start: Some(Start::Folder(start.to_path_buf())),
+            unopened: None,
+            pin_to_taskbar: true,
+        };
+        let (window, _) = open_launched(launch, None, system, size(px(1000.), px(700.)), cx);
+        (window, doubles)
+    }
+
+    #[gpui_kit::test]
+    fn asks_to_be_pinned_as_the_installer_said_once_in_front(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, doubles) = open_asked_to_pin(dir.path(), Pinning::Unpinned, cx);
+        // Windows takes the request only from the window in front.
+        assert_eq!(doubles.taskbar.requests(), 0);
+
+        come_back_to_front(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 1);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Pinned imangoe to the taskbar"
+        );
+
+        // Unpinned on the taskbar, it's offered again, but the app doesn't ask by itself.
+        doubles.taskbar.set_pinning(Pinning::Unpinned);
+        come_back_to_front(window, cx);
+        assert_eq!(menu("Help", cx), ["Keyboard Shortcuts", "Pin to Taskbar"]);
+        assert_eq!(doubles.taskbar.requests(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn pin_to_taskbar_answers_the_installers_note(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, doubles) = open_asked_to_pin(dir.path(), Pinning::Unpinned, cx);
+
+        // The user asks through the Help menu before the window is in front, and says no.
+        doubles.taskbar.answer(Ok(false));
+        pin(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 1);
+
+        // So the app doesn't ask again.
+        come_back_to_front(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 1);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "imangoe wasn't pinned to the taskbar"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn waits_for_windows_to_take_the_request_the_installer_left(cx: &mut TestAppContext) {
+        let dir = files();
+        // Windows doesn't know yet of the Start menu entry the installer has just made.
+        let (window, doubles) = open_asked_to_pin(dir.path(), Pinning::Unavailable, cx);
+        come_back_to_front(window, cx);
+        cx.executor().advance_clock(taskbar::PIN_LOOK_EVERY);
+        settle(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 0);
+
+        doubles.taskbar.set_pinning(Pinning::Unpinned);
+        cx.executor().advance_clock(taskbar::PIN_LOOK_EVERY);
+        settle(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 1);
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Pinned imangoe to the taskbar"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn says_so_when_windows_never_takes_the_request_the_installer_left(cx: &mut TestAppContext) {
+        let dir = files();
+        let (window, doubles) = open_asked_to_pin(dir.path(), Pinning::Unavailable, cx);
+        for _ in 0..taskbar::PIN_LOOKS {
+            cx.executor().advance_clock(taskbar::PIN_LOOK_EVERY);
+            settle(window, cx);
+        }
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't pin imangoe to the taskbar: Windows didn't let it ask; right-click its icon \
+             on the taskbar and choose Pin to taskbar"
+        );
+
+        // Once Windows takes it, Pin to Taskbar is the user's to choose.
+        doubles.taskbar.set_pinning(Pinning::Unpinned);
+        come_back_to_front(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 0);
     }
 
     #[gpui_kit::test]

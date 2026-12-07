@@ -33,7 +33,8 @@ app's icon, a lens whose blades are a mango's colors, with a leaf on its rim,
 at each size Windows shows it, and Help > Pin to Taskbar has Windows ask the
 user to pin the installed app. An Inno Setup installer installs it for the
 user, with a Start menu entry, Open with for its photos and Browse with
-imangoe on folders and drives in Explorer. All four formats get thumbnails,
+imangoe on folders and drives in Explorer, and on its last page a tick that
+has the app ask to be pinned as it opens. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
@@ -1001,7 +1002,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
   made (`defer_in`). A drive in quotes, `"E:\"`, comes as `E:"`, as the
   rules for a command line take `\"` for a quote in the argument, so a quote
   at the end is a `\` (`path_of`); a relative path is from the folder the app
-  was started in (`destination::full`).
+  was started in (`destination::full`). The installer's tick to pin the app
+  to the taskbar leaves a note, `%LOCALAPPDATA%\imangoe\pin-to-taskbar`
+  (`pin_note`), which a release build takes as it starts, removing it so one
+  window alone takes it (`take_note`, `Launch::pin_to_taskbar`); a debug
+  build, which Windows can't pin, leaves it.
 - `photo_details.rs`: the Photo Details dialog, from `core::details`.
 - `themes.rs`: One Dark Pro, the dark theme besides GPUI Kit's own, which
   the settings call Black, in GPUI Kit's theme format
@@ -1178,7 +1183,15 @@ Update this section as code moves:
   reached through links, and for a setup opened from WSL, WSL's job would end
   it as WSL shuts down. A program launched so from WSL was checked to run
   outside WSL's job (`IsProcessInJob`).
-  `AllowSetForegroundWindow` lets it come to the front. The wizard is light
+  `AllowSetForegroundWindow` lets it come to the front. Its other tick, Pin
+  imangoe to the taskbar, shows only where Windows takes a desktop app's
+  request to pin (`WindowsTakesPinRequests`: a build from 26100 on, and the
+  limited access feature's value the app reads too), and is ticked for a
+  first install alone (`PrevAppDir`). Windows takes the request from the app
+  alone, so the tick leaves the app its note (`LeavePinNote`), before the
+  launch when both are ticked (`BeforeLaunch`), as the ticks run in turn. A
+  tick there has to run something: hidden `cmd.exe`, which does nothing.
+  Uninstalling removes a note the app never took. The wizard is light
   or dark as Windows is (`WizardStyle=modern dynamic`), with the icon in its
   corner (`setup/wizard-small-*.png`) and down the left of its last page
   (`setup/wizard-large-*.png`), on the wizard's own color, the dark wizard's
@@ -1611,7 +1624,15 @@ mean rewriting `crates/app`.
   takes one request at a time. The browser asks the taskbar at start, once a
   request is answered, and as the window comes back to the front
   (`taskbar_may_have_changed`, in `browser/taskbar.rs`), as the user may
-  have pinned or unpinned the app on the taskbar meanwhile.
+  have pinned or unpinned the app on the taskbar meanwhile. The installer's
+  last page has a tick for the same, Pin imangoe to the taskbar, ticked for a
+  first install: the app, launched then or the next time, asks Windows by
+  itself, once its window is in front and Windows takes the request
+  (`pin_as_installer_asked`). Windows may take none for a few seconds, until
+  it knows of the Start menu entry just made, so the app looks every 2
+  seconds (`PIN_LOOK_EVERY`), 15 times (`PIN_LOOKS`), then says it couldn't
+  ask and how to pin it by hand. Pinned already, it doesn't ask, and any
+  request, as through the Help menu, does for the tick.
 - Tree clicks: a click on a row highlights it, and if the open folder shows
   its entry, as a photo or folder in it, selects that alone there too and
   scrolls to it; it opens and expands nothing. The keyboard goes to the
@@ -2673,7 +2694,10 @@ entries stay until trimmed; say so, or clean up only what the check added.
   through Help > Pin to Taskbar, and has the window come back to the front as
   Windows would (`come_back_to_front`: `VisualTestContext::deactivate_window`,
   then `Window::activate_window`), which runs the browser's
-  `observe_window_activation`.
+  `observe_window_activation`. A test's window isn't in front until then.
+  Others open the browser as the installer's note has it
+  (`open_asked_to_pin`), stepping the clock `PIN_LOOK_EVERY` at a time while
+  Windows takes no request. The installer's tick is checked by hand.
 - Tests, scripts and manual checks only touch temp directories, never real
   photo folders. The card test's folder is the one exception, and it has to
   be empty.

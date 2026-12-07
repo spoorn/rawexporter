@@ -102,7 +102,12 @@ fn open_main_window(argument: Option<OsString>, cx: &mut App) -> gpui_kit::Resul
         window_min_size: Some(size(px(640.), px(400.))),
         ..Default::default()
     };
-    let launch = launch::launch(argument, || AppSettings::get(cx).start_folder());
+    let mut launch = launch::launch(argument, || AppSettings::get(cx).start_folder());
+    // The installer's note to pin the app to the taskbar. A debug build, which Windows can't pin,
+    // leaves it for the installed app.
+    if !cfg!(debug_assertions) {
+        launch.pin_to_taskbar = launch::pin_note().is_some_and(|note| launch::take_note(&note));
+    }
     let thumbnail_cache = thumbnails::cache_dir()
         .map(|dir| Arc::new(ThumbnailCache::new(dir, thumbnails::DISK_CACHE_LIMIT)));
     gpui_kit::open_window(options, cx, |window, cx| {

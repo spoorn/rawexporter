@@ -5,8 +5,12 @@
 //! something it can't open, which a notification says why.
 //!
 //! What's named is looked at before the window opens, as the folder the settings say is.
+//!
+//! The installer may have left a note too, `pin-to-taskbar`, as the user ticked Pin to the taskbar:
+//! Windows takes the request to pin the app from the app alone, its window in front.
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use imangoe_core::fileops::{self, Found};
@@ -24,7 +28,8 @@ pub enum Start {
     Photo(PathBuf),
 }
 
-/// What the app opens as it starts, and what its command line named that it can't open.
+/// What the app opens as it starts, what its command line named that it can't open, and whether
+/// it's to ask to be pinned to the taskbar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     /// What the browser opens: nothing, when the settings name no folder that's there.
@@ -32,6 +37,9 @@ pub struct Launch {
     /// What the command line named that can't be opened, which a notification says as the
     /// window opens.
     pub unopened: Option<Unopened>,
+    /// The installer's note said to pin the app to the taskbar: the app asks Windows once
+    /// Windows takes the request, its window in front.
+    pub pin_to_taskbar: bool,
 }
 
 /// A path the command line named that the app can't open, and why.
@@ -81,6 +89,7 @@ pub fn launch(argument: Option<OsString>, usual: impl FnOnce() -> Option<PathBuf
             return Launch {
                 start: Some(start),
                 unopened: None,
+                pin_to_taskbar: false,
             };
         }
         Some(Err(unopened)) => Some(unopened),
@@ -89,7 +98,20 @@ pub fn launch(argument: Option<OsString>, usual: impl FnOnce() -> Option<PathBuf
     Launch {
         start: usual().map(Start::Folder),
         unopened,
+        pin_to_taskbar: false,
     }
+}
+
+/// Where the installer leaves its note that the user ticked Pin to the taskbar:
+/// `%LOCALAPPDATA%\imangoe\pin-to-taskbar`, an empty file.
+pub fn pin_note() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|folder| folder.join("imangoe").join("pin-to-taskbar"))
+}
+
+/// Takes the note at `note`: whether it was there, removing it, so it's taken once, by one window
+/// of the app alone.
+pub fn take_note(note: &Path) -> bool {
+    fs::remove_file(note).is_ok()
 }
 
 /// The full path `argument` names; `None` for an empty one. A path in quotes that ends in `\`, as
@@ -159,6 +181,7 @@ mod tests {
         Launch {
             start: Some(start),
             unopened: None,
+            pin_to_taskbar: false,
         }
     }
 
@@ -170,6 +193,7 @@ mod tests {
                 path: path.to_path_buf(),
                 why,
             }),
+            pin_to_taskbar: false,
         }
     }
 
@@ -212,6 +236,7 @@ mod tests {
         let usually = Launch {
             start: usual().map(Start::Folder),
             unopened: None,
+            pin_to_taskbar: false,
         };
 
         assert_eq!(launch(None, usual), usually);
@@ -221,9 +246,24 @@ mod tests {
             launch(None, || None),
             Launch {
                 start: None,
-                unopened: None
+                unopened: None,
+                pin_to_taskbar: false,
             }
         );
+    }
+
+    #[test]
+    fn takes_the_installers_note_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("pin-to-taskbar");
+        assert!(!take_note(&note));
+
+        fs::write(&note, "").unwrap();
+
+        assert!(take_note(&note));
+        assert!(!note.exists());
+        // As by another window of the app.
+        assert!(!take_note(&note));
     }
 
     #[test]

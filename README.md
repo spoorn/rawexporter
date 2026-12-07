@@ -360,7 +360,9 @@ theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
 the keys. Help > Pin to Taskbar has Windows ask whether to pin the app to the
 taskbar; Windows takes the request only from the installed app, which has a
 Start menu entry, on a build of Windows from 2026 or later, so elsewhere the
-item is greyed out, as it is once the app is pinned.
+item is greyed out, as it is once the app is pinned. The installer's last page
+has a tick for the same, Pin imangoe to the taskbar, ticked for a first
+install: the app asks Windows as it opens, then or the next time it's started.
 
 ## Layout
 

@@ -22,6 +22,8 @@
 ; give themselves (APP_ID in crates/app/src/main.rs): their shortcuts and file types have it too.
 #define AppUserModelId "Spoorn.Imangoe"
 #define AppIcon "{app}\imangoe.exe,0"
+; The last page's tick that has the app ask to be pinned, which [Code] finds by it.
+#define PinTickCaption "Pin imangoe to the taskbar"
 
 [Setup]
 ; Never changed: it's what makes an install over an earlier one an update. Installed apps keeps the
@@ -196,28 +198,105 @@ Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\imangoe"; Flags:
 Root: HKA; Subkey: "Software\Classes\Drive\shell\imangoe"; Flags: deletekey; Tasks: not browsewith
 
 [Run]
-; Through Explorer, from the Start menu shortcut, as a click in Start would: explorer.exe hands the
-; shortcut to Explorer's own process for it, which COM starts (explorer.exe /factory,...), so that
-; starts the app rather than Setup. The app then takes on neither Setup's RedirectionGuard, which
-; would keep it from folders reached through links, nor, for a setup opened from WSL, WSL's job,
-; which would end it as WSL shuts down.
-Filename: "{win}\explorer.exe"; Parameters: """{autoprograms}\imangoe.lnk"""; Description: "{cm:LaunchProgram,imangoe}"; Flags: postinstall nowait skipifsilent; BeforeInstall: LetAppComeToFront
+; The last page's ticks, run in this order once Finish is clicked.
+;
+; Launch: through Explorer, from the Start menu shortcut, as a click in Start would: explorer.exe
+; hands the shortcut to Explorer's own process for it, which COM starts (explorer.exe /factory,...),
+; so that starts the app rather than Setup. The app then takes on neither Setup's RedirectionGuard,
+; which would keep it from folders reached through links, nor, for a setup opened from WSL, WSL's
+; job, which would end it as WSL shuts down.
+Filename: "{win}\explorer.exe"; Parameters: """{autoprograms}\imangoe.lnk"""; Description: "{cm:LaunchProgram,imangoe}"; Flags: postinstall nowait skipifsilent; BeforeInstall: BeforeLaunch
+; Pin to the taskbar: Windows takes the request to pin the app from the app alone, its window in
+; front, and then asks the user itself. So this leaves the app a note, which it takes as it starts,
+; now or the next time, and the app asks Windows once Windows takes the request. Only where Windows
+; takes one from a desktop app. A tick on the last page needs something to run: cmd.exe, hidden,
+; which does nothing.
+Filename: "{cmd}"; Parameters: "/d /c exit"; Description: "{#PinTickCaption}"; Flags: postinstall runhidden skipifsilent; BeforeInstall: LeavePinNote; Check: WindowsTakesPinRequests
 
 [UninstallDelete]
-; The thumbnails kept on disk, and the JPEGs Copy as JPEG left to paste. The settings and My looks,
-; in %APPDATA%\imangoe, stay for an install to come.
+; The thumbnails kept on disk, the note to pin the app if it was never started to take it, and the
+; JPEGs Copy as JPEG left to paste. The settings and My looks, in %APPDATA%\imangoe, stay for an
+; install to come.
 Type: filesandordirs; Name: "{localappdata}\imangoe\thumbnails"
+Type: files; Name: "{localappdata}\imangoe\pin-to-taskbar"
 Type: dirifempty; Name: "{localappdata}\imangoe"
 Type: filesandordirs; Name: "{%TEMP}\imangoe"
 
 [Code]
+var
+  { Whether the note to pin the app is left, as both ticks leave it, the first before the app is
+    launched. }
+  PinNoteLeft: Boolean;
+
 { Lets any program take the front until the user's next key or click, -1 being ASFW_ANY: the app,
   which Explorer starts, then comes to the front as the wizard closes, rather than flashing in the
   taskbar. }
 function AllowSetForegroundWindow(ProcessId: Integer): Boolean;
   external 'AllowSetForegroundWindow@user32.dll stdcall';
 
-procedure LetAppComeToFront;
+{ Whether this Windows takes a desktop app's request to pin itself to the taskbar, as the app
+  finds out (crates/core/src/taskbar/windows.rs): builds before 26100 don't, nor those that want a
+  token from Microsoft for it, as its limited access feature's value says, which builds before
+  26100.7705 and 26200.7705 did. }
+function WindowsTakesPinRequests: Boolean;
+var
+  Version: TWindowsVersion;
+  TokenRequired: Cardinal;
 begin
+  GetWindowsVersionEx(Version);
+  Result := Version.Build >= 26100;
+  if Result and RegQueryDWordValue(HKLM64,
+    'SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\LimitedAccessFeatures\com.microsoft.windows.taskbar.pin',
+    '4096B239A7295B635C090E647E867B5707DA6AB6CB78340B01FE4E0C8F4953D4', TokenRequired) then
+    Result := TokenRequired = 0;
+end;
+
+{ The place of the tick to pin the app among the last page's, or -1 where there's none. }
+function PinTick: Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := 0 to WizardForm.RunList.Items.Count - 1 do
+    if WizardForm.RunList.ItemCaption[I] = '{#PinTickCaption}' then
+      Result := I;
+end;
+
+{ The note the app takes as it starts: %LOCALAPPDATA%\imangoe\pin-to-taskbar, an empty file, where
+  the app keeps its thumbnails (pin_note in crates/app/src/launch.rs). Left once. }
+procedure LeavePinNote;
+var
+  Folder: String;
+begin
+  if PinNoteLeft then
+    Exit;
+  PinNoteLeft := True;
+  Folder := ExpandConstant('{localappdata}\imangoe');
+  if not ForceDirectories(Folder) or not SaveStringToFile(Folder + '\pin-to-taskbar', '', False) then
+    Log('Couldn''t leave the note to pin imangoe to the taskbar in ' + Folder);
+end;
+
+{ Before the app is launched: the note to pin it, with that ticked too, so it's there as the app
+  starts, and the front for the app. }
+procedure BeforeLaunch;
+var
+  Tick: Integer;
+begin
+  Tick := PinTick;
+  if (Tick >= 0) and WizardForm.RunList.Checked[Tick] then
+    LeavePinNote;
   AllowSetForegroundWindow(-1);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Tick: Integer;
+begin
+  { Pin to the taskbar is ticked for a first install alone. Over an earlier one, the user has
+    pinned the app or chosen not to, and Help > Pin to Taskbar asks any time. }
+  if (CurPageID = wpFinished) and (WizardForm.PrevAppDir <> '') then begin
+    Tick := PinTick;
+    if Tick >= 0 then
+      WizardForm.RunList.Checked[Tick] := False;
+  end;
 end;
