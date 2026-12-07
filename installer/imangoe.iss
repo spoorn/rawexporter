@@ -77,8 +77,9 @@ Name: "browsewith"; Description: "Add Browse with imangoe to folders and drives"
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
-; The desktop shortcut an earlier install made, unticked now.
-Type: files; Name: "{autodesktop}\imangoe.lnk"; Tasks: not desktopicon
+; The desktop shortcut an earlier install made, unticked now. One of that name the user made, as
+; for a build of their own, stays.
+Type: files; Name: "{autodesktop}\imangoe.lnk"; Tasks: not desktopicon; Check: HadDesktopIcon
 
 [Icons]
 ; Started in the profile folder: a relative path typed in the path bar is from where the app was
@@ -214,13 +215,12 @@ Filename: "{win}\explorer.exe"; Parameters: """{autoprograms}\imangoe.lnk"""; De
 Filename: "{cmd}"; Parameters: "/d /c exit"; Description: "{#PinTickCaption}"; Flags: postinstall runhidden skipifsilent; BeforeInstall: LeavePinNote; Check: WindowsTakesPinRequests
 
 [UninstallDelete]
-; The thumbnails kept on disk, the note to pin the app if it was never started to take it, and the
-; JPEGs Copy as JPEG left to paste. The settings and My looks, in %APPDATA%\imangoe, stay for an
-; install to come.
+; The thumbnails kept on disk, and the note to pin the app if it was never started to take it; the
+; JPEGs Copy as JPEG left to paste go in [Code]. The settings and My looks, in %APPDATA%\imangoe,
+; stay for an install to come.
 Type: filesandordirs; Name: "{localappdata}\imangoe\thumbnails"
 Type: files; Name: "{localappdata}\imangoe\pin-to-taskbar"
 Type: dirifempty; Name: "{localappdata}\imangoe"
-Type: filesandordirs; Name: "{%TEMP}\imangoe"
 
 [Code]
 var
@@ -286,6 +286,31 @@ begin
   if (Tick >= 0) and WizardForm.RunList.Checked[Tick] then
     LeavePinNote;
   AllowSetForegroundWindow(-1);
+end;
+
+{ Whether the install this one goes over made the desktop shortcut: its options as ticked, which
+  Inno keeps with the app under Installed apps. }
+function HadDesktopIcon: Boolean;
+var
+  Tasks: String;
+begin
+  Result := RegQueryStringValue(HKA, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
+    ExpandConstant('{#SetupSetting("AppId")}') + '_is1', 'Inno Setup: Selected Tasks', Tasks) and
+    (Pos(',desktopicon,', ',' + Lowercase(Tasks) + ',') > 0);
+end;
+
+{ Once the app is uninstalled, the JPEGs Copy as JPEG left to paste go: the app keeps them in the
+  temporary folder Windows names, as both find it, in imangoe\clipboard (temp_folder in
+  crates/core/src/clipboard.rs). Then imangoe there goes too, but only if that leaves it empty. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Folder: String;
+begin
+  if CurUninstallStep = usPostUninstall then begin
+    Folder := GetTempDir + 'imangoe';
+    DelTree(Folder + '\clipboard', True, True, True);
+    RemoveDir(Folder);
+  end;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

@@ -14,7 +14,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -376,13 +376,27 @@ impl Default for Settings {
 impl Settings {
     /// Reads the settings at `path`. A missing file gives the defaults, and so does one that
     /// can't be read or parsed, so a damaged file never stops the app from starting. Missing
-    /// fields get their defaults and unknown ones are ignored; a look that can't be read is left
-    /// out.
+    /// fields get their defaults and unknown ones are ignored. A setting this version can't read,
+    /// as a view a later version added, keeps its default alone, and a look that can't be read is
+    /// left out alone: the file keeps them for that version.
     pub fn load(path: &Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        let Ok(Value::Object(keys)) = serde_json::from_str::<Value>(&text) else {
+            return Self::default();
+        };
+        // Each setting read on its own, the others taking their defaults: one that doesn't read
+        // is left out, so it takes its default, not all of them.
+        let readable: Map<String, Value> = keys
+            .into_iter()
+            .filter(|(key, value)| {
+                let alone = Map::from_iter([(key.clone(), value.clone())]);
+                serde_json::from_value::<Self>(Value::Object(alone)).is_ok()
+            })
+            .collect();
+        let mut settings: Self =
+            serde_json::from_value(Value::Object(readable)).unwrap_or_default();
         settings.thumbnail_size = settings
             .thumbnail_size
             .clamp(*THUMBNAIL_SIZES.start(), *THUMBNAIL_SIZES.end());
@@ -437,22 +451,23 @@ struct SharedFile {
 
 impl SharedFile {
     /// Locks the file against the other windows, as long as what this gives is kept, and reads
-    /// what it holds. A lock that can't be taken is said, and the file is read all the same.
-    fn hold(&self) -> Held {
-        let lock = lock(&self.path)
-            .map_err(|error| eprintln!("warning: unable to lock the settings: {error:#}"))
-            .ok();
-        Held {
-            _lock: lock,
-            saved: read_saved(&self.path),
-        }
+    /// what it holds. Fails where the lock can't be taken, as another window could write
+    /// meanwhile, or the file is there but can't be read, as what the other windows wrote would
+    /// be lost: nothing is written then.
+    fn hold(&self) -> Result<Held> {
+        let lock = lock(&self.path)?;
+        let saved = read_saved(&self.path)?;
+        Ok(Held { _lock: lock, saved })
     }
 
     /// Writes what `mine`, this window's settings, changed since it last read or wrote the file,
     /// over what the file holds: as `held` read it, or else as it holds it now. A write that fails
     /// leaves what was changed to be written with the next.
     fn write(&mut self, mine: &Settings, held: Option<Held>) -> Result<()> {
-        let Held { _lock, saved } = held.unwrap_or_else(|| self.hold());
+        let Held { _lock, saved } = match held {
+            Some(held) => held,
+            None => self.hold()?,
+        };
         let written = merged(saved, &self.base, mine).context("unable to encode the settings")?;
         let text = serde_json::to_string_pretty(&Value::Object(written))
             .context("unable to encode the settings")?;
@@ -464,8 +479,7 @@ impl SharedFile {
 
 /// The settings file, locked against the other windows while this is kept, with what it held.
 struct Held {
-    /// None when the lock couldn't be taken.
-    _lock: Option<File>,
+    _lock: File,
     saved: Map<String, Value>,
 }
 
@@ -499,13 +513,23 @@ fn lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// What the settings file at `path` holds, by key: nothing where it's missing or damaged.
-fn read_saved(path: &Path) -> Map<String, Value> {
-    let text = fs::read_to_string(path).unwrap_or_default();
-    match serde_json::from_str(&text) {
+/// What the settings file at `path` holds, by key: nothing where it isn't there yet, or is
+/// damaged, as it's replaced then. One that's there but can't be read, as one another program has
+/// open, is an error: what it holds isn't known, so nothing may be written over it.
+fn read_saved(path: &Path) -> Result<Map<String, Value>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        // Not UTF-8: damaged.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(Map::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("unable to read {}", path.display()));
+        }
+    };
+    Ok(match serde_json::from_str(&text) {
         Ok(Value::Object(saved)) => saved,
         _ => Map::new(),
-    }
+    })
 }
 
 /// Writes `text` to the settings file at `path` through a temporary file renamed into place, so
@@ -704,17 +728,29 @@ impl AppSettings {
     /// Changes the settings as [`Self::update`] does, giving `change` the highest id the settings
     /// file says a look was given, by this window or another, for a look saved to take the next.
     /// The file stays locked from before the change until it's written, so no other window gives
-    /// out that id meanwhile.
-    pub fn update_with_ids(cx: &mut App, change: impl FnOnce(&mut Settings, u64)) {
-        let held = cx
-            .global::<Self>()
-            .file
-            .as_ref()
-            .map(|file| file.borrow().hold());
-        let given = held.as_ref().map_or(0, Held::last_look_id);
-        if Self::change(cx, |settings| change(settings, given)) {
-            Self::write(cx, held);
+    /// out that id meanwhile, and the change is kept only once it's written: kept unwritten,
+    /// another window could give out the id too, and one of the two looks would replace the
+    /// other. Says why it couldn't be written, the settings staying as they were.
+    pub fn update_with_ids(cx: &mut App, change: impl FnOnce(&mut Settings, u64)) -> Result<()> {
+        let this = cx.global::<Self>();
+        let mut settings = this.settings.clone();
+        let Some(file) = &this.file else {
+            // In memory alone, as in tests, no other window gives out ids.
+            change(&mut settings, 0);
+            Self::set(cx, settings);
+            return Ok(());
+        };
+        let held = file.borrow().hold()?;
+        change(&mut settings, held.last_look_id());
+        if settings == this.settings {
+            return Ok(());
         }
+        file.borrow_mut().write(&settings, Some(held))?;
+        // Written, with any change that was waiting to be.
+        let this = cx.global_mut::<Self>();
+        this.settings = settings;
+        this.unsaved.set(false);
+        Ok(())
     }
 
     /// Writes the settings, if they've changed since they were last written: what changed, over
@@ -723,8 +759,8 @@ impl AppSettings {
         Self::write(cx, None);
     }
 
-    /// Writes the settings as [`Self::save`] does, with the file `held` already, or else held for
-    /// the write.
+    /// Writes the settings as [`Self::save`] does. One that fails stays to be written, with the
+    /// next change or as the app quits.
     fn write(cx: &App, held: Option<Held>) {
         let this = cx.global::<Self>();
         if !this.unsaved.replace(false) {
@@ -733,6 +769,7 @@ impl AppSettings {
         if let Some(file) = &this.file
             && let Err(error) = file.borrow_mut().write(&this.settings, held)
         {
+            this.unsaved.set(true);
             eprintln!("warning: unable to save the settings: {error:#}");
         }
     }
@@ -748,6 +785,12 @@ impl AppSettings {
     fn change(cx: &mut App, change: impl FnOnce(&mut Settings)) -> bool {
         let mut settings = Self::get(cx).clone();
         change(&mut settings);
+        Self::set(cx, settings)
+    }
+
+    /// Takes `settings` in place of these, to be written, notifying observers, and says whether
+    /// that changed anything.
+    fn set(cx: &mut App, settings: Settings) -> bool {
         if &settings == Self::get(cx) {
             return false;
         }
@@ -1066,16 +1109,100 @@ mod tests {
             path: file.clone(),
             base: Settings::default(),
         };
-        assert_eq!(shared.hold().last_look_id(), 0);
+        assert_eq!(shared.hold().unwrap().last_look_id(), 0);
 
         fs::write(
             &file,
             r#"{ "last_look_id": 2, "my_looks": [{ "id": 5, "name": "Teal", "grades": [] }] }"#,
         )
         .unwrap();
-        assert_eq!(shared.hold().last_look_id(), 5);
+        assert_eq!(shared.hold().unwrap().last_look_id(), 5);
         fs::write(&file, r#"{ "last_look_id": 9 }"#).unwrap();
-        assert_eq!(shared.hold().last_look_id(), 9);
+        assert_eq!(shared.hold().unwrap().last_look_id(), 9);
+    }
+
+    #[test]
+    fn nothing_is_written_where_the_file_cant_be_locked_or_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let lock = dir.path().join("settings.json.lock");
+        let mut shared = SharedFile {
+            path: file.clone(),
+            base: Settings::default(),
+        };
+
+        // No lock: another window could write meanwhile.
+        fs::create_dir(&lock).unwrap();
+        assert!(shared.write(&customized(), None).is_err());
+        assert!(!file.exists());
+        fs::remove_dir(&lock).unwrap();
+
+        // A file that's there but can't be read: what the other windows wrote isn't known.
+        fs::create_dir(&file).unwrap();
+        assert!(read_saved(&file).is_err());
+        assert!(shared.write(&customized(), None).is_err());
+        fs::remove_dir(&file).unwrap();
+
+        // One not there yet holds nothing, and so does a damaged one, which is replaced.
+        assert_eq!(read_saved(&file).unwrap(), Map::new());
+        fs::write(&file, [0xff, 0xfe, b'{']).unwrap();
+        assert_eq!(read_saved(&file).unwrap(), Map::new());
+        shared.write(&customized(), None).unwrap();
+        assert_eq!(Settings::load(&file), customized());
+    }
+
+    #[gpui_kit::test]
+    fn a_write_that_fails_is_tried_again(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let lock = dir.path().join("settings.json.lock");
+        fs::create_dir(&lock).unwrap();
+        cx.update(|cx| {
+            AppSettings::init(Some(file.clone()), cx);
+            AppSettings::update(cx, |settings| settings.show_hidden = true);
+            assert!(AppSettings::is_unsaved(cx), "kept to be written");
+        });
+        assert!(!file.exists());
+
+        // As the app quits.
+        fs::remove_dir(&lock).unwrap();
+        cx.update(|cx| AppSettings::save(cx));
+        assert!(Settings::load(&file).show_hidden);
+    }
+
+    #[test]
+    fn a_setting_this_version_cant_read_keeps_its_default_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(
+            &file,
+            r#"{
+                "theme": "dark",
+                "show_hidden": true,
+                "view": "filmstrip",
+                "sort": { "by": "rating", "descending": true },
+                "thumbnail_size": "large",
+                "looks_strip": "folded",
+                "move_by_format": { "on_conflict": "ask" },
+                "tree_width": 320,
+                "my_looks": [{ "id": 2, "name": "Teal", "grades": [] }]
+            }"#,
+        )
+        .unwrap();
+
+        let settings = Settings::load(&file);
+
+        // Each takes the default the settings have, not its type's.
+        assert_eq!(settings.view, ViewMode::Thumbnails);
+        assert_eq!(settings.sort, Settings::default().sort);
+        assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
+        assert!(settings.looks_strip);
+        assert_eq!(settings.move_by_format, MoveSettings::default());
+        // The others stay as the file has them.
+        assert_eq!(settings.theme, ThemeChoice::Dark);
+        assert!(settings.show_hidden);
+        assert_eq!(settings.tree_width, 320);
+        assert_eq!(settings.my_looks, [look(2, "Teal")]);
     }
 
     #[test]

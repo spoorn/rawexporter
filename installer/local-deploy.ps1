@@ -11,8 +11,8 @@
 
 [CmdletBinding()]
 param(
-    # The commit the build was made from, as `git describe --always --dirty` says it, which the
-    # version Installed apps shows ends with, after a +.
+    # The commit the build was made from: its short hash, with -dirty for changes not committed,
+    # which the version Installed apps shows ends with, after a +.
     [string]$Build = '',
     # Open the setup once it's made, and wait for it to close.
     [switch]$Open
@@ -104,6 +104,10 @@ function Get-Installed {
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     Stop-With "The release build isn't there: cargo build -p imangoe --release"
 }
+# A commit's hash alone goes into the version, and to ISCC's preprocessor.
+if ($Build -and $Build -cnotmatch '^[0-9a-f]{4,40}(-dirty)?$') {
+    Stop-With "-Build takes a commit's hash, with -dirty or not, not: $Build"
+}
 $iscc = Find-Iscc
 
 # The setup can't replace the exe of an imangoe that's open: it would ask to close it. The script
@@ -160,7 +164,8 @@ $process.WaitForExit()
 $code = $process.ExitCode
 
 # Inno Setup's exit codes: 0 installed, 2 cancelled before installing, 5 cancelled while installing,
-# which leaves things as they were, and the others a failure.
+# which leaves things as they were, and the others a failure. A cancel is the user's choice, not a
+# failure: the script ends with 0 then, as just reports a failure otherwise.
 if ($code -eq 0) {
     $installed = Get-Installed
     if ($installed) {
@@ -168,9 +173,11 @@ if ($code -eq 0) {
     } else {
         Write-Host 'Installed imangoe'
     }
-} elseif ($code -eq 2 -or $code -eq 5) {
-    Write-Host 'The setup was cancelled: nothing was installed.'
-} else {
-    [Console]::Error.WriteLine("The setup failed, ending with $code. Its log: $log")
+    exit 0
 }
+if ($code -eq 2 -or $code -eq 5) {
+    Write-Host 'The setup was cancelled: nothing changed.'
+    exit 0
+}
+[Console]::Error.WriteLine("The setup failed, ending with $code. Its log: $log")
 exit $code

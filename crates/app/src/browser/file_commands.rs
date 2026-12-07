@@ -29,7 +29,6 @@ use super::undo_stack::ActionKind;
 use crate::commands::{
     self, ContextItem, ContextMenu, CutFiles, FileAction, NewFolder, PasteFiles,
 };
-use crate::destination;
 use crate::move_by_format::{self, Kind, Scope};
 use crate::name_dialog::{self, Named, Other, Request, Rules, Taken, free_file_name};
 use crate::open_file;
@@ -768,10 +767,8 @@ impl Browser {
             let shown: Vec<PathBuf> = folders.iter().chain(&made).cloned().collect();
             self.tree.update(cx, |tree, cx| tree.show_made(&shown, cx));
             // What was saved in the open folder, or a folder made in it, joins it. The JPEGs'
-            // paths are full, as the open folder's may not be, as one typed in the path bar.
-            let location = self
-                .location(cx)
-                .map(|location| destination::full(&location));
+            // paths are full, as the open folder's is.
+            let location = self.location(cx);
             let here = shown.iter().any(|path| {
                 path.parent()
                     .zip(location.as_deref())

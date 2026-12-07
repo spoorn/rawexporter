@@ -1,0 +1,6 @@
+# Windows builds link Microsoft's C runtime, which Rust's standard library stands on, into the
+# executable, rather than loading it from VCRUNTIME140.dll at start: a Windows without the Visual
+# C++ Redistributable lacks that, and the installed app would fail before its window opened. The
+# app then needs nothing but Windows. Builds for Linux, as core's in WSL, are left as they are.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

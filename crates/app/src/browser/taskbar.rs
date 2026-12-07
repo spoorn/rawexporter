@@ -15,7 +15,8 @@ use crate::commands::PinToTaskbar;
 
 /// How many more times the browser looks at the taskbar, `PIN_LOOK_EVERY` apart, while Windows
 /// takes no request to pin the app the installer's note asked for: Windows takes a moment to know
-/// of the Start menu entry the installer has just made, and takes no request without one.
+/// of the Start menu entry the installer has just made, and takes no request without one. They
+/// count only while the window is in front, which a request needs anyway.
 pub(super) const PIN_LOOKS: u32 = 15;
 pub(super) const PIN_LOOK_EVERY: Duration = Duration::from_secs(2);
 
@@ -44,8 +45,9 @@ impl Browser {
 
     /// Asks Windows to pin the app as the installer's note said, once it may: Windows takes the
     /// request, and the window is in front, now or once it comes back to the front. While Windows
-    /// takes none, it looks again, `PIN_LOOKS` times, then says so. With the app pinned already,
-    /// or asked through Help > Pin to Taskbar meanwhile, there's nothing to do.
+    /// takes none, it looks again, `PIN_LOOKS` times with the window in front, then says so: with
+    /// the user away, it waits for the window to come back to the front. With the app pinned
+    /// already, or asked through Help > Pin to Taskbar meanwhile, there's nothing to do.
     fn pin_as_installer_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(looks) = self.asked_to_pin else {
             return;
@@ -60,6 +62,8 @@ impl Browser {
                     self.pin_to_taskbar(window, cx);
                 }
             }
+            // Looked at again as the window comes back to the front.
+            Pinning::Unavailable if !window.is_window_active() => {}
             Pinning::Unavailable if looks > 0 => {
                 self.asked_to_pin = Some(looks - 1);
                 self.looking_again_to_pin = Some(cx.spawn_in(window, async move |browser, cx| {

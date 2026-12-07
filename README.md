@@ -328,6 +328,8 @@ browser, and a photo in the viewer, with its folder behind it, as in
 `cargo run -p imangoe -- D:\Photos`. A relative path is taken from the folder
 the command is run in. Given a file that isn't a photo, or a path where
 nothing is, it opens where it would have with nothing given and says why.
+Given a photo its folder doesn't show, as a hidden one while hidden files
+are off, it opens the folder and says why the photo isn't open.
 
 The app's icon is drawn in `crates/app/resources/imangoe.svg`. The build puts
 `imangoe.ico`, beside it, into the executable, which gives the window, the
@@ -364,7 +366,9 @@ the keys.
 
 imangoe installs for you alone, without asking for an administrator, in
 `%LOCALAPPDATA%\Programs\imangoe`, from a setup made with
-[Inno Setup](https://jrsoftware.org/isinfo.php) 7. Install Inno Setup once:
+[Inno Setup](https://jrsoftware.org/isinfo.php) 7. The app needs nothing but
+Windows: Microsoft's C runtime, which Rust stands on, is built into it.
+Install Inno Setup once:
 
 ```powershell
 winget install --id JRSoftware.InnoSetup.7 --exact

@@ -65,6 +65,9 @@ pub struct BrowserState {
     open_on_load: Option<PathBuf>,
     /// The photo the browser is to open in the viewer, once, now its folder is listed.
     open: Option<PathBuf>,
+    /// A photo the browser was to open that its folder doesn't list, as a hidden one while hidden
+    /// files are off, or one gone since, for the browser to say why, once.
+    unlisted: Option<PathBuf>,
     /// A row the view should scroll into view.
     reveal: Option<usize>,
     /// Counts the changes to the contents.
@@ -213,6 +216,11 @@ impl BrowserState {
         self.open.take()
     }
 
+    /// A photo asked to open that its folder, now listed, doesn't list, once.
+    pub fn take_unlisted(&mut self) -> Option<PathBuf> {
+        self.unlisted.take()
+    }
+
     /// Shows a finished listing, sorted. Returns false, changing nothing, when the request is out
     /// of date because the user has moved on since. A listing sorted already, as the browser
     /// sorts one off the UI thread, takes a single pass to check.
@@ -227,11 +235,14 @@ impl BrowserState {
             Ok(listing) => {
                 let mut entries = listing.entries;
                 sort_entries(&mut entries, self.sort);
-                // Gone since, or never a photo the folder shows, it isn't opened. One named in
-                // another case, as typed after `imangoe` in a terminal, is the photo Windows
-                // would open for it, selected as the folder lists it.
+                // Gone since, or never a photo the folder shows, it isn't opened, and the browser
+                // says why. One named in another case, as typed after `imangoe` in a terminal, is
+                // the photo Windows would open for it, selected as the folder lists it.
                 self.open = open.and_then(|photo| {
-                    let listed = listed_photo(&entries, &photo)?;
+                    let Some(listed) = listed_photo(&entries, &photo) else {
+                        self.unlisted = Some(photo);
+                        return None;
+                    };
                     for path in select.iter_mut().filter(|path| **path == photo) {
                         path.clone_from(&listed);
                     }
@@ -435,6 +446,7 @@ impl BrowserState {
         self.select_on_load = came_from.into_iter().collect();
         self.open_on_load = None;
         self.open = None;
+        self.unlisted = None;
         self.reveal = None;
         self.reload(path)
     }
@@ -800,24 +812,29 @@ mod tests {
     fn a_photo_to_open_is_forgotten_once_gone_or_left_behind() {
         let mut state = BrowserState::default();
 
-        // Gone from its folder by the time it's listed.
+        // Gone from its folder by the time it's listed, or hidden from it: the browser says so,
+        // once.
         let request = state
             .navigate_to_photo(path(r"C:\Photos\gone.jpg"))
             .unwrap();
         state.finish_load(request.generation, listing(vec![image("a.jpg", 1)]));
         assert_eq!(state.take_open(), None);
+        assert_eq!(state.take_unlisted(), Some(path(r"C:\Photos\gone.jpg")));
+        assert_eq!(state.take_unlisted(), None);
 
-        // Another folder opened before it's listed.
+        // Another folder opened before it's listed: nothing to say.
         let request = state.navigate_to_photo(path(r"C:\Photos2\a.jpg")).unwrap();
         let other = state.navigate(path(r"C:\Photos"));
         state.finish_load(request.generation, listing(vec![image("a.jpg", 1)]));
         state.finish_load(other.generation, listing(vec![image("a.jpg", 1)]));
         assert_eq!(state.take_open(), None);
+        assert_eq!(state.take_unlisted(), None);
 
-        // Its folder couldn't be listed.
+        // Its folder couldn't be listed, which the folder's notice says.
         let request = state.navigate_to_photo(path(r"E:\DCIM\a.jpg")).unwrap();
         state.finish_load(request.generation, Err("no card".to_owned()));
         assert_eq!(state.take_open(), None);
+        assert_eq!(state.take_unlisted(), None);
     }
 
     #[test]

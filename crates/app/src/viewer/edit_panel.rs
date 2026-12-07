@@ -430,9 +430,14 @@ impl EditPanel {
         let panel = cx.weak_entity();
         name_dialog::open_dialog(
             request,
-            move |named, _, cx| {
-                my_looks::save(named.name, grades.clone(), cx);
-                let _ = panel.update(cx, |_, cx| cx.emit(PanelEvent::LookSaved));
+            move |named, window, cx| {
+                let name = named.name.clone();
+                match my_looks::save(named.name, grades.clone(), cx) {
+                    Ok(_) => {
+                        let _ = panel.update(cx, |_, cx| cx.emit(PanelEvent::LookSaved));
+                    }
+                    Err(error) => my_looks::tell_unsaved(&name, &error, window, cx),
+                }
             },
             window,
             cx,

@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, SharedString, TestSupportExt as _, Window, div};
@@ -48,14 +49,40 @@ pub fn offered_name(taken: &[String]) -> String {
 }
 
 /// Saves `grades` as one of My looks called `name`, after the others, with an id no look has had,
-/// in this window or another. Returns the id.
-pub fn save(name: String, grades: Vec<Grade>, cx: &mut App) -> u64 {
+/// in this window or another. Returns the id, or why the settings file couldn't be written, the
+/// look not saved then.
+pub fn save(name: String, grades: Vec<Grade>, cx: &mut App) -> anyhow::Result<u64> {
     let mut id = 0;
     AppSettings::update_with_ids(cx, |settings, given| {
         id = add(settings, given, name, grades);
-    });
-    id
+    })?;
+    Ok(id)
 }
+
+/// Says that the look called `name` couldn't be saved, and why.
+pub fn tell_unsaved(name: &str, error: &anyhow::Error, window: &mut Window, cx: &mut App) {
+    let why = SharedString::from(format!(
+        "The settings couldn't be written: {}",
+        crate::move_by_format::reason(error)
+    ));
+    let note = Notification::new()
+        .id::<LookUnsaved>()
+        .with_type(NotificationType::Error)
+        .title(format!("Couldn't save the look {name}"))
+        .content(move |_, _, _| {
+            div()
+                .id("look-unsaved")
+                .test_support()
+                .aria_label(why.clone())
+                .text_sm()
+                .child(why.clone())
+                .into_any_element()
+        });
+    window.push_notification(note, cx);
+}
+
+/// Names the notification that says a look couldn't be saved.
+struct LookUnsaved;
 
 /// Adds a look of `grades` called `name` to `settings`' My looks, with an id no look has had: a
 /// look deleted may still be picked in an edit, its history or Previous, by its id, and another
@@ -222,8 +249,12 @@ mod tests {
         one.update(|cx| AppSettings::init(Some(file.clone()), cx));
         other.update(|cx| AppSettings::init(Some(file.clone()), cx));
 
-        let warm = one.update(|cx| save("Warm".to_owned(), Vec::new(), cx));
-        let night = other.update(|cx| save("Night".to_owned(), Vec::new(), cx));
+        let warm = one
+            .update(|cx| save("Warm".to_owned(), Vec::new(), cx))
+            .unwrap();
+        let night = other
+            .update(|cx| save("Night".to_owned(), Vec::new(), cx))
+            .unwrap();
 
         assert_ne!(warm, night);
         assert_eq!(
@@ -243,5 +274,37 @@ mod tests {
         let saved = Settings::load(&file);
         assert!(saved.show_hidden);
         assert_eq!(saved.thumbnail_size, 200);
+    }
+
+    #[gpui_kit::test]
+    fn a_look_that_couldnt_be_written_isnt_kept(
+        one: &mut gpui_kit::TestAppContext,
+        other: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let lock = dir.path().join("settings.json.lock");
+        one.update(|cx| AppSettings::init(Some(file.clone()), cx));
+        other.update(|cx| AppSettings::init(Some(file.clone()), cx));
+
+        // The file can't be locked: the look isn't saved, nor its id given out.
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            one.update(|cx| save("Warm".to_owned(), Vec::new(), cx))
+                .is_err()
+        );
+        one.read(|cx| {
+            assert!(mine(cx).is_empty());
+            assert_eq!(AppSettings::get(cx).last_look_id, 0);
+        });
+        std::fs::remove_dir(&lock).unwrap();
+
+        // So the look the other window saves next, with the id the first would have kept, stays
+        // as the first writes a setting.
+        let night = other
+            .update(|cx| save("Night".to_owned(), Vec::new(), cx))
+            .unwrap();
+        one.update(|cx| AppSettings::update(cx, |settings| settings.show_hidden = true));
+        assert_eq!(saved_looks(&file), [(night, "Night".to_owned())]);
     }
 }

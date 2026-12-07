@@ -42,14 +42,15 @@ pub struct Launch {
     pub pin_to_taskbar: bool,
 }
 
-/// A path the command line named that the app can't open, and why.
+/// What the app was asked to open and can't, and why: what its command line names, or a photo its
+/// folder doesn't list once that's listed, as one opened from Explorer that's hidden.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unopened {
     pub path: PathBuf,
     pub why: Why,
 }
 
-/// Why the app can't open what its command line names.
+/// Why the app can't open what it was asked to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
     /// Nothing is there, though its drive is.
@@ -58,6 +59,11 @@ pub enum Why {
     NoDrive,
     /// A file, but not one of the photos the browser shows.
     NotAPhoto,
+    /// A photo its folder doesn't list while hidden files are off: hidden, or with a name that
+    /// starts with a dot.
+    Hidden,
+    /// A photo its folder doesn't list with hidden files on: Windows marks it as a system file.
+    System,
 }
 
 impl Unopened {
@@ -72,6 +78,12 @@ impl Unopened {
             Why::NotThere => format!("{} isn't there", self.path.display()),
             Why::NoDrive => format!("{} isn't there", drive_of(&self.path).display()),
             Why::NotAPhoto => "It isn't an ARW, HEIF, JPEG or PNG photo".to_owned(),
+            Why::Hidden => {
+                "It's hidden: Show hidden files and folders, in Settings, shows it".to_owned()
+            }
+            Why::System => {
+                "Windows marks it as a system file, which the app doesn't show".to_owned()
+            }
         }
     }
 }

@@ -23,17 +23,20 @@ release:
 icon:
     {{cargo}} run -p imangoe-icon
 
-# Both take Inno Setup 7, and the setup is made by installer/local-deploy.ps1.
+# Both take Inno Setup 7, and the setup is made by installer/local-deploy.ps1. The build goes
+# in target, whatever CARGO_TARGET_DIR says, as the setup takes it from there. The version
+# ends with the commit's short hash, which is hex alone, unlike a tag's name, which could hold
+# what the shell runs, and -dirty with changes not committed.
 #
 # Install this build: build the optimized build, make its setup and open it, unless imangoe is open.
 local-deploy:
-    {{cargo}} build -p imangoe --release
-    {{setup}} -Build {{ `git describe --always --dirty` }} -Open
+    {{cargo}} build -p imangoe --release --target-dir target
+    {{setup}} -Build {{ `git rev-parse --short HEAD` }}{{ if `git status --porcelain --untracked-files=no` == "" { "" } else { "-dirty" } }} -Open
 
 # Make the optimized build's setup, compressed, in target/installer, without opening it.
 installer:
-    {{cargo}} build -p imangoe --release
-    {{setup}} -Build {{ `git describe --always --dirty` }}
+    {{cargo}} build -p imangoe --release --target-dir target
+    {{setup}} -Build {{ `git rev-parse --short HEAD` }}{{ if `git status --porcelain --untracked-files=no` == "" { "" } else { "-dirty" } }}
 
 # Delete the build artifacts in target, as cargo clean does.
 clean:

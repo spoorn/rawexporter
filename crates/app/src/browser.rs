@@ -44,7 +44,7 @@ use imangoe_core::browse::{
     Entry, EntryKind, ListOptions, SortDirection, SortKey, list_folder, sort_entries,
 };
 use imangoe_core::delete::Outcome;
-use imangoe_core::fileops;
+use imangoe_core::fileops::{self, Found};
 use imangoe_core::taskbar::Pinning;
 use imangoe_core::thumbnail::ThumbnailCache;
 use imangoe_core::title_bar;
@@ -62,8 +62,9 @@ use crate::commands::{
     SquareThumbnails, ThreeByTwoThumbnails, Undo,
 };
 use crate::delete::{self, Offered, Way};
+use crate::destination;
 use crate::dialogs;
-use crate::launch::{Launch, Start};
+use crate::launch::{Launch, Start, Unopened, Why};
 use crate::move_by_format::{self, MoveByFormat, MoveEvent, Scope};
 use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::system::System;
@@ -423,16 +424,32 @@ impl Browser {
         // browser.
         if let Some(unopened) = launch.unopened {
             cx.defer_in(window, move |_, window, cx| {
-                file_commands::tell(
-                    NotificationType::Error,
-                    unopened.title(),
-                    Some(unopened.detail()),
-                    window,
-                    cx,
-                );
+                tell_unopened(&unopened, window, cx)
             });
         }
         browser
+    }
+
+    /// Says why the photo at `photo`, which the browser was to open, isn't open: its folder
+    /// doesn't list it. Whether it's there, looked at in the background, tells one that's hidden
+    /// from one gone since.
+    fn tell_unlisted(&mut self, photo: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let show_hidden = AppSettings::get(cx).show_hidden;
+        let look = cx.background_spawn({
+            let photo = photo.clone();
+            async move { fileops::what_is_at(&photo) }
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let why = match look.await {
+                Found::File if show_hidden => Why::System,
+                Found::File => Why::Hidden,
+                Found::NoDrive => Why::NoDrive,
+                _ => Why::NotThere,
+            };
+            let unopened = Unopened { path: photo, why };
+            let _ = cx.update(|window, cx| tell_unopened(&unopened, window, cx));
+        })
+        .detach();
     }
 
     /// Gives the keyboard to the contents, in the mode that's on, so the arrow keys move the
@@ -445,7 +462,11 @@ impl Browser {
         window.focus(&handle, cx);
     }
 
+    /// Opens the folder at `path`, a step in the history. A relative path, as one typed in the path
+    /// bar or kept from one, is from the folder the app was started in, made full here: the
+    /// folder's entries then have full paths, as those the file commands and Undo name do.
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let path = destination::full(&path);
         let request = self.state.update(cx, |state, cx| {
             cx.notify();
             state.navigate(path)
@@ -1354,9 +1375,13 @@ impl Browser {
         self.update_menus(cx);
         self.table.update(cx, |_, cx| cx.notify());
         self.grid.update(cx, |_, cx| cx.notify());
-        // A photo double-clicked in the tree before its folder was listed opens now it is.
+        // A photo double-clicked in the tree before its folder was listed opens now it is. One the
+        // folder doesn't list, as a hidden photo opened from Explorer, says why it doesn't.
         if let Some(photo) = state.update(cx, |state, _| state.take_open()) {
             self.open_photo(&photo, window, cx);
+        }
+        if let Some(photo) = state.update(cx, |state, _| state.take_unlisted()) {
+            self.tell_unlisted(photo, window, cx);
         }
         cx.notify();
     }
@@ -1687,6 +1712,17 @@ impl Browser {
                 notice.map(|notice| div().absolute().top_0().left_0().size_full().child(notice)),
             )
     }
+}
+
+/// Says what the browser was asked to open and can't, and why, as `Couldn't open notes.txt`.
+fn tell_unopened(unopened: &Unopened, window: &mut Window, cx: &mut App) {
+    file_commands::tell(
+        NotificationType::Error,
+        unopened.title(),
+        Some(unopened.detail()),
+        window,
+        cx,
+    );
 }
 
 /// How the settings say folders are listed: the folder tree lists every file besides.
@@ -5143,6 +5179,39 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_photo_its_folder_doesnt_list_opens_the_folder_and_says_why(cx: &mut TestAppContext) {
+        let dir = files();
+        // A dot at the start of its name hides it, as on the `._` files a Mac leaves on a card.
+        let hidden = dir.path().join(".hidden.png");
+        fs::copy(dir.path().join("b.png"), &hidden).unwrap();
+
+        let (window, browser) = open_named(&hidden, None, cx);
+
+        assert!(!viewing(&browser, cx));
+        assert_eq!(location(&browser, cx).as_deref(), Some(dir.path()));
+        assert_eq!(
+            says("file-notice", window, cx),
+            "Couldn't open .hidden.png: It's hidden: Show hidden files and folders, in Settings, \
+             shows it"
+        );
+
+        // One gone by the time its folder is listed.
+        let gone = dir.path().join("gone.png");
+        let launch = Launch {
+            start: Some(Start::Photo(gone.clone())),
+            unopened: None,
+            pin_to_taskbar: false,
+        };
+        let (window, browser) =
+            open_launched(launch, None, doubled().1, size(px(1000.), px(700.)), cx);
+        assert!(!viewing(&browser, cx));
+        assert_eq!(
+            says("file-notice", window, cx),
+            format!("Couldn't open gone.png: {} isn't there", gone.display())
+        );
+    }
+
+    #[gpui_kit::test]
     fn a_double_click_on_another_file_asks_before_opening_it_in_its_app(cx: &mut TestAppContext) {
         let dir = files();
         fs::write(dir.path().join("setup.exe"), "a program").unwrap();
@@ -6429,9 +6498,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_request_the_installer_left_waits_for_the_window_in_front(cx: &mut TestAppContext) {
+        let dir = files();
+        // The user is away from the window as it opens, before Windows knows of the Start menu
+        // entry: the looks don't run out meanwhile.
+        let (window, doubles) = open_asked_to_pin(dir.path(), Pinning::Unavailable, cx);
+        for _ in 0..=taskbar::PIN_LOOKS {
+            cx.executor().advance_clock(taskbar::PIN_LOOK_EVERY);
+            settle(window, cx);
+        }
+
+        // Back at the window, with Windows taking the request now, the app asks.
+        doubles.taskbar.set_pinning(Pinning::Unpinned);
+        come_back_to_front(window, cx);
+        assert_eq!(doubles.taskbar.requests(), 1);
+    }
+
+    #[gpui_kit::test]
     fn says_so_when_windows_never_takes_the_request_the_installer_left(cx: &mut TestAppContext) {
         let dir = files();
         let (window, doubles) = open_asked_to_pin(dir.path(), Pinning::Unavailable, cx);
+        come_back_to_front(window, cx);
         for _ in 0..taskbar::PIN_LOOKS {
             cx.executor().advance_clock(taskbar::PIN_LOOK_EVERY);
             settle(window, cx);
@@ -7775,6 +7862,41 @@ mod tests {
             "taken"
         );
         assert!(!viewing(&browser, cx), "then the photo closed");
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_typed_in_the_path_bar_opens_by_its_full_path_so_undo_takes_a_jpeg_out(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = to_edit();
+        fs::create_dir(dir.path().join("Edits")).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (window, browser, doubles) = open_doubled(elsewhere.path(), cx);
+
+        // Typed the long way round, as a relative path is from the folder the app started in.
+        let typed = dir.path().join("Edits").join("..");
+        act(window, cx, |window, cx| {
+            window.click("path-bar-edit", cx);
+            window.input(&typed.display().to_string(), cx);
+            window.press("enter", cx);
+        });
+        assert_eq!(location(&browser, cx), Some(dir.path().to_path_buf()));
+
+        // Entries: Edits, a.png, b.png. A JPEG saved beside a.png joins the folder...
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(names(&browser, cx).contains(&"a edit.jpg".to_owned()));
+
+        // ...and leaves it with Undo, by the same path.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(doubles.bin.recycled(), ["a edit.jpg"]);
+        assert!(!names(&browser, cx).contains(&"a edit.jpg".to_owned()));
     }
 
     /// Types `text` over what the field of the save dialog `id` holds.

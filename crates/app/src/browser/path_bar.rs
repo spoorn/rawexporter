@@ -8,7 +8,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Entity, EventEmitter, Subscription, Window, div, px,
+    AnyElement, ClickEvent, Context, Entity, EventEmitter, Subscription, TestSupportExt as _,
+    Window, div, px,
 };
 
 /// Asks the browser to open a folder.
@@ -131,6 +132,7 @@ impl Render for PathBar {
             .child(
                 div()
                     .id("path-bar-edit")
+                    .test_support()
                     .flex_1()
                     .h_full()
                     .cursor_text()

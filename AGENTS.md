@@ -462,7 +462,11 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   the tree before its folder is listed opens once it is
   (`navigate_to_photo`, `open_when_listed`, then `take_open`), and so does
   one the command line names, found in the listing by its name in any case,
-  as Windows takes it, the one named first (`listed_photo`). It has no UI
+  as Windows takes it, the one named first (`listed_photo`). One the listing
+  doesn't have, as a hidden photo opened from Explorer while hidden files
+  are off, or one gone since, the browser says why it didn't open
+  (`take_unlisted`, then `tell_unlisted`, which looks in the background at
+  whether it's there, `launch::Why::Hidden` or `System`). It has no UI
   code and is unit-tested. `finish_load` sorts a listing, which takes a
   single pass for one sorted already. What takes many paths at once, as
   `remove_entries` and `Selection::select_paths`, looks each up in a set
@@ -689,7 +693,10 @@ in `crates/app/src/viewer/`:
   deleted may still be picked in an edit by its id: the next after the
   highest this window gave (`last_look_id`) or the settings file names, which
   `AppSettings::update_with_ids` gives with the file locked until the look is
-  written. `rename` and `delete` go through `AppSettings::update`. Also the
+  written. The look is kept only once it's written: kept unwritten, another
+  window could give out its id too, and one look would replace the other.
+  Otherwise `save` says why, and the panel tells the user (`tell_unsaved`).
+  `rename` and `delete` go through `AppSettings::update`. Also the
   names a look
   can't take (`names_taken`: the built-in looks' and the others of My
   looks'), the one a new look is offered (`offered_name`, `My look`, then
@@ -990,7 +997,9 @@ Around the explorer and the viewer, in `crates/app/src/`:
   (`Problem`), for Move by Format's rows and Save as JPEG's Save in.
   `same_folder` compares two worked out, `inside` gives a folder's path from
   one it's in, and `full` makes a relative path, as one typed in the path
-  bar, a full one, from the folder the app was started in.
+  bar, a full one, from the folder the app was started in. The browser opens
+  every folder by its full path so (`navigate`), and so its entries' paths
+  are full, as those the file commands and Undo name are.
 - `launch.rs`: what the app opens as it starts (`launch`, from `main.rs`),
   UI-free and unit-tested: what the first argument on its command line names,
   looked at before the window opens (`fileops::what_is_at`), as the folder
@@ -1002,7 +1011,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   browser says why it can't list it. A file that isn't a photo, nothing
   there, or no drive (`Unopened`, `Why`) opens the folder the settings say,
   and `Browser::new` has a notification say why once the window's root is
-  made (`defer_in`). A drive in quotes, `"E:\"`, comes as `E:"`, as the
+  made (`defer_in`, `tell_unopened`), as it does for a photo its folder
+  doesn't list (`Why::Hidden`, `Why::System`). A drive in quotes, `"E:\"`, comes as `E:"`, as the
   rules for a command line take `\"` for a quote in the argument, so a quote
   at the end is a `\` (`path_of`); a relative path is from the folder the app
   was started in (`destination::full`). The installer's tick to pin the app
@@ -1043,10 +1053,12 @@ Around the explorer and the viewer, in `crates/app/src/`:
   that's taken), and My looks (`SavedLook`: an id, a name and grades),
   kept in `%APPDATA%\imangoe\settings.json` and saved through a temp file
   whenever they change. A missing or damaged file gives the defaults;
-  unknown fields are ignored and sizes out of range are clamped. A theme or
-  dark theme the app doesn't know, as one a later version added, or an
+  unknown fields are ignored and sizes out of range are clamped. A setting
+  this version can't read, as a view or theme a later version added, or an
   accent that isn't `#rrggbb` (`Accent`, opaque, either case read, lower
-  case kept), starts over alone (`or_default`). `apply_theme` puts the dark
+  case kept), starts over alone, at the settings' own default: `load` reads
+  each key on its own, leaving out those that don't read (`or_default` on
+  the theme's too). `apply_theme` puts the dark
   theme picked, in its accent, in GPUI Kit's dark slot, then switches to the
   mode. `AppSettings::update_unsaved` changes the settings without writing
   them, as each write waits for the disk on the UI thread, for an accent
@@ -1067,7 +1079,12 @@ Around the explorer and the viewer, in `crates/app/src/`:
   version open beside a newer one drops nothing; a key the file lacks takes
   the window's. My looks go by their ids (`looks_merged`), Move by Format's
   folders by format (`moves_merged`), and `last_look_id` is the larger. A
-  write that fails leaves what changed for the next. A window doesn't take in
+  write writes nothing where the lock can't be taken, as another window could
+  write meanwhile, or the file is there but can't be read (`read_saved`), as
+  what the others wrote would be lost; one that isn't there yet, or is
+  damaged, holds nothing and is replaced. A write that fails leaves what
+  changed to be written with the next, or as the app quits (`unsaved` set
+  again). A window doesn't take in
   what another changed until it's opened again. Tests
   pass no file, keeping the settings in memory.
 - `dialogs.rs`: the Settings dialog, built with GPUI Kit's `setting`
@@ -1175,10 +1192,15 @@ Update this section as code moves:
   AppUserModelID release builds give themselves, `Spoorn.Imangoe`, which
   pinning needs. An option unticked in an install over one that had it
   removes what that one added (`Tasks: not ...`, with `deletekey` and
-  `deletevalue`), as Inno Setup leaves it. Uninstalling removes what it added
+  `deletevalue`), as Inno Setup leaves it; the desktop shortcut only if that
+  install made it, by its options as Inno kept them (`HadDesktopIcon`), so
+  one of that name the user made stays. Uninstalling removes what it added
   alone: its own keys whole, its value in each extension's list, and that
   extension's key only if that leaves it empty; and the thumbnails and the
-  JPEGs Copy as JPEG left, not the settings. The last page launches the app
+  JPEGs Copy as JPEG left, not the settings: those in `imangoe\clipboard` of
+  the temporary folder the app finds, which `GetTempDir` finds as it does
+  (`TMP` before `TEMP`), and `imangoe` there only if that leaves it empty
+  (`CurUninstallStepChanged`). The last page launches the app
   through Explorer (`explorer.exe` with the Start menu shortcut), which hands
   the shortcut to a process of Explorer's own that COM starts
   (`explorer.exe /factory,{75dff2b7-...} -Embedding`), so that starts the
@@ -1200,19 +1222,23 @@ Update this section as code moves:
   (`setup/wizard-large-*.png`), on the wizard's own color, the dark wizard's
   too (`WizardSmallImageFileDynamicDark`, `WizardImageFileDynamicDark`),
   which would otherwise show Inno's own.
+- `.cargo/config.toml`: links Microsoft's C runtime into Windows builds
+  (`+crt-static`), so the installed app needs no Visual C++ Redistributable.
 - `installer/local-deploy.ps1`: makes the setup, for `just installer` and,
   with `-Open`, `just local-deploy`, in Windows PowerShell 5.1, the one every
   Windows has, so it's ASCII: 5.1 reads a UTF-8 file without a byte order
   mark in the ANSI code page. It finds `ISCC.exe` through `ISCC`, the PATH,
   Inno Setup's key under Installed apps, for the user or everyone, or Program
-  Files, and passes the commit (`-Build`) as `--define=AppBuild=`. With
+  Files, and passes the commit (`-Build`) as `--define=AppBuild=`, a commit's
+  hex hash alone, with `-dirty` or not, or it stops. With
   `-Open`, it stops first if the installed imangoe is open, found by its exe's
   path under the setup's key (`InstallLocation`), so `just dev` and `just
   release` don't count; makes the setup uncompressed (`--no-compression`);
   opens it with its log in `target\installer\imangoe-setup.log`; waits for it
   alone (`WaitForExit`: `Start-Process -Wait` would wait for the app its last
   page launches too); and says how it went by its exit code, 2 and 5 being a
-  cancel. It sets no `$ErrorActionPreference = 'Stop'`: run with its output
+  cancel, which ends the script with 0, as just reports anything else as a
+  failed recipe. It sets no `$ErrorActionPreference = 'Stop'`: run with its output
   redirected, as from WSL, 5.1 takes each line a program writes to stderr for
   an error.
 
@@ -1648,8 +1674,10 @@ mean rewriting `crates/app`.
   itself, once its window is in front and Windows takes the request
   (`pin_as_installer_asked`). Windows may take none for a few seconds, until
   it knows of the Start menu entry just made, so the app looks every 2
-  seconds (`PIN_LOOK_EVERY`), 15 times (`PIN_LOOKS`), then says it couldn't
-  ask and how to pin it by hand. Pinned already, it doesn't ask, and any
+  seconds (`PIN_LOOK_EVERY`), 15 times (`PIN_LOOKS`) with its window in
+  front, then says it couldn't ask and how to pin it by hand; with the user
+  away, it waits for the window to come back to the front, as a request needs
+  it there anyway. Pinned already, it doesn't ask, and any
   request, as through the Help menu, does for the tick.
 - Tree clicks: a click on a row highlights it, and if the open folder shows
   its entry, as a photo or folder in it, selects that alone there too and
@@ -2444,7 +2472,12 @@ pictures again, through Windows' cargo too; `cargo run -p imangoe-icon` in
 WSL draws the same bytes.
 
 Every dependency is Rust, HEIF included, so nothing needs installing besides
-the toolchains. Debug builds and tests optimize the code that makes pictures
+the toolchains. Rust's standard library stands on Microsoft's C runtime all
+the same, which a build for Windows would load from `VCRUNTIME140.dll`, part
+of the Visual C++ Redistributable rather than of Windows: Windows builds link
+it into the executable instead (`.cargo/config.toml`, `+crt-static`), so the
+installed app needs nothing but Windows, and its exe imports no
+`VCRUNTIME140.dll` or `api-ms-win-crt-*` DLL. Debug builds and tests optimize the code that makes pictures
 (`[profile.dev.package]` in the root `Cargo.toml`): `hpvcd`, `jpeg-decoder`,
 `jpeg-encoder`, `image` and `imangoe-core`. Core is among them because
 `image`'s resizing and encoding are generic, built in the crate that calls
@@ -2470,9 +2503,13 @@ JRSoftware.InnoSetup.7 --exact` installs for the user, in
 release build is there: `ISCC installer\imangoe.iss`, about 7 seconds for a
 setup of 10 MB, or with `-nc`, uncompressed, about 3 seconds for one of 42 MB,
 and `/DAppBuild=...` for the commit. `just installer` builds the release build
-and makes the compressed setup, with the commit `git describe --always
---dirty` gives, through `installer/local-deploy.ps1`; `just local-deploy`
-makes it uncompressed and opens it. Compiling touches nothing outside
+in `target`, whatever `CARGO_TARGET_DIR` says (`--target-dir target`), as the
+setup takes it from there, and makes the compressed setup through
+`installer/local-deploy.ps1`, with the commit: `git rev-parse --short HEAD`,
+hex alone, and `-dirty` where `git status` shows changes not committed. Not
+`git describe`, which gives a tag's name, and a tag's name can hold what the
+shell runs. `just local-deploy` makes it uncompressed and opens it.
+Compiling touches nothing outside
 `target\installer`, so an agent may run `just installer`; running the setup
 installs the app, which is the user's to do, as it opens a wizard and changes
 their Start menu and Explorer, so `just local-deploy` is the user's.
