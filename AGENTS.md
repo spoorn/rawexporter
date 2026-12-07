@@ -31,7 +31,9 @@ always one of them, dark in One Dark Pro, in an accent of the user's, or
 Black, the title bar too on Windows 11. The window and the executable have the
 app's icon, a lens whose blades are a mango's colors, with a leaf on its rim,
 at each size Windows shows it, and Help > Pin to Taskbar has Windows ask the
-user to pin the installed app. All four formats get thumbnails,
+user to pin the installed app. An Inno Setup installer installs it for the
+user, with a Start menu entry, Open with for its photos and Browse with
+imangoe on folders and drives in Explorer. All four formats get thumbnails,
 which are kept on disk, so a folder shown before shows them at once. The
 Details table also shows each image's dimensions and date taken, the tree
 follows cards put in and taken out, and the browser opens the way it was
@@ -1135,6 +1137,46 @@ Update this section as code moves:
   Its tests read the ICO and the PNGs back and fail while they aren't what
   the SVG draws, or while `setup` holds other pictures. It builds and tests
   in WSL, where it draws the same bytes as on Windows.
+- `installer/imangoe.iss`: the installer, an Inno Setup 7 script, which
+  ISCC compiles from the release build, `target/release/imangoe.exe`, into
+  `target/installer/imangoe-setup.exe`. It reads the exe's version
+  (`GetStringFileInfo`), with the commit after a `+` when ISCC is given
+  `/DAppBuild=`, and stops if the exe isn't there. It installs for the user
+  alone (`PrivilegesRequired=lowest`), into `%LOCALAPPDATA%\Programs\imangoe`,
+  with no prompt for an administrator. Its `AppId` never changes, so an
+  install over an earlier one updates it, asking for the folder the first
+  time only and keeping the options as they were ticked
+  (`UsePreviousTasks`). The exe always replaces the one there
+  (`ignoreversion`): every build of a version has its version numbers, so
+  Setup would take it for the file there and skip it. It makes a Start menu
+  shortcut, which starts in the profile folder, as a relative path typed in
+  the path bar is from there, and when ticked a desktop one; `App Paths` for
+  Win+R; Explorer's Open with (`openwith`: `Applications\imangoe.exe` with
+  its `SupportedTypes`, a ProgID for each format, `imangoe.arw`,
+  `imangoe.heif`, `imangoe.jpeg` and `imangoe.png`, an entry in each
+  extension's `OpenWithProgids`, and `Capabilities` with
+  `RegisteredApplications` for Settings > Default apps, never `UserChoice`,
+  which is the user's); and Browse with imangoe on folders, their empty space
+  (`%V`) and drives (`browsewith`). Every verb opens one item
+  (`MultiSelectModel=Single`). The shortcuts and the file types carry the
+  AppUserModelID release builds give themselves, `Spoorn.Imangoe`, which
+  pinning needs. An option unticked in an install over one that had it
+  removes what that one added (`Tasks: not ...`, with `deletekey` and
+  `deletevalue`), as Inno Setup leaves it. Uninstalling removes what it added
+  alone: its own keys whole, its value in each extension's list, and that
+  extension's key only if that leaves it empty; and the thumbnails and the
+  JPEGs Copy as JPEG left, not the settings. The last page launches the app
+  through Explorer (`explorer.exe` with the Start menu shortcut), which hands
+  the shortcut to a process of Explorer's own that COM starts
+  (`explorer.exe /factory,{75dff2b7-...} -Embedding`), so that starts the
+  app, not Setup: Setup's `RedirectionGuard` would keep the app from folders
+  reached through links, and for a setup opened from WSL, WSL's job would end
+  it as WSL shuts down. A program launched so from WSL was checked to run
+  outside WSL's job (`IsProcessInJob`).
+  `AllowSetForegroundWindow` lets it come to the front. The wizard is light
+  or dark as Windows is (`WizardStyle=modern dynamic`), with the icon in its
+  corner (`setup/wizard-small-*.png`), the dark one's too
+  (`WizardSmallImageFileDynamicDark`), which would otherwise be Inno's own.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -2374,6 +2416,16 @@ The app's build script compiles its icon and name with the SDK's `rc.exe`,
 which `winresource` finds through the registry (`RC_PATH` overrides it).
 From clean, the app's debug build takes about 2 minutes and its release build
 about 6 (the release profile uses full LTO).
+
+The installer takes Inno Setup 7, which `winget install --id
+JRSoftware.InnoSetup.7 --exact` installs for the user, in
+`%LOCALAPPDATA%\Programs\Inno Setup 7`. Its compiler, `ISCC.exe`, makes
+`target\installer\imangoe-setup.exe` from `installer\imangoe.iss` once the
+release build is there: `ISCC installer\imangoe.iss`, about 7 seconds for a
+setup of 10 MB, or with `-nc`, uncompressed, about 3 seconds for one of 42 MB,
+and `/DAppBuild=...` for the commit. Compiling touches nothing outside
+`target\installer`; running the setup installs the app, which is the user's to
+do, as it opens a wizard and changes their Start menu and Explorer.
 
 Running the app opens a window. Check UI behavior with GPUI Kit's headless
 test windows, and ask before launching the app for a visual check. For such a
