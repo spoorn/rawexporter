@@ -331,6 +331,9 @@ pub struct Settings {
     /// Whether the viewer shows a photo with the folder's other photos of the same name, as
     /// Formats Side by Side was left.
     pub side_by_side: bool,
+    /// Whether the viewer, showing a photo alone, steps from one name to the next as side by side
+    /// does, as Step by Shot was left.
+    pub step_by_shot: bool,
     /// The width of the edit panel, in logical pixels. Kept to [`EDIT_PANEL_WIDTHS`] when read.
     pub edit_panel_width: u32,
     /// Whether edit mode shows the looks under the photo, or only their bar, as it was left.
@@ -363,6 +366,7 @@ impl Default for Settings {
             thumbnail_shape: ThumbnailShape::default(),
             tree_width: DEFAULT_TREE_WIDTH,
             side_by_side: false,
+            step_by_shot: false,
             edit_panel_width: DEFAULT_EDIT_PANEL_WIDTH,
             looks_strip: true,
             save_jpeg_folder: String::new(),
@@ -840,6 +844,7 @@ mod tests {
             thumbnail_shape: ThumbnailShape::Square,
             tree_width: 320,
             side_by_side: true,
+            step_by_shot: true,
             edit_panel_width: 420,
             looks_strip: false,
             save_jpeg_folder: "Edits".to_owned(),
@@ -1235,6 +1240,7 @@ mod tests {
         assert_eq!(settings.thumbnail_shape, ThumbnailShape::ThreeByTwo);
         assert_eq!(settings.tree_width, DEFAULT_TREE_WIDTH);
         assert!(!settings.side_by_side);
+        assert!(!settings.step_by_shot, "photo by photo at first");
         assert_eq!(settings.edit_panel_width, DEFAULT_EDIT_PANEL_WIDTH);
         assert!(
             settings.looks_strip,

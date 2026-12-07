@@ -7,12 +7,17 @@
 //! its shot, each in a cell of its own, and stepping goes from shot to shot. The cells show the
 //! same part of the shot: the zoom and pan are the open photo's, and each other photo of the shot
 //! is drawn in the rectangle that one takes.
+//!
+//! With Step by Shot on, the photo shows alone, and stepping goes from shot to shot as side by
+//! side does. Either way, a step opens the shot's photo in the format kept, that of the photo
+//! opened or stepped to photo by photo, or the shot's first photo when it has none in that format.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
 use std::path::{Path, PathBuf};
 
 use imangoe_core::browse::{Entry, shot_key};
+use imangoe_core::format::ImageFormat;
 
 /// Longest side the Windows renderer can upload in one texture.
 const MAX_TEXTURE_SIDE: u32 = 16_384;
@@ -130,11 +135,16 @@ pub struct ViewerState {
     /// The `shot_key` of each photo, in the same order: which shot it's of.
     keys: Vec<String>,
     /// What the viewer steps through, in the order of their first photos: each photo's index in
-    /// `photos`. Side by side, these are the shots, the photos of one name; otherwise each photo
-    /// is one on its own.
+    /// `photos`. Side by side or stepping by shot, these are the shots, the photos of one name;
+    /// otherwise each photo is one on its own.
     shots: Vec<Vec<usize>>,
     side_by_side: bool,
-    /// The photo open: the one opened, or the first of the shot stepped to.
+    /// Step by Shot: with the photo shown alone, stepping goes from shot to shot.
+    by_shot: bool,
+    /// The format a step to a shot opens, when the shot has a photo in it: that of the photo
+    /// opened, stepped to photo by photo, or made the one open side by side.
+    format: Option<ImageFormat>,
+    /// The photo open: the one opened, or the one of the shot stepped to.
     path: PathBuf,
     /// The current shot's index, or its former place if it went away.
     index: usize,
@@ -153,7 +163,8 @@ pub struct ViewerState {
 
 impl ViewerState {
     /// Opens the selected path only if it is a photo in this listing, with the other photos of its
-    /// name if `side_by_side`. The photos' sizes and the viewport can arrive in either order.
+    /// name if `side_by_side`. Steps to a shot open its photo in this one's format. The photos'
+    /// sizes and the viewport can arrive in either order.
     pub fn open(entries: &[Entry], path: &Path, side_by_side: bool) -> Option<Self> {
         let photos = photo_paths(entries);
         let keys: Vec<String> = photos.iter().map(|photo| shot_key(photo)).collect();
@@ -162,6 +173,8 @@ impl ViewerState {
             photos,
             keys,
             side_by_side,
+            by_shot: false,
+            format: ImageFormat::from_path(path),
             path: path.to_owned(),
             index: 0,
             sizes: HashMap::new(),
@@ -182,6 +195,16 @@ impl ViewerState {
         self.side_by_side
     }
 
+    /// Whether Step by Shot is on: with the photo shown alone, stepping goes from shot to shot.
+    pub fn is_by_shot(&self) -> bool {
+        self.by_shot
+    }
+
+    /// Whether stepping goes from shot to shot: with Step by Shot, or side by side.
+    pub fn steps_by_shot(&self) -> bool {
+        self.side_by_side || self.by_shot
+    }
+
     /// Shows the photo with the others of its name, or alone. It stays open, at the same zoom
     /// with the same photo pixel in the middle of its cell, as far as the edges allow.
     pub fn set_side_by_side(&mut self, on: bool) {
@@ -189,7 +212,23 @@ impl ViewerState {
             return;
         }
         self.side_by_side = on;
-        self.shots = shots(&self.keys, on);
+        self.regroup();
+    }
+
+    /// Steps from shot to shot with the photo shown alone, with `on`, or photo by photo. The
+    /// photo stays open as it is.
+    pub fn set_by_shot(&mut self, on: bool) {
+        if on == self.by_shot {
+            return;
+        }
+        self.by_shot = on;
+        self.regroup();
+    }
+
+    /// Puts the photos in what's stepped through again, after either way of stepping changed,
+    /// keeping the photo open.
+    fn regroup(&mut self) {
+        self.shots = shots(&self.keys, self.steps_by_shot());
         if let Some(index) = self.shot_of(&self.path) {
             self.index = index;
         }
@@ -202,6 +241,19 @@ impl ViewerState {
     pub fn shot(&self) -> Vec<&Path> {
         self.members()
             .unwrap_or_default()
+            .iter()
+            .map(|&photo| self.photos[photo].as_path())
+            .collect()
+    }
+
+    /// What a command for the photos shown, such as Delete, takes, in the browser's order: side
+    /// by side or stepping by shot, every photo of the open photo's name, whether it's shown or
+    /// not; otherwise the photo open alone. None once it's no longer listed.
+    pub fn whole_shot(&self) -> Vec<&Path> {
+        if self.position().is_none() {
+            return Vec::new();
+        }
+        self.shots[self.index]
             .iter()
             .map(|&photo| self.photos[photo].as_path())
             .collect()
@@ -233,6 +285,8 @@ impl ViewerState {
         let before = self.logical_scale();
         let scale = self.size_of(path).and_then(|size| self.scale_for(size));
         self.path = path.to_owned();
+        // Steps open its format from now on.
+        self.format = ImageFormat::from_path(path);
         if let (Zoom::Scale(_), Some(scale)) = (self.zoom, scale) {
             self.zoom = Zoom::Scale(scale as f32);
         }
@@ -246,10 +300,31 @@ impl ViewerState {
         true
     }
 
-    /// The photos shown, as indexes into `photos`.
+    /// The photos shown, as indexes into `photos`: side by side, the shot; otherwise the photo
+    /// open alone, stepping by shot too, where it's one photo of the shot.
     fn members(&self) -> Option<&[usize]> {
         self.position()?;
-        Some(&self.shots[self.index])
+        let shot = &self.shots[self.index];
+        if self.side_by_side {
+            return Some(shot);
+        }
+        let open = shot
+            .iter()
+            .position(|&photo| self.photos[photo] == self.path)?;
+        Some(&shot[open..=open])
+    }
+
+    /// The photo a step to the shot at `index` opens: its photo in the format kept, or else its
+    /// first.
+    fn lead(&self, index: usize) -> usize {
+        let shot = &self.shots[index];
+        self.format
+            .and_then(|format| {
+                shot.iter()
+                    .copied()
+                    .find(|&photo| ImageFormat::from_path(&self.photos[photo]) == Some(format))
+            })
+            .unwrap_or(shot[0])
     }
 
     fn is_shown(&self, path: &Path) -> bool {
@@ -284,7 +359,7 @@ impl ViewerState {
     }
 
     /// One-based place and total for the status bar, or `None` if the photo is no longer listed.
-    /// Side by side, it counts the shots.
+    /// Side by side or stepping by shot, it counts the shots.
     pub fn position(&self) -> Option<(usize, usize)> {
         let shot = self.shots.get(self.index)?;
         shot.iter()
@@ -292,20 +367,21 @@ impl ViewerState {
             .then(|| (self.index + 1, self.shots.len()))
     }
 
-    /// A refresh or re-sort keeps the current photo by path. If it disappeared, another photo of
-    /// its name takes its place, fitted, or else its old place is kept: Next takes the shot that
-    /// moved into that slot, Previous the one before it.
+    /// A refresh or re-sort keeps the current photo by path. If it disappeared, side by side or
+    /// stepping by shot, another photo of its name takes its place, fitted: the one a step there
+    /// would open. Otherwise its old place is kept: Next takes the shot that moved into that slot,
+    /// Previous the one before it.
     pub fn update_entries(&mut self, entries: &[Entry]) {
         self.photos = photo_paths(entries);
         self.keys = self.photos.iter().map(|photo| shot_key(photo)).collect();
-        self.shots = shots(&self.keys, self.side_by_side);
+        self.shots = shots(&self.keys, self.steps_by_shot());
         if let Some(index) = self.shot_of(&self.path) {
             self.index = index;
-        } else if self.side_by_side
+        } else if self.steps_by_shot()
             && let Some(index) = self.shot_named(&shot_key(&self.path))
         {
             self.index = index;
-            self.path.clone_from(&self.photos[self.shots[index][0]]);
+            self.path.clone_from(&self.photos[self.lead(index)]);
             self.zoom = Zoom::Fit;
             self.pan = (0.0, 0.0);
         } else {
@@ -330,28 +406,36 @@ impl ViewerState {
     /// The photo a command would open, for its availability.
     pub fn destination(&self, step: Step) -> Option<&Path> {
         self.target_index(step)
-            .map(|index| self.photos[self.shots[index][0]].as_path())
+            .map(|index| self.photos[self.lead(index)].as_path())
     }
 
-    /// The photos a command would show, the one it opens first, for prefetching. None if it goes
-    /// nowhere.
+    /// The photos a command would show, the one it opens first, for prefetching: side by side,
+    /// the shot it goes to; otherwise the photo it opens alone. None if it goes nowhere.
     pub fn destination_shot(&self, step: Step) -> Vec<&Path> {
-        self.target_index(step)
-            .map(|index| {
-                self.shots[index]
-                    .iter()
-                    .map(|&photo| self.photos[photo].as_path())
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(index) = self.target_index(step) else {
+            return Vec::new();
+        };
+        let lead = self.lead(index);
+        let mut shown = vec![self.photos[lead].as_path()];
+        if self.side_by_side {
+            let others = self.shots[index].iter().filter(|&&photo| photo != lead);
+            shown.extend(others.map(|&photo| self.photos[photo].as_path()));
+        }
+        shown
     }
 
+    /// Opens the photo `step` goes to: the next or previous photo, or by shot, that shot's photo
+    /// in the format kept, or its first.
     pub fn step(&mut self, step: Step) -> bool {
         let Some(index) = self.target_index(step) else {
             return false;
         };
         self.index = index;
-        self.path.clone_from(&self.photos[self.shots[index][0]]);
+        self.path.clone_from(&self.photos[self.lead(index)]);
+        // Photo by photo, the format stepped to is the one shots open after.
+        if !self.steps_by_shot() {
+            self.format = ImageFormat::from_path(&self.path);
+        }
         self.reset_picture();
         self.relayout();
         true
@@ -738,10 +822,10 @@ fn photo_paths(entries: &[Entry]) -> Vec<PathBuf> {
 }
 
 /// What the viewer steps through among the photos whose `shot_key`s are `keys`, as indexes, in
-/// the order of their first photos: side by side, the photos of each name; otherwise each photo
+/// the order of their first photos: `by_name`, the photos of each name; otherwise each photo
 /// alone.
-fn shots(keys: &[String], side_by_side: bool) -> Vec<Vec<usize>> {
-    if !side_by_side {
+fn shots(keys: &[String], by_name: bool) -> Vec<Vec<usize>> {
+    if !by_name {
         return (0..keys.len()).map(|photo| vec![photo]).collect();
     }
     let mut shots: Vec<Vec<usize>> = Vec::new();
@@ -1255,14 +1339,16 @@ mod tests {
         assert!(state.step(Step::Last));
         assert_eq!(state.shot(), paths(&["DSC3.HIF"]));
         assert!(!state.step(Step::Next));
+        // The first name opens on its HIF again, the format opened, which DSC2 has none of.
         assert!(state.step(Step::First));
-        assert_eq!(state.path(), Path::new("DSC1.ARW"));
+        assert_eq!(state.path(), Path::new("DSC1.HIF"));
+        assert_eq!(state.shot(), paths(&["DSC1.ARW", "DSC1.HIF"]));
 
         // Alone, each photo is a step of its own again, and the place counts photos.
         state.set_side_by_side(false);
-        assert_eq!(state.shot(), paths(&["DSC1.ARW"]));
-        assert_eq!(state.position(), Some((1, 5)));
-        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC1.HIF")));
+        assert_eq!(state.shot(), paths(&["DSC1.HIF"]));
+        assert_eq!(state.position(), Some((2, 5)));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
     }
 
     #[test]
@@ -1273,9 +1359,17 @@ mod tests {
         assert_eq!(state.shot(), paths(&["b.ARW", "b.HIF"]));
         assert_eq!(state.position(), Some((2, 3)));
 
+        // The name before opens on its HIF, the format opened, its photos shown in the browser's
+        // order.
         assert!(state.step(Step::Previous));
+        assert_eq!(state.path(), Path::new("a.HIF"));
         assert_eq!(state.shot(), paths(&["a.ARW", "a.HIF"]));
-        assert_eq!(state.destination(Step::Next), Some(Path::new("b.ARW")));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("b.HIF")));
+        // What's made ahead of a step there starts with the photo it opens.
+        assert_eq!(
+            state.destination_shot(Step::Next),
+            paths(&["b.HIF", "b.ARW"])
+        );
         assert!(state.step(Step::Last));
         assert_eq!(state.path(), Path::new("c.png"));
         assert_eq!(state.position(), Some((3, 3)));
@@ -1575,5 +1669,117 @@ mod tests {
         assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
         state.set_dimensions(hif, 3000, 2000);
         assert_eq!(state.dimensions(), None);
+    }
+
+    #[test]
+    fn stepping_by_shot_shows_the_format_open_alone_and_steps_from_name_to_name() {
+        let listing = entries(&[
+            "Selects", "DSC1.ARW", "DSC1.HIF", "DSC2.ARW", "dsc2.jpg", "DSC3.HIF", "DSC4.ARW",
+            "DSC4.HIF",
+        ]);
+        let (arw, hif) = (Path::new("DSC1.ARW"), Path::new("DSC1.HIF"));
+        let mut state = ViewerState::open(&listing, hif, false).unwrap();
+        state.set_by_shot(true);
+        state.resize(1000.0, 600.0, 1.0);
+        assert!(state.is_by_shot() && state.steps_by_shot());
+
+        // The HIF shows alone, in the whole pane, and the place counts names.
+        assert_eq!(state.shot(), paths(&["DSC1.HIF"]));
+        assert_eq!(state.cells().len(), 1);
+        assert_eq!(state.position(), Some((1, 4)));
+        // What's done to the photos shown takes every format of the name.
+        assert_eq!(state.whole_shot(), paths(&["DSC1.ARW", "DSC1.HIF"]));
+        // A size read for the ARW, which isn't shown, doesn't count.
+        state.set_dimensions(arw, 6192, 4128);
+        assert_eq!(state.size_of(arw), None);
+
+        // Each step opens the next name's HIF alone, or a name without one, its first photo.
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
+        assert_eq!(state.destination_shot(Step::Next), paths(&["DSC2.ARW"]));
+        assert!(state.step(Step::Next));
+        assert_eq!(state.shot(), paths(&["DSC2.ARW"]));
+        assert_eq!(state.whole_shot(), paths(&["DSC2.ARW", "dsc2.jpg"]));
+        assert_eq!(state.position(), Some((2, 4)));
+        assert!(state.step(Step::Next));
+        assert_eq!(state.path(), Path::new("DSC3.HIF"));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC4.HIF")));
+        assert!(state.step(Step::Last));
+        assert_eq!(state.path(), Path::new("DSC4.HIF"));
+        assert!(state.step(Step::First));
+        assert_eq!(state.path(), hif);
+
+        // Photo by photo again, the photo stays as it was, and the place counts photos.
+        state.set_dimensions(hif, 6192, 4128);
+        state.zoom_to(1.0, None);
+        state.set_by_shot(false);
+        assert!(!state.steps_by_shot());
+        assert_eq!(state.zoom(), Zoom::Scale(1.0));
+        assert_eq!(state.size_of(hif), Some((6192, 4128)));
+        assert_eq!(state.position(), Some((2, 7)));
+        assert_eq!(state.whole_shot(), paths(&["DSC1.HIF"]));
+
+        // A step to an ARW photo by photo has the steps by shot open ARWs, where a name has one.
+        assert!(state.step(Step::Next));
+        assert_eq!(state.path(), Path::new("DSC2.ARW"));
+        state.set_by_shot(true);
+        assert_eq!(state.path(), Path::new("DSC2.ARW"));
+        assert_eq!(state.position(), Some((2, 4)));
+        assert!(state.step(Step::Next));
+        assert_eq!(state.path(), Path::new("DSC3.HIF"));
+        assert!(state.step(Step::Next));
+        assert_eq!(state.path(), Path::new("DSC4.ARW"));
+    }
+
+    #[test]
+    fn stepping_by_shot_a_photo_gone_gives_way_to_another_of_its_name() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF", "DSC2.ARW", "DSC2.HIF"]);
+        let (arw, hif) = (Path::new("DSC1.ARW"), Path::new("DSC1.HIF"));
+        let mut state = ViewerState::open(&listing, hif, false).unwrap();
+        state.set_by_shot(true);
+        state.resize(1000.0, 600.0, 1.0);
+        state.set_dimensions(hif, 6192, 4128);
+        state.zoom_to(1.0, None);
+
+        // Without the HIF, the ARW shows in its place, fitted, its size still to be read.
+        state.update_entries(&entries(&["DSC1.ARW", "DSC2.ARW", "DSC2.HIF"]));
+        assert_eq!(state.path(), arw);
+        assert_eq!(state.shot(), paths(&["DSC1.ARW"]));
+        assert_eq!(state.position(), Some((1, 2)));
+        assert_eq!(state.zoom(), Zoom::Fit);
+        assert_eq!(state.dimensions(), None);
+        // The next name still opens on its HIF.
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.HIF")));
+
+        // Without any photo of the name, it's gone, and stepping goes on from its place.
+        state.update_entries(&entries(&["DSC2.ARW", "DSC2.HIF"]));
+        assert_eq!(state.position(), None);
+        assert!(state.shot().is_empty());
+        assert!(state.whole_shot().is_empty());
+        assert_eq!(state.destination(Step::Previous), None);
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.HIF")));
+    }
+
+    #[test]
+    fn the_format_made_open_side_by_side_is_the_one_steps_open() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF", "DSC2.ARW", "DSC2.HIF"]);
+        let mut state = ViewerState::open(&listing, Path::new("DSC1.ARW"), true).unwrap();
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
+        assert!(state.open_shown(Path::new("DSC1.HIF")));
+        assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.HIF")));
+
+        // Alone, stepping by shot, the HIFs stay open.
+        state.set_by_shot(true);
+        state.set_side_by_side(false);
+        assert_eq!(state.shot(), paths(&["DSC1.HIF"]));
+        assert_eq!(state.position(), Some((1, 2)));
+        assert!(state.step(Step::Next));
+        assert_eq!(state.path(), Path::new("DSC2.HIF"));
+
+        // Side by side shows the whole shot, and once it's off again, stepping is still by shot.
+        state.set_side_by_side(true);
+        assert_eq!(state.shot(), paths(&["DSC2.ARW", "DSC2.HIF"]));
+        state.set_side_by_side(false);
+        assert_eq!(state.shot(), paths(&["DSC2.HIF"]));
+        assert_eq!(state.position(), Some((2, 2)));
     }
 }

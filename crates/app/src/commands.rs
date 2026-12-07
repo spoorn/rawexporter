@@ -115,6 +115,9 @@ gpui_kit::actions!(
         ToggleFullScreen,
         /// Shows the photo with the folder's other photos of the same name, or alone.
         ToggleSideBySide,
+        /// With the photo shown alone, steps from one name to the next, as side by side does,
+        /// showing the format open, or steps photo by photo again.
+        ToggleStepByShot,
         /// Asks before deleting the photos selected, or in the viewer, the photo shown, or side
         /// by side, the photos of its name.
         DeletePhoto,
@@ -268,6 +271,8 @@ pub struct Availability {
     pub actual_size: bool,
     /// The photo is shown with the others of its name.
     pub side_by_side: bool,
+    /// The viewer steps from one name to the next: with Step by Shot, or side by side.
+    pub by_shot: bool,
     /// The photos selected, or in the viewer those shown, can be deleted: there's a photo among
     /// them, and no delete is under way.
     pub delete: bool,
@@ -889,6 +894,16 @@ fn every_command() -> Vec<Command> {
             .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.viewing && !available.editing)
             .checked_when(|available| available.side_by_side),
+        // The formats of a name one at a time. Side by side always steps by shot, so the item is
+        // greyed out and checked then; editing doesn't step at all.
+        Command::new::<ToggleStepByShot>("Step by Shot")
+            .keys(&["shift-s"])
+            .in_viewer()
+            .menu(View, 4)
+            .available_when(|available| {
+                available.viewing && !available.side_by_side && !available.editing
+            })
+            .checked_when(|available| available.by_shot),
         // The menu bar hides in full screen, so the item never needs a check mark.
         Command::new::<ToggleFullScreen>("Full Screen")
             .keys(&["f11"])
@@ -1453,6 +1468,7 @@ mod tests {
                 "(100%)",
                 "---",
                 "(Formats Side by Side)",
+                "(Step by Shot)",
                 "(Full Screen)"
             ]
         );
@@ -1539,15 +1555,18 @@ mod tests {
                 "100%",
                 "---",
                 "Formats Side by Side",
+                "Step by Shot",
                 "Full Screen"
             ]
         );
-        // Zoomed in to 100%, with the other formats of the photo side by side.
+        // Zoomed in to 100%, with the other formats of the photo side by side, which steps by
+        // shot, as the browser describes it then.
         let actual_size = Availability {
             zoom_out: true,
             fitted: false,
             actual_size: true,
             side_by_side: true,
+            by_shot: true,
             ..viewing()
         };
         let view = items(&super::menus(&actual_size), "View");
@@ -1556,6 +1575,13 @@ mod tests {
             ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
         assert_eq!(view[14], "✓ Formats Side by Side");
+        assert_eq!(view[15], "(Step by Shot)");
+        // Alone, stepping by shot.
+        let by_shot = Availability {
+            by_shot: true,
+            ..viewing()
+        };
+        assert_eq!(items(&super::menus(&by_shot), "View")[15], "✓ Step by Shot");
         assert_eq!(
             items(&menus, "Go"),
             [
@@ -1675,10 +1701,13 @@ mod tests {
         assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT]);
         assert_eq!(contexts_of("ctrl-,"), [APP_CONTEXT]);
         assert_eq!(contexts_of("alt-f4"), [APP_CONTEXT]);
-        // Zooming is the viewer's, and so is showing a photo's formats side by side.
+        // Zooming is the viewer's, and so is showing a photo's formats side by side, or stepping
+        // through them by shot.
         assert_eq!(contexts_of("ctrl-0"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("-"), [VIEWER_CONTEXT]);
         assert_eq!(contexts_of("s"), [VIEWER_CONTEXT]);
+        assert_eq!(command_of("shift-s", VIEWER_CONTEXT), Some("Step by Shot"));
+        assert_eq!(tooltip("Step by Shot"), "Step by Shot (Shift+S)");
         assert!(contexts_of("shift-delete").is_empty());
         // Moving by format is the browser's, with the folder shown.
         assert_eq!(contexts_of("ctrl-m"), [BROWSER_CONTEXT]);
@@ -1870,7 +1899,7 @@ mod tests {
         // It shows alone, in the window, and doesn't step.
         assert_eq!(
             items(&menus, "View")[14..],
-            ["(Formats Side by Side)", "(Full Screen)"]
+            ["(Formats Side by Side)", "(Step by Shot)", "(Full Screen)"]
         );
         assert_eq!(items(&menus, "Go")[4], "(Previous Photo)");
         assert_eq!(

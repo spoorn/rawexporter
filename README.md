@@ -48,17 +48,26 @@ a corner. They zoom and pan together, so each shows the same part of the shot,
 and stepping goes from one name to the next. The viewer stays that way for the
 photos opened later, until S switches it off.
 
+Shift+S, or Step by Shot in the View menu or the toolbar, steps from one name
+to the next the same way with the photo shown alone, so an ARW and its HIF are
+one step, and the place in the status bar counts names. Either way, a step
+shows the next name in the format you're on: the HIF after a HIF, or a name's
+other format when it has no HIF, and the HIF again after that. Delete…, Move
+to…, Copy to…, Copy Path and Show in Explorer then take every format of the
+name, as they do side by side. The viewer stays that way too, until Shift+S
+switches it off.
+
 Del, or Delete… in the File menu or the toolbar, deletes the photo shown, after
-asking. Side by side, the dialog lists every format of the name, all ticked:
-Enter deletes the whole shot, or untick the ones to keep. The trash button by a
-format's name deletes that one alone. The photos go to the Recycle Bin, where
-they can be restored. The camera's card has no Recycle Bin, so for a card in a
-reader the dialog says the photos will be deleted permanently, and its button
-reads Delete Permanently. A photo Windows won't take into the Recycle Bin is
-left where it is, and a second dialog asks about deleting it permanently.
-Photos protected in the camera are read-only and are never deleted
-permanently. After a delete the next photo shows, and the viewer closes once no
-photo is left.
+asking. Side by side, or stepping by shot, the dialog lists every format of the
+name, all ticked: Enter deletes the whole shot, or untick the ones to keep; a
+format kept takes the place of the one deleted. The trash button by a format's
+name deletes that one alone. The photos go to the Recycle Bin, where they can
+be restored. The camera's card has no Recycle Bin, so for a card in a reader
+the dialog says the photos will be deleted permanently, and its button reads
+Delete Permanently. A photo Windows won't take into the Recycle Bin is left
+where it is, and a second dialog asks about deleting it permanently. Photos
+protected in the camera are read-only and are never deleted permanently. After
+a delete the next photo shows, and the viewer closes once no photo is left.
 
 E, or the sliders button on the viewer's toolbar, opens the edit panel beside
 the photo, to change its colors: darker, warmer, greener, or another mood
@@ -354,16 +363,16 @@ colors too.
 Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and shape and
 the folder tree's width, so it opens the same way next time, whether the
-viewer shows formats side by side, the edit panel's width and whether the
-looks show under the photo, where Move by Format last moved each format, and
-the folders Move to… and Copy to… last used. The looks you save in the edit
-panel are kept there too. With several windows of the app open, each saves
-only what was changed in it, so a look saved in one isn't lost when another
-saves, and the setting changed last is the one kept; a window shows what the
-others changed the next time it's opened. Thumbnails are kept in
-`%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown before show
-theirs at once; deleting that folder is safe. Help > Keyboard Shortcuts lists
-the keys.
+viewer shows formats side by side or steps by shot, the edit panel's width
+and whether the looks show under the photo, where Move by Format last moved
+each format, and the folders Move to… and Copy to… last used. The looks you
+save in the edit panel are kept there too. With several windows of the app
+open, each saves only what was changed in it, so a look saved in one isn't
+lost when another saves, and the setting changed last is the one kept; a
+window shows what the others changed the next time it's opened. Thumbnails
+are kept in `%LOCALAPPDATA%\imangoe\thumbnails`, up to 1 GB, so folders shown
+before show theirs at once; deleting that folder is safe. Help > Keyboard
+Shortcuts lists the keys.
 
 ## Install
 

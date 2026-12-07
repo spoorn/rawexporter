@@ -52,8 +52,10 @@ folder's photos with the ones next to it made ahead, and shows a photo full
 screen; Esc goes back.
 Formats Side by Side shows the photo with the folder's other photos of the
 same name, such as an ARW with its HIF, in cells that zoom and pan together.
-Delete moves the photo shown, or side by side the formats ticked, to the
-Recycle Bin after asking, or on a drive without one, such as the camera's
+Step by Shot steps from name to name with the photo shown alone, and either
+way a step shows the next name in the format open, or another of its formats.
+Delete moves the photo shown, or side by side or by shot the formats ticked,
+to the Recycle Bin after asking, or on a drive without one, as the camera's
 card, deletes them for good once the dialog has said so. Move by Format moves
 the folder's photos, or those selected, into a folder for each format, such
 as the ARWs to one and the HIFs to another, making the folders, and says
@@ -638,6 +640,18 @@ in `crates/app/src/viewer/`:
   drawn where and as large as it was, and `formats` lists the open photo's
   formats, side by side or not, by each photo's `shot_key`, kept with the
   listing (`keys`).
+- Stepping by shot (`set_by_shot`, Step by Shot), `ViewerState` steps through
+  shots as side by side does, with the photo open shown alone (`members`);
+  `steps_by_shot` says whether either does. Either way, a step opens the
+  shot's photo in the format kept (`format`, `lead`): that of the photo
+  opened, stepped to photo by photo, or made the one open side by side
+  (`open_shown`); a shot without one in it opens on its first. Steps by shot
+  leave the format kept, so a shot without a HIF doesn't end a run of HIFs.
+  `destination_shot` gives the photo a step opens first, and alone what's
+  shown alone. `whole_shot` is what the commands for the photos shown take:
+  the shot, side by side or stepping by shot, whether its photos are shown or
+  not, or else the photo open. Either way too, a photo gone from the listing
+  gives way to the one of its name a step there would open.
 - `pictures.rs`: making a photo's pictures in the background, `wanted`,
   which decides what to make next for a photo shown, `wanted_ahead`, what to
   make ahead for the photos next to them, and `best`, which picks the one to
@@ -805,13 +819,19 @@ neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 for the photos the user asked to delete, `Act(FileAction, paths)` for the
 other file commands, `SaveEdit` and `CopyEdit` from edit mode, `CancelJob`
 from the Cancel button of the job its status bar shows, `Undo` and `Redo`
-from their keys, and `Close`. Its keys name the photo open or the photos
-shown;
-its right-click menu, the photo under the pointer (`photo_at`). The browser
+from their keys, and `Close`. Its keys name the photo open, or for Delete,
+Move to…, Copy to…, Copy Path and Show in Explorer, the whole shot side by
+side or stepping by shot (`ViewerState::whole_shot`); its right-click menu,
+the photo under the pointer (`photo_at`) for the others. The browser
 gives the viewer the folder's entries again whenever they change
 (`contents_version`), after a delete or a move through `deleted`, which
 steps on from the photos gone, and after a rename through `renamed`, which
-keeps the photo on screen under its new name.
+keeps the photo on screen under its new name. `update_entries` has the
+browser select the photo of its name that takes the place of one gone;
+shown alone, that one wasn't shown, so what was on screen stays there
+(`stale`) until it has a picture, as through a step.
+`toggle_step_by_shot` turns Step by Shot on or off, with the setting, but
+not side by side or while editing.
 
 While editing, the viewer holds an `Editing`: the panel, the looks strip and
 the looks' thumbnails, made together in `start_editing`, the name of the look
@@ -866,7 +886,8 @@ Save as Look… goes to the panel (`save_as_look`), which asks for the name
 itself, as a look is no file. The edit left is kept for Previous in the
 `PreviousEdit` global. While editing, stepping is off (the keys go on to the
 slider with the keyboard, `step_by_key`), and so are Formats Side by Side,
-Full Screen, and the file commands that move, rename or delete the photo; Copy
+Step by Shot, Full Screen, and the file commands that move, rename or delete
+the photo; Copy
 copies the edit of the photo open once it changes the photo, or from a cell's
 right-click menu, of the photo in that cell (`copy_edit`), and
 Undo and Redo are the edit's.
@@ -1045,7 +1066,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `settings.rs`: the settings (theme, dark theme, One Dark Pro's accent,
   hidden files, start folder) and how
   the browser was left (last folder, view, sort order, thumbnail size and
-  shape, tree width, whether the viewer showed formats side by side, the edit
+  shape, tree width, whether the viewer showed formats side by side, whether
+  it stepped by shot, `step_by_shot`, the edit
   panel's width, `edit_panel_width` within `EDIT_PANEL_WIDTHS`, whether the
   looks strip was open, `looks_strip`, the folder Save as JPEG… last saved
   to, `save_jpeg_folder`, as `save_dialog::folder_to_keep` gives it, and
@@ -1935,8 +1957,8 @@ mean rewriting `crates/app`.
   Every menu shows whole, with no scrolling: none has more than 20 entries.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
   with a toolbar (Close, Previous, Next, Delete, Edit Photo; Zoom Out, the
-  zoom, Zoom In, Fit, 100%, Formats Side by Side, Full Screen) and a status
-  bar (name,
+  zoom, Zoom In, Fit, 100%, Formats Side by Side, Step by Shot, Full Screen)
+  and a status bar (name,
   dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never
   enlarged past its own size. Left or Page Up and Right or Page Down, and
   the mouse's back and forward buttons, step through the folder's photos in
@@ -1959,14 +1981,28 @@ mean rewriting `crates/app`.
   before. The cells show the same part of the shot: the zoom and pan are the
   open photo's, and another photo is drawn in its rectangle, as large as it
   fits there, so only the open photo's zoom is exact. Zooming and dragging in
-  any cell move them all. Stepping goes from name to name, opening the first
-  photo of each, and the place counts names; the status bar lists the photos
+  any cell move them all. Stepping goes from name to name, opening each
+  name's photo in the format open, as Step by Shot does (below), and the
+  place counts names; the status bar lists the photos
   shown. A photo of the name that can't be shown says why in its cell, and
   if it's the open one, the zoom follows the next photo with a size. A photo
   that joins the name while it's shown, as a JPEG made of it, gets a cell,
-  and if the open photo goes, the next of its name takes its place. Switching
+  and if the open photo goes, another of its name takes its place. Switching
   keeps the photo, its zoom and the part in view, and the viewer opens the
   way it was left.
+- Step by Shot: Shift+S, the View menu or the toolbar steps from name to name
+  as side by side does, with the photo shown alone in the whole pane, and the
+  place counts names. A step opens the next name's photo in the format open:
+  a HIF after a HIF, or for a name without one, its first photo, and a HIF
+  again after that, as the format is that of the photo opened, stepped to
+  photo by photo, or made the one open from a cell side by side. Delete…,
+  Move to…, Copy to…, Copy Path and Show in Explorer take every photo of the
+  name, shown or not, as side by side; Copy, Copy as JPEG, Properties and
+  Photo Details… the photo shown. A format kept in the Delete dialog takes the
+  place of the one deleted, the last picture staying on screen until it has
+  one. Side by side always steps by shot, so meanwhile the item is greyed out
+  and checked, and the toolbar's button pressed; editing doesn't step, so it's
+  greyed out then too. The viewer opens the way it was left.
 - Edit mode: E, Edit > Edit Photo, the toolbar or the right-click menu opens
   the edit panel to the right of the photo, which shows alone and in the
   window, and the looks strip under the photo: Edit leaves full screen, and
@@ -2000,8 +2036,9 @@ mean rewriting `crates/app`.
   one per slider let go, per look picked, Previous, Reset or a section's
   reset. While editing,
   stepping is off, the arrow keys move the slider that has the keyboard, and
-  Formats Side by Side, Full Screen, Rename…, Move to…, Copy to… and Delete…
-  are greyed out. Save as JPEG… (Ctrl+S, the panel or the File menu) asks for
+  Formats Side by Side, Step by Shot, Full Screen, Rename…, Move to…, Copy
+  to… and Delete… are greyed out. Save as JPEG… (Ctrl+S, the panel or the
+  File menu) asks for
   a name and a folder, Save in: the name `DSC01234 edit` first, numbered
   while the folder has the name taken, and the folder the last save went to,
   beside the photo the first time. The folder is typed, a full path or a
@@ -2103,9 +2140,10 @@ mean rewriting `crates/app`.
   the photo open's edit alone, or from a cell's right-click menu, the edit of
   the photo in that cell. Side by side is as it was once editing ends.
 - Delete: Del, File > Delete… or the toolbar's trash button asks before
-  deleting the photo shown, or side by side, the photos of its name, listed
-  with a tick each, all ticked; the trash button by a cell's name asks about
-  that photo alone. Enter deletes, Esc keeps them, in full screen too. On a
+  deleting the photo shown, or side by side or stepping by shot, the photos
+  of its name, listed with a tick each, all ticked; the trash button by a
+  cell's name asks about that photo alone. Enter deletes, Esc keeps them, in
+  full screen too. On a
   drive with a Recycle Bin they go there. On one without, such as a card in
   a reader or a network drive, the dialog says they'll be deleted
   permanently, and its button reads Delete Permanently. A photo Windows
@@ -2113,8 +2151,9 @@ mean rewriting `crates/app`.
   stays, and a second dialog offers to delete it permanently. A deleted photo
   leaves the folder without it being listed again: the next photo shows, or
   the previous one past the last, and the viewer closes when no photo is
-  left. Side by side, the name stays with the formats kept, and if the open
-  photo went, the next of its name takes its place. A photo that can't be
+  left. Side by side or stepping by shot, the name stays with the formats
+  kept, and if the open photo went, another of its name takes its place. A
+  photo that can't be
   deleted stays, and a notification says why: one another program has open,
   or for good, a read-only one, as photos protected in the camera are.
   Shift+Delete does nothing; in the browser, Delete… deletes the selection.
@@ -2185,20 +2224,22 @@ mean rewriting `crates/app`.
   be decoded. A decode that has started runs to the end, its result
   dropped, and holds back the pictures made ahead until it's done. Side by
   side, every photo of the names before and after is made ahead, fitted to a
-  cell of the pane split for its name.
+  cell of the pane split for its name, the one a step opens first; stepping
+  by shot, only the photo a step to each of those names opens.
 - Actions apply to the selection in both views, from a context menu and a
   shortcut. Register each in one place, `commands.rs` (label, keys, menus,
   right-click menus, when it can run), so adding one is cheap.
 - In the viewer, the file commands' keys act on the photo open (Copy, Copy
-  as JPEG, Rename…, Properties, Photo Details…) or on the photos shown (the
-  others), and its right-click menu, on the photo under the pointer, has
-  them with Fit to Window, 100%, Formats Side by Side, Full Screen and Close
-  Photo. Ctrl+C copies the photo open there, with its picture. A photo
-  renamed stays on screen under its new name; one moved away goes, as a
-  deleted one does.
+  as JPEG, Rename…, Properties, Photo Details…) or on the photos shown, or
+  stepping by shot, every photo of the name (the others), and its right-click
+  menu, on the photo under the pointer, has them with Fit to Window, 100%,
+  Formats Side by Side, Full Screen and Close Photo. Ctrl+C copies the photo
+  open there, with its picture. A photo renamed stays on screen under its new
+  name; one moved away goes, as a deleted one does.
 - The camera writes RAW+HEIF pairs with the same base name (`DSC01234.ARW`,
   `DSC01234.HIF`). Keep it possible to treat a pair as one item later, by
-  `shot_key` in `core`, as the viewer's Formats Side by Side and Rename… do.
+  `shot_key` in `core`, as the viewer's Formats Side by Side, Step by Shot
+  and Rename… do.
 
 ## Image pipeline
 

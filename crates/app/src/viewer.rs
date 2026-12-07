@@ -5,10 +5,13 @@
 //!
 //! Formats Side by Side shows the photo with the folder's other photos of the same name, such as
 //! the HIF the camera wrote with an ARW, each in a cell of the pane with its name in a corner.
-//! They zoom and pan together, and stepping goes from name to name.
+//! They zoom and pan together, and stepping goes from name to name. Step by Shot steps from name
+//! to name too, with the photo shown alone. Either way, a step opens the next name's photo in the
+//! format open, or its first photo when it has none in that format.
 //!
-//! Delete asks the browser to delete the photos shown, or a cell's button the one in it. Once
-//! they're gone, the next photo shows, or the previous one past the last.
+//! Delete asks the browser to delete the photos shown, or a cell's button the one in it; stepping
+//! by shot, every photo of the name. Once they're gone, the next photo shows, or the previous one
+//! past the last.
 //!
 //! The file commands, such as Copy, Rename… and Properties, go to the browser too: from the
 //! keys for the photo open, or the photos shown, and from the right-click menu for the photo
@@ -77,8 +80,8 @@ use crate::commands::{
     CopyPath, CopyTo, DeletePhoto, DoneEditing, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
     FitToWindow, LastPhoto, MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetEdit, SaveAsJpeg,
     SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties,
-    ToggleFullScreen, ToggleSideBySide, Undo, VIEWER_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn,
-    ZoomOut,
+    ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, VIEWER_CONTEXT,
+    VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use edit::Adjustments;
@@ -536,6 +539,11 @@ impl Viewer {
         self.state.is_side_by_side()
     }
 
+    /// Whether stepping goes from one name to the next: with Step by Shot, or side by side.
+    pub fn steps_by_shot(&self) -> bool {
+        self.state.steps_by_shot()
+    }
+
     /// Whether the photos shown are still in the folder, for the file commands. Those that change
     /// them wait while editing: see [`Availability::editing`].
     pub fn can_delete(&self) -> bool {
@@ -573,14 +581,14 @@ impl Viewer {
         })
     }
 
-    /// Asks to delete the photos shown: the one open, or side by side, those of its name.
+    /// Asks to delete the photo open, or side by side or stepping by shot, the photos of its name.
     fn delete_shown(&mut self, cx: &mut Context<Self>) {
         self.act(FileAction::Delete, None, cx);
     }
 
     /// Asks the browser for a file command: on the photo `target` names, which is one of those
-    /// shown, or on the photo open, for a command that takes one photo, and on all the photos
-    /// shown for the others, as Delete does.
+    /// shown, or on the photo open, for a command that takes one photo, and for the others, as
+    /// Delete, on the photo open, or side by side or stepping by shot, on every photo of its name.
     fn act(&mut self, action: FileAction, target: Option<PathBuf>, cx: &mut Context<Self>) {
         if !self.can_delete() {
             return;
@@ -599,14 +607,14 @@ impl Viewer {
             }
             _ => {}
         }
-        let shown: Vec<PathBuf> = self
+        let shot: Vec<PathBuf> = self
             .state
-            .shot()
+            .whole_shot()
             .into_iter()
             .map(Path::to_path_buf)
             .collect();
         let one = target
-            .filter(|target| shown.contains(target))
+            .filter(|target| shot.contains(target))
             .unwrap_or_else(|| self.state.path().to_path_buf());
         let paths = match action {
             FileAction::Copy
@@ -618,7 +626,7 @@ impl Viewer {
             | FileAction::MoveTo
             | FileAction::CopyTo
             | FileAction::Delete
-            | FileAction::ShowInExplorer => shown,
+            | FileAction::ShowInExplorer => shot,
         };
         match action {
             FileAction::Delete => cx.emit(ViewerEvent::Delete(paths)),
@@ -726,14 +734,17 @@ impl Viewer {
     }
 
     /// Takes the folder's entries again, as listed after a refresh. The photo stays while it's
-    /// listed. If it went away, as when the card it's on is taken out, another of its name shown
-    /// with it takes its place. Without one, the viewer says so, and stepping goes on from its
-    /// place.
+    /// listed. If it went away, as when the card it's on is taken out, another of its name takes
+    /// its place, side by side or stepping by shot. Without one, the viewer says so, and stepping
+    /// goes on from its place.
     pub fn update_entries(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
         let was_listed = self.state.position().is_some();
         let was_open = self.state.path().to_path_buf();
+        // Read before the state lets go of the photo's size, which places its picture.
+        let on_screen = self.on_screen();
         self.state.update_entries(entries);
-        if was_listed && self.state.position().is_none() {
+        let listed = self.state.position().is_some();
+        if was_listed && !listed {
             let gone: Vec<PathBuf> = self.shown.iter().map(|photo| photo.path.clone()).collect();
             self.loads.retain(|load| !gone.contains(&load.path));
             self.resize_settle = None;
@@ -741,25 +752,31 @@ impl Viewer {
             self.drag = None;
             self.stale = None;
         }
+        let replaced = listed && self.state.path() != was_open;
         // A photo may have joined those shown, as a JPEG made of them, or left them. Back
         // again, as when the card is put back in, the photo loads from the start.
         self.sync_shown();
+        // Shown alone, the photo that takes the place of the one open wasn't shown: what was on
+        // screen stays there until it has a picture, as through a step.
+        if replaced && !self.state.is_side_by_side() && !self.shown.iter().all(Photo::settled) {
+            self.stale = on_screen;
+        }
         // The photos next to it may be others now, as after sorting.
         self.keep_neighbors();
         self.prune();
         self.await_pictures(cx);
         self.update_loading(cx);
         // Another of its name took the place of the photo open: the browser selects it.
-        if self.state.position().is_some() && self.state.path() != was_open {
+        if replaced {
             cx.emit(ViewerEvent::Showing(self.state.path().to_path_buf()));
         }
         cx.notify();
     }
 
-    /// Takes the folder's entries once photos were deleted from it. Side by side, a photo of the
-    /// name that's left shows as when another leaves it. Once the photos shown are all gone, the
-    /// next photo shows, or the previous one past the last, and the viewer closes when no photo is
-    /// left.
+    /// Takes the folder's entries once photos were deleted from it. Side by side or stepping by
+    /// shot, a photo of the name that's left takes the place of the one open, as when another
+    /// leaves it. Otherwise, once the photos shown are gone, the next photo shows, or the previous
+    /// one past the last, and the viewer closes when no photo is left.
     pub fn deleted(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
         let was_listed = self.state.position().is_some();
         self.update_entries(entries, cx);
@@ -971,6 +988,28 @@ impl Viewer {
     /// Toggles side by side from the toolbar, leaving the keyboard with the viewer.
     fn toggle_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_side_by_side(cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Steps from one name to the next with the photo shown alone, or photo by photo again, as
+    /// Step by Shot does. The photo stays as it is, and photos opened later step the same way.
+    /// Side by side always steps by shot, and editing doesn't step.
+    fn toggle_step_by_shot(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.state.is_side_by_side() {
+            return;
+        }
+        let on = !self.state.is_by_shot();
+        AppSettings::update(cx, |settings| settings.step_by_shot = on);
+        self.state.set_by_shot(on);
+        // The photos next to it are others now, from name to name or from photo to photo.
+        self.keep_neighbors();
+        self.update_loading(cx);
+        cx.notify();
+    }
+
+    /// Toggles Step by Shot from the toolbar, leaving the keyboard with the viewer.
+    fn toggle_step_by_shot_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_step_by_shot(cx);
         window.focus(&self.focus_handle, cx);
     }
 
@@ -2459,6 +2498,19 @@ impl Viewer {
                         )
                         .selected(self.is_side_by_side()),
                     )
+                    // Pressed while stepping by shot, side by side too, which always does.
+                    .child(
+                        tool_button(
+                            "viewer-step-by-shot",
+                            Lucide::Layers,
+                            "Step by Shot",
+                            !editing && !self.is_side_by_side(),
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.toggle_step_by_shot_from_toolbar(window, cx);
+                            }),
+                        )
+                        .selected(self.steps_by_shot()),
+                    )
                     .child(tool_button(
                         "viewer-full-screen",
                         Lucide::Maximize,
@@ -2798,6 +2850,9 @@ impl Render for Viewer {
             }))
             .on_action(cx.listener(|viewer, _: &ToggleSideBySide, _, cx| {
                 viewer.toggle_side_by_side(cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &ToggleStepByShot, _, cx| {
+                viewer.toggle_step_by_shot(cx);
             }))
             .on_action(cx.listener(|viewer, _: &EditPhoto, window, cx| {
                 viewer.edit_command(false, None, window, cx);
