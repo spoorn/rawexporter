@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::{RenderImage, SharedString};
 use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
 use imangoe_core::geometry::{Geometry, gather};
-use imangoe_core::grade::{ChannelOrder, Histogram, Lut, Pipeline, looks};
+use imangoe_core::grade::{ChannelOrder, Edit, Histogram, Lut, Pipeline, looks};
 use imangoe_core::info::image_info;
 use imangoe_core::retouch::{self, Patches, PhotoKey, Retouch};
 use imangoe_core::thumbnail::{preview, thumbnail};
@@ -209,7 +209,7 @@ pub fn graded(
     edited(
         source,
         &Geometry::default(),
-        Some((pipeline, table)),
+        Some((pipeline, table, &[])),
         true,
         scale,
     )
@@ -247,22 +247,61 @@ pub fn retouched(
     })
 }
 
+/// An edit's colors worked out for the screen: its pipeline, its table, and the tables of its
+/// local adjustments, in turn.
+pub struct Grading {
+    pub pipeline: Pipeline,
+    pub table: Lut,
+    pub locals: Vec<Lut>,
+}
+
+impl Grading {
+    /// `edit`'s, a few milliseconds' work for each table.
+    pub fn of(edit: &Edit) -> Self {
+        let pipeline = Pipeline::new(edit);
+        let table = pipeline.lut();
+        let locals = pipeline.local_luts();
+        Self {
+            pipeline,
+            table,
+            locals,
+        }
+    }
+}
+
 /// A copy of `source`, a picture of the whole photo, as an edit shows it, for the screen: the
-/// part `geometry` keeps, turned as it says, then, with `grading`, graded through its table, with
-/// the grain, and the vignette with `vignette`, as they look on a picture `scale` of the photo's
-/// full size, measured from that frame. Its pixels are BGRA, as the source's are. Comes with how
-/// many of its pixels have each level, before the vignette and grain.
+/// part `geometry` keeps, turned as it says, then, with `grading`, a pipeline with its table and
+/// its local adjustments', graded through its table, each local adjustment's mixed in as far as
+/// its area covers each pixel, with the grain, and the vignette with `vignette`, as they look on
+/// a picture `scale` of the photo's full size, measured from that frame. Its pixels are BGRA, as
+/// the source's are. Comes with how many of its pixels have each level, before the vignette and
+/// grain.
 pub fn edited(
     source: &Picture,
     geometry: &Geometry,
-    grading: Option<(&Pipeline, &Lut)>,
+    grading: Option<(&Pipeline, &Lut, &[Lut])>,
     vignette: bool,
     scale: f64,
 ) -> Option<(Picture, Histogram)> {
     let (mut pixels, width, height) = framed_pixels(source, geometry)?;
     let histogram = match grading {
-        Some((pipeline, table)) => {
-            let histogram = table.apply(&mut pixels, ChannelOrder::Bgra);
+        Some((pipeline, table, locals)) => {
+            let histogram = if pipeline.has_locals() {
+                let size = source.image.size(0);
+                let size = (
+                    u32::try_from(size.width.0).ok()?,
+                    u32::try_from(size.height.0).ok()?,
+                );
+                let masks = pipeline.local_masks(size, &geometry.mapping(size));
+                let mixed: Vec<(&Lut, &[f32])> = locals
+                    .iter()
+                    .zip(&masks)
+                    .filter_map(|(table, mask)| Some((table, mask.as_deref()?)))
+                    .collect();
+                table.apply_mixed(&mut pixels, ChannelOrder::Bgra, &mixed)
+            } else {
+                table.apply(&mut pixels, ChannelOrder::Bgra)
+            };
             let (across, down) = (width as usize, height as usize);
             if vignette {
                 pipeline.add_effects(&mut pixels, across, down, ChannelOrder::Bgra, scale);

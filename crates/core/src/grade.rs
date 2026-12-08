@@ -253,6 +253,24 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 }
 
 impl Grade {
+    /// Its Light & Color alone, as a local adjustment takes: Exposure, Contrast, Highlights,
+    /// Shadows, Fade, Temperature, Tint, Vibrance and Saturation, every other setting where it
+    /// starts.
+    pub fn light_and_color(&self) -> Self {
+        Self {
+            exposure: self.exposure,
+            contrast: self.contrast,
+            highlights: self.highlights,
+            shadows: self.shadows,
+            fade: self.fade,
+            temperature: self.temperature,
+            tint: self.tint,
+            vibrance: self.vibrance,
+            saturation: self.saturation,
+            ..Self::default()
+        }
+    }
+
     /// The grade at `amount`, 1 being as it is: each setting moved that far from where it changes
     /// nothing, as far as its slider goes. Curves move toward the straight line, the palette's
     /// pull and mute, the gradient map's amount, and the vignette's and the grain's scale too;

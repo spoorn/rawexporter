@@ -33,7 +33,7 @@ use self::fill::{Fill, PatchMatch};
 pub use self::mask::Coverage;
 pub use self::patches::{PATCHES_KEPT, Patch, PatchKey, Patches};
 use self::pixels::Target;
-use crate::grade::ChannelOrder;
+use crate::grade::{ChannelOrder, Grade};
 use crate::thumbnail::FullPixels;
 
 /// How far a Blur at 100 reaches, as a part of the photo's long side: its Gaussian's σ.
@@ -104,6 +104,12 @@ pub enum Kind {
     /// Made blocks of one color each, on a grid from the photo's top left: `size`, 0 to 100, makes
     /// them from 0.5% of the photo's long side across to 5%.
     Pixelate { size: f32 },
+    /// Light & Color of its own, as the panel's are: its colors are the edit's grades with this
+    /// one after them, its Light & Color alone ([`Grade::light_and_color`]), mixed in while
+    /// grading by how much of each pixel its area covers. It changes no pixel before the grade,
+    /// so the retouches after it make what they would without it. Boxed, as a grade is far
+    /// larger than the others.
+    Adjust(Box<Grade>),
 }
 
 /// A part of a photo: shapes added to it and taken away from it in turn, its edge feathered.
@@ -168,9 +174,14 @@ impl Area {
 }
 
 impl Retouch {
+    /// Whether it changes the photo's pixels before the grade, as all but a local adjustment do.
+    pub fn changes_pixels(&self) -> bool {
+        !matches!(self.kind, Kind::Adjust(_))
+    }
+
     /// Adds what it makes of a photo to `hasher`: its kind and area, not its number.
     fn feed(&self, hasher: &mut impl Hasher) {
-        match self.kind {
+        match &self.kind {
             Kind::Remove { seed } => {
                 0_u8.hash(hasher);
                 seed.hash(hasher);
@@ -183,6 +194,8 @@ impl Retouch {
                 2_u8.hash(hasher);
                 size.to_bits().hash(hasher);
             }
+            // Made of no pixels: see `chain`.
+            Kind::Adjust(_) => 3_u8.hash(hasher),
         }
         self.area.feather.to_bits().hash(hasher);
         self.area.shapes.len().hash(hasher);
@@ -207,13 +220,16 @@ impl Retouch {
 
 /// For each of `retouches`, a number for what it and those before it make of a photo, in turn,
 /// which a Remove's patch is kept by: the same retouches in the same order give the same numbers,
-/// whatever their numbers among the edit's.
+/// whatever their numbers among the edit's. A local adjustment makes nothing of the pixels, so
+/// it changes no number.
 pub fn chain(retouches: &[Retouch]) -> Vec<u64> {
     let mut hasher = DefaultHasher::new();
     retouches
         .iter()
         .map(|retouch| {
-            retouch.feed(&mut hasher);
+            if retouch.changes_pixels() {
+                retouch.feed(&mut hasher);
+            }
             hasher.finish()
         })
         .collect()
@@ -327,6 +343,8 @@ pub fn apply_until_cancelled(
                     pixelate::pixelate(&mut Target::Full(picture), &coverage, (side, side));
                 }
             }
+            // Mixed in while grading.
+            Kind::Adjust(_) => {}
         }
     }
     !cancelled()
@@ -378,6 +396,7 @@ pub fn apply_scaled(
                     pixelate::pixelate(&mut target, &coverage, (side * across, side * down));
                 }
             }
+            Kind::Adjust(_) => {}
         }
     }
 }
@@ -512,6 +531,15 @@ pub(crate) mod tests {
                 kind: Kind::Remove { seed: 2 },
                 area: Area::stroke([[0.4, 0.4], [0.45, 0.42]], 0.003),
             },
+            Retouch {
+                id: 7,
+                kind: Kind::Adjust(Box::new(Grade {
+                    exposure: 0.5,
+                    saturation: -20.0,
+                    ..Grade::default()
+                })),
+                area: square(0.1, 0.1, 0.3, 0.3),
+            },
         ];
         let json = serde_json::to_string(&retouches).unwrap();
         let read: Vec<Retouch> = serde_json::from_str(&json).unwrap();
@@ -553,6 +581,20 @@ pub(crate) mod tests {
         };
         assert_ne!(chain(&[stroke(0.01)]), chain(&[stroke(0.02)]));
         assert_ne!(chain(&[stroke(0.01)]), chain(&[lasso]));
+        // A local adjustment makes nothing of the pixels: a Remove after it makes the same.
+        let adjust = Retouch {
+            id: 3,
+            kind: Kind::Adjust(Box::new(Grade {
+                exposure: 1.0,
+                ..Grade::default()
+            })),
+            area: square(0.0, 0.0, 1.0, 1.0),
+        };
+        assert_eq!(
+            chain(&[adjust.clone(), remove(1)])[1],
+            chain(&[remove(1)])[0]
+        );
+        assert!(!adjust.changes_pixels() && remove(1).changes_pixels());
     }
 
     #[test]

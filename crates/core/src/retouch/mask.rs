@@ -325,6 +325,18 @@ fn cover(row: &mut [f64], start: f64, end: f64, weight: f64) {
 }
 
 impl Coverage {
+    /// How much of the pixel `(x, y)` of the picture it covers: none outside its rectangle.
+    pub fn at(&self, x: u32, y: u32) -> f32 {
+        let bounds = self.bounds;
+        let inside = (bounds.left..bounds.right()).contains(&x)
+            && (bounds.top..bounds.bottom()).contains(&y);
+        if !inside {
+            return 0.0;
+        }
+        let at = (y - bounds.top) as usize * bounds.width as usize + (x - bounds.left) as usize;
+        self.alpha.get(at).copied().unwrap_or(0.0)
+    }
+
     /// A picture of it in one color, as a selection shows: four samples a pixel, `color`'s in the
     /// order given, row by row, the last, its alpha, as much less as the area covers less of the
     /// pixel.

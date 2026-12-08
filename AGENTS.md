@@ -463,6 +463,15 @@ For the explorer, `core` also has:
   every bit it has (its linear light from a table of each 8-bit or 16-bit
   level's), then the vignette and grain worked out exactly, measured from the
   frame, then over white where it isn't opaque, rounded to 8 bits once.
+  `Pipeline::new` takes in the edit's local adjustments too (`Local`, none
+  for one that changes nothing): each the edit's grades with its own Light &
+  Color after them, mixed in over its area. `render` draws each area on the
+  whole upright picture and reads it through the same `Mapping` as the
+  pixels, working out a local's colors only where its area covers some of
+  the pixel. On screen, `local_luts` gives their tables, `local_masks` their
+  areas in the frame, read through the mapping, and `Lut::apply_mixed` grades
+  through the edit's table, mixing each local's in by its mask, rounding
+  once, within a level of `render`.
   `add_grain` adds the grain alone, for a picture of the whole photo while the
   crop is chosen, and `adds_vignette` and `adds_grain` say whether it has
   either. `Histogram::of` counts a picture as it
@@ -498,14 +507,17 @@ For the explorer, `core` also has:
   the `Patches` too, the app's shared ones. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
-- `crates/core/src/retouch.rs` and `retouch/`: retouching, which the app
-  shows and saves but has no tools for yet (the plan "Retouch tools in edit
-  mode" in the project's knowledge). A `Retouch` is a change to part of the
-  photo, made before its colors are graded: a `Kind` (`Remove { seed }`,
-  filled from around it;
+- `crates/core/src/retouch.rs` and `retouch/`: retouching, which edit mode's
+  retouch tools make (the plan "Retouch tools in edit mode" in the project's
+  knowledge). A `Retouch` is a change to part of the photo, made before its
+  colors are graded: a `Kind` (`Remove { seed }`, filled from around it;
   `Blur { amount }`, 0 to 100, its σ up to 2% of the photo's long side,
   `blur_sigma`; `Pixelate { size }`, blocks from 0.5% to 5% of the long side,
-  `block_side`), and an `Area`: `Shape`s added or taken away in turn (`Op`),
+  `block_side`; or `Adjust`, a local adjustment, a boxed `Grade` whose Light
+  & Color alone (`Grade::light_and_color`) the pipeline mixes in while
+  grading, which changes no pixel before that, `changes_pixels`, so `apply`
+  and `apply_scaled` pass it by and `chain` leaves it out), and an `Area`:
+  `Shape`s added or taken away in turn (`Op`),
   a `Shape::Lasso` or a `Shape::Stroke`, what a round brush of a `radius`, a
   part of the long side, paints through its points (`Area::stroke`),
   their points (`Shape::points`) an `Arc` shared through the edit's history
@@ -522,8 +534,8 @@ For the explorer, `core` also has:
   (the larger) and taken away (the smaller) in turn, then feathered by
   blurring the coverage; `Coverage::hole` is every pixel it covers at all,
   grown by an exact Euclidean distance, for a Remove, `painted` a picture of
-  it in one color, as a selection shows, and `share_of` how much of a
-  picture it covers. `blur.rs` blurs by three
+  it in one color, as a selection shows, `share_of` how much of a picture it
+  covers, and `at` how much of a pixel. `blur.rs` blurs by three
   box blurs, running sums across then down, the widths as Kovesi chose them,
   the area grown by their reach read and mixed back by the coverage;
   `pixelate.rs` puts blocks on a grid from the photo's top left, a smaller
@@ -815,7 +827,10 @@ in `crates/app/src/viewer/`:
   thumbnails are, and `framed` the part kept alone. `retouched` makes a copy
   of a picture of the whole photo, upright, with an edit's retouches made of
   it (`core::retouch::apply_scaled`), a Remove's patch as the shared
-  `Patches` keep it, which `edited` then turns, crops and grades.
+  `Patches` keep it, which `edited` then turns, crops and grades, through a
+  `Grading`: an edit's pipeline, its table and its local adjustments'
+  tables (`Grading::of`), each local's mixed in by its area's mask in the
+  frame (`Pipeline::local_masks`, `Lut::apply_mixed`).
   `histogram` counts a picture as it is, and `look_grades` works out each
   built-in look with its table once a session, for the looks' thumbnails.
 - `fills.rs`: the fills of an edit's Removes, for the photos shown. A
@@ -902,8 +917,12 @@ in `crates/app/src/viewer/`:
   retouch of the history has), deleted (`remove_retouch`), filled again from
   another seed (`refill`), and its settings moved as a slider does
   (`set_retouch` by `RetouchControl`, 0 to 100, a Feather of `feather_of`:
-  σ up to 1% of the long side); `retouch_label` names it in the panel's
-  list, as `Blur 40`, and `FEATHER_START`, `BLUR_START` and `PIXELATE_START`
+  σ up to 1% of the long side); a local adjustment's Light & Color move as
+  the panel's do, on their steps (`set_adjust`, `adjust_value`,
+  `light_and_color`), each a step named for it once committed, as `Undo
+  Adjust Exposure` (`Touched::Adjusted`); `retouch_label` names it in the
+  panel's list, as `Blur 40` or `Adjust`, and `FEATHER_START`, `BLUR_START`
+  and `PIXELATE_START`
   are where a selection's Feather, a Blur's Amount and a Pixelate's Size
   start. The Lasso, the Brush and Heal are `Tool`s too, retouch tools
   (`Tool::retouches`, the last two with a brush, `brushes`, each with its
@@ -1031,11 +1050,15 @@ in `crates/app/src/viewer/`:
   that deletes it (`("retouch-delete", id)`), which a click picks
   (`picked_retouch`), showing its settings (`retouch-settings`): a Blur's
   Amount or a Pixelate's Size, and its Feather, or for a Remove, Fill again
-  (`retouch-refill`). Their sliders are a `RetouchSlider` each
-  (`("retouch-slider", index)`), moving the edit at once and committing it
-  once let go (`retouch_slid`). A retouch the viewer adds is picked
-  (`add_retouch`). Each section's header is an element of the panel's
-  (`render_section_title`, `("edit-section", index)`): its title with a dot
+  (`retouch-refill`), or for a local adjustment, Light & Color's sliders
+  (`adjust-settings`, `("adjust-slider", index)` and
+  `("adjust-slider-bar", index)` by the `Control`'s index, `adjust_slid`,
+  drawn as the others are, `slider_row`). Their sliders are a
+  `RetouchSlider` each (`("retouch-slider", index)`), moving the edit at
+  once and committing it once let go (`retouch_slid`). A retouch the viewer
+  adds is picked (`add_retouch`). Each section's header is an element of the
+  panel's (`render_section_title`, `("edit-section", index)`): its title with
+  a dot
   while it changes the photo, closed, its summary (`render_summary`,
   `("edit-section-summary", index)`), and while it isn't where it starts, a
   reset button (`("edit-section-reset", index)`) whose click stops there, so
@@ -1183,8 +1206,10 @@ dragged makes nothing. While the original shows, it's the photo's own colors
 in the edit's frame (`EditKey::original`), so the zoom and the part in view
 stay: those pictures are made first, then the edit's, which are kept, to
 show again at once. A photo that can't be shown isn't graded. The edit's
-`Pipeline` and table are worked out once a version of its colors
-(`worked_out`). `edited_picture` draws each photo's sharpest made for what
+`Pipeline` and tables are worked out once a version of its colors and
+retouches (`worked_out`, a `pictures::Grading`), and with a local
+adjustment, though the edit's own colors change nothing, as it's graded in.
+`edited_picture` draws each photo's sharpest made for what
 the photo shows now, by the side of the picture it was made of, or else its
 newest made in the same frame, graded or not as now, so the last grade stays
 on screen; the photo as it is while the edit changes nothing, or the
@@ -1200,11 +1225,13 @@ of the part a crop keeps, goes to the panel, for Curves, the newest
 version's (`histogram_of`), never the original's shown in its place; while
 the edit changes nothing, that picture is counted as it is
 (`count_histogram`).
-With retouches, a picture is made of the photo's picture with them made
-first (`pictures::retouched`), once the photo's size and file are known, and
-kept (`Retouched`) for the same retouches and patches; the original shows
-without them. The patches of Removes' fills are a global the viewer shares
-with Save as JPEG and Copy (`SharedPatches`, from `patches`).
+With retouches that change pixels, a picture is made of the photo's picture
+with them made first (`pictures::retouched`), once the photo's size and file
+are known, and kept (`Retouched`) for the same retouches, by what they make
+of the photo (`retouch::chain`'s last), so a local adjustment's slider grades
+again without making them again, and for the same patches; the original
+shows without them. The patches of Removes' fills are a global the viewer
+shares with Save as JPEG and Copy (`SharedPatches`, from `patches`).
 `update_fills`, run with `update_grading`, starts a fill (`start_fill`) for
 each photo shown that has none under way, of its newest Remove whose patch
 isn't kept, and drops those no longer wanted: their Removes gone, or making
@@ -1250,9 +1277,11 @@ is kept (`selected_on`) for the action bar, which then shows beside the
 selection, as far out as its strokes reach, under it or over it, inside
 the pane (`render_action_bar`,
 `retouch-bar`): Remove (`retouch-remove`), Blur (`retouch-blur`), Pixelate
-(`retouch-pixelate`), which make a retouch of the selection with the tools'
-Feather and drop it (`retouch_selection`, as Remove Selection, Blur
-Selection and Pixelate Selection do), and a button that drops it
+(`retouch-pixelate`) and Adjust (`retouch-adjust`, a local adjustment that
+changes nothing yet, picked so the panel shows its sliders), which make a
+retouch of the selection with the tools' Feather and drop it
+(`retouch_selection`, as Remove Selection, Blur Selection, Pixelate
+Selection and Adjust Selection do), and a button that drops it
 (`retouch-close`, `drop_selection`). A Remove of more than `LARGE_REMOVE`
 (15%) of the photo is made, and a notification says it fills better in
 parts (`tell_large_remove`). Esc lets go of the lasso being drawn, drops
@@ -1328,10 +1357,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   Heal (J, `UseHeal`), the same, Rotate Left and Right (Ctrl+[ and Ctrl+]),
   Flip
   Horizontal and Vertical, Apply Crop, Cancel Crop, Swap Crop Orientation (X)
-  and Reset Crop, a Selection submenu of Remove, Blur, Pixelate and Drop
-  (`RemoveSelection`, `BlurSelection`, `PixelateSelection`,
-  `DropSelection`), and a Brush Size submenu of Smaller (`[`,
-  `SmallerBrush`) and Larger (`]`, `LargerBrush`), in `Retouching`;
+  and Reset Crop, a Selection submenu of Remove, Blur, Pixelate, Adjust and
+  Drop (`RemoveSelection`, `BlurSelection`, `PixelateSelection`,
+  `AdjustSelection`, `DropSelection`), and a Brush Size submenu of Smaller
+  (`[`, `SmallerBrush`) and Larger (`]`, `LargerBrush`), in `Retouching`;
   `Availability::lasso`, `brush`, `heal` and `selection` say what they can
   do. Crop is in the viewer's right-click menu too. `FileAction`
   names the file commands, for the viewer's menu, which runs them on a photo
@@ -3256,7 +3285,11 @@ entries stay until trimmed; say so, or clean up only what the check added.
   `draw_lasso` too, and a Heal through `click_at`, on a grey picture with a
   red dot in its middle (`grey_with_dot`); `press_times` presses `[` or `]`
   over and over. `viewer/selection.rs` tests the selection without a window,
-  and core's `mask.rs` a stroke's capsules, dot and cut.
+  and core's `mask.rs` a stroke's capsules, dot and cut. A local adjustment's
+  slider is clicked near its end (`("adjust-slider-bar", index)`), and core's
+  `pipeline.rs` tests one inside and outside its area, its feather between,
+  the screen's tables within a level of `render`, and with the photo turned
+  and cropped.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

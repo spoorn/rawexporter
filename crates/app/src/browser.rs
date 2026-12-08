@@ -10458,7 +10458,7 @@ mod tests {
         assert!(shows("retouch-bar", window, cx));
         assert_eq!(
             submenu("Tools", "Selection", cx),
-            ["Remove", "Blur", "Pixelate", "Drop"]
+            ["Remove", "Blur", "Pixelate", "Adjust", "Drop"]
         );
         act(window, cx, |window, cx| window.click("retouch-remove", cx));
 
@@ -10712,6 +10712,55 @@ mod tests {
             retouch::Shape::Stroke { points, .. } if points.len() == 1
         ));
         assert_eq!(menu("Edit", cx)[0], "Undo Remove");
+    }
+
+    #[gpui_kit::test]
+    fn an_adjustment_brightens_only_its_area_on_screen_and_in_the_jpeg(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        RgbImage::from_pixel(300, 200, Rgb([100, 100, 100]))
+            .save(dir.path().join("a.png"))
+            .unwrap();
+        init(cx);
+        let (window, browser) = open_window_sized(dir.path(), None, EDITING_WINDOW, cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.1, 0.45), Modifiers::default(), window, cx);
+
+        // Adjust gives it Light & Color of its own, picked, its sliders showing.
+        act(window, cx, |window, cx| window.click("retouch-adjust", cx));
+        assert!(shows("adjust-settings", window, cx));
+        assert_eq!(says(("retouch-row", 1_u64), window, cx), "Adjust");
+        assert_eq!(menu("Edit", cx)[0], "Undo Adjust");
+        // Its Exposure, toward its highest.
+        let bar = bounds_of(("adjust-slider-bar", Control::Exposure.index()), window, cx);
+        click_at(point(bar.right() - px(4.), bar.center().y), 1, window, cx);
+
+        assert_eq!(menu("Edit", cx)[0], "Undo Adjust Exposure");
+        let adjusted = drawn(&browser, cx);
+        let inside = pixel_at(&adjusted, 75, 50);
+        let outside = pixel_at(&adjusted, 240, 160);
+        assert!(inside[0] > 160, "brighter inside: {inside:?}");
+        assert_eq!(outside, [100, 100, 100], "as it was outside");
+        assert!(
+            !adjustments(&browser, cx).changes_colors(),
+            "the edit's colors stay"
+        );
+
+        // The JPEG has it as the screen does.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let saved = image::open(dir.path().join("a edit.jpg"))
+            .unwrap()
+            .to_rgb8();
+        let [r, g, b] = saved.get_pixel(75, 50).0;
+        assert!(
+            r.abs_diff(inside[0]) <= 3 && g.abs_diff(inside[1]) <= 3 && b.abs_diff(inside[2]) <= 3
+        );
+        let [r, ..] = saved.get_pixel(240, 160).0;
+        assert!(r.abs_diff(100) <= 2, "{r}");
     }
 
     #[gpui_kit::test]

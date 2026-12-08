@@ -1,4 +1,5 @@
-//! An edit worked out: its grades as stages a color goes through in turn, then its vignette and
+//! An edit worked out: its grades as stages a color goes through in turn, its local adjustments,
+//! each the edit's grades with its own after them, mixed in over its area, then its vignette and
 //! grain.
 
 use std::sync::LazyLock;
@@ -8,7 +9,8 @@ use super::effects::{self, Effects, Shading, exact_level, exact_light};
 use super::lut::{ChannelOrder, LUT_SIZE, Lut};
 use super::stage::Stage;
 use super::{Edit, Grade, in_parallel};
-use crate::geometry::Geometry;
+use crate::geometry::{Geometry, Mapping};
+use crate::retouch::{Area, Coverage, Kind};
 use crate::thumbnail::FullPixels;
 
 /// The linear light of each level an 8-bit channel has: what the first stage starts from.
@@ -27,14 +29,45 @@ static DECODED_16: LazyLock<Vec<f64>> = LazyLock::new(|| {
 pub struct Pipeline {
     /// The grades that change colors, in order.
     stages: Vec<Stage>,
+    /// The local adjustments that change colors, in turn.
+    locals: Vec<Local>,
     /// The vignette and grain, after the colors.
     effects: Effects,
 }
 
+/// A local adjustment worked out: its area, and the stages its colors go through, the edit's
+/// grades with its own after them.
+struct Local {
+    area: Area,
+    stages: Vec<Stage>,
+}
+
 impl Pipeline {
-    /// What `edit` does: the look at its amount, then the panel's settings.
+    /// What `edit` does: the look at its amount, then the panel's settings, and over each local
+    /// adjustment's area, those with its own after them.
     pub fn new(edit: &Edit) -> Self {
-        Self::of(&edit.grades())
+        let grades = edit.grades();
+        let mut pipeline = Self::of(&grades);
+        pipeline.locals = edit
+            .retouches
+            .iter()
+            .filter_map(|retouch| {
+                let Kind::Adjust(grade) = &retouch.kind else {
+                    return None;
+                };
+                let own = grade.light_and_color();
+                if Stage::new(&own).is_identity() {
+                    return None;
+                }
+                let mut all = grades.clone();
+                all.push(own);
+                Some(Local {
+                    area: retouch.area.clone(),
+                    stages: Self::of(&all).stages,
+                })
+            })
+            .collect();
+        pipeline
     }
 
     /// What `grades` do one after the other. Their vignettes and grains add up, as far as the
@@ -57,6 +90,7 @@ impl Pipeline {
         let grain: f32 = grades.iter().map(|grade| grade.grain.amount).sum();
         Self {
             stages,
+            locals: Vec::new(),
             effects: Effects {
                 vignette: f64::from(vignette.clamp(-100.0, 100.0)) / 100.0,
                 size: shape(|grade| grade.vignette.size),
@@ -89,43 +123,75 @@ impl Pipeline {
 
     /// What the display color `rgb`, each channel 0 to 1, becomes.
     pub fn color(&self, rgb: [f64; 3]) -> [f64; 3] {
-        self.stages
-            .iter()
-            .fold(rgb, |rgb, stage| stage.grade(rgb.map(decode)))
+        through(&self.stages, rgb)
     }
 
     /// What the display color `rgb` becomes, each channel 0 to 1, given its linear light, as
     /// [`Pipeline::color`] works it out.
     fn color_of(&self, rgb: [f64; 3], light: [f64; 3]) -> [f64; 3] {
-        let Some((first, rest)) = self.stages.split_first() else {
-            return rgb;
-        };
-        rest.iter().fold(first.grade(light), |rgb, stage| {
-            stage.grade(rgb.map(decode))
-        })
+        through_light(&self.stages, rgb, light)
     }
 
     /// Its colors as a lookup table, for grading a picture quickly. A table is a few
     /// milliseconds' work, on up to eight threads.
     pub fn lut(&self) -> Lut {
-        let size = LUT_SIZE;
-        let levels: Vec<f64> = (0..size).map(|i| i as f64 / (size - 1) as f64).collect();
-        let mut data = vec![0.0_f32; size * size * size * 3];
-        in_parallel(&mut data, size * size * 3, |first, run| {
-            for (red, slice) in (first..).zip(run.chunks_exact_mut(size * size * 3)) {
-                let mut at = 0;
-                for &green in &levels {
-                    for &blue in &levels {
-                        let graded = self.color([levels[red], green, blue]);
-                        for channel in graded {
-                            slice[at] = (channel * 255.0) as f32;
-                            at += 1;
+        table_of(&self.stages)
+    }
+
+    /// Whether it has local adjustments that change colors, which [`Pipeline::local_luts`] and
+    /// [`Pipeline::local_masks`] give for the screen.
+    pub fn has_locals(&self) -> bool {
+        !self.locals.is_empty()
+    }
+
+    /// The colors of each local adjustment as a lookup table, in turn, as [`Pipeline::lut`] gives
+    /// the edit's.
+    pub fn local_luts(&self) -> Vec<Lut> {
+        self.locals
+            .iter()
+            .map(|local| table_of(&local.stages))
+            .collect()
+    }
+
+    /// How much of each pixel of the frame `mapping` makes of a picture `size` of the whole photo,
+    /// upright, each local adjustment's area covers, in turn: a mask of the frame's size, row by
+    /// row, or none for one that covers none of it. For [`Lut::apply_mixed`]. Uses up to a thread
+    /// per core for a large frame.
+    pub fn local_masks(&self, size: (u32, u32), mapping: &Mapping) -> Vec<Option<Vec<f32>>> {
+        let (width, height) = mapping.size();
+        let width = width as usize;
+        self.locals
+            .iter()
+            .map(|local| {
+                let coverage = local.area.mask(size.0, size.1)?;
+                let mut mask = vec![0.0_f32; width * height as usize];
+                if width == 0 {
+                    return Some(mask);
+                }
+                in_parallel(&mut mask, width, |first_row, rows| {
+                    for (y, row) in (first_row..).zip(rows.chunks_exact_mut(width)) {
+                        let y = y as u32;
+                        let covered = |at: usize| {
+                            let across = size.0.max(1) as usize;
+                            coverage.at((at % across) as u32, (at / across) as u32)
+                        };
+                        match mapping.run(y) {
+                            Some(start) => {
+                                for (x, covering) in row.iter_mut().enumerate() {
+                                    *covering = covered(start + x);
+                                }
+                            }
+                            None => {
+                                for (covering, at) in row.iter_mut().zip(mapping.row(y)) {
+                                    *covering = covered(at);
+                                }
+                            }
                         }
                     }
-                }
-            }
-        });
-        Lut { size, data }
+                });
+                Some(mask)
+            })
+            .collect()
     }
 
     /// `picture`, a photo's full picture, as this grades it in the frame `geometry` makes of it,
@@ -143,6 +209,18 @@ impl Pipeline {
             return rgb;
         }
         let shaded = self.effects.add_anything();
+        // Each local adjustment's area on the whole picture, upright, read through the same
+        // mapping as the pixels.
+        let size = picture.dimensions();
+        let locals: Vec<(&[Stage], Coverage)> = self
+            .locals
+            .iter()
+            .filter_map(|local| Some((local.stages.as_slice(), local.area.mask(size.0, size.1)?)))
+            .collect();
+        let locals = Locals {
+            locals: &locals,
+            across: size.0,
+        };
         in_parallel(&mut rgb, width * 3, |first_row, rows| {
             let mut shading = shaded.then(|| Shading::new(&self.effects, width, height, 1.0));
             for (y, line) in (first_row..).zip(rows.chunks_exact_mut(width * 3)) {
@@ -164,11 +242,13 @@ impl Pipeline {
                         match mapping.run(y) {
                             Some(start) => {
                                 let run = raw[start * 4..][..width * 4].chunks_exact(4);
-                                self.render_row(out, run.map(pixel), row.as_ref());
+                                let each = (start..).zip(run.map(pixel));
+                                self.render_row(out, each, row.as_ref(), &locals);
                             }
                             None => {
-                                let each = mapping.row(y).map(|at| pixel(&raw[at * 4..][..4]));
-                                self.render_row(out, each, row.as_ref());
+                                let each =
+                                    mapping.row(y).map(|at| (at, pixel(&raw[at * 4..][..4])));
+                                self.render_row(out, each, row.as_ref(), &locals);
                             }
                         }
                     }
@@ -185,11 +265,13 @@ impl Pipeline {
                         match mapping.run(y) {
                             Some(start) => {
                                 let run = raw[start * 3..][..width * 3].chunks_exact(3);
-                                self.render_row(out, run.map(pixel), row.as_ref());
+                                let each = (start..).zip(run.map(pixel));
+                                self.render_row(out, each, row.as_ref(), &locals);
                             }
                             None => {
-                                let each = mapping.row(y).map(|at| pixel(&raw[at * 3..][..3]));
-                                self.render_row(out, each, row.as_ref());
+                                let each =
+                                    mapping.row(y).map(|at| (at, pixel(&raw[at * 3..][..3])));
+                                self.render_row(out, each, row.as_ref(), &locals);
                             }
                         }
                     }
@@ -207,11 +289,13 @@ impl Pipeline {
                         match mapping.run(y) {
                             Some(start) => {
                                 let run = raw[start * 4..][..width * 4].chunks_exact(4);
-                                self.render_row(out, run.map(pixel), row.as_ref());
+                                let each = (start..).zip(run.map(pixel));
+                                self.render_row(out, each, row.as_ref(), &locals);
                             }
                             None => {
-                                let each = mapping.row(y).map(|at| pixel(&raw[at * 4..][..4]));
-                                self.render_row(out, each, row.as_ref());
+                                let each =
+                                    mapping.row(y).map(|at| (at, pixel(&raw[at * 4..][..4])));
+                                self.render_row(out, each, row.as_ref(), &locals);
                             }
                         }
                     }
@@ -221,17 +305,31 @@ impl Pipeline {
         rgb
     }
 
-    /// [`Pipeline::render`] for a row: `pixels` gives each pixel's display color and linear
-    /// light, each channel 0 to 1, and its alpha, and `out` takes it, graded, shaded as `shading`
-    /// says, over white and rounded.
+    /// [`Pipeline::render`] for a row: `pixels` gives each pixel's place in the picture, its
+    /// display color and linear light, each channel 0 to 1, and its alpha, and `out` takes it,
+    /// graded, the colors of each of `locals` mixed in as far as its area covers it, worked out
+    /// only where it does, shaded as `shading` says, over white and rounded.
     fn render_row<'a>(
         &self,
         out: impl Iterator<Item = &'a mut [u8]>,
-        pixels: impl Iterator<Item = ([f64; 3], [f64; 3], f64)>,
+        pixels: impl Iterator<Item = (usize, ([f64; 3], [f64; 3], f64))>,
         shading: Option<&effects::Row<'_>>,
+        locals: &Locals<'_>,
     ) {
-        for (x, (out, (rgb, light, alpha))) in out.zip(pixels).enumerate() {
-            let mut levels = self.color_of(rgb, light).map(|channel| channel * 255.0);
+        for (x, (out, (at, (rgb, light, alpha)))) in out.zip(pixels).enumerate() {
+            let mut color = self.color_of(rgb, light);
+            if !locals.locals.is_empty() {
+                let across = locals.across.max(1) as usize;
+                let (x, y) = ((at % across) as u32, (at / across) as u32);
+                for (stages, coverage) in locals.locals {
+                    let covered = f64::from(coverage.at(x, y));
+                    if covered > 0.0 {
+                        let local = through_light(stages, rgb, light);
+                        color = mix(color, local, covered);
+                    }
+                }
+            }
+            let mut levels = color.map(|channel| channel * 255.0);
             if let Some(shading) = shading {
                 levels = shading.shade(x, levels, exact_light, exact_level);
             }
@@ -276,12 +374,67 @@ impl Pipeline {
     }
 }
 
+/// The local adjustments [`Pipeline::render`] mixes in: each its stages and its area on the
+/// picture, which is `across` pixels wide.
+struct Locals<'a> {
+    locals: &'a [(&'a [Stage], Coverage)],
+    across: u32,
+}
+
+/// What the display color `rgb`, each channel 0 to 1, becomes through `stages`, in turn.
+fn through(stages: &[Stage], rgb: [f64; 3]) -> [f64; 3] {
+    stages
+        .iter()
+        .fold(rgb, |rgb, stage| stage.grade(rgb.map(decode)))
+}
+
+/// What the display color `rgb` becomes through `stages`, given its linear light, as [`through`]
+/// works it out.
+fn through_light(stages: &[Stage], rgb: [f64; 3], light: [f64; 3]) -> [f64; 3] {
+    let Some((first, rest)) = stages.split_first() else {
+        return rgb;
+    };
+    rest.iter().fold(first.grade(light), |rgb, stage| {
+        stage.grade(rgb.map(decode))
+    })
+}
+
+/// `from`, moved toward `to` as far as `amount`, 0 to 1, says.
+fn mix(from: [f64; 3], to: [f64; 3], amount: f64) -> [f64; 3] {
+    std::array::from_fn(|channel| from[channel] + (to[channel] - from[channel]) * amount)
+}
+
+/// What `stages` do to the colors as a lookup table, a few milliseconds' work, on up to eight
+/// threads.
+fn table_of(stages: &[Stage]) -> Lut {
+    let size = LUT_SIZE;
+    let levels: Vec<f64> = (0..size).map(|i| i as f64 / (size - 1) as f64).collect();
+    let mut data = vec![0.0_f32; size * size * size * 3];
+    in_parallel(&mut data, size * size * 3, |first, run| {
+        for (red, slice) in (first..).zip(run.chunks_exact_mut(size * size * 3)) {
+            let mut at = 0;
+            for &green in &levels {
+                for &blue in &levels {
+                    let graded = through(stages, [levels[red], green, blue]);
+                    for channel in graded {
+                        slice[at] = (channel * 255.0) as f32;
+                        at += 1;
+                    }
+                }
+            }
+        }
+    });
+    Lut { size, data }
+}
+
 #[cfg(test)]
 mod tests {
     use image::{Rgb, Rgba, RgbaImage};
 
     use super::*;
+    use crate::geometry::{Crop, Turn};
     use crate::grade::{Grain, Histogram, Vignette, looks};
+    use crate::retouch::Retouch;
     use crate::thumbnail::{Rgb16Image, Rgba16Image};
 
     /// A few thousand colors, the same every time.
@@ -312,6 +465,132 @@ mod tests {
             .chunks_exact(4)
             .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
             .collect()
+    }
+
+    /// A grey picture `width` by `height`, 8 bits a channel.
+    fn grey(width: u32, height: u32) -> FullPixels {
+        FullPixels::Rgba8(RgbaImage::from_pixel(
+            width,
+            height,
+            Rgba([128, 128, 128, 255]),
+        ))
+    }
+
+    /// An edit of nothing but a local adjustment, one stop brighter, over `area`.
+    fn brighter_over(area: Area) -> Edit {
+        let brighter = Grade {
+            exposure: 1.0,
+            ..Grade::default()
+        };
+        Edit {
+            retouches: vec![Retouch {
+                id: 1,
+                kind: Kind::Adjust(Box::new(brighter)),
+                area,
+            }],
+            ..Edit::default()
+        }
+    }
+
+    /// `pixels`, RGBA, graded on screen by `pipeline` in the frame `geometry` makes of a picture
+    /// `size`: gathered, then through its tables, each local's mixed in by its mask. RGB.
+    fn on_screen(
+        pipeline: &Pipeline,
+        pixels: &[u8],
+        size: (u32, u32),
+        geometry: &Geometry,
+    ) -> Vec<u8> {
+        let mapping = geometry.mapping(size);
+        let mut framed = crate::geometry::gather(pixels, 4, &mapping);
+        let table = pipeline.lut();
+        let tables = pipeline.local_luts();
+        let masks = pipeline.local_masks(size, &mapping);
+        let locals: Vec<(&Lut, &[f32])> = tables
+            .iter()
+            .zip(&masks)
+            .filter_map(|(table, mask)| Some((table, mask.as_deref()?)))
+            .collect();
+        table.apply_mixed(&mut framed, ChannelOrder::Rgba, &locals);
+        rgb_of(&framed)
+    }
+
+    #[test]
+    fn a_local_adjustment_grades_its_area_alone_its_feather_between() {
+        let mut area = Area::lasso([[0.2, 0.2], [0.6, 0.2], [0.6, 0.6], [0.2, 0.6]]);
+        area.feather = 0.02;
+        let pipeline = Pipeline::new(&brighter_over(area));
+        assert!(pipeline.has_locals());
+        assert!(!pipeline.changes_colors(), "the edit's own colors stay");
+        let picture = grey(100, 100);
+
+        let rendered = pipeline.render(&picture, &Geometry::default());
+
+        let at = |x: usize, y: usize| rendered[(y * 100 + x) * 3];
+        let brighter = Pipeline::of(&[Grade {
+            exposure: 1.0,
+            ..Grade::default()
+        }])
+        .render(&picture, &Geometry::default());
+        assert_eq!(at(40, 40), brighter[0], "inside, its colors");
+        assert_eq!(at(80, 80), 128, "outside, the edit's");
+        let edge = at(60, 40);
+        assert!(
+            edge > 128 && edge < at(40, 40),
+            "the feather between: {edge}"
+        );
+        // The screen's tables come within a level of it.
+        let FullPixels::Rgba8(image) = &picture else {
+            unreachable!()
+        };
+        let screen = on_screen(&pipeline, image.as_raw(), (100, 100), &Geometry::default());
+        for (shown, saved) in screen.iter().zip(&rendered) {
+            assert!(shown.abs_diff(*saved) <= 1, "{shown} against {saved}");
+        }
+        // An adjustment that changes nothing is none.
+        let nothing = Edit {
+            retouches: vec![Retouch {
+                id: 1,
+                kind: Kind::Adjust(Box::default()),
+                area: Area::lasso([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+            }],
+            ..Edit::default()
+        };
+        assert!(!Pipeline::new(&nothing).has_locals());
+    }
+
+    #[test]
+    fn a_local_adjustment_stays_on_its_part_of_the_photo_turned_and_cropped() {
+        // Over the photo's left half, which a quarter turn clockwise makes the frame's top.
+        let left = Area::lasso([[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]);
+        let pipeline = Pipeline::new(&brighter_over(left));
+        let geometry = Geometry {
+            turn: Turn::new(1, false),
+            crop: Crop {
+                left: 0.0,
+                top: 0.0,
+                right: 1.0,
+                bottom: 0.75,
+            },
+        };
+        let picture = grey(100, 60);
+
+        let rendered = pipeline.render(&picture, &geometry);
+
+        assert_eq!(geometry.frame((100, 60)), (60, 75));
+        let at = |x: usize, y: usize| rendered[(y * 60 + x) * 3];
+        assert!(
+            at(30, 20) > 150,
+            "the left half, turned to the top: {}",
+            at(30, 20)
+        );
+        assert_eq!(at(30, 70), 128, "the right half, below it");
+        let FullPixels::Rgba8(image) = &picture else {
+            unreachable!()
+        };
+        let screen = on_screen(&pipeline, image.as_raw(), (100, 60), &geometry);
+        for (shown, saved) in screen.iter().zip(&rendered) {
+            assert!(shown.abs_diff(*saved) <= 1, "{shown} against {saved}");
+        }
     }
 
     #[test]

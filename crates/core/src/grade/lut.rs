@@ -107,8 +107,52 @@ impl Lut {
         histogram
     }
 
+    /// Grades `pixels`, in `order`, in place, as [`Lut::apply`] does, mixing in the colors each of
+    /// `locals` gives, a local adjustment's table with how much of each pixel its area covers, a
+    /// mask as long as the pixels, in turn: worked out only where it covers some, and rounded once.
+    /// Says how many of the graded pixels have each level.
+    pub fn apply_mixed(
+        &self,
+        pixels: &mut [u8],
+        order: ChannelOrder,
+        locals: &[(&Lut, &[f32])],
+    ) -> Histogram {
+        let parts = in_parallel(pixels, 4, |first, run| {
+            let mut histogram = Histogram::default();
+            for (index, pixel) in (first..).zip(run.chunks_exact_mut(4)) {
+                let rgb = order.offsets().map(|offset| pixel[offset]);
+                let mut levels = self.levels_of(rgb);
+                for (table, mask) in locals {
+                    let covered = mask.get(index).copied().unwrap_or(0.0);
+                    if covered > 0.0 {
+                        let local = table.levels_of(rgb);
+                        levels = std::array::from_fn(|channel| {
+                            levels[channel] + (local[channel] - levels[channel]) * covered
+                        });
+                    }
+                }
+                let graded = levels.map(|level| (level + 0.5) as u8);
+                for (offset, value) in order.offsets().into_iter().zip(graded) {
+                    pixel[offset] = value;
+                }
+                histogram.count(graded);
+            }
+            histogram
+        });
+        let mut histogram = Histogram::default();
+        for part in &parts {
+            histogram.add(part);
+        }
+        histogram
+    }
+
     /// What the color `rgb` becomes.
     pub(super) fn color_of(&self, rgb: [u8; 3]) -> [u8; 3] {
+        self.levels_of(rgb).map(|level| (level + 0.5) as u8)
+    }
+
+    /// What the color `rgb` becomes, each channel 0 to 255, not yet rounded.
+    fn levels_of(&self, rgb: [u8; 3]) -> [f32; 3] {
         let size = self.size;
         let scale = (size - 1) as f32 / 255.0;
         let [fr0, fg0, fb0] = rgb.map(|channel| f32::from(channel) * scale);
@@ -137,11 +181,10 @@ impl Lut {
         };
         let data = &self.data;
         [0, 1, 2].map(|c| {
-            let value = weights[0] * data[c000 + c]
+            weights[0] * data[c000 + c]
                 + weights[1] * data[ca + c]
                 + weights[2] * data[cb + c]
-                + weights[3] * data[c111 + c];
-            (value + 0.5) as u8
+                + weights[3] * data[c111 + c]
         })
     }
 }

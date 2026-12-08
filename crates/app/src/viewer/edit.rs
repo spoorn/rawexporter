@@ -1007,6 +1007,7 @@ enum RetouchName {
     Remove,
     Blur,
     Pixelate,
+    Adjust,
 }
 
 impl RetouchName {
@@ -1015,6 +1016,7 @@ impl RetouchName {
             Kind::Remove { .. } => Self::Remove,
             Kind::Blur { .. } => Self::Blur,
             Kind::Pixelate { .. } => Self::Pixelate,
+            Kind::Adjust(_) => Self::Adjust,
         }
     }
 }
@@ -1033,6 +1035,8 @@ enum Touched {
     Feather,
     /// A Remove was filled again, from another seed.
     FillAgain,
+    /// A setting of a local adjustment's Light & Color moved.
+    Adjusted(Control),
     /// Anything else, as the retouches in another order.
     Other,
 }
@@ -1072,6 +1076,15 @@ impl Touched {
             (Kind::Remove { seed: was }, Kind::Remove { seed: is }) if was != is => {
                 touched.push(Self::FillAgain);
             }
+            (Kind::Adjust(was), Kind::Adjust(is)) => {
+                let moved = Control::LIGHT
+                    .into_iter()
+                    .chain(Control::COLOR)
+                    .filter(|&control| {
+                        light_and_color(was, control) != light_and_color(is, control)
+                    });
+                touched.extend(moved.map(Self::Adjusted));
+            }
             (was, is) if RetouchName::of(was) != RetouchName::of(is) => touched.push(Self::Other),
             _ => {}
         }
@@ -1094,6 +1107,9 @@ impl Touched {
             Self::Deleted(RetouchName::Pixelate) => {
                 ("Undo Delete Pixelate", "Redo Delete Pixelate")
             }
+            Self::Added(RetouchName::Adjust) => ("Undo Adjust", "Redo Adjust"),
+            Self::Deleted(RetouchName::Adjust) => ("Undo Delete Adjust", "Redo Delete Adjust"),
+            Self::Adjusted(control) => adjusted_labels(control),
             Self::BlurAmount => ("Undo Blur Amount", "Redo Blur Amount"),
             Self::PixelateSize => ("Undo Pixelate Size", "Redo Pixelate Size"),
             Self::Feather => ("Undo Feather", "Redo Feather"),
@@ -2056,10 +2072,61 @@ impl RetouchControl {
 
 /// What a retouch is called in the panel's list, with its setting, as `Blur 40`.
 pub fn retouch_label(retouch: &Retouch) -> String {
-    match retouch.kind {
+    match &retouch.kind {
         Kind::Remove { .. } => "Remove".to_owned(),
         Kind::Blur { amount } => format!("Blur {amount:.0}"),
         Kind::Pixelate { size } => format!("Pixelate {size:.0}"),
+        Kind::Adjust(_) => "Adjust".to_owned(),
+    }
+}
+
+/// The value of `control`, one of Light & Color's, of `grade`, as a local adjustment has it;
+/// none for any other.
+pub fn light_and_color(grade: &Grade, control: Control) -> Option<f32> {
+    Some(match control {
+        Control::Exposure => grade.exposure,
+        Control::Contrast => grade.contrast,
+        Control::Highlights => grade.highlights,
+        Control::Shadows => grade.shadows,
+        Control::Fade => grade.fade,
+        Control::Temperature => grade.temperature,
+        Control::Tint => grade.tint,
+        Control::Vibrance => grade.vibrance,
+        Control::Saturation => grade.saturation,
+        _ => return None,
+    })
+}
+
+/// Where `control`, one of Light & Color's, is kept in `grade`; none for any other.
+fn light_and_color_slot(grade: &mut Grade, control: Control) -> Option<&mut f32> {
+    Some(match control {
+        Control::Exposure => &mut grade.exposure,
+        Control::Contrast => &mut grade.contrast,
+        Control::Highlights => &mut grade.highlights,
+        Control::Shadows => &mut grade.shadows,
+        Control::Fade => &mut grade.fade,
+        Control::Temperature => &mut grade.temperature,
+        Control::Tint => &mut grade.tint,
+        Control::Vibrance => &mut grade.vibrance,
+        Control::Saturation => &mut grade.saturation,
+        _ => return None,
+    })
+}
+
+/// What Undo and Redo say of a step that moved `control` of a local adjustment, as
+/// `Undo Adjust Exposure`.
+fn adjusted_labels(control: Control) -> (&'static str, &'static str) {
+    match control {
+        Control::Exposure => ("Undo Adjust Exposure", "Redo Adjust Exposure"),
+        Control::Contrast => ("Undo Adjust Contrast", "Redo Adjust Contrast"),
+        Control::Highlights => ("Undo Adjust Highlights", "Redo Adjust Highlights"),
+        Control::Shadows => ("Undo Adjust Shadows", "Redo Adjust Shadows"),
+        Control::Fade => ("Undo Adjust Fade", "Redo Adjust Fade"),
+        Control::Temperature => ("Undo Adjust Temperature", "Redo Adjust Temperature"),
+        Control::Tint => ("Undo Adjust Tint", "Redo Adjust Tint"),
+        Control::Vibrance => ("Undo Adjust Vibrance", "Redo Adjust Vibrance"),
+        Control::Saturation => ("Undo Adjust Saturation", "Redo Adjust Saturation"),
+        _ => ("Undo Adjust", "Redo Adjust"),
     }
 }
 
@@ -2159,6 +2226,46 @@ impl EditState {
             (RetouchControl::Feather, _) => Some(retouch.area.feather / FEATHER_MOST * 100.0),
             _ => None,
         }
+    }
+
+    /// Moves `control`, one of Light & Color's, of the local adjustment numbered `id` to `value`,
+    /// on its slider's steps and within its range, as the panel's slider does: the edit changes at
+    /// once, and Undo goes back to before it once it's committed, as `Undo Adjust Exposure`. Says
+    /// whether anything changed.
+    pub fn set_adjust(&mut self, id: u64, control: Control, value: f32) -> bool {
+        if !value.is_finite() || self.is_cropping() {
+            return false;
+        }
+        let (min, max) = control.range();
+        let step = control.step();
+        let value = ((value.clamp(min, max) / step).round() * step).clamp(min, max);
+        let value = if value == 0.0 { 0.0 } else { value };
+        let retouch = self
+            .now
+            .retouches
+            .iter_mut()
+            .find(|retouch| retouch.id == id);
+        let Some(Kind::Adjust(grade)) = retouch.map(|retouch| &mut retouch.kind) else {
+            return false;
+        };
+        let Some(slot) = light_and_color_slot(grade, control) else {
+            return false;
+        };
+        if *slot == value {
+            return false;
+        }
+        *slot = value;
+        self.changed();
+        true
+    }
+
+    /// Where the slider of `control` of the local adjustment numbered `id` is, if it has one.
+    pub fn adjust_value(&self, id: u64, control: Control) -> Option<f32> {
+        let retouch = self.now.retouches.iter().find(|retouch| retouch.id == id)?;
+        let Kind::Adjust(grade) = &retouch.kind else {
+            return None;
+        };
+        light_and_color(grade, control)
     }
 
     /// Fills the Remove numbered `id` again, from another seed, as a step of its own,
@@ -3423,15 +3530,46 @@ mod tests {
     }
 
     #[test]
+    fn a_local_adjustment_moves_its_light_and_color_as_steps_named_for_them() {
+        let mut state = EditState::default();
+        let adjust = state
+            .add_retouch(Kind::Adjust(Box::default()), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+        assert_eq!(state.undo_label(), Some("Undo Adjust"));
+        assert_eq!(state.adjust_value(adjust, Control::Exposure), Some(0.0));
+
+        assert!(state.set_adjust(adjust, Control::Exposure, 1.0));
+        assert!(
+            !state.set_adjust(adjust, Control::Amount, 50.0),
+            "Light & Color alone"
+        );
+        assert!(state.commit());
+        assert_eq!(state.undo_label(), Some("Undo Adjust Exposure"));
+        assert!(state.set_adjust(adjust, Control::Saturation, -30.0));
+        assert!(state.commit());
+        assert_eq!(state.undo_label(), Some("Undo Adjust Saturation"));
+        assert_eq!(state.adjust_value(adjust, Control::Exposure), Some(1.0));
+        assert!(!state.changes_colors(), "the edit's own colors stay");
+        assert!(state.changes_anything());
+
+        state.undo();
+        assert_eq!(state.adjust_value(adjust, Control::Saturation), Some(0.0));
+        assert_eq!(state.redo_label(), Some("Redo Adjust Saturation"));
+        assert!(state.remove_retouch(adjust));
+        assert_eq!(state.undo_label(), Some("Undo Delete Adjust"));
+    }
+
+    #[test]
     fn a_retouch_is_listed_with_its_setting() {
         let mut state = EditState::default();
         state.add_retouch(Kind::Remove { seed: 1 }, square(0.1, 0.1, 0.2, 0.2));
         state.add_retouch(blur(), square(0.1, 0.1, 0.2, 0.2));
         state.add_retouch(Kind::Pixelate { size: 20.0 }, square(0.1, 0.1, 0.2, 0.2));
+        state.add_retouch(Kind::Adjust(Box::default()), square(0.1, 0.1, 0.2, 0.2));
 
         let labels: Vec<String> = state.retouches().iter().map(retouch_label).collect();
 
-        assert_eq!(labels, ["Remove", "Blur 40", "Pixelate 20"]);
+        assert_eq!(labels, ["Remove", "Blur 40", "Pixelate 20", "Adjust"]);
         assert_eq!(feather_of(FEATHER_START), 0.001);
         assert_eq!(feather_of(200.0), FEATHER_MOST);
     }

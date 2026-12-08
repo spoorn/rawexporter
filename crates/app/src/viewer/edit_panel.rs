@@ -50,7 +50,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Axis, BorderStyle, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase,
-    Empty, Entity, EventEmitter, FontWeight, Global, HitboxBehavior, Hsla, MouseButton,
+    Div, Empty, Entity, EventEmitter, FontWeight, Global, HitboxBehavior, Hsla, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Rgba,
     SharedString, Subscription, TestSupportExt as _, Window, canvas, div, fill, hsla, img,
     linear_color_stop, linear_gradient, point, px, quad, relative, size,
@@ -268,6 +268,8 @@ pub struct EditPanel {
     picked: Option<u64>,
     hovered: Option<u64>,
     retouch_sliders: Vec<(RetouchSlider, Entity<SliderState>)>,
+    /// The sliders of the local adjustment picked: Light & Color's.
+    adjust_sliders: Vec<(Control, Entity<SliderState>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -359,6 +361,25 @@ impl EditPanel {
             ));
             retouch_sliders.push((which, slider));
         }
+        let mut adjust_sliders = Vec::new();
+        for control in Control::LIGHT.into_iter().chain(Control::COLOR) {
+            let (min, max) = control.range();
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(min)
+                    .max(max)
+                    .step(control.step())
+                    .default_value(control.default_value())
+            });
+            subscriptions.push(cx.subscribe_in(
+                &slider,
+                window,
+                move |panel: &mut Self, _, event: &SliderEvent, _, cx| {
+                    panel.adjust_slid(control, event, cx);
+                },
+            ));
+            adjust_sliders.push((control, slider));
+        }
         let layout = cx
             .try_global::<PanelLayout>()
             .map(|layout| layout.0)
@@ -386,6 +407,7 @@ impl EditPanel {
             picked: None,
             hovered: None,
             retouch_sliders,
+            adjust_sliders,
             _subscriptions: subscriptions,
         }
     }
@@ -595,10 +617,15 @@ impl EditPanel {
         }
     }
 
-    /// Puts each retouch slider where the edit, or the tools' Feather, says.
+    /// Puts each retouch slider where the edit, or the tools' Feather, says, and those of the local
+    /// adjustment picked.
     fn sync_retouch_sliders(&self, window: &mut Window, cx: &mut App) {
         for (which, slider) in &self.retouch_sliders {
             let value = self.retouch_value(*which);
+            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+        for (control, slider) in &self.adjust_sliders {
+            let value = self.adjust_value(*control);
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
         }
     }
@@ -1514,6 +1541,18 @@ impl EditPanel {
                 let setting = match retouch.kind {
                     Kind::Blur { .. } => self.render_retouch_slider(RetouchSlider::Setting, cx),
                     Kind::Pixelate { .. } => self.render_retouch_slider(RetouchSlider::Setting, cx),
+                    // Light & Color of its own, as the panel's sections have them.
+                    Kind::Adjust(_) => v_flex()
+                        .id("adjust-settings")
+                        .test_support()
+                        .gap_1()
+                        .children(
+                            Control::LIGHT
+                                .into_iter()
+                                .chain(Control::COLOR)
+                                .map(|control| self.render_adjust_slider(control, cx)),
+                        )
+                        .into_any_element(),
                     Kind::Remove { .. } => h_flex()
                         .child(
                             Button::new("retouch-refill")
@@ -1575,6 +1614,107 @@ impl EditPanel {
                 )
             })
             .children(settings)
+    }
+
+    /// A slider of the local adjustment picked, `control`, one of Light & Color's, with its name
+    /// and value, as the edit's are drawn.
+    fn render_adjust_slider(&self, control: Control, cx: &Context<Self>) -> AnyElement {
+        let Some((_, slider)) = self
+            .adjust_sliders
+            .iter()
+            .find(|(each, _)| *each == control)
+        else {
+            return div().into_any_element();
+        };
+        let value = self.adjust_value(control);
+        let text = SharedString::from(control.format(value));
+        let bar = div()
+            .id(("adjust-slider-bar", control.index()))
+            .test_support()
+            .child(Slider::new(slider).accessibility_label(control.label()));
+        self.slider_row(
+            control.label(),
+            text,
+            value != control.default_value(),
+            bar,
+            cx,
+        )
+        .id(("adjust-slider", control.index()))
+        .test_support()
+        .aria_label(SharedString::from(format!(
+            "{} {}",
+            control.label(),
+            control.format(value)
+        )))
+        .into_any_element()
+    }
+
+    /// A slider's row, its name `label`, its `bar`, and its value as `text`, brighter while
+    /// `moved`: on one line from [`ROWS_FROM`] wide, its name and value above it narrower.
+    fn slider_row(
+        &self,
+        label: &'static str,
+        text: SharedString,
+        moved: bool,
+        bar: impl IntoElement + Styled,
+        cx: &Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let value = div()
+            .text_color(if moved {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .child(text);
+        if self.rows() {
+            h_flex()
+                .gap_2()
+                .min_h(px(30.))
+                .text_sm()
+                .child(div().flex_none().w(px(LABEL_WIDTH)).child(label))
+                .child(bar.flex_1().min_w_0())
+                .child(value.flex_none().w(px(VALUE_WIDTH)).text_right())
+        } else {
+            v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_2()
+                        .text_sm()
+                        .child(label)
+                        .child(value),
+                )
+                .child(bar)
+        }
+    }
+
+    /// Where the slider of `control` of the local adjustment picked is: where it starts with none.
+    fn adjust_value(&self, control: Control) -> f32 {
+        self.picked_retouch()
+            .and_then(|id| self.state.adjust_value(id, control))
+            .unwrap_or_else(|| control.default_value())
+    }
+
+    /// A slider of the local adjustment picked moved, or was let go: the edit changes at once,
+    /// and takes a step once it's let go, as `Undo Adjust Exposure`.
+    fn adjust_slid(&mut self, control: Control, event: &SliderEvent, cx: &mut Context<Self>) {
+        let Some(id) = self.picked_retouch() else {
+            return;
+        };
+        let (value, released) = match event {
+            SliderEvent::Change(value) => (value.end(), false),
+            SliderEvent::Release(value) => (value.end(), true),
+        };
+        let changed = self.state.set_adjust(id, control, value);
+        if released {
+            self.state.commit();
+        }
+        if changed || released {
+            cx.emit(PanelEvent::Edited);
+            cx.notify();
+        }
     }
 
     /// A retouch slider, with its name and value, as the edit's sliders are drawn.

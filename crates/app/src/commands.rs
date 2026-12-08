@@ -168,6 +168,8 @@ gpui_kit::actions!(
         BlurSelection,
         /// Makes the part of the photo selected blocks of one color each.
         PixelateSelection,
+        /// Gives the part of the photo selected Light & Color of its own.
+        AdjustSelection,
         /// Drops the selection, or with none, closes the retouch tool.
         DropSelection,
         /// Opens the Brush over the photo, opening the edit panel first if it isn't, or closes
@@ -969,6 +971,12 @@ fn every_command() -> Vec<Command> {
             .menu(Tools, 3)
             .in_submenu("Selection", 0)
             .menu_label("Pixelate")
+            .available_when(|available| available.selection),
+        Command::new::<AdjustSelection>("Adjust Selection")
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Selection", 0)
+            .menu_label("Adjust")
             .available_when(|available| available.selection),
         Command::new::<DropSelection>("Drop Selection")
             .keys(&["escape"])
@@ -2168,7 +2176,7 @@ mod tests {
                 "(Swap Crop Orientation)",
                 "(Reset Crop)",
                 "---",
-                "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]",
+                "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]",
                 "Brush Size [(Smaller), (Larger)]"
             ]
         );
@@ -2249,7 +2257,7 @@ mod tests {
         assert_eq!(tools(&lasso)[1], "✓ Lasso");
         assert_eq!(
             tools(&lasso)[15],
-            "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]"
+            "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]"
         );
         let selected = Availability {
             selection: true,
@@ -2257,7 +2265,7 @@ mod tests {
         };
         assert_eq!(
             submenu(&menus(&selected), "Tools", "Selection"),
-            ["Remove", "Blur", "Pixelate", "---", "Drop"]
+            ["Remove", "Blur", "Pixelate", "Adjust", "---", "Drop"]
         );
 
         // Q opens it, from the viewer too; while it's open, Enter removes what's selected and

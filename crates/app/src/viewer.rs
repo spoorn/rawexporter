@@ -96,20 +96,20 @@ use image::{Frame, ImageBuffer};
 use imangoe_core::browse::Entry;
 use imangoe_core::format::ImageFormat;
 use imangoe_core::geometry::{Geometry, Turn, gather};
-use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
+use imangoe_core::grade::{Edit, Histogram};
 use imangoe_core::retouch::{self, Area, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
-    self, ActualSize, ApplyCrop, Availability, BlurSelection, CancelCrop, ClosePhoto, ContextItem,
-    ContextMenu, CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto, DeletePhoto, DoneEditing,
-    DropSelection, EditPhoto, EditWholeShot, FileAction, FirstPhoto, FitToWindow, FlipHorizontal,
-    FlipVertical, LargerBrush, LastPhoto, MoveTo, NextPhoto, PixelateSelection, PreviousPhoto,
-    Redo, RemoveSelection, Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight, SaveAsJpeg,
-    SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties,
-    SmallerBrush, SwapCropOrientation, ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo,
-    UseBrush, UseHeal, UseLasso, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT,
-    VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
+    self, ActualSize, AdjustSelection, ApplyCrop, Availability, BlurSelection, CancelCrop,
+    ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto,
+    DeletePhoto, DoneEditing, DropSelection, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
+    FitToWindow, FlipHorizontal, FlipVertical, LargerBrush, LastPhoto, MoveTo, NextPhoto,
+    PixelateSelection, PreviousPhoto, Redo, RemoveSelection, Rename, ResetCrop, ResetEdit,
+    RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal,
+    ShowPhotoDetails, ShowProperties, SmallerBrush, SwapCropOrientation, ToggleFullScreen,
+    ToggleSideBySide, ToggleStepByShot, Undo, UseBrush, UseHeal, UseLasso, VIEWER_CONTEXT,
+    VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use crop::Aspect;
@@ -124,7 +124,7 @@ pub use edit_panel::{MAX_CURVE_SIDE, ROWS_FROM, open_sections};
 use fills::Fill;
 use look_thumbnails::LookThumbnails;
 use looks_strip::{LooksStrip, StripEvent, Tile};
-use pictures::{First, Have, Picture, Wanted};
+use pictures::{First, Grading, Have, Picture, Wanted};
 use selection::{Drawn, Making, Pen, Selection};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
@@ -160,7 +160,7 @@ const SELECTION_OPACITY: f32 = 0.3;
 const LARGE_REMOVE: f64 = 0.15;
 /// About how large the action bar beside the selection is, in logical pixels, to keep it inside
 /// the pane, and how far it keeps from the selection and the pane's edges.
-const BAR_SIZE: (f64, f64) = (290., 38.);
+const BAR_SIZE: (f64, f64) = (360., 38.);
 const BAR_GAP: f64 = 8.;
 
 /// What the viewer tells the browser.
@@ -359,7 +359,8 @@ struct Retouched {
     /// The photo it's of, and the picture it was made of, by its image's id.
     photo: PathBuf,
     source: ImageId,
-    /// The version of the retouches made of it, and how many patches of fills had landed then.
+    /// What the retouches made of it make of the photo ([`retouch::chain`]'s last), and how many
+    /// patches of fills had landed then.
     retouches: u64,
     patches: u64,
     picture: Picture,
@@ -380,11 +381,12 @@ struct SelectionPicture {
     upright: [f32; 4],
 }
 
-/// What a picture's retouches are made with, in the background: the retouches, the photo's full
-/// size and its file, the patches kept, and the picture made of the same picture with them
-/// before, if one is kept.
+/// What a picture's retouches are made with, in the background: those that change pixels, what
+/// they make of the photo ([`retouch::chain`]'s last), the photo's full size and its file, the
+/// patches kept, and the picture made of the same picture with them before, if one is kept.
 struct Retouching {
     retouches: Vec<Retouch>,
+    made_by: u64,
     full: (u32, u32),
     photo: PhotoKey,
     patches: Arc<Patches>,
@@ -464,7 +466,7 @@ struct Editing {
     /// The picture being made: of which picture, for which version of the edit.
     grading: Option<(ImageId, u64, Task<()>)>,
     /// The edit's colors as last worked out, for their version, to grade more pictures with.
-    worked_out: Option<(u64, Arc<Pipeline>, Arc<Lut>)>,
+    worked_out: Option<(Option<u64>, Option<u64>, Arc<Grading>)>,
     /// The crop being dragged, while the crop tool is open.
     crop_drag: Option<CropDrag>,
     /// Waits for the edit to keep still before the picture zoomed in past Fit is graded.
@@ -2189,49 +2191,65 @@ impl Viewer {
         let worked_out = editing
             .worked_out
             .clone()
-            .filter(|(colors, ..)| Some(*colors) == key.colors);
+            .filter(|(colors, retouches, _)| *colors == key.colors && *retouches == key.retouches);
         let id = source.image.id;
         let source_side = source.side;
         let version = seen.version;
-        let retouching = match key.retouches {
-            None => None,
-            Some(retouches) => {
-                let (Some(full), Some(file)) = (photo.dimensions, editing.file_of(&path)) else {
-                    return;
-                };
-                // Made of this picture before, for the same retouches and patches, they're kept.
-                let made = editing
-                    .retouched
-                    .iter()
-                    .find(|made| {
-                        made.photo == path
-                            && made.source == id
-                            && made.retouches == retouches
-                            && made.patches == key.patches
-                    })
-                    .map(|made| made.picture.clone());
-                Some(Retouching {
-                    retouches: edit.retouches.clone(),
-                    full,
-                    photo: file,
-                    patches,
-                    made,
+        // Local adjustments are graded in, as the colors are; the other retouches make a picture
+        // of their own first.
+        let adjusted = key.retouches.is_some()
+            && edit
+                .retouches
+                .iter()
+                .any(|retouch| !retouch.changes_pixels());
+        let pixels: Vec<Retouch> = edit
+            .retouches
+            .iter()
+            .filter(|retouch| key.retouches.is_some() && retouch.changes_pixels())
+            .cloned()
+            .collect();
+        let retouching = if pixels.is_empty() {
+            None
+        } else {
+            let (Some(full), Some(file)) = (photo.dimensions, editing.file_of(&path)) else {
+                return;
+            };
+            // Made of this picture before, by the same retouches and patches, they're kept.
+            let made_by = retouch::chain(&pixels).last().copied().unwrap_or_default();
+            let made = editing
+                .retouched
+                .iter()
+                .find(|made| {
+                    made.photo == path
+                        && made.source == id
+                        && made.retouches == made_by
+                        && made.patches == key.patches
                 })
-            }
+                .map(|made| made.picture.clone());
+            Some(Retouching {
+                retouches: pixels,
+                made_by,
+                full,
+                photo: file,
+                patches,
+                made,
+            })
         };
         let make = cx.background_spawn(async move {
-            // The colors are worked out once a version, if they change anything.
-            let grading = key.colors.map(|_| match worked_out {
-                Some((_, pipeline, table)) => (pipeline, table),
-                None => {
-                    let pipeline = Pipeline::new(&edit);
-                    let table = pipeline.lut();
-                    (Arc::new(pipeline), Arc::new(table))
-                }
+            // The colors are worked out once a version, if they change anything, or the photo
+            // has local adjustments.
+            let grading = (key.colors.is_some() || adjusted).then(|| match worked_out {
+                Some((_, _, grading)) => grading,
+                None => Arc::new(Grading::of(&edit)),
             });
-            let colors = grading
-                .as_ref()
-                .map(|(pipeline, table)| (pipeline.as_ref(), table.as_ref()));
+            let colors = grading.as_deref().map(|grading| {
+                let Grading {
+                    pipeline,
+                    table,
+                    locals,
+                } = grading;
+                (pipeline, table, locals.as_slice())
+            });
             // The retouches are made of the whole picture first, unless they're kept.
             let retouched = retouching.as_ref().and_then(|retouching| {
                 if retouching.made.is_some() {
@@ -2244,12 +2262,17 @@ impl Viewer {
                     patches,
                     ..
                 } = retouching;
-                pictures::retouched(&source, *full, retouches, patches, photo)
+                let made = pictures::retouched(&source, *full, retouches, patches, photo)?;
+                Some((made, retouching.made_by))
             });
             let kept = retouching
                 .as_ref()
                 .and_then(|retouching| retouching.made.as_ref());
-            let from = retouched.as_ref().or(kept).unwrap_or(&source);
+            let from = retouched
+                .as_ref()
+                .map(|(made, _)| made)
+                .or(kept)
+                .unwrap_or(&source);
             let picture = pictures::edited(from, &key.geometry, colors, key.vignette, scale);
             (grading, retouched, picture)
         });
@@ -2489,13 +2512,14 @@ impl Viewer {
 
     /// Takes the picture made of a photo's picture as the edit shows it, with its histogram,
     /// `made` says which and for what, its colors worked out as `grading`, if it's graded, and its
-    /// retouches made of the whole picture as `retouched`, if they were made for it. The histogram
-    /// of the photo open's fitted picture is for Curves: of the part a crop keeps.
+    /// retouches made of the whole picture as `retouched`, with what they make of the photo, if
+    /// they were made for it. The histogram of the photo open's fitted picture is for Curves: of
+    /// the part a crop keeps.
     fn made_edited(
         &mut self,
         made: EditOf,
-        grading: Option<(Arc<Pipeline>, Arc<Lut>)>,
-        retouched: Option<Picture>,
+        grading: Option<Arc<Grading>>,
+        retouched: Option<(Picture, u64)>,
         picture: Option<(Picture, Histogram)>,
         cx: &mut Context<Self>,
     ) {
@@ -2517,23 +2541,19 @@ impl Viewer {
             version,
             of_edit,
         } = made;
-        if let (Some(colors), Some((pipeline, table))) = (key.colors, grading)
-            && editing
-                .worked_out
-                .as_ref()
-                .is_none_or(|(kept, ..)| *kept < colors)
-        {
-            editing.worked_out = Some((colors, pipeline, table));
+        // The colors last worked out are kept for the next picture.
+        if let Some(grading) = grading {
+            editing.worked_out = Some((key.colors, key.retouches, grading));
         }
         // The newest retouched of each picture is kept.
-        if let (Some(retouched), Some(retouches)) = (retouched, key.retouches) {
+        if let Some((retouched, made_by)) = retouched {
             editing
                 .retouched
                 .retain(|kept| kept.photo != photo || kept.source != source);
             editing.retouched.push(Retouched {
                 photo: photo.clone(),
                 source,
-                retouches,
+                retouches: made_by,
                 patches: key.patches,
                 picture: retouched,
             });
@@ -3771,6 +3791,15 @@ impl Viewer {
                 .ghost(),
             )
             .child(
+                act(
+                    "retouch-adjust",
+                    "Adjust",
+                    "Adjust Selection",
+                    Kind::Adjust(Box::default()),
+                )
+                .ghost(),
+            )
+            .child(
                 Button::new("retouch-close")
                     .icon(IconName::Close)
                     .ghost()
@@ -4724,6 +4753,9 @@ impl Render for Viewer {
                     size: PIXELATE_START,
                 };
                 viewer.retouch_selection(kind, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &AdjustSelection, window, cx| {
+                viewer.retouch_selection(Kind::Adjust(Box::default()), window, cx);
             }))
             .on_action(cx.listener(|viewer, _: &DropSelection, window, cx| {
                 viewer.drop_selection(window, cx);
