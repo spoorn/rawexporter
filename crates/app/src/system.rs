@@ -101,7 +101,7 @@ impl Clipboard for SystemClipboard {
     }
 
     fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf> {
-        clipboard::edited_jpeg_for(path, edit, &clipboard::temp_folder())
+        clipboard::edited_jpeg_for(path, edit, &clipboard::temp_folder(), None)
     }
 
     fn files(&self) -> Result<Option<ClipboardFiles>> {

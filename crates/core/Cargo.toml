@@ -17,8 +17,9 @@ image = { workspace = true, features = ["jpeg", "png"] }
 jpeg-decoder.workspace = true
 # The JPEGs the app makes to share or save, which `image`'s encoder would round more coarsely.
 jpeg-encoder.workspace = true
-# A grade, as the looks the user saves are kept in the app's settings.
-serde.workspace = true
+# A grade, as the looks the user saves are kept in the app's settings, and a retouch, whose
+# lasso's points are shared through the edit's history (`rc`).
+serde = { workspace = true, features = ["rc"] }
 
 [target.'cfg(windows)'.dependencies]
 # The shell's IFileOperation, which moves files to the Recycle Bin, is a COM interface, and so

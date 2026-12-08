@@ -12,6 +12,7 @@ use crate::fileops::{self, Written};
 use crate::format::open_image;
 use crate::jpeg::{self, Layout};
 use crate::metadata;
+use crate::retouch::{self, Patches, PhotoKey};
 use crate::thumbnail::{FullPicture, full_picture};
 
 /// How many numbered names are tried for an edit before giving up.
@@ -48,16 +49,22 @@ pub fn edit_name_in(folder: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 /// A JPEG of the photo at `path` as `edit` grades it, at the app's JPEG quality: its full picture,
-/// the right way up, then turned, mirrored and cropped as the edit's geometry says, from every
-/// bit the file has, 16 for a HIF's 10, each pixel's color worked out exactly, then the vignette
-/// and grain, measured from that frame, then over white where it's transparent, as a PNG can be,
-/// rounded to 8 bits once, at the end, as [`Pipeline::render`] makes it. It has the photo's
-/// standard EXIF, GPS included, with Orientation 1 and the JPEG's size, when that can be read;
-/// without, it has none; turned or cropped, without the subject's place, which is in the
-/// stored picture's pixels. A JPEG or PNG's colour profile goes with it. Reads and grades the
-/// whole photo, a second or two for a full-size one, so call it off the UI thread.
-pub fn edited_jpeg(path: &Path, edit: &Edit) -> Result<Vec<u8>> {
-    let FullPicture { pixels, icc } = full_picture(path)?;
+/// the right way up, its retouches made of it in turn, a Remove's patch as `patches` keeps it or
+/// filled now and kept there ([`retouch::apply`]), then turned, mirrored and cropped as the edit's
+/// geometry says, from every bit the file has, 16 for a HIF's 10, each pixel's color worked out
+/// exactly, then the vignette and grain, measured from that frame, then over white where it's
+/// transparent, as a PNG can be, rounded to 8 bits once, at the end, as [`Pipeline::render`] makes
+/// it. It has the photo's standard EXIF, GPS included, with Orientation 1 and the JPEG's size,
+/// when that can be read; without, it has none; turned or cropped, without the subject's place,
+/// which is in the stored picture's pixels. A JPEG or PNG's colour profile goes with it. Reads and
+/// grades the whole photo, a second or two for a full-size one, and more for a Remove to fill, so
+/// call it off the UI thread.
+pub fn edited_jpeg(path: &Path, edit: &Edit, patches: Option<&Patches>) -> Result<Vec<u8>> {
+    let FullPicture { mut pixels, icc } = full_picture(path)?;
+    if !edit.retouches.is_empty() {
+        let photo = PhotoKey::of(path)?;
+        retouch::apply(&mut pixels, &edit.retouches, patches, &photo);
+    }
     let (width, height) = edit.geometry.frame(pixels.dimensions());
     let graded = Pipeline::new(edit).render(&pixels, &edit.geometry);
     drop(pixels);
@@ -86,16 +93,16 @@ fn exif_for(path: &Path, width: u32, height: u32, edited: bool) -> Option<Vec<u8
     Some(encoded.ok()?.tiff)
 }
 
-/// Saves the photo at `path` as `edit` grades it, as [`edited_jpeg`] makes it, to a new file at
-/// `output`, in a folder that's there, with the photo's modified time. It never replaces
-/// anything: a file of that name, even one made while the JPEG is made, fails it and stays. Reads
-/// and grades the whole photo, so call it off the UI thread.
-pub fn save_jpeg(path: &Path, edit: &Edit, output: &Path) -> Result<()> {
+/// Saves the photo at `path` as `edit` grades it, as [`edited_jpeg`] makes it with `patches`, to a
+/// new file at `output`, in a folder that's there, with the photo's modified time. It never
+/// replaces anything: a file of that name, even one made while the JPEG is made, fails it and
+/// stays. Reads and grades the whole photo, so call it off the UI thread.
+pub fn save_jpeg(path: &Path, edit: &Edit, output: &Path, patches: Option<&Patches>) -> Result<()> {
     let saved = (|| -> Result<()> {
         if fs::symlink_metadata(output).is_ok() {
             bail!("a file of that name is there already");
         }
-        let jpeg = edited_jpeg(path, edit)?;
+        let jpeg = edited_jpeg(path, edit, patches)?;
         let modified = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok();
@@ -177,7 +184,7 @@ mod tests {
         let output = edit_name(&path).unwrap();
         let look = looks().iter().find(|look| look.name == "Mono").unwrap();
 
-        save_jpeg(&path, &Edit::look(look.grade.clone()), &output).unwrap();
+        save_jpeg(&path, &Edit::look(look.grade.clone()), &output, None).unwrap();
 
         let saved = image::open(&output).unwrap().to_rgb8();
         // Turned by its EXIF, the photo is 48 wide and 64 high, and graded, it's grey.
@@ -222,7 +229,7 @@ mod tests {
             ..Edit::default()
         };
 
-        save_jpeg(&path, &edit, &output).unwrap();
+        save_jpeg(&path, &edit, &output, None).unwrap();
 
         let saved = image::open(&output).unwrap().to_rgb8();
         assert_eq!(saved.dimensions(), (32, 36));
@@ -277,7 +284,9 @@ mod tests {
                 .is_some()
         };
 
-        assert!(subject(&edited_jpeg(&path, &Edit::default()).unwrap()));
+        assert!(subject(
+            &edited_jpeg(&path, &Edit::default(), None).unwrap()
+        ));
         let cropped = Edit {
             geometry: Geometry {
                 turn: Turn::default(),
@@ -285,7 +294,78 @@ mod tests {
             },
             ..Edit::default()
         };
-        assert!(!subject(&edited_jpeg(&path, &cropped).unwrap()));
+        assert!(!subject(&edited_jpeg(&path, &cropped, None).unwrap()));
+    }
+
+    #[test]
+    fn saves_the_photo_with_what_was_removed_gone_turned_and_cropped_too() {
+        use crate::geometry::{Crop, Geometry, Turn};
+        use crate::retouch::{Area, Kind, Retouch};
+
+        let dir = tempfile::tempdir().unwrap();
+        // A grey photo 120 by 80 with a red square from (50, 30) to (70, 50), upright.
+        let pixels: Vec<u8> = (0..80)
+            .flat_map(|y| {
+                (0..120).flat_map(move |x| {
+                    if (50..70).contains(&x) && (30..50).contains(&y) {
+                        [220, 30, 30]
+                    } else {
+                        [128, 128, 128]
+                    }
+                })
+            })
+            .collect();
+        let exif = crate::info::tests::exif(1, b"2026:03:13 20:52:10");
+        let bytes = jpeg::encode(&pixels, (120, 80), Layout::Rgb, 95, Some(&exif), None).unwrap();
+        let path = dir.path().join("DSC00274.JPG");
+        fs::write(&path, bytes).unwrap();
+        // A lasso round it, wide of the JPEG's ringing.
+        let (left, top, right, bottom) = (40.0 / 120.0, 20.0 / 80.0, 80.0 / 120.0, 60.0 / 80.0);
+        let remove = Retouch {
+            id: 1,
+            kind: Kind::Remove { seed: 3 },
+            area: Area::lasso([[left, top], [right, top], [right, bottom], [left, bottom]]),
+        };
+        let edit = Edit {
+            retouches: vec![remove],
+            ..Edit::default()
+        };
+        let reddish = |image: &image::RgbImage| {
+            image.pixels().any(|pixel| {
+                let [r, g, _] = pixel.0;
+                r > g.saturating_add(40)
+            })
+        };
+
+        let jpeg = edited_jpeg(&path, &edit, None).unwrap();
+
+        let saved = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(saved.dimensions(), (120, 80));
+        assert!(!reddish(&saved), "the square is gone");
+        let [r, g, b] = saved.get_pixel(60, 40).0;
+        assert!(r.abs_diff(128) <= 4 && g.abs_diff(128) <= 4 && b.abs_diff(128) <= 4);
+        let exif = Reader::new()
+            .read_from_container(&mut std::io::Cursor::new(&jpeg))
+            .unwrap();
+        assert!(exif.get_field(Tag::DateTimeOriginal, In::PRIMARY).is_some());
+
+        // Turned a quarter clockwise, 80 by 120, and cropped to 60 by 80 of it: gone there too.
+        let turned = Edit {
+            geometry: Geometry {
+                turn: Turn::new(1, false),
+                crop: Crop::of_pixels([10, 20, 70, 100], (80, 120)),
+            },
+            ..edit
+        };
+        let saved = image::load_from_memory(&edited_jpeg(&path, &turned, None).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(saved.dimensions(), (60, 80));
+        assert!(!reddish(&saved), "gone, turned and cropped");
+        // Where the square was: turned, it's from (30, 50) to (50, 70), and cropped, 10 left and
+        // 20 up of that.
+        let [r, g, b] = saved.get_pixel(30, 40).0;
+        assert!(r.abs_diff(128) <= 4 && g.abs_diff(128) <= 4 && b.abs_diff(128) <= 4);
     }
 
     #[test]
@@ -295,7 +375,7 @@ mod tests {
         let output = dir.path().join("taken.jpg");
         fs::write(&output, "a file of its own").unwrap();
 
-        let error = save_jpeg(&path, &Edit::default(), &output).unwrap_err();
+        let error = save_jpeg(&path, &Edit::default(), &output, None).unwrap_err();
 
         assert!(format!("{error:#}").contains("there already"), "{error:#}");
         assert_eq!(fs::read_to_string(&output).unwrap(), "a file of its own");
@@ -317,7 +397,7 @@ mod tests {
             ..Edit::default()
         };
 
-        let jpeg = edited_jpeg(&path, &warmer).unwrap();
+        let jpeg = edited_jpeg(&path, &warmer, None).unwrap();
 
         let saved = image::load_from_memory(&jpeg).unwrap().to_rgb8();
         assert_eq!(saved.dimensions(), (20, 10));
@@ -332,7 +412,7 @@ mod tests {
         let exif = crate::info::tests::exif(1, b"2026:03:13 20:52:10");
         fs::write(&path, crate::heif::tests::decodable(Some(&exif))).unwrap();
 
-        let unedited = edited_jpeg(&path, &Edit::default()).unwrap();
+        let unedited = edited_jpeg(&path, &Edit::default(), None).unwrap();
 
         // Unedited, it's the HIF's picture, rounded once.
         let saved = image::load_from_memory(&unedited).unwrap().to_rgb8();
@@ -369,7 +449,7 @@ mod tests {
             ..Edit::default()
         };
 
-        let saved = edited_jpeg(&path, &warmer).unwrap();
+        let saved = edited_jpeg(&path, &warmer, None).unwrap();
 
         let mut decoder = jpeg_decoder::Decoder::new(&saved[..]);
         decoder.read_info().unwrap();
@@ -390,7 +470,7 @@ mod tests {
         });
         picture.save(&path).unwrap();
 
-        let jpeg = edited_jpeg(&path, &Edit::default()).unwrap();
+        let jpeg = edited_jpeg(&path, &Edit::default(), None).unwrap();
 
         let saved = image::load_from_memory(&jpeg).unwrap().to_rgb8();
         let [r, g, b] = saved.get_pixel(4, 8).0;

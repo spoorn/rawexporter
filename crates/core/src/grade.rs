@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::Geometry;
 use crate::parallel;
+use crate::retouch::Retouch;
 
 pub use looks::{GROUPS, Look, looks};
 pub use lut::{ChannelOrder, Histogram, Lut};
@@ -404,8 +405,8 @@ impl Grade {
     }
 }
 
-/// What the edit panel says: a look at an amount, the panel's own settings on top of it, and how
-/// the photo is turned, mirrored and cropped.
+/// What the edit panel says: a look at an amount, the panel's own settings on top of it, how the
+/// photo is turned, mirrored and cropped, and the retouches made of it before all that.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Edit {
     /// The look picked, as it's made: the grades it applies in turn, none without a look. A
@@ -417,6 +418,9 @@ pub struct Edit {
     pub settings: Grade,
     /// How the photo is turned, mirrored and cropped: the frame the colors are worked out in.
     pub geometry: Geometry,
+    /// What's made of parts of the photo, upright, in turn, before it's turned and graded, which
+    /// grading ignores.
+    pub retouches: Vec<Retouch>,
 }
 
 impl Edit {
@@ -427,6 +431,7 @@ impl Edit {
             amount: 1.0,
             settings: Grade::default(),
             geometry: Geometry::default(),
+            retouches: Vec::new(),
         }
     }
 

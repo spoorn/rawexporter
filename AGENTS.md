@@ -433,7 +433,10 @@ For the explorer, `core` also has:
   `Pipeline::render` reads whole: read pixel by pixel, a full-size render was
   about 9% slower). `gather` makes the frame of a picture of any number of
   samples a pixel, its rows shared out among threads for a large one, as
-  copying goes (`COPYING`).
+  copying goes (`COPYING`). `upright_point` takes a point of the frame, as
+  parts of its width and height, to the upright picture's, through the crop
+  and the turn back, as the pointer over a photo turned and cropped needs,
+  and `frame_point` the other way.
 - `crates/core/src/grade/`: color grading, for the viewer's edit mode. A
   `Grade` holds every setting of the edit panel, the vignette's and grain's
   shapes among them (`Vignette`'s size and feather, `Grain`'s size), and its
@@ -443,9 +446,11 @@ For the explorer, `core` also has:
   to JSON and back with `serde`, leaving out what's where it starts. An `Edit`
   is a look at its amount, the look's grades in turn (one for a built-in look,
   those of the edit it was saved from for one of My looks), with the panel's
-  settings on top, and its `Geometry`, how the photo is turned, mirrored and
-  cropped, which grading ignores; `Edit::as_look` is the edit as a look of its
-  own, for Save as Look…, without the geometry. `Pipeline` works out what
+  settings on top, its `Geometry`, how the photo is turned, mirrored and
+  cropped, and its `retouches` (`crate::retouch`), made of the photo upright
+  before that, both of which grading ignores; `Edit::as_look` is the edit as a
+  look of its own, for Save as Look…, without the geometry or the retouches.
+  `Pipeline` works out what
   each color becomes, each grade a `Stage` in turn (`stage.rs`, the math in
   `color.rs`): white balance,
   exposure, contrast, highlights and shadows, the color mixer, the palette
@@ -485,15 +490,55 @@ For the explorer, `core` also has:
   photo, with its EXIF, Orientation 1, the frame's size, without the
   subject's place once turned or cropped, the ICC profile of a
   JPEG or PNG and its modified time; `edited_jpeg` makes it from
-  `full_picture` through `render`, turned and cropped as the edit's geometry
-  says, so what a PNG has transparent goes over white, as a JPEG has no
-  transparency and the colors under it aren't to show. The engine is a
+  `full_picture`, its retouches made first (`retouch::apply`, a Remove's
+  patch from the `Patches` it's given, or filled then), through `render`,
+  turned and cropped as the edit's geometry says, so what a PNG has
+  transparent goes over white, as a JPEG has no transparency and the colors
+  under it aren't to show. `save_jpeg` and `clipboard::edited_jpeg_for` take
+  the `Patches` too; the app gives none yet. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
-- `crates/core/src/retouch.rs` and `retouch/`: retouching, which nothing in
-  the app uses yet (the plan "Retouch tools in edit mode" in the project's
-  knowledge). So far the content-aware fill, `retouch/fill.rs`: a hole in a
-  picture filled from the pixels around it, as removing something does.
+- `crates/core/src/retouch.rs` and `retouch/`: retouching, which the app
+  doesn't offer yet (the plan "Retouch tools in edit mode" in the project's
+  knowledge). A `Retouch` is a change to part of the photo, made before its
+  colors are graded: a `Kind` (`Remove { seed }`, filled from around it;
+  `Blur { amount }`, 0 to 100, its σ up to 2% of the photo's long side,
+  `blur_sigma`; `Pixelate { size }`, blocks from 0.5% to 5% of the long side,
+  `block_side`), and an `Area`: `Shape`s added or taken away in turn (`Op`),
+  so far `Shape::Lasso`, its points an `Arc` shared through the edit's history
+  (serde's `rc`), as parts of the upright photo's width and height, so an
+  area is the same part of any picture of the photo and of every format of a
+  shot, and a `feather`, a σ as a part of the long side. Retouches go to
+  JSON and back. `Area::mask` (`mask.rs`) draws an area at a size as a
+  `Coverage`, how much of each pixel of a rectangle it covers: a lasso filled
+  by the non-zero winding rule at four rows of samples to a pixel, each
+  taking in exactly as much of each pixel as its spans cross, shapes added
+  (the larger) and taken away (the smaller) in turn, then feathered by
+  blurring the coverage; `Coverage::hole` is every pixel it covers at all,
+  grown by an exact Euclidean distance, for a Remove. `blur.rs` blurs by three
+  box blurs, running sums across then down, the widths as Kovesi chose them,
+  the area grown by their reach read and mixed back by the coverage;
+  `pixelate.rs` puts blocks on a grid from the photo's top left, a smaller
+  picture's as much smaller, each pixel the mean of its whole block's.
+  `pixels.rs` reads a part of either a full picture, at its precision, or a
+  picture on screen, RGBA or BGRA (`Target`), as `f32` RGBA, and mixes it
+  back, rounding once; `put` puts a patch in at any size, each pixel the mean
+  of the patch's pixels over it, as much as they cover. A Remove's fill is a
+  `Patch` (`patches.rs`): the photo's full size, the rectangle it covers, its
+  pixels at the photo's precision at the full size or 8 bits on the way
+  (`halvings`), and its alpha. `Patches` keeps them, shared between threads,
+  up to `PATCHES_KEPT` (256 MB), those used longest ago going first, by a
+  `PatchKey`: the photo (`PhotoKey`: path, length and modified time) and
+  `chain`'s number for what the retouches up to it make of it, never the
+  geometry; one on the way shows until the full size's is in. `apply` makes
+  retouches in turn on a full picture, a Remove's patch kept or filled then
+  (`removed`, the same either way); `apply_scaled` on a picture on screen,
+  `Patches::shown` scaled for a Remove, or nothing until one's made, a Blur
+  and a Pixelate as they'd be at the full size, scaled. `removed` fills a
+  Remove's hole, grown by `WIDENING`, telling of each size on the way
+  (`OnTheWay`, its `patch` made on asking).
+  The content-aware fill, `retouch/fill.rs`: a hole in a picture filled from
+  the pixels around it, as removing something does.
   `Mask` is a hole in a picture (its rectangle and pixels, `trimmed`,
   `thickness`), `window` the part of the picture its sources are taken from
   (1.5 times its thickness around it, at least 128 pixels), `Region::of` that
@@ -2903,6 +2948,19 @@ entries stay until trimmed; say so, or clean up only what the check added.
   coarse, and Save as JPEG; a JPEG saved
   unedited has to look like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
+- Retouching: `retouch.rs` tests the JSON, `chain`, and `apply` and
+  `apply_scaled` with a Remove (a square taken out of grey leaves grey, the
+  same bytes from a patch kept and filled again, and on screen the patch on
+  the way, then the full size's); `mask.rs` the coverage (a square's edges in
+  part, a star's middle and a bow tie's loops, a shape taken away, a feather
+  even both ways, a hole widened round); `blur.rs` the boxes, a flat color
+  staying flat, nothing outside the area changing, and a quarter's blur
+  against the full size's shrunk, as PSNR; `pixelate.rs` the blocks' means and
+  the grid at a quarter; `pixels.rs` precision and channel order; and
+  `patches.rs` what's shown and what goes past the budget.
+  `grade::save` saves a JPEG with a square removed, turned and cropped too,
+  and `geometry` checks `upright_point` against the frame's `mapping` for
+  every turn, cropped and not.
 - The content-aware fill: `retouch/fill.rs` tests it on synthetic pictures
   (a flat color comes out exactly, stripes carry on, a gradient has no seam,
   a hole at the edge fills, the same bytes on 1 and 16 threads and every
@@ -2918,8 +2976,11 @@ entries stay until trimmed; say so, or clean up only what the check added.
   which have to give the same fill, and keeps crops to look at in a folder it
   prints: 100% before, with the hole tinted, after, what the screen shows
   first, the whole photo after shrunk to 2560 pixels, and each size on the
-  way: `cargo test -p imangoe-core --release --test real_photos fills_holes
-  -- --ignored --nocapture`.
+  way. It then retouches each photo as an edit would, a Blur, a Pixelate and
+  a Remove, each alone, at the full size (`retouch::apply`) and on a picture
+  2560 pixels long (`apply_scaled`, the Remove from the patch the full size
+  kept), timing both and keeping a crop of each: `cargo test -p imangoe-core
+  --release --test real_photos fills_holes -- --ignored --nocapture`.
 - Color grading: `tests/fixtures/grade-reference.txt` holds what each
   built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
   prototype made them; the engine has to match within half a level, which is

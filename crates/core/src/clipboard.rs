@@ -34,6 +34,7 @@ use crate::fileops::{self, Written};
 use crate::format::{ImageFormat, open_image};
 use crate::grade::{self, Edit};
 use crate::jpeg::{self, Layout};
+use crate::retouch::Patches;
 use crate::thumbnail::thumbnail;
 use crate::{heif, metadata};
 
@@ -376,13 +377,19 @@ fn heifs_in(folder: &Path) -> HashMap<String, PathBuf> {
 }
 
 /// Copy as JPEG's file of the photo at `path` as `edit` grades it, to share: its full picture, the
-/// right way up, graded, at quality 95, with the photo's standard EXIF, GPS included, Orientation
-/// 1 and the JPEG's size, when it can be read. It goes in `folder`, made if it's missing, as
-/// `DSC00273 edit.jpg`, numbered while that's taken, through a temp file renamed into place, with
-/// the photo's modified time. Only the newest [`JPEGS_KEPT`] stay, the new one among them, unless
-/// the photo is in `folder`. Reads and grades the whole photo, which takes a second or more, so
-/// call it off the UI thread.
-pub fn edited_jpeg_for(path: &Path, edit: &Edit, folder: &Path) -> Result<PathBuf> {
+/// right way up, retouched, a Remove's patch as `patches` keeps it or filled now, then graded, at
+/// quality 95, with the photo's standard EXIF, GPS included, Orientation 1 and the JPEG's size,
+/// when it can be read. It goes in `folder`, made if it's missing, as `DSC00273 edit.jpg`,
+/// numbered while that's taken, through a temp file renamed into place, with the photo's modified
+/// time. Only the newest [`JPEGS_KEPT`] stay, the new one among them, unless the photo is in
+/// `folder`. Reads and grades the whole photo, which takes a second or more, so call it off the UI
+/// thread.
+pub fn edited_jpeg_for(
+    path: &Path,
+    edit: &Edit,
+    folder: &Path,
+    patches: Option<&Patches>,
+) -> Result<PathBuf> {
     let made = (|| -> Result<PathBuf> {
         fs::create_dir_all(folder)
             .with_context(|| format!("unable to make {}", folder.display()))?;
@@ -390,7 +397,7 @@ pub fn edited_jpeg_for(path: &Path, edit: &Edit, folder: &Path) -> Result<PathBu
             // What can't be removed now goes another time.
             let _ = keep_newest(folder, JPEGS_KEPT - 1);
         }
-        let jpeg = grade::edited_jpeg(path, edit)?;
+        let jpeg = grade::edited_jpeg(path, edit, patches)?;
         let output = grade::edit_name_in(folder, path)?;
         let modified = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
@@ -1441,8 +1448,8 @@ mod tests {
             .unwrap();
         let edit = Edit::look(mono.grade.clone());
 
-        let jpeg = edited_jpeg_for(&arw, &edit, &folder).unwrap();
-        let again = edited_jpeg_for(&arw, &edit, &folder).unwrap();
+        let jpeg = edited_jpeg_for(&arw, &edit, &folder, None).unwrap();
+        let again = edited_jpeg_for(&arw, &edit, &folder, None).unwrap();
 
         assert_eq!(jpeg, folder.join("DSC00273 edit.jpg"));
         assert_eq!(

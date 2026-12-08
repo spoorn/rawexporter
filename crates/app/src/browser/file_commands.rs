@@ -694,7 +694,7 @@ impl Browser {
                         let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
                         let made = cx
                             .background_spawn(async move {
-                                grade::save_jpeg(&photo, &edit, &output)?;
+                                grade::save_jpeg(&photo, &edit, &output, None)?;
                                 Ok::<_, anyhow::Error>((undo::made_file(&output), output))
                             })
                             .await;

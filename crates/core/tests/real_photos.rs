@@ -25,6 +25,7 @@ use imangoe_core::grade::{
 };
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::retouch::fill::{self, Fill, Mask, PatchMatch, Rect, Region};
+use imangoe_core::retouch::{Area, Kind, Patches, PhotoKey, Retouch, apply, apply_scaled};
 use imangoe_core::thumbnail::{
     FullPixels, Thumbnail, ThumbnailCache, ThumbnailRequest, full_picture, preview, thumbnail,
     thumbnail_with_tile_threads,
@@ -485,7 +486,7 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
 
     let output = edit_name_in(dir, path).unwrap();
     timed(path, "Save as JPEG with Blockbuster", || {
-        save_jpeg(path, &edit, &output)
+        save_jpeg(path, &edit, &output, None)
     });
     eprintln!("  {} bytes", fs::metadata(&output).unwrap().len());
     assert_eq!(image::image_dimensions(&output).unwrap(), (width, height));
@@ -498,7 +499,7 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
     assert_eq!(orientation, Some(1), "{}", output.display());
 
     let unedited = edit_name_in(dir, path).unwrap();
-    save_jpeg(path, &Edit::default(), &unedited).unwrap();
+    save_jpeg(path, &Edit::default(), &unedited, None).unwrap();
     let photo = thumbnail(path, 256).unwrap();
     let db = psnr(
         &photo,
@@ -1010,6 +1011,95 @@ fn fills_holes_in_the_sample_photos() {
             let prefix = kept.join(format!("{photo}-{name}"));
             fill_and_keep(&path, &picture, name, mask, &prefix.to_string_lossy());
         }
+        let prefix = kept.join(format!("{photo}-retouched"));
+        retouch_and_keep(&path, &picture, &prefix.to_string_lossy());
     }
     eprintln!("The fills are in {}", kept.display());
+}
+
+/// A lasso round an ellipse in a photo `size`, with its middle at `middle`, parts of the photo's
+/// width and height, `axes` parts of its long side across and down, of 96 points.
+fn ellipse_lasso(size: (u32, u32), middle: (f64, f64), axes: (f64, f64)) -> Area {
+    let long = f64::from(size.0.max(size.1));
+    let points = (0..96).map(|step| {
+        let angle = std::f64::consts::TAU * f64::from(step) / 96.0;
+        let x = middle.0 + angle.cos() * axes.0 * long / 2.0 / f64::from(size.0);
+        let y = middle.1 + angle.sin() * axes.1 * long / 2.0 / f64::from(size.1);
+        [x as f32, y as f32]
+    });
+    Area::lasso(points)
+}
+
+/// Retouches `picture`, the photo at `path`, as an edit would: a Blur, a Pixelate and a Remove,
+/// each alone, at the full size (`apply`), timed, and on a picture of it 2560 pixels long, as on
+/// a screen (`apply_scaled`), timed, the Remove from the patch the full size kept. Keeps a crop of
+/// each at the full size, as `prefix` and the retouch.
+fn retouch_and_keep(path: &Path, picture: &FullPixels, prefix: &str) {
+    let size = picture.dimensions();
+    let photo = PhotoKey::of(path).unwrap();
+    let patches = Patches::default();
+    let long = size.0.max(size.1);
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        width: size.0,
+        height: size.1,
+    };
+    let shown = image::DynamicImage::ImageRgb8(rgb_of(picture, whole, None)).to_rgba8();
+    let (screen_width, screen_height) = (size.0 * 2560 / long, size.1 * 2560 / long);
+    let screen = imageops::resize(&shown, screen_width, screen_height, FilterType::Triangle);
+    drop(shown);
+    let mut feathered = ellipse_lasso(size, (0.3, 0.62), (0.16, 0.12));
+    feathered.feather = 0.002;
+    let retouches = [
+        ("blur", Kind::Blur { amount: 100.0 }, feathered),
+        (
+            "pixelate",
+            Kind::Pixelate { size: 20.0 },
+            ellipse_lasso(size, (0.72, 0.4), (0.12, 0.12)),
+        ),
+        (
+            "remove",
+            Kind::Remove { seed: FILL_SEED },
+            ellipse_lasso(size, (0.5, 0.5), (0.05, 0.07)),
+        ),
+    ];
+    for (name, kind, area) in retouches {
+        let bounds = area.mask(size.0, size.1).unwrap().bounds;
+        let retouch = [Retouch { id: 1, kind, area }];
+        let mut full = picture.clone();
+        let started = Instant::now();
+        apply(&mut full, &retouch, Some(&patches), &photo);
+        let at_full = started.elapsed();
+        let mut pixels = screen.as_raw().clone();
+        let started = Instant::now();
+        apply_scaled(
+            &mut pixels,
+            (screen_width, screen_height),
+            ChannelOrder::Rgba,
+            size,
+            &retouch,
+            &patches,
+            &photo,
+        );
+        let on_screen = started.elapsed();
+        assert!(
+            pixels != *screen.as_raw(),
+            "{name} changed the screen's picture"
+        );
+        eprintln!(
+            "{}: {name} of {}x{} pixels in {:.0} ms at the full size, {:.1} ms on a \
+             {screen_width}x{screen_height} picture",
+            path.display(),
+            bounds.width,
+            bounds.height,
+            at_full.as_secs_f64() * 1000.0,
+            on_screen.as_secs_f64() * 1000.0,
+        );
+        let crop = crop_around(bounds, size);
+        keep_jpeg(
+            &rgb_of(&full, crop, None),
+            Path::new(&format!("{prefix}-{name}.jpg")),
+        );
+    }
 }

@@ -1,5 +1,611 @@
-//! Retouching: changing part of a photo's pixels, before its colors are graded. So far there's
-//! the content-aware fill ([`fill`]), which fills a hole in a picture from the pixels around it,
-//! as removing something from a photo does.
+//! Retouching: changing part of a photo's pixels, before its colors are graded. A [`Retouch`] is
+//! one change to an [`Area`] of the photo: a Remove fills it from the pixels around it, with the
+//! content-aware fill ([`fill`]), a Blur blurs it, and a Pixelate makes it blocks of one color
+//! each. An area is shapes, as lassos, added and taken away in turn, their points kept as parts of
+//! the upright photo's width and height, so an area is the same part of any picture of the photo
+//! and of every format of a shot; [`Area::mask`] draws it at a size, as a [`Coverage`].
+//!
+//! Retouches are made in turn on the whole photo, upright, each on what the ones before it made,
+//! before the edit turns, mirrors and crops it and grades its colors: [`apply`] makes them on its
+//! full picture, for a JPEG, and [`apply_scaled`] on a picture of it on screen. A Remove's fill
+//! takes a second or more at the full size, so it's made once, as a [`Patch`], and kept in
+//! [`Patches`], by the photo and what the retouches up to it make of it ([`chain`]): [`removed`]
+//! makes one, telling of the sizes it fills on the way, which the screen can show first.
 
+mod blur;
 pub mod fill;
+mod mask;
+mod patches;
+mod pixelate;
+mod pixels;
+
+use std::fs;
+use std::hash::{DefaultHasher, Hash as _, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+use self::fill::{Fill, PatchMatch};
+pub use self::mask::Coverage;
+pub use self::patches::{PATCHES_KEPT, Patch, PatchKey, Patches};
+use self::pixels::Target;
+use crate::grade::ChannelOrder;
+use crate::thumbnail::FullPixels;
+
+/// How far a Blur at 100 reaches, as a part of the photo's long side: its Gaussian's σ.
+const BLUR_MOST: f64 = 0.02;
+/// The side of a Pixelate's blocks at 0 and at 100, as parts of the photo's long side.
+const BLOCK_LEAST: f64 = 0.005;
+const BLOCK_MOST: f64 = 0.05;
+/// How far a Remove's hole reaches past its area, as a part of the photo's long side, and at
+/// least how many pixels: enough to take the soft edge of what's taken out with it, as a halo
+/// left around it would show.
+const WIDENING: f64 = 0.0004;
+const LEAST_WIDENING: f64 = 2.0;
+
+/// A rectangle of a picture, in pixels from its top left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    pub fn right(&self) -> u32 {
+        self.left.saturating_add(self.width)
+    }
+
+    pub fn bottom(&self) -> u32 {
+        self.top.saturating_add(self.height)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// It grown by `by` pixels each way, within a picture `(width, height)`.
+    pub fn grown(&self, by: u32, (width, height): (u32, u32)) -> Self {
+        let left = self.left.saturating_sub(by).min(width);
+        let top = self.top.saturating_sub(by).min(height);
+        let right = self.right().saturating_add(by).min(width);
+        let bottom = self.bottom().saturating_add(by).min(height);
+        Self {
+            left,
+            top,
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
+        }
+    }
+}
+
+/// A change to part of a photo, made before its colors are graded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Retouch {
+    /// Its number among the edit's retouches, which stays as the edit changes.
+    pub id: u64,
+    pub kind: Kind,
+    pub area: Area,
+}
+
+/// What a retouch does to its area.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Kind {
+    /// What's there taken out and filled from the pixels around it, the same every time for
+    /// `seed`, and differently for another.
+    Remove { seed: u64 },
+    /// Blurred: `amount`, 0 to 100, reaching as far as 2% of the photo's long side.
+    Blur { amount: f32 },
+    /// Made blocks of one color each, on a grid from the photo's top left: `size`, 0 to 100, makes
+    /// them from 0.5% of the photo's long side across to 5%.
+    Pixelate { size: f32 },
+}
+
+/// A part of a photo: shapes added to it and taken away from it in turn, its edge feathered.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub shapes: Vec<(Op, Shape)>,
+    /// How soft its edge is: the σ of the Gaussian it's blurred by, as a part of the photo's long
+    /// side.
+    #[serde(default)]
+    pub feather: f32,
+}
+
+/// Whether a shape is added to an area or taken away from what's added before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Op {
+    Add,
+    Subtract,
+}
+
+/// A shape of an area, its points as parts of the upright photo's width and height from its top
+/// left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Shape {
+    /// The inside of a lasso through its points, closed from the last back to the first: where it
+    /// crosses itself, every loop of it.
+    Lasso(Arc<[[f32; 2]]>),
+}
+
+impl Area {
+    /// The inside of a lasso through `points`, parts of the photo's width and height, alone.
+    pub fn lasso(points: impl IntoIterator<Item = [f32; 2]>) -> Self {
+        Self {
+            shapes: vec![(Op::Add, Shape::Lasso(points.into_iter().collect()))],
+            feather: 0.0,
+        }
+    }
+}
+
+impl Retouch {
+    /// Adds what it makes of a photo to `hasher`: its kind and area, not its number.
+    fn feed(&self, hasher: &mut impl Hasher) {
+        match self.kind {
+            Kind::Remove { seed } => {
+                0_u8.hash(hasher);
+                seed.hash(hasher);
+            }
+            Kind::Blur { amount } => {
+                1_u8.hash(hasher);
+                amount.to_bits().hash(hasher);
+            }
+            Kind::Pixelate { size } => {
+                2_u8.hash(hasher);
+                size.to_bits().hash(hasher);
+            }
+        }
+        self.area.feather.to_bits().hash(hasher);
+        self.area.shapes.len().hash(hasher);
+        for (op, shape) in &self.area.shapes {
+            (*op == Op::Add).hash(hasher);
+            match shape {
+                Shape::Lasso(points) => {
+                    0_u8.hash(hasher);
+                    points.len().hash(hasher);
+                    for [x, y] in points.iter() {
+                        x.to_bits().hash(hasher);
+                        y.to_bits().hash(hasher);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// For each of `retouches`, a number for what it and those before it make of a photo, in turn,
+/// which a Remove's patch is kept by: the same retouches in the same order give the same numbers,
+/// whatever their numbers among the edit's.
+pub fn chain(retouches: &[Retouch]) -> Vec<u64> {
+    let mut hasher = DefaultHasher::new();
+    retouches
+        .iter()
+        .map(|retouch| {
+            retouch.feed(&mut hasher);
+            hasher.finish()
+        })
+        .collect()
+}
+
+/// Which photo, as its file is now: its path, length and modified time, so a photo that's changed
+/// is another.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PhotoKey {
+    pub path: PathBuf,
+    pub length: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl PhotoKey {
+    /// The photo at `path`, as its file is now.
+    pub fn of(path: &Path) -> Result<Self> {
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("unable to read the details of {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// The σ of a Blur of `amount`, 0 to 100, in pixels of a photo whose long side is `long`.
+pub fn blur_sigma(amount: f32, long: u32) -> f64 {
+    let amount = if amount.is_finite() { amount } else { 0.0 };
+    f64::from(amount.clamp(0.0, 100.0)) / 100.0 * BLUR_MOST * f64::from(long)
+}
+
+/// The side of a Pixelate of `size`'s blocks, 0 to 100, in whole pixels of a photo whose long side
+/// is `long`.
+pub fn block_side(size: f32, long: u32) -> u32 {
+    let size = if size.is_finite() { size } else { 0.0 };
+    let part = BLOCK_LEAST + (BLOCK_MOST - BLOCK_LEAST) * f64::from(size.clamp(0.0, 100.0)) / 100.0;
+    ((part * f64::from(long)).round() as u32).max(1)
+}
+
+/// Makes `retouches` of `picture`, the full picture of `photo`, upright, in turn, each on what
+/// the ones before it made: a Remove's patch as `patches` keeps it, or else filled now, as it
+/// would have been, and kept there; a Blur and a Pixelate as their areas say at the full size. A
+/// Remove filled here takes a second or more, so call it off the UI thread.
+pub fn apply(
+    picture: &mut FullPixels,
+    retouches: &[Retouch],
+    patches: Option<&Patches>,
+    photo: &PhotoKey,
+) {
+    let size = picture.dimensions();
+    let long = size.0.max(size.1);
+    for (retouch, made) in retouches.iter().zip(chain(retouches)) {
+        match retouch.kind {
+            Kind::Remove { seed } => {
+                let key = PatchKey {
+                    photo: photo.clone(),
+                    made,
+                };
+                let kept = patches
+                    .and_then(|patches| patches.full(&key))
+                    .filter(|patch| patch.photo == size);
+                let patch = match kept {
+                    Some(patch) => patch,
+                    None => {
+                        let fill = PatchMatch::default();
+                        let never = AtomicBool::new(false);
+                        let made =
+                            removed(picture, &retouch.area, seed, &fill, &never, &mut |_| {});
+                        let Some(patch) = made else {
+                            continue;
+                        };
+                        match patches {
+                            Some(patches) => patches.keep(key, patch),
+                            None => Arc::new(patch),
+                        }
+                    }
+                };
+                pixels::put(&mut Target::Full(picture), size, &patch);
+            }
+            Kind::Blur { amount } => {
+                if let Some(coverage) = retouch.area.mask(size.0, size.1) {
+                    blur::blur(
+                        &mut Target::Full(picture),
+                        &coverage,
+                        blur_sigma(amount, long),
+                    );
+                }
+            }
+            Kind::Pixelate { size: block } => {
+                if let Some(coverage) = retouch.area.mask(size.0, size.1) {
+                    let side = f64::from(block_side(block, long));
+                    pixelate::pixelate(&mut Target::Full(picture), &coverage, (side, side));
+                }
+            }
+        }
+    }
+}
+
+/// Makes `retouches` of `pixels`, a picture `size` of the whole photo `photo`, upright, which is
+/// `full` at its full size, with its samples in `order`, for the screen, each in turn: a Remove's
+/// patch as `patches` keeps it, at the full size or on the way to it, scaled to this picture, or
+/// nothing until one's made; a Blur and a Pixelate as they'd be at the full size, scaled.
+pub fn apply_scaled(
+    pixels: &mut [u8],
+    size: (u32, u32),
+    order: ChannelOrder,
+    full: (u32, u32),
+    retouches: &[Retouch],
+    patches: &Patches,
+    photo: &PhotoKey,
+) {
+    let long = full.0.max(full.1);
+    let (across, down) = (
+        f64::from(size.0) / f64::from(full.0.max(1)),
+        f64::from(size.1) / f64::from(full.1.max(1)),
+    );
+    let mut target = Target::Screen {
+        pixels,
+        width: size.0,
+        height: size.1,
+        order,
+    };
+    for (retouch, made) in retouches.iter().zip(chain(retouches)) {
+        match retouch.kind {
+            Kind::Remove { .. } => {
+                let key = PatchKey {
+                    photo: photo.clone(),
+                    made,
+                };
+                if let Some(patch) = patches.shown(&key).filter(|patch| patch.photo == full) {
+                    pixels::put(&mut target, full, &patch);
+                }
+            }
+            Kind::Blur { amount } => {
+                if let Some(coverage) = retouch.area.mask(size.0, size.1) {
+                    blur::blur(&mut target, &coverage, blur_sigma(amount, long) * across);
+                }
+            }
+            Kind::Pixelate { size: block } => {
+                if let Some(coverage) = retouch.area.mask(size.0, size.1) {
+                    let side = f64::from(block_side(block, long));
+                    pixelate::pixelate(&mut target, &coverage, (side * across, side * down));
+                }
+            }
+        }
+    }
+}
+
+/// What a Remove of `area` fills in `picture`, the full picture of a photo, upright, as `fill`
+/// fills it from `seed`: the hole the area leaves, grown by `WIDENING` to take the soft edge of
+/// what's in it, filled from around it. `on_way` is told of each size the hole is filled at on the
+/// way to the full size, and can ask for its patch, to show first. `None` once `cancel` is set, or
+/// when the area covers none of the picture. Fills the hole at the full size, so call it off the
+/// UI thread.
+pub fn removed(
+    picture: &FullPixels,
+    area: &Area,
+    seed: u64,
+    fill: &dyn Fill,
+    cancel: &AtomicBool,
+    on_way: &mut dyn FnMut(&OnTheWay<'_>),
+) -> Option<Patch> {
+    let size = picture.dimensions();
+    let long = f64::from(size.0.max(size.1));
+    let widening = (WIDENING * long).max(LEAST_WIDENING);
+    let hole = area.mask(size.0, size.1)?.hole(widening, size)?;
+    let window = fill::window(&hole, size);
+    let region = fill::Region::of(picture, window, &hole);
+    let filled = fill.fill(&region, seed, cancel, &mut |level| {
+        on_way(&OnTheWay {
+            level,
+            window,
+            hole: &hole,
+            photo: size,
+        });
+    })?;
+    Some(Patch::filled(picture, &filled, window, &hole))
+}
+
+/// A size a Remove's hole has been filled at, on the way to the full size.
+pub struct OnTheWay<'a> {
+    level: &'a fill::Level<'a>,
+    window: Rect,
+    hole: &'a fill::Mask,
+    photo: (u32, u32),
+}
+
+impl OnTheWay<'_> {
+    /// How many times the photo was halved for this size: 0 at the full size.
+    pub fn halvings(&self) -> u32 {
+        self.level.halvings()
+    }
+
+    /// The patch of this size, 8 bits a sample, made on asking: its pixels as the fill gives
+    /// them at this size, and how much of the hole each covers.
+    pub fn patch(&self) -> Patch {
+        Patch::on_the_way(
+            &self.level.picture(),
+            self.level.halvings(),
+            self.window,
+            self.hole,
+            self.photo,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+
+    /// A square lasso from `(left, top)` to `(right, bottom)`, parts of the photo's width and
+    /// height.
+    pub(crate) fn square(left: f32, top: f32, right: f32, bottom: f32) -> Area {
+        Area::lasso([[left, top], [right, top], [right, bottom], [left, bottom]])
+    }
+
+    /// A key for a photo at `name` that isn't on disk.
+    pub(crate) fn photo(name: &str) -> PhotoKey {
+        PhotoKey {
+            path: PathBuf::from(name),
+            length: 1234,
+            modified: None,
+        }
+    }
+
+    /// A grey picture `width` by `height` with a red square in it from `(left, top)` to
+    /// `(right, bottom)`, in pixels.
+    pub(crate) fn grey_with_red(
+        width: u32,
+        height: u32,
+        (left, top, right, bottom): (u32, u32, u32, u32),
+    ) -> FullPixels {
+        FullPixels::Rgba8(RgbaImage::from_fn(width, height, |x, y| {
+            if (left..right).contains(&x) && (top..bottom).contains(&y) {
+                Rgba([220, 30, 30, 255])
+            } else {
+                Rgba([128, 128, 128, 255])
+            }
+        }))
+    }
+
+    #[test]
+    fn a_retouch_reads_back_from_its_json_as_it_was() {
+        let retouches = [
+            Retouch {
+                id: 3,
+                kind: Kind::Remove { seed: 77 },
+                area: Area {
+                    shapes: vec![
+                        (
+                            Op::Add,
+                            Shape::Lasso(vec![[0.1, 0.2], [0.5, 0.25], [0.3, 0.6]].into()),
+                        ),
+                        (
+                            Op::Subtract,
+                            Shape::Lasso(vec![[0.2, 0.3], [0.3, 0.3], [0.25, 0.4]].into()),
+                        ),
+                    ],
+                    feather: 0.004,
+                },
+            },
+            Retouch {
+                id: 4,
+                kind: Kind::Blur { amount: 40.0 },
+                area: square(0.0, 0.0, 1.0, 1.0),
+            },
+            Retouch {
+                id: 5,
+                kind: Kind::Pixelate { size: 12.5 },
+                area: square(0.5, 0.5, 0.6, 0.7),
+            },
+        ];
+        let json = serde_json::to_string(&retouches).unwrap();
+        let read: Vec<Retouch> = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, retouches);
+    }
+
+    #[test]
+    fn the_chain_tells_retouches_apart_by_what_they_make() {
+        let remove = |seed| Retouch {
+            id: 1,
+            kind: Kind::Remove { seed },
+            area: square(0.1, 0.1, 0.2, 0.2),
+        };
+        let blur = Retouch {
+            id: 2,
+            kind: Kind::Blur { amount: 30.0 },
+            area: square(0.4, 0.4, 0.6, 0.6),
+        };
+        let first = chain(&[blur.clone(), remove(1)]);
+        // The same retouches, under other numbers, make the same.
+        let renumbered = Retouch {
+            id: 9,
+            ..blur.clone()
+        };
+        assert_eq!(chain(&[renumbered, remove(1)]), first);
+        // Another seed, or another retouch before it, makes another.
+        assert_ne!(chain(&[blur.clone(), remove(2)])[1], first[1]);
+        assert_ne!(chain(&[remove(1)])[0], first[1]);
+        assert_ne!(chain(&[remove(1), blur])[0], first[1]);
+    }
+
+    #[test]
+    fn removing_a_square_from_grey_leaves_grey_the_same_each_time() {
+        let red = (40, 30, 60, 50);
+        let original = grey_with_red(100, 80, red);
+        let remove = Retouch {
+            id: 1,
+            kind: Kind::Remove { seed: 5 },
+            area: square(0.38, 0.35, 0.62, 0.65),
+        };
+        let patches = Patches::default();
+        let key = photo("grey.png");
+
+        let mut picture = original.clone();
+        apply(
+            &mut picture,
+            std::slice::from_ref(&remove),
+            Some(&patches),
+            &key,
+        );
+
+        let FullPixels::Rgba8(made) = &picture else {
+            unreachable!()
+        };
+        assert!(made.pixels().all(|pixel| pixel.0 == [128, 128, 128, 255]));
+        // From the patch kept, and filled again without, the same bytes.
+        let mut again = original.clone();
+        apply(
+            &mut again,
+            std::slice::from_ref(&remove),
+            Some(&patches),
+            &key,
+        );
+        let mut anew = original;
+        apply(&mut anew, std::slice::from_ref(&remove), None, &key);
+        let bytes = |picture: &FullPixels| match picture {
+            FullPixels::Rgba8(image) => image.as_raw().clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(bytes(&again), bytes(&picture));
+        assert_eq!(bytes(&anew), bytes(&picture));
+        let kept = patches
+            .full(&PatchKey {
+                photo: key,
+                made: chain(std::slice::from_ref(&remove))[0],
+            })
+            .unwrap();
+        assert_eq!(kept.halvings, 0);
+    }
+
+    #[test]
+    fn a_patch_shows_on_screen_scaled_and_on_the_way_first() {
+        let original = grey_with_red(400, 300, (180, 130, 220, 170));
+        let remove = Retouch {
+            id: 1,
+            kind: Kind::Remove { seed: 5 },
+            area: square(0.44, 0.42, 0.56, 0.58),
+        };
+        let key = photo("grey.png");
+        let made = chain(std::slice::from_ref(&remove))[0];
+        let patches = Patches::default();
+        // On screen at a quarter of the size, red where it's not yet filled.
+        let FullPixels::Rgba8(full) = &original else {
+            unreachable!()
+        };
+        let quarter = image::imageops::thumbnail(full, 100, 75);
+        let shown = |patches: &Patches| {
+            let mut pixels = quarter.as_raw().clone();
+            apply_scaled(
+                &mut pixels,
+                (100, 75),
+                ChannelOrder::Rgba,
+                (400, 300),
+                std::slice::from_ref(&remove),
+                patches,
+                &key,
+            );
+            RgbaImage::from_raw(100, 75, pixels).unwrap()
+        };
+        assert_eq!(shown(&patches).get_pixel(50, 37).0, [220, 30, 30, 255]);
+
+        // The patch of the first size on the way, then the full size's.
+        let mut on_way = None;
+        let patch = removed(
+            &original,
+            &remove.area,
+            5,
+            &PatchMatch::default(),
+            &AtomicBool::new(false),
+            &mut |level| {
+                on_way.get_or_insert_with(|| level.patch());
+            },
+        )
+        .unwrap();
+        let on_way = on_way.unwrap();
+        assert!(on_way.halvings > 0);
+        patches.keep(
+            PatchKey {
+                photo: key.clone(),
+                made,
+            },
+            on_way,
+        );
+        let first = shown(&patches);
+        patches.keep(
+            PatchKey {
+                photo: key.clone(),
+                made,
+            },
+            patch,
+        );
+        let last = shown(&patches);
+        for picture in [first, last] {
+            let [r, g, b, _] = picture.get_pixel(50, 37).0;
+            assert!(r.abs_diff(128) <= 2 && g.abs_diff(128) <= 2 && b.abs_diff(128) <= 2);
+        }
+    }
+}

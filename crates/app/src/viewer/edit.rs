@@ -584,6 +584,7 @@ impl Adjustments {
             amount: self.amount / 100.0,
             settings: self.grade.clone(),
             geometry: self.geometry,
+            retouches: Vec::new(),
         }
     }
 

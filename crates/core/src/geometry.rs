@@ -253,6 +253,26 @@ impl Geometry {
         self.crop.carried(self.turn, Turn::default())
     }
 
+    /// Where the point `(x, y)` of the frame, as parts of its width and height from its top left,
+    /// is in the upright picture, as parts of its width and height: in the turned picture by the
+    /// crop, then turned back.
+    pub fn upright_point(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let crop = self.crop;
+        self.turn
+            .back((crop.left + x * crop.width(), crop.top + y * crop.height()))
+    }
+
+    /// Where the point `(x, y)` of the upright picture, as parts of its width and height, is in
+    /// the frame, as parts of its width and height, outside 0 to 1 where the crop leaves it out.
+    pub fn frame_point(&self, point: (f64, f64)) -> (f64, f64) {
+        let (x, y) = self.turn.forward(point);
+        let crop = self.crop;
+        (
+            (x - crop.left) / crop.width(),
+            (y - crop.top) / crop.height(),
+        )
+    }
+
     /// Which pixel of an upright picture `size` each pixel of its frame is.
     pub fn mapping(&self, size: (u32, u32)) -> Mapping {
         let [left, top, right, bottom] = self.upright_crop().pixels(size);
@@ -546,6 +566,41 @@ mod tests {
             start
         );
         assert_eq!(start.crop.pixels((6192, 4128)), [619, 413, 5573, 3715]);
+    }
+
+    #[test]
+    fn a_point_of_the_frame_is_in_the_pixel_the_frame_shows_there() {
+        let size = (9, 6);
+        let crops = [Crop::WHOLE, Crop::of_pixels([2, 1, 8, 5], size)];
+        for turn in every_turn() {
+            for crop in crops {
+                // A crop of whole pixels of the upright picture, kept turned.
+                let geometry = Geometry {
+                    turn: Turn::default(),
+                    crop,
+                }
+                .with_turn(turn);
+                let mapping = geometry.mapping(size);
+                let (width, height) = mapping.size();
+                for y in 0..height {
+                    for x in 0..width {
+                        let middle = (
+                            (f64::from(x) + 0.5) / f64::from(width),
+                            (f64::from(y) + 0.5) / f64::from(height),
+                        );
+                        let (across, down) = geometry.upright_point(middle);
+                        let pixel = (
+                            (across * f64::from(size.0)).floor() as u32,
+                            (down * f64::from(size.1)).floor() as u32,
+                        );
+                        assert_eq!(pixel, mapping.source_of(x, y), "{geometry:?} ({x}, {y})");
+                        let (back_x, back_y) = geometry.frame_point((across, down));
+                        assert!((back_x - middle.0).abs() < 1e-9, "{geometry:?}");
+                        assert!((back_y - middle.1).abs() < 1e-9, "{geometry:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

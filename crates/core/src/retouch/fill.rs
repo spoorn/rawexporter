@@ -27,6 +27,7 @@ mod search;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use self::search::Match;
+pub use super::Rect;
 use crate::parallel;
 use crate::thumbnail::FullPixels;
 
@@ -84,25 +85,6 @@ const TEXTURE: f32 = 2.5;
 const MOST_SAMPLES: usize = 6;
 /// How many targets, or pixels, are worth a thread of their own.
 const PER_THREAD: usize = 4096;
-
-/// A rectangle of a picture, in pixels from its top left.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Rect {
-    pub left: u32,
-    pub top: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Rect {
-    pub fn right(&self) -> u32 {
-        self.left.saturating_add(self.width)
-    }
-
-    pub fn bottom(&self) -> u32 {
-        self.top.saturating_add(self.height)
-    }
-}
 
 /// A hole in a picture: the rectangle it lies in, and for each pixel of that, row by row, whether
 /// it's in the hole.
@@ -183,17 +165,7 @@ impl Mask {
 /// picture.
 pub fn window(mask: &Mask, size: (u32, u32)) -> Rect {
     let margin = ((mask.thickness() * MARGIN).ceil() as u32).max(LEAST_MARGIN);
-    let bounds = mask.bounds;
-    let left = bounds.left.saturating_sub(margin).min(size.0);
-    let top = bounds.top.saturating_sub(margin).min(size.1);
-    let right = bounds.right().saturating_add(margin).min(size.0);
-    let bottom = bounds.bottom().saturating_add(margin).min(size.1);
-    Rect {
-        left,
-        top,
-        width: right.saturating_sub(left),
-        height: bottom.saturating_sub(top),
-    }
+    mask.bounds.grown(margin, size)
 }
 
 /// A picture as a fill works on it: `channels` samples a pixel, red, green and blue, then alpha
@@ -205,6 +177,27 @@ pub struct Image {
     pub height: usize,
     pub channels: usize,
     pub samples: Vec<f32>,
+}
+
+impl Image {
+    /// The part of it `width` by `height` from `(left, top)`, within it.
+    pub fn part(&self, left: u32, top: u32, width: u32, height: u32) -> Self {
+        let (left, top) = (left as usize, top as usize);
+        let width = (width as usize).min(self.width.saturating_sub(left));
+        let height = (height as usize).min(self.height.saturating_sub(top));
+        let samples = (top..top + height)
+            .flat_map(|y| {
+                let at = (y * self.width + left) * self.channels;
+                self.samples[at..at + width * self.channels].iter().copied()
+            })
+            .collect();
+        Self {
+            width,
+            height,
+            channels: self.channels,
+            samples,
+        }
+    }
 }
 
 /// What a fill fills: a picture, and which of its pixels are in the hole.
