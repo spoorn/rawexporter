@@ -1,22 +1,29 @@
-//! Edit mode's tools: the rail of their buttons on the left of the photo, and what the crop tool
-//! draws over the photo, with the pointer's shape over each part of it. Crop is the only tool so
-//! far; the rail has room for more.
+//! Edit mode's tools: the rail of their buttons on the left of the photo, Crop and the Lasso, and
+//! what they draw over the photo, with the pointer's shape over each part of the crop.
 //!
 //! While the crop is chosen, the photo shows whole, turned as the edit says, inside a margin
 //! ([`CROP_MARGIN`]) that leaves room for the handles. What's outside the crop is dimmed; the
 //! crop has a border, a handle at each corner and in the middle of each side, and while it's
 //! dragged, lines at its thirds. The crop tool's rules are in [`super::crop`].
+//!
+//! While a retouch tool is open, the photo shows as edited, with the selection over it: filled
+//! with the accent, its lassos outlined, the one being drawn too, and the retouch picked or
+//! hovered in the panel outlined in white. An area whose fill hasn't landed shimmers.
+
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, ClickEvent, ContentMask, CursorStyle, Hitbox, HitboxBehavior, Pixels, Window,
-    black, fill, point, px, size, white,
+    App, Bounds, ClickEvent, ContentMask, Corners, CursorStyle, Hitbox, HitboxBehavior, Hsla,
+    PathBuilder, Pixels, Point, RenderImage, Window, black, fill, point, px, size, white,
 };
 
 use super::crop::{Grip, Handle, Rect};
+use super::edit::Tool;
 use crate::commands;
 
 /// How wide the rail of tools is, in logical pixels.
@@ -34,14 +41,25 @@ pub const DRAW_AFTER: f64 = 3.;
 const HANDLE_LENGTH: f32 = 18.;
 const HANDLE_THICKNESS: f32 = 3.;
 
-/// The rail of tools: a button for each, the one open pressed. `on_crop` opens the crop tool, or
-/// applies it while it's open.
+/// The rail of tools: a button for each, the one `open` pressed. `on_tool` is told of the tool
+/// whose button is pressed: it opens it, or closes or applies the one open.
 pub fn rail(
-    cropping: bool,
-    on_crop: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    open: Option<Tool>,
+    on_tool: impl Fn(&Tool, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let on_tool = Rc::new(on_tool);
+    let button = |id: &'static str, icon: Lucide, command: &'static str, tool: Tool| {
+        let on_tool = on_tool.clone();
+        Button::new(id)
+            .icon(icon)
+            .ghost()
+            .small()
+            .tooltip(commands::tooltip(command))
+            .selected(open == Some(tool))
+            .on_click(move |_: &ClickEvent, window, cx| on_tool(&tool, window, cx))
+    };
     v_flex()
         .id("edit-tools")
         .flex_none()
@@ -53,15 +71,76 @@ pub fn rail(
         .border_r_1()
         .border_color(theme.border)
         .bg(theme.background)
-        .child(
-            Button::new("edit-tool-crop")
-                .icon(Lucide::Crop)
-                .ghost()
-                .small()
-                .tooltip(commands::tooltip("Crop"))
-                .selected(cropping)
-                .on_click(on_crop),
-        )
+        .child(button("edit-tool-crop", Lucide::Crop, "Crop", Tool::Crop))
+        .child(button(
+            "edit-tool-lasso",
+            Lucide::Lasso,
+            "Lasso",
+            Tool::Lasso,
+        ))
+}
+
+/// What the retouch tools draw over a photo shown, in the window.
+pub struct RetouchOverlay {
+    /// Where the photo's frame is drawn, within its cell: nothing is drawn outside it.
+    pub clip: Bounds<Pixels>,
+    /// A picture of the selection, filled with the accent, and where it's drawn.
+    pub fill: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
+    /// The lassos selected, closed, and the one being drawn, open.
+    pub outlines: Vec<Vec<Point<Pixels>>>,
+    pub drawing: Option<Vec<Point<Pixels>>>,
+    /// The lassos of the retouch picked or hovered in the panel.
+    pub marked: Vec<Vec<Point<Pixels>>>,
+    /// The lassos added to the areas whose fills haven't landed, and how bright the shimmer
+    /// over them is now.
+    pub waiting: Vec<Vec<Point<Pixels>>>,
+    pub shimmer: f32,
+}
+
+/// Draws each of `overlays` in its frame: the areas waiting shimmering, the selection filled,
+/// the retouch marked outlined in white, and the lassos selected and being drawn in `accent`.
+pub fn paint_retouch(overlays: Vec<RetouchOverlay>, accent: Hsla, window: &mut Window) {
+    for overlay in overlays {
+        let mask = ContentMask {
+            bounds: overlay.clip,
+        };
+        window.with_content_mask(Some(mask), |window| {
+            for points in &overlay.waiting {
+                let mut shape = PathBuilder::fill();
+                shape.add_polygon(points, true);
+                if let Ok(shape) = shape.build() {
+                    window.paint_path(shape, white().opacity(overlay.shimmer));
+                }
+            }
+            if let Some((image, at)) = overlay.fill {
+                let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
+            }
+            for points in &overlay.marked {
+                outline(points, true, white(), window);
+            }
+            for points in &overlay.outlines {
+                outline(points, true, accent, window);
+            }
+            if let Some(points) = &overlay.drawing {
+                outline(points, false, accent, window);
+            }
+        });
+    }
+}
+
+/// Draws a line through `points`, back to the first with `closed`, in `color` over a darker one,
+/// so it shows on any photo.
+fn outline(points: &[Point<Pixels>], closed: bool, color: Hsla, window: &mut Window) {
+    if points.len() < 2 {
+        return;
+    }
+    for (width, color) in [(px(3.), black().opacity(0.45)), (px(1.5), color)] {
+        let mut line = PathBuilder::stroke(width);
+        line.add_polygon(points, closed);
+        if let Ok(line) = line.build() {
+            window.paint_path(line, color);
+        }
+    }
 }
 
 /// The crop as it's drawn over a photo, in the window.

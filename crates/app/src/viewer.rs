@@ -62,6 +62,7 @@ mod look_thumbnails;
 mod looks_strip;
 mod my_looks;
 mod pictures;
+mod selection;
 mod state;
 mod tools;
 mod unsaved;
@@ -74,8 +75,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex,
     v_flex,
@@ -83,32 +86,35 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, Hitbox, ImageId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, PinchEvent, Pixels, Point,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, TestSupportExt as _,
-    Window, black, canvas, div, point, px, size, white,
+    Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global, Hitbox, Hsla, ImageId,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, Subscription, Task, TestSupportExt as _, Window, black, canvas, div, point, px,
+    size, white,
 };
+use image::{Frame, ImageBuffer};
 use imangoe_core::browse::Entry;
 use imangoe_core::format::ImageFormat;
-use imangoe_core::geometry::Geometry;
+use imangoe_core::geometry::{Geometry, Turn, gather};
 use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
-use imangoe_core::retouch::{self, PatchKey, Patches, PhotoKey, Retouch};
+use imangoe_core::retouch::{self, Area, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
-    self, ActualSize, ApplyCrop, Availability, CancelCrop, ClosePhoto, ContextItem, ContextMenu,
-    CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto, DeletePhoto, DoneEditing, EditPhoto,
-    EditWholeShot, FileAction, FirstPhoto, FitToWindow, FlipHorizontal, FlipVertical, LastPhoto,
-    MoveTo, NextPhoto, PreviousPhoto, Redo, Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight,
-    SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails,
-    ShowProperties, SwapCropOrientation, ToggleFullScreen, ToggleSideBySide, ToggleStepByShot,
-    Undo, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, ZoomIn, ZoomOut,
+    self, ActualSize, ApplyCrop, Availability, BlurSelection, CancelCrop, ClosePhoto, ContextItem,
+    ContextMenu, CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto, DeletePhoto, DoneEditing,
+    DropSelection, EditPhoto, EditWholeShot, FileAction, FirstPhoto, FitToWindow, FlipHorizontal,
+    FlipVertical, LastPhoto, MoveTo, NextPhoto, PixelateSelection, PreviousPhoto, Redo,
+    RemoveSelection, Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook,
+    ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties, SwapCropOrientation,
+    ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, UseLasso, VIEWER_CONTEXT,
+    VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use crop::Aspect;
 use crop::Grip;
 pub use edit::Adjustments;
-use edit::Showing;
+use edit::{BLUR_START, PIXELATE_START, Showing, Tool};
 #[cfg(test)]
 pub use edit::{Control, EditState, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
 use edit_panel::{EditPanel, PanelEvent, Subject};
@@ -118,10 +124,11 @@ use fills::Fill;
 use look_thumbnails::LookThumbnails;
 use looks_strip::{LooksStrip, StripEvent, Tile};
 use pictures::{First, Have, Picture, Wanted};
+use selection::{Drawn, Making, Selection};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
-use tools::{CROP_MARGIN, CropOverlay, DRAW_AFTER, HANDLE_REACH, LEAST_CROP};
+use tools::{CROP_MARGIN, CropOverlay, DRAW_AFTER, HANDLE_REACH, LEAST_CROP, RetouchOverlay};
 use unsaved::Answer;
 
 /// How long a photo may take to show before "Loading…" does, as in the browser.
@@ -141,6 +148,19 @@ const STEP_SETTLE_DELAY: Duration = Duration::from_millis(100);
 /// How long the edit has to keep still before the picture zoomed in past Fit is graded, so a
 /// slider dragged grades only the fitted picture at every step, as it's quick.
 const EDIT_SETTLE_DELAY: Duration = Duration::from_millis(150);
+/// How often the shimmer over the areas waiting for their fills steps.
+const SHIMMER_STEP: Duration = Duration::from_millis(60);
+/// How long the picture of a selection is, the whole photo upright, on its longer side: its fill
+/// on screen, whose edge is the lassos drawn over it.
+const SELECTION_SIDE: u32 = 1024;
+/// How much of the selection's color its fill has.
+const SELECTION_OPACITY: f32 = 0.3;
+/// More of the photo than this, a Remove is slow and fills less well: the user is told so.
+const LARGE_REMOVE: f64 = 0.15;
+/// About how large the action bar beside the selection is, in logical pixels, to keep it inside
+/// the pane, and how far it keeps from the selection and the pane's edges.
+const BAR_SIZE: (f64, f64) = (290., 38.);
+const BAR_GAP: f64 = 8.;
 
 /// What the viewer tells the browser.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +231,10 @@ pub struct EditAvailability {
     pub cropping: bool,
     /// The edit turns, mirrors or crops the photo.
     pub cropped: bool,
+    /// The Lasso is open.
+    pub lasso: bool,
+    /// A part of the photo is selected, to retouch.
+    pub selection: bool,
 }
 
 /// What the viewer does once an edit is saved, or left without saving.
@@ -336,6 +360,21 @@ struct Retouched {
     picture: Picture,
 }
 
+/// A picture of the selection over a photo shown: its area filled with the accent, within the
+/// rectangle it lies in, turned as the photo is, for the selection as it was, with its feather.
+struct SelectionPicture {
+    photo: PathBuf,
+    /// The selection's version, its feather and its color, and the photo's turn.
+    version: u64,
+    feather: f32,
+    color: [u8; 4],
+    turn: Turn,
+    image: Arc<RenderImage>,
+    /// The rectangle it lies in, upright, as parts of the photo's width and height: left, top,
+    /// right and bottom.
+    upright: [f32; 4],
+}
+
 /// What a picture's retouches are made with, in the background: the retouches, the photo's full
 /// size and its file, the patches kept, and the picture made of the same picture with them
 /// before, if one is kept.
@@ -403,6 +442,20 @@ struct Editing {
     /// read, and those that filled, even once their patches have gone from the shared patches
     /// past their budget, which would otherwise fill them one after the other for ever.
     finished: Vec<(PathBuf, u64)>,
+    /// Steps the shimmer over the areas waiting for their fills, while any is, and how far it's
+    /// gone.
+    shimmering: Option<Task<()>>,
+    shimmer: u32,
+    /// What the retouch tools have selected, and the lasso being drawn.
+    selection: Selection,
+    /// The photo the lasso being drawn is drawn over, and the one the last lasso closed was,
+    /// which the action bar shows beside.
+    lasso_on: Option<PathBuf>,
+    selected_on: Option<PathBuf>,
+    /// The pictures of the selection drawn over each photo shown.
+    selection_pictures: Vec<SelectionPicture>,
+    /// The retouch the pointer is on in the panel's list, which is outlined over the photo.
+    hovered: Option<u64>,
     /// The picture being made: of which picture, for which version of the edit.
     grading: Option<(ImageId, u64, Task<()>)>,
     /// The edit's colors as last worked out, for their version, to grade more pictures with.
@@ -444,6 +497,8 @@ struct Seen {
     showing: Showing,
     /// The crop tool is open.
     cropping: bool,
+    /// The retouch tool open, if one is.
+    retouching: Option<Tool>,
     /// How many patches of fills have landed while editing.
     patches: u64,
 }
@@ -456,6 +511,7 @@ impl Seen {
             original: state.shows_original(),
             showing: state.showing(),
             cropping: state.is_cropping(),
+            retouching: state.retouch_tool(),
             patches,
         }
     }
@@ -503,12 +559,14 @@ struct PlacedPicture {
 
 /// What a frame of the picture pane draws: the pictures, and while the crop tool is open, the crop
 /// over them, with the hitboxes that give the pointer its shape over each part, or its shape while
-/// the crop is dragged.
+/// the crop is dragged; while a retouch tool is open, the selection, in the accent.
 struct Drawing {
     pictures: Vec<PlacedPicture>,
     crops: Vec<CropOverlay>,
     hitboxes: Vec<(Hitbox, CursorStyle)>,
     dragging: Option<CursorStyle>,
+    retouch: Vec<RetouchOverlay>,
+    accent: Hsla,
 }
 
 /// The photos shown before a step, kept on screen where they were until the next ones have
@@ -672,8 +730,12 @@ pub struct Viewer {
     pane: Option<(Bounds<Pixels>, f32)>,
     /// The largest quick picture worth having: the pane's longer side, in screen pixels.
     preview_cap: u32,
-    /// Where the pointer last was, while the picture is dragged.
+    /// Where the pointer last was, while the picture is dragged, and the button dragging it: the
+    /// left, or the middle while a retouch tool is open.
     drag: Option<Point<Pixels>>,
+    drag_button: MouseButton,
+    /// Space is held: a drag pans, while a retouch tool is open.
+    space: bool,
     /// The photo under the pointer when it last pressed the right button, which its menu's file
     /// commands act on.
     menu_photo: Option<PathBuf>,
@@ -716,6 +778,8 @@ impl Viewer {
             pane: None,
             preview_cap: preview_cap.max(1),
             drag: None,
+            drag_button: MouseButton::Left,
+            space: false,
             menu_photo: None,
             availability: None,
             job: None,
@@ -837,6 +901,8 @@ impl Viewer {
             colors: state.changes_colors(),
             cropping: state.is_cropping(),
             cropped: !state.geometry().is_identity(),
+            lasso: state.retouch_tool() == Some(Tool::Lasso),
+            selection: !editing.selection.is_empty(),
         })
     }
 
@@ -1342,9 +1408,12 @@ impl Viewer {
             self.finish_crop(true, window, cx);
             return;
         }
-        let Some(editing) = &self.editing else {
+        let Some(editing) = &mut self.editing else {
             return;
         };
+        // A selection not acted on goes with the tool it was made in.
+        editing.selection.clear();
+        editing.lasso_on = None;
         let opened = editing
             .panel
             .update(cx, |panel, cx| panel.start_crop(window, cx));
@@ -1354,6 +1423,99 @@ impl Viewer {
             window.focus(&self.focus_handle, cx);
             self.edited(cx);
         }
+    }
+
+    /// A tool's button on the rail: Crop, or the Lasso.
+    fn tool_command(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        match tool {
+            Tool::Crop => self.crop_command(None, window, cx),
+            Tool::Lasso => self.lasso_command(window, cx),
+        }
+    }
+
+    /// The Lasso, as its key, its menu item or the rail's button asks: opens it, opening the edit
+    /// panel first, and applying a crop being chosen; with it open, closes it.
+    fn lasso_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_none() {
+            self.start_editing(false, None, window, cx);
+        }
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let open = editing.panel.read(cx).state().retouch_tool() == Some(Tool::Lasso);
+        if open {
+            self.close_tool(window, cx);
+            return;
+        }
+        editing.crop_drag = None;
+        editing.selection.clear();
+        let opened = editing
+            .panel
+            .update(cx, |panel, cx| panel.start_tool(Tool::Lasso, window, cx));
+        if opened {
+            self.drag = None;
+            window.focus(&self.focus_handle, cx);
+            self.edited(cx);
+        }
+    }
+
+    /// Closes the retouch tool open, dropping what's selected.
+    fn close_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing.selection.clear();
+        editing.lasso_on = None;
+        let closed = editing
+            .panel
+            .update(cx, |panel, cx| panel.close_tool(window, cx));
+        if closed {
+            self.edited(cx);
+        }
+    }
+
+    /// Esc while a retouch tool is open: lets go of the lasso being drawn, or else drops what's
+    /// selected, or with nothing selected, closes the tool.
+    fn drop_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if editing.selection.cancel_drawing() || editing.selection.clear() {
+            editing.lasso_on = None;
+            cx.notify();
+            return;
+        }
+        self.close_tool(window, cx);
+    }
+
+    /// Retouches what's selected as `kind` says, a Remove, a Blur or a Pixelate, with the
+    /// retouch tools' Feather: a step of the edit's own, after which nothing is selected. A
+    /// Remove of much of the photo is made, and the user told it fills better in parts.
+    fn retouch_selection(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let whole = self.state.whole_dimensions();
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if editing.selection.is_drawing() {
+            return;
+        }
+        let feather = editing.panel.read(cx).tool_feather();
+        let Some(area) = editing.selection.area(feather) else {
+            return;
+        };
+        let large = matches!(kind, Kind::Remove { .. })
+            && whole.is_some_and(|whole| covers_much(&area, whole));
+        editing.selection.clear();
+        editing.lasso_on = None;
+        editing
+            .panel
+            .update(cx, |panel, cx| panel.add_retouch(kind, area, window, cx));
+        // Off the action bar's button.
+        window.focus(&self.focus_handle, cx);
+        if large {
+            tell_large_remove(window, cx);
+        }
+        cx.notify();
     }
 
     /// Closes the crop tool, if it's open: keeping the crop, with `apply`, as Done, Enter and
@@ -1435,6 +1597,13 @@ impl Viewer {
             looking: None,
             fills: Vec::new(),
             finished: Vec::new(),
+            shimmering: None,
+            shimmer: 0,
+            selection: Selection::default(),
+            lasso_on: None,
+            selected_on: None,
+            selection_pictures: Vec::new(),
+            hovered: None,
             grading: None,
             worked_out: None,
             crop_drag: None,
@@ -1598,6 +1767,10 @@ impl Viewer {
             .thumbnails
             .update(cx, |thumbnails, _| thumbnails.take_images());
         self.retired.extend(images);
+        let selected = editing.selection_pictures.iter();
+        self.retired
+            .extend(selected.map(|picture| picture.image.clone()));
+        self.space = false;
         // Its colors alone: a crop or a turn stays with the photo it was made for.
         let adjustments = editing.panel.read(cx).state().adjustments().colors();
         if adjustments.changes_anything() {
@@ -1750,6 +1923,14 @@ impl Viewer {
                 self.switch_editing(!shot, None, window, cx);
             }
             PanelEvent::Browse => self.browse_looks(cx),
+            PanelEvent::HoverRetouch(id) => {
+                if let Some(editing) = &mut self.editing
+                    && editing.hovered != *id
+                {
+                    editing.hovered = *id;
+                    cx.notify();
+                }
+            }
             PanelEvent::LookSaved => {
                 if let Some(editing) = &self.editing {
                     editing
@@ -1849,6 +2030,12 @@ impl Viewer {
         if !state.is_previewing() {
             editing.previewing = None;
         }
+        // What was selected goes with the retouch tool.
+        if state.retouch_tool().is_none() {
+            editing.selection.clear();
+            editing.lasso_on = None;
+            editing.hovered = None;
+        }
         editing
             .strip
             .update(cx, |strip, cx| strip.show_edit(look, colors, cx));
@@ -1915,6 +2102,7 @@ impl Viewer {
         }
         self.update_files(cx);
         self.update_fills(cx);
+        self.update_shimmer(cx);
         let patches = patches(cx);
         let Some(editing) = &self.editing else {
             return;
@@ -2184,14 +2372,56 @@ impl Viewer {
         }
     }
 
-    /// A patch of a fill landed in the shared patches: the pictures with retouches are made
-    /// again.
-    fn fill_landed(&mut self, cx: &mut Context<Self>) {
+    /// A patch of the fill of the Remove numbered `retouch` of the photo at `photo`, as `made`
+    /// says it makes the photo, landed in the shared patches: its area waits no longer, and the
+    /// pictures with retouches are made again.
+    fn fill_landed(&mut self, photo: &Path, retouch: u64, made: u64, cx: &mut Context<Self>) {
         if let Some(editing) = &mut self.editing {
             editing.seen.patches += 1;
+            for fill in &mut editing.fills {
+                if fill.fills(photo, retouch, made) {
+                    fill.shown = true;
+                }
+            }
         }
         self.update_grading(cx);
         cx.notify();
+    }
+
+    /// Steps the shimmer over the areas waiting for their fills while any is, and stops once
+    /// none is.
+    fn update_shimmer(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if !editing.fills.iter().any(|fill| !fill.shown) {
+            editing.shimmering = None;
+            return;
+        }
+        if editing.shimmering.is_some() {
+            return;
+        }
+        editing.shimmering = Some(cx.spawn(async move |viewer, cx| {
+            loop {
+                cx.background_executor().timer(SHIMMER_STEP).await;
+                let going = viewer.update(cx, |viewer, cx| {
+                    let Some(editing) = &mut viewer.editing else {
+                        return false;
+                    };
+                    editing.shimmer = editing.shimmer.wrapping_add(1);
+                    cx.notify();
+                    editing.fills.iter().any(|fill| !fill.shown)
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+            let _ = viewer.update(cx, |viewer, _| {
+                if let Some(editing) = &mut viewer.editing {
+                    editing.shimmering = None;
+                }
+            });
+        }));
     }
 
     /// The fill of the Remove numbered `retouch` of the photo at `path`, as `made` says it makes
@@ -2478,35 +2708,126 @@ impl Viewer {
     }
 
     /// A press starts a drag, if the photo is larger than its cell; a double-click switches
-    /// between Fit and 100% at its point. While the crop is chosen, it takes the crop.
+    /// between Fit and 100% at its point. While the crop is chosen, it takes the crop; while a
+    /// retouch tool is open, it draws a lasso, unless Space is held, which drags.
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_cropping() {
             self.crop_pressed(event, window, cx);
+        } else if self.retouch_tool().is_some() && !self.space {
+            self.lasso_pressed(event, cx);
         } else if event.click_count == 2 {
             self.drag = None;
             let anchor = self.local(event.position);
             self.zoom(|state| state.toggle_actual_size(anchor), cx);
-        } else if self.state.can_pan() {
+        } else {
+            self.pan_pressed(event, cx);
+        }
+    }
+
+    /// A press that drags the picture, if it's larger than its cell: with the left button, or
+    /// with the middle one while a retouch tool is open.
+    fn pan_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.state.can_pan() {
             self.drag = Some(event.position);
+            self.drag_button = event.button;
             cx.notify();
         }
     }
 
-    /// Moves the picture with the pointer while it's dragged, or the crop.
-    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self
-            .editing
-            .as_ref()
-            .is_some_and(|editing| editing.crop_drag.is_some())
-        {
-            self.crop_dragged(event, cx);
+    /// The retouch tool open, if one is.
+    fn retouch_tool(&self) -> Option<Tool> {
+        let editing = self.editing.as_ref()?;
+        editing.seen.retouching
+    }
+
+    /// A press while the Lasso is open begins a lasso over the photo under it, with Shift to add
+    /// to the selection and Alt to take away from it. A double-click with nothing selected
+    /// switches between Fit and 100%, as without the tool.
+    fn lasso_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            return;
+        };
+        if event.click_count >= 2 {
+            if editing.selection.is_empty() {
+                self.drag = None;
+                let anchor = self.local(event.position);
+                self.zoom(|state| state.toggle_actual_size(anchor), cx);
+            }
             return;
         }
+        let Some(path) = self.photo_at(event.position) else {
+            return;
+        };
+        let Some(drawn) = self.drawn_of(&path) else {
+            return;
+        };
+        let at = (
+            f64::from(event.position.x.as_f32()),
+            f64::from(event.position.y.as_f32()),
+        );
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let point = selection::upright_at(drawn, &editing.seen.showing.geometry, at);
+        let making = Making::of(event.modifiers.shift, event.modifiers.alt);
+        editing.selection.begin(point, at, making);
+        editing.lasso_on = Some(path);
+        cx.notify();
+    }
+
+    /// The pointer moved while a lasso is drawn: it goes on to where the pointer is, a point a
+    /// screen pixel or more from the last.
+    fn lasso_dragged(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // Let go of outside the window, the button can come up without an event to say so.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_drag(cx);
+            return;
+        }
+        let Some(path) = self
+            .editing
+            .as_ref()
+            .and_then(|editing| editing.lasso_on.clone())
+        else {
+            return;
+        };
+        let Some(drawn) = self.drawn_of(&path) else {
+            return;
+        };
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let at = (
+            f64::from(event.position.x.as_f32()),
+            f64::from(event.position.y.as_f32()),
+        );
+        let point = selection::upright_at(drawn, &editing.seen.showing.geometry, at);
+        if editing.selection.extend(point, at) {
+            cx.notify();
+        }
+    }
+
+    /// Moves the picture with the pointer while it's dragged, or the crop, or draws the lasso.
+    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else {
+            self.pan_to(event, cx);
+            return;
+        };
+        if editing.crop_drag.is_some() {
+            self.crop_dragged(event, cx);
+        } else if editing.selection.is_drawing() {
+            self.lasso_dragged(event, cx);
+        } else {
+            self.pan_to(event, cx);
+        }
+    }
+
+    /// Moves the picture with the pointer while it's dragged.
+    fn pan_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(from) = self.drag else {
             return;
         };
         // Let go of outside the window, the button can come up without an event to say so.
-        if event.pressed_button != Some(MouseButton::Left) {
+        if event.pressed_button != Some(self.drag_button) {
             self.end_drag(cx);
             return;
         }
@@ -2516,21 +2837,28 @@ impl Viewer {
         cx.notify();
     }
 
+    /// The button was let go: a drag ends, of the picture or the crop, and a lasso being drawn
+    /// closes.
     fn end_drag(&mut self, cx: &mut Context<Self>) {
-        let cropped = self
-            .editing
-            .as_mut()
-            .and_then(|editing| editing.crop_drag.take())
-            .is_some();
-        if self.drag.take().is_some() || cropped {
+        let mut changed = self.drag.take().is_some();
+        if let Some(editing) = &mut self.editing {
+            changed |= editing.crop_drag.take().is_some();
+            if editing.selection.is_drawing() {
+                if editing.selection.close() {
+                    editing.selected_on = editing.lasso_on.clone();
+                }
+                editing.lasso_on = None;
+                changed = true;
+            }
+        }
+        if changed {
             cx.notify();
         }
     }
 
-    /// Where the photo at `path`, one of those shown, is drawn while the crop is chosen, whole
-    /// and turned, in the window, with that frame's size and the photo's.
-    fn crop_frame(&self, path: &Path, cx: &App) -> Option<CropFrame> {
-        let editing = self.editing.as_ref()?;
+    /// Where the frame of the photo at `path`, one of those shown, is drawn in the window, as the
+    /// edit shows it: whole and turned while the crop is chosen.
+    fn frame_bounds(&self, path: &Path) -> Option<Bounds<Pixels>> {
         let (pane, scale) = self.pane?;
         let cell = self
             .state
@@ -2540,7 +2868,7 @@ impl Viewer {
             .find(|(shown, _)| *shown == path)
             .map(|(_, cell)| cell)?;
         let at = self.state.bounds_of(path)?;
-        let bounds = placed(
+        Some(placed(
             pane,
             ImageBounds {
                 left: cell.left + at.left,
@@ -2548,7 +2876,19 @@ impl Viewer {
                 ..at
             },
             scale,
-        );
+        ))
+    }
+
+    /// Where the frame of the photo at `path` is drawn, for the selection's points.
+    fn drawn_of(&self, path: &Path) -> Option<Drawn> {
+        Some(drawn(self.frame_bounds(path)?))
+    }
+
+    /// Where the photo at `path`, one of those shown, is drawn while the crop is chosen, whole
+    /// and turned, in the window, with that frame's size and the photo's.
+    fn crop_frame(&self, path: &Path, cx: &App) -> Option<CropFrame> {
+        let editing = self.editing.as_ref()?;
+        let bounds = self.frame_bounds(path)?;
         let whole = self.state.size_of(path)?;
         let turn = editing.panel.read(cx).state().geometry().turn;
         Some(CropFrame {
@@ -3069,6 +3409,265 @@ impl Viewer {
         drag.moving.then(|| tools::cursor_for(drag.grip, true))
     }
 
+    /// Makes the picture of the selection over each photo shown that has none of it as it is now:
+    /// its area, feathered as the retouch tools' Feather says, filled with the accent, turned as
+    /// the photo is. Those of a selection gone, of another feather or turn, or of a photo no
+    /// longer shown go.
+    fn update_selection_pictures(&mut self, cx: &App) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let feather = editing.panel.read(cx).tool_feather();
+        let turn = editing.seen.showing.geometry.turn;
+        let color = selection_color(cx.theme().primary);
+        let version = editing.selection.version();
+        let area = editing
+            .selection
+            .area(feather)
+            .filter(|_| editing.seen.retouching.is_some());
+        let shown = &self.shown;
+        let (kept, gone): (Vec<SelectionPicture>, Vec<SelectionPicture>) =
+            mem::take(&mut editing.selection_pictures)
+                .into_iter()
+                .partition(|picture| {
+                    area.is_some()
+                        && picture.version == version
+                        && picture.feather == feather
+                        && picture.color == color
+                        && picture.turn == turn
+                        && shown.iter().any(|photo| photo.path == picture.photo)
+                });
+        editing.selection_pictures = kept;
+        if let Some(area) = &area {
+            for photo in shown.iter().filter(|photo| photo.error.is_none()) {
+                let made = editing.selection_pictures.iter();
+                if made.clone().any(|picture| picture.photo == photo.path) {
+                    continue;
+                }
+                let Some(whole) = self.state.size_of(&photo.path) else {
+                    continue;
+                };
+                if let Some((image, upright)) = selection_picture(area, whole, turn, color) {
+                    editing.selection_pictures.push(SelectionPicture {
+                        photo: photo.path.clone(),
+                        version,
+                        feather,
+                        color,
+                        turn,
+                        image,
+                        upright,
+                    });
+                }
+            }
+        }
+        self.retired
+            .extend(gone.into_iter().map(|picture| picture.image));
+    }
+
+    /// What the retouch tools draw over each photo shown, while one is open, in the window with
+    /// the pane at `pane`: the selection, filled and its lassos outlined, the lasso being drawn,
+    /// the retouch picked or hovered in the panel, and the areas waiting for their fills,
+    /// shimmering.
+    fn retouch_overlays(&self, pane: Bounds<Pixels>, cx: &App) -> Vec<RetouchOverlay> {
+        let Some(editing) = self
+            .editing
+            .as_ref()
+            .filter(|editing| editing.seen.retouching.is_some())
+        else {
+            return Vec::new();
+        };
+        let panel = editing.panel.read(cx);
+        let retouches = panel.state().retouches();
+        let marked = editing
+            .hovered
+            .or(panel.picked_retouch())
+            .and_then(|id| retouches.iter().find(|retouch| retouch.id == id));
+        let geometry = editing.seen.showing.geometry;
+        let shimmer = 0.2 + 0.12 * (editing.shimmer as f32 * 0.5).sin();
+        self.shown
+            .iter()
+            .zip(self.state.cells())
+            .filter(|(photo, _)| photo.error.is_none())
+            .filter_map(|(photo, cell)| {
+                let frame = self.frame_bounds(&photo.path)?;
+                let drawn = drawn(frame);
+                let on_screen = |points: &[[f32; 2]]| -> Vec<Point<Pixels>> {
+                    points
+                        .iter()
+                        .map(|&at| window_point(selection::drawn_at(drawn, &geometry, at)))
+                        .collect()
+                };
+                let lassos = |area: &Area, added: bool| -> Vec<Vec<Point<Pixels>>> {
+                    area.shapes
+                        .iter()
+                        .filter(|(op, _)| !added || *op == Op::Add)
+                        .map(|(_, Shape::Lasso(points))| on_screen(points))
+                        .collect()
+                };
+                let fill = editing
+                    .selection_pictures
+                    .iter()
+                    .find(|picture| picture.photo == photo.path)
+                    .map(|picture| {
+                        let [left, top, right, bottom] = picture.upright;
+                        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]]
+                            .map(|corner| selection::drawn_at(drawn, &geometry, corner));
+                        let xs = corners.map(|(x, _)| x);
+                        let ys = corners.map(|(_, y)| y);
+                        let least = |values: [f64; 4]| values.into_iter().fold(f64::MAX, f64::min);
+                        let most = |values: [f64; 4]| values.into_iter().fold(f64::MIN, f64::max);
+                        let at = Bounds::from_corners(
+                            window_point((least(xs), least(ys))),
+                            window_point((most(xs), most(ys))),
+                        );
+                        (picture.image.clone(), at)
+                    });
+                let waiting = editing
+                    .fills
+                    .iter()
+                    .filter(|fill| fill.photo == photo.path && !fill.shown)
+                    .filter_map(|fill| retouches.iter().find(|retouch| retouch.id == fill.retouch))
+                    .flat_map(|retouch| lassos(&retouch.area, true))
+                    .collect();
+                let outlines = editing
+                    .selection
+                    .shapes()
+                    .iter()
+                    .map(|(_, Shape::Lasso(points))| on_screen(points))
+                    .collect();
+                Some(RetouchOverlay {
+                    clip: frame.intersect(&cell_in(pane, cell)),
+                    fill,
+                    outlines,
+                    drawing: editing
+                        .selection
+                        .drawing()
+                        .map(|(points, _)| on_screen(points)),
+                    marked: marked.map_or_else(Vec::new, |retouch| lassos(&retouch.area, false)),
+                    waiting,
+                    shimmer,
+                })
+            })
+            .collect()
+    }
+
+    /// The bar of what can be done with the selection, beside it, kept inside the pane: Remove,
+    /// Blur and Pixelate, which make a retouch of it, and a button that drops it.
+    fn render_action_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let editing = self
+            .editing
+            .as_ref()
+            .filter(|editing| editing.seen.retouching.is_some())?;
+        let selection = &editing.selection;
+        if selection.is_empty() || selection.is_drawing() {
+            return None;
+        }
+        let (pane, _) = self.pane?;
+        let on = editing
+            .selected_on
+            .as_deref()
+            .filter(|path| self.shown.iter().any(|photo| photo.path == *path))
+            .unwrap_or(self.state.path());
+        let drawn = self.drawn_of(on)?;
+        let geometry = editing.seen.showing.geometry;
+        let points = selection
+            .shapes()
+            .iter()
+            .flat_map(|(_, Shape::Lasso(points))| points.iter())
+            .map(|&at| selection::drawn_at(drawn, &geometry, at));
+        let (mut least, mut most) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+        for (x, y) in points {
+            least = (least.0.min(x), least.1.min(y));
+            most = (most.0.max(x), most.1.max(y));
+        }
+        // Under the selection, or over it where there's no room under it, inside the pane.
+        let (left, top) = (
+            f64::from(pane.left().as_f32()),
+            f64::from(pane.top().as_f32()),
+        );
+        let (width, height) = (
+            f64::from(pane.size.width.as_f32()),
+            f64::from(pane.size.height.as_f32()),
+        );
+        let fit = |at: f64, length: f64, room: f64| at.min(room - length - BAR_GAP).max(BAR_GAP);
+        let below = most.1 - top + BAR_GAP;
+        let y = if below + BAR_SIZE.1 <= height - BAR_GAP {
+            below
+        } else {
+            least.1 - top - BAR_GAP - BAR_SIZE.1
+        };
+        let (x, y) = (
+            fit(least.0 - left, BAR_SIZE.0, width),
+            fit(y, BAR_SIZE.1, height),
+        );
+        let theme = cx.theme();
+        let act = |id: &'static str, label: &'static str, command: &'static str, kind: Kind| {
+            Button::new(id)
+                .label(label)
+                .small()
+                .tooltip(commands::tooltip(command))
+                .on_click(cx.listener(move |viewer, _: &ClickEvent, window, cx| {
+                    viewer.retouch_selection(kind.clone(), window, cx);
+                }))
+        };
+        let bar = h_flex()
+            .id("retouch-bar")
+            .test_support()
+            .absolute()
+            .left(px(x as f32))
+            .top(px(y as f32))
+            .gap_1()
+            .p_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            // The press stops here: on the pane it would begin a lasso.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                act(
+                    "retouch-remove",
+                    "Remove",
+                    "Remove Selection",
+                    Kind::Remove { seed: 1 },
+                )
+                .primary(),
+            )
+            .child(
+                act(
+                    "retouch-blur",
+                    "Blur",
+                    "Blur Selection",
+                    Kind::Blur { amount: BLUR_START },
+                )
+                .ghost(),
+            )
+            .child(
+                act(
+                    "retouch-pixelate",
+                    "Pixelate",
+                    "Pixelate Selection",
+                    Kind::Pixelate {
+                        size: PIXELATE_START,
+                    },
+                )
+                .ghost(),
+            )
+            .child(
+                Button::new("retouch-close")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .tooltip(commands::tooltip("Drop Selection"))
+                    .on_click(cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                        viewer.drop_selection(window, cx);
+                        window.focus(&viewer.focus_handle, cx);
+                    })),
+            );
+        Some(bar.into_any_element())
+    }
+
     /// The name of each photo shown with its cell, when there's more than one.
     fn names(&self) -> Vec<(Cell, SharedString)> {
         if self.shown.len() < 2 {
@@ -3187,6 +3786,20 @@ impl Viewer {
                 .panel
                 .update(cx, |panel, cx| panel.change(change, window, cx));
         }
+    }
+
+    /// Where the photo open is drawn in the window, its frame as the edit shows it, for a test.
+    #[cfg(test)]
+    pub fn photo_on_screen(&self) -> Option<Bounds<Pixels>> {
+        self.frame_bounds(self.state.path())
+    }
+
+    /// Whether anything is selected, for a test.
+    #[cfg(test)]
+    pub fn has_selection(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| !editing.selection.is_empty())
     }
 
     /// The fills under way, each as its photo's file name and the number of its Remove, for a
@@ -3507,11 +4120,15 @@ impl Viewer {
                     }
                     let crops = viewer.crop_overlays(bounds, scale, cx);
                     let dragging = viewer.crop_drag_cursor();
+                    viewer.update_selection_pictures(cx);
+                    let retouch = viewer.retouch_overlays(bounds, cx);
                     let drawing = Drawing {
                         pictures,
                         crops,
                         hitboxes: Vec::new(),
                         dragging,
+                        retouch,
+                        accent: cx.theme().primary,
                     };
                     (drawing, dropped)
                 });
@@ -3532,6 +4149,8 @@ impl Viewer {
                     crops,
                     hitboxes,
                     dragging,
+                    retouch,
+                    accent,
                 } = drawing;
                 for picture in drawing {
                     let at = placed(bounds, picture.bounds, scale);
@@ -3548,6 +4167,7 @@ impl Viewer {
                     });
                 }
                 tools::paint_crop(&crops, window);
+                tools::paint_retouch(retouch, accent, window);
                 match dragging {
                     // Wherever the pointer goes while the crop is dragged.
                     Some(cursor) => window.set_window_cursor_style(cursor),
@@ -3565,7 +4185,8 @@ impl Viewer {
                     }
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    let button = matches!(event.button, MouseButton::Left | MouseButton::Middle);
+                    if phase == DispatchPhase::Bubble && button {
                         dragged.update(cx, |viewer, cx| viewer.end_drag(cx));
                     }
                 });
@@ -3575,11 +4196,18 @@ impl Viewer {
         .top_0()
         .left_0()
         .size_full();
-        // While the crop is chosen, the crop's parts give the pointer its shape.
+        // While the crop is chosen, the crop's parts give the pointer its shape. A retouch tool
+        // draws, but with Space held.
         let cursor = if self.is_cropping() {
             CursorStyle::Arrow
         } else if self.drag.is_some() {
             CursorStyle::ClosedHand
+        } else if self.retouch_tool().is_some() {
+            if self.space {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::Crosshair
+            }
         } else if self.state.can_pan() {
             CursorStyle::OpenHand
         } else {
@@ -3603,6 +4231,15 @@ impl Viewer {
                     viewer.mouse_down(event, window, cx);
                 }),
             )
+            // The middle button drags the picture, as while a retouch tool draws with the left.
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
+                    if !viewer.is_cropping() {
+                        viewer.pan_pressed(event, cx);
+                    }
+                }),
+            )
             // Before the menu opens: its file commands are for the photo under the pointer.
             .on_mouse_down(
                 MouseButton::Right,
@@ -3615,6 +4252,7 @@ impl Viewer {
             .child(picture)
             .children(self.render_overlays(cx))
             .children(self.render_previewing(cx))
+            .children(self.render_action_bar(cx))
             .context_menu(move |menu, _, cx| {
                 // Read before the viewer is updated: the browser reads the viewer for it.
                 let availability = availability
@@ -3839,10 +4477,13 @@ impl Render for Viewer {
             .map(|editing| (editing.panel.clone(), editing.strip.clone()))
             .unzip();
         let cropping = self.is_cropping();
+        let retouching = self.retouch_tool();
         // While editing, edit mode's keys take over from the viewer's where both have one, and
-        // while the crop is chosen, the crop tool's from edit mode's.
+        // while a tool is open, the tool's from edit mode's.
         let context = if cropping {
             VIEWER_CROPPING_CONTEXT
+        } else if retouching.is_some() {
+            VIEWER_RETOUCHING_CONTEXT
         } else if panel.is_some() {
             VIEWER_EDITING_CONTEXT
         } else {
@@ -3850,10 +4491,15 @@ impl Render for Viewer {
         };
         // The rail of tools, on the photo's left while editing.
         let rail = panel.is_some().then(|| {
+            let open = if cropping {
+                Some(Tool::Crop)
+            } else {
+                retouching
+            };
             tools::rail(
-                cropping,
-                cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                    viewer.crop_command(None, window, cx);
+                open,
+                cx.listener(|viewer, tool: &Tool, window, cx| {
+                    viewer.tool_command(*tool, window, cx);
                 }),
                 cx,
             )
@@ -3926,6 +4572,38 @@ impl Render for Viewer {
             }))
             .on_action(cx.listener(|viewer, _: &CropPhoto, window, cx| {
                 viewer.crop_command(None, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &UseLasso, window, cx| {
+                viewer.lasso_command(window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &RemoveSelection, window, cx| {
+                viewer.retouch_selection(Kind::Remove { seed: 1 }, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &BlurSelection, window, cx| {
+                let kind = Kind::Blur { amount: BLUR_START };
+                viewer.retouch_selection(kind, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &PixelateSelection, window, cx| {
+                let kind = Kind::Pixelate {
+                    size: PIXELATE_START,
+                };
+                viewer.retouch_selection(kind, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &DropSelection, window, cx| {
+                viewer.drop_selection(window, cx);
+            }))
+            // Space held, a retouch tool's drag pans. Nothing binds it, so it comes here.
+            .on_key_down(cx.listener(|viewer, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "space" && !viewer.space {
+                    viewer.space = true;
+                    cx.notify();
+                }
+            }))
+            .on_key_up(cx.listener(|viewer, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key == "space" && viewer.space {
+                    viewer.space = false;
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|viewer, _: &ApplyCrop, window, cx| {
                 viewer.finish_crop(true, window, cx);
@@ -4061,7 +4739,105 @@ impl Render for Viewer {
     }
 }
 
-/// A toolbar button for a command, with its label and key in a tooltip.
+/// The color a selection is filled with on screen, BGRA: `accent` at [`SELECTION_OPACITY`].
+fn selection_color(accent: Hsla) -> [u8; 4] {
+    let rgb = accent.to_rgb();
+    let level = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [
+        level(rgb.b),
+        level(rgb.g),
+        level(rgb.r),
+        level(SELECTION_OPACITY),
+    ]
+}
+
+/// A picture of `area` over a photo `whole`, upright, filled with `color`, BGRA with its alpha,
+/// at most [`SELECTION_SIDE`] long, turned as `turn` turns the photo: within the rectangle it
+/// lies in, with that rectangle of the upright photo, as parts of its width and height.
+fn selection_picture(
+    area: &Area,
+    whole: (u32, u32),
+    turn: Turn,
+    color: [u8; 4],
+) -> Option<(Arc<RenderImage>, [f32; 4])> {
+    let size = fitted(whole, SELECTION_SIDE);
+    let coverage = area.mask(size.0, size.1)?;
+    let bounds = coverage.bounds;
+    let painted = coverage.painted(color);
+    let turned = Geometry {
+        turn,
+        ..Geometry::default()
+    };
+    let mapping = turned.mapping((bounds.width, bounds.height));
+    let (width, height) = mapping.size();
+    let pixels = gather(&painted, 4, &mapping);
+    let image = ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
+    let (across, down) = (size.0 as f32, size.1 as f32);
+    let upright = [
+        bounds.left as f32 / across,
+        bounds.top as f32 / down,
+        bounds.right() as f32 / across,
+        bounds.bottom() as f32 / down,
+    ];
+    Some((Arc::new(RenderImage::new([Frame::new(image)])), upright))
+}
+
+/// `bounds` in the window as the selection's points are drawn by.
+fn drawn(bounds: Bounds<Pixels>) -> Drawn {
+    Drawn {
+        left: f64::from(bounds.left().as_f32()),
+        top: f64::from(bounds.top().as_f32()),
+        width: f64::from(bounds.size.width.as_f32()),
+        height: f64::from(bounds.size.height.as_f32()),
+    }
+}
+
+/// The point `(x, y)` of the window.
+fn window_point((x, y): (f64, f64)) -> Point<Pixels> {
+    point(px(x as f32), px(y as f32))
+}
+
+/// The size with `whole`'s shape whose longer side is `side`, or `whole` if it's smaller.
+fn fitted(whole: (u32, u32), side: u32) -> (u32, u32) {
+    let long = whole.0.max(whole.1).max(1);
+    if long <= side {
+        return (whole.0.max(1), whole.1.max(1));
+    }
+    let scale = f64::from(side) / f64::from(long);
+    let length = |pixels: u32| ((f64::from(pixels) * scale).round() as u32).clamp(1, side);
+    (length(whole.0), length(whole.1))
+}
+
+/// Whether `area` covers more of a photo `whole` than a Remove fills well, [`LARGE_REMOVE`],
+/// as a small picture of it says.
+fn covers_much(area: &Area, whole: (u32, u32)) -> bool {
+    let size = fitted(whole, 256);
+    area.mask(size.0, size.1)
+        .is_some_and(|coverage| coverage.share_of(size) > LARGE_REMOVE)
+}
+
+/// Says that much of the photo was taken out at once: its fill takes a while and comes out
+/// better in parts.
+fn tell_large_remove(window: &mut Window, cx: &mut App) {
+    let note = Notification::new()
+        .id::<LargeRemove>()
+        .with_type(NotificationType::Info)
+        .title("Removing a large area")
+        .content(|_, _, _| {
+            div()
+                .id("large-remove")
+                .test_support()
+                .aria_label("Its fill takes a while: removing it in parts comes out better")
+                .text_sm()
+                .child("Its fill takes a while: removing it in parts comes out better.")
+                .into_any_element()
+        });
+    window.push_notification(note, cx);
+}
+
+/// Names the notification that says much of the photo was removed at once.
+struct LargeRemove;
+
 /// Starts filling what `request` asks for, the Remove numbered `retouch`, `made` as
 /// [`retouch::chain`] says it makes the photo, in the background, its patches kept in `patches`:
 /// the viewer is told as each lands, and how it ended.
@@ -4088,10 +4864,10 @@ fn start_fill(
         async move |viewer, cx| {
             // The work's end closes the channel.
             while landings.recv().await.is_ok() {
-                if viewer
-                    .update(cx, |viewer, cx| viewer.fill_landed(cx))
-                    .is_err()
-                {
+                let landed = viewer.update(cx, |viewer, cx| {
+                    viewer.fill_landed(&photo, retouch, made, cx);
+                });
+                if landed.is_err() {
                     return;
                 }
             }
@@ -4104,6 +4880,7 @@ fn start_fill(
     Fill::new(photo, retouch, made, cancel, task)
 }
 
+/// A toolbar button for a command, with its label and key in a tooltip.
 fn tool_button(
     id: &'static str,
     icon: impl Into<Icon>,

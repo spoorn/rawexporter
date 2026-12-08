@@ -159,6 +159,17 @@ gpui_kit::actions!(
         SwapCropOrientation,
         /// Turns the photo upright and uncrops it.
         ResetCrop,
+        /// Opens the Lasso over the photo, opening the edit panel first if it isn't, or closes
+        /// it while it's open.
+        UseLasso,
+        /// Fills the part of the photo selected from around it, taking out what's there.
+        RemoveSelection,
+        /// Blurs the part of the photo selected.
+        BlurSelection,
+        /// Makes the part of the photo selected blocks of one color each.
+        PixelateSelection,
+        /// Drops the selection, or with none, closes the retouch tool.
+        DropSelection,
     ]
 );
 
@@ -195,6 +206,13 @@ pub const CROP_CONTEXT: &str = "Cropping";
 /// The viewer's key context while the crop tool is open: the viewer's, edit mode's and the
 /// tool's.
 pub const VIEWER_CROPPING_CONTEXT: &str = "Viewer Editing Cropping";
+/// The key context of the retouch tools, which the viewer adds to edit mode's while one is open.
+/// Its keys are bound after edit mode's, so Esc drops the selection rather than leaving edit
+/// mode.
+pub const RETOUCH_CONTEXT: &str = "Retouching";
+/// The viewer's key context while a retouch tool is open: the viewer's, edit mode's and the
+/// tool's.
+pub const VIEWER_RETOUCHING_CONTEXT: &str = "Viewer Editing Retouching";
 /// The key context of the table inside the browser. The table binds the arrow, Home, End and
 /// page keys to its own selection, which is off; bindings here are added after it, so they win.
 pub const TABLE_CONTEXT: &str = "Browser > DataTable";
@@ -341,6 +359,10 @@ pub struct Availability {
     pub cropping: bool,
     /// The edit turns, mirrors or crops the photo, so Reset Crop has something to do.
     pub cropped: bool,
+    /// The Lasso is open.
+    pub lasso: bool,
+    /// A part of the photo is selected, to retouch.
+    pub selection: bool,
     /// Windows takes a request to pin the app to the taskbar, which isn't pinned, and none is
     /// under way.
     pub can_pin: bool,
@@ -467,6 +489,12 @@ impl Command {
     /// The keys work while the crop tool is open, in place of edit mode's.
     fn in_cropping(mut self) -> Self {
         self.contexts = &[CROP_CONTEXT];
+        self
+    }
+
+    /// The keys work while a retouch tool is open, in place of edit mode's.
+    fn in_retouching(mut self) -> Self {
+        self.contexts = &[RETOUCH_CONTEXT];
         self
     }
 
@@ -842,6 +870,14 @@ fn every_command() -> Vec<Command> {
             .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.editable || available.editing)
             .checked_when(|available| available.cropping),
+        // Q, as Lightroom's Remove tool has it, as L is Show Looks; from the viewer it opens the
+        // edit panel with the tool, and with the tool open, closes it.
+        Command::new::<UseLasso>("Lasso")
+            .keys(&["q"])
+            .in_viewer()
+            .menu(Tools, 0)
+            .available_when(|available| available.editable || available.editing)
+            .checked_when(|available| available.lasso),
         // Lightroom's keys for turning. GPUI on Windows reads the key by its character without
         // the modifiers, which is `[` on a US keyboard.
         Command::new::<RotateLeft>("Rotate Left")
@@ -885,6 +921,35 @@ fn every_command() -> Vec<Command> {
             .available_when(|available| {
                 available.editing && (available.cropping || available.cropped)
             }),
+        // What's selected goes as the action bar beside it says, in a submenu of its own, which
+        // keeps the Tools menu short enough to show whole. Enter removes it, as the bar's first
+        // button does; bound after Done Editing, Esc drops it, or with none, closes the tool.
+        Command::new::<RemoveSelection>("Remove Selection")
+            .keys(&["enter"])
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Selection", 0)
+            .menu_label("Remove")
+            .available_when(|available| available.selection),
+        Command::new::<BlurSelection>("Blur Selection")
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Selection", 0)
+            .menu_label("Blur")
+            .available_when(|available| available.selection),
+        Command::new::<PixelateSelection>("Pixelate Selection")
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Selection", 0)
+            .menu_label("Pixelate")
+            .available_when(|available| available.selection),
+        Command::new::<DropSelection>("Drop Selection")
+            .keys(&["escape"])
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Selection", 1)
+            .menu_label("Drop")
+            .available_when(|available| available.selection),
         // Lightroom's key for before and after. The crop waits for neither.
         Command::new::<ShowOriginal>("Show Original")
             .keys(&["\\"])
@@ -1796,11 +1861,11 @@ mod tests {
 
     #[test]
     fn the_viewer_gets_its_own_keys_and_the_app_wide_ones_only() {
-        // While editing, Esc leaves edit mode rather than the photo, and while cropping, cancels
-        // the crop.
+        // While editing, Esc leaves edit mode rather than the photo, while cropping, cancels the
+        // crop, and while retouching, drops what's selected.
         assert_eq!(
             contexts_of("escape"),
-            [CROP_CONTEXT, EDIT_CONTEXT, VIEWER_CONTEXT]
+            [CROP_CONTEXT, EDIT_CONTEXT, RETOUCH_CONTEXT, VIEWER_CONTEXT]
         );
         assert_eq!(
             contexts_of("pagedown"),
@@ -1808,7 +1873,10 @@ mod tests {
         );
         // Up a folder, and opening, are the browser's alone.
         assert_eq!(contexts_of("backspace"), [BROWSER_CONTEXT]);
-        assert_eq!(contexts_of("enter"), [BROWSER_CONTEXT, CROP_CONTEXT]);
+        assert_eq!(
+            contexts_of("enter"),
+            [BROWSER_CONTEXT, CROP_CONTEXT, RETOUCH_CONTEXT]
+        );
         assert_eq!(contexts_of("ctrl-,"), [APP_CONTEXT]);
         assert_eq!(contexts_of("alt-f4"), [APP_CONTEXT]);
         // Zooming is the viewer's, and so is showing a photo's formats side by side, or stepping
@@ -2044,6 +2112,7 @@ mod tests {
             tools(&everything_available()),
             [
                 "(Crop)",
+                "(Lasso)",
                 "---",
                 "(Rotate Left)",
                 "(Rotate Right)",
@@ -2053,19 +2122,24 @@ mod tests {
                 "(Apply Crop)",
                 "(Cancel Crop)",
                 "(Swap Crop Orientation)",
-                "(Reset Crop)"
+                "(Reset Crop)",
+                "---",
+                "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]"
             ]
         );
-        // From the viewer, Crop opens the edit panel with the tool.
-        assert_eq!(tools(&viewing())[0], "Crop");
-        assert_eq!(tools(&editing())[..3], ["Crop", "---", "Rotate Left"]);
-        assert_eq!(tools(&editing())[10], "(Reset Crop)");
+        // From the viewer, Crop opens the edit panel with the tool, as the Lasso does.
+        assert_eq!(tools(&viewing())[..2], ["Crop", "Lasso"]);
+        assert_eq!(
+            tools(&editing())[..4],
+            ["Crop", "Lasso", "---", "Rotate Left"]
+        );
+        assert_eq!(tools(&editing())[11], "(Reset Crop)");
         let cropping = Availability {
             cropping: true,
             ..editing()
         };
         assert_eq!(
-            tools(&cropping)[6..],
+            tools(&cropping)[7..12],
             [
                 "---",
                 "Apply Crop",
@@ -2095,7 +2169,7 @@ mod tests {
             edit_colors: false,
             ..editing()
         };
-        assert_eq!(tools(&cropped)[10], "Reset Crop");
+        assert_eq!(tools(&cropped)[11], "Reset Crop");
         // A crop alone is saved, but isn't a look.
         let file = items(&menus(&cropped), "File");
         assert_eq!(file[2..4], ["Save as JPEG…", "(Save as Look…)"]);
@@ -2120,6 +2194,51 @@ mod tests {
         assert!(
             position("Cancel Crop") > position("Done Editing"),
             "bound later, Cancel Crop takes Esc at the same depth"
+        );
+    }
+
+    #[test]
+    fn the_lasso_is_a_tool_whose_selection_has_a_submenu_of_its_own() {
+        let tools = |availability: &Availability| items(&menus(availability), "Tools");
+        let lasso = Availability {
+            lasso: true,
+            ..editing()
+        };
+        assert_eq!(tools(&lasso)[1], "✓ Lasso");
+        assert_eq!(
+            tools(&lasso)[13],
+            "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]"
+        );
+        let selected = Availability {
+            selection: true,
+            ..lasso
+        };
+        assert_eq!(
+            submenu(&menus(&selected), "Tools", "Selection"),
+            ["Remove", "Blur", "Pixelate", "---", "Drop"]
+        );
+
+        // Q opens it, from the viewer too; while it's open, Enter removes what's selected and
+        // Esc drops it.
+        assert_eq!(command_of("q", VIEWER_CONTEXT), Some("Lasso"));
+        assert_eq!(
+            command_of("enter", RETOUCH_CONTEXT),
+            Some("Remove Selection")
+        );
+        assert_eq!(
+            command_of("escape", RETOUCH_CONTEXT),
+            Some("Drop Selection")
+        );
+        assert_eq!(tooltip("Lasso"), "Lasso (Q)");
+        let position = |label: &str| {
+            commands()
+                .iter()
+                .position(|command| command.label == label)
+                .unwrap()
+        };
+        assert!(
+            position("Drop Selection") > position("Done Editing"),
+            "bound later, Drop Selection takes Esc at the same depth"
         );
     }
 

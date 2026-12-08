@@ -20,6 +20,8 @@ pub struct Fill {
     pub photo: PathBuf,
     pub retouch: u64,
     pub made: u64,
+    /// A patch of it has landed, which the screen shows: its area waits no longer.
+    pub shown: bool,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -38,6 +40,7 @@ impl Fill {
             photo,
             retouch,
             made,
+            shown: false,
             cancel,
             _task: task,
         }

@@ -57,13 +57,14 @@ use gpui_kit::{
 };
 use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Band, Curve, Histogram};
+use imangoe_core::retouch::{Area, Kind};
 
 use super::crop::{self, Aspect};
 use super::curves;
 use super::edit::{
-    Adjustments, Channel, Control, EditState, MAX_GRADIENT_COLORS, MIN_GRADIENT_COLORS, MixSetting,
-    PALETTE_COLORS, PanelSection, SummaryPart, Swatch, TintSetting, ToneRange, band_name,
-    summary_text,
+    Adjustments, Channel, Control, EditState, FEATHER_START, MAX_GRADIENT_COLORS,
+    MIN_GRADIENT_COLORS, MixSetting, PALETTE_COLORS, PanelSection, RetouchControl, SummaryPart,
+    Swatch, TintSetting, ToneRange, Tool, band_name, feather_of, retouch_label, summary_text,
 };
 use super::look_thumbnails::LookThumbnails;
 use super::looks_strip::{self, LooksStrip, Tile};
@@ -117,6 +118,32 @@ pub enum PanelEvent {
     Browse,
     /// The edit was saved as one of My looks, which the looks strip shows then.
     LookSaved,
+    /// The pointer went onto the retouch numbered so in the list, or off them all: the photo
+    /// outlines its area.
+    HoverRetouch(Option<u64>),
+}
+
+/// A slider of the retouch tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetouchSlider {
+    /// The tools' Feather, of the next selection retouched.
+    Feather,
+    /// The retouch picked's Amount, a Blur's, or Size, a Pixelate's.
+    Setting,
+    /// The retouch picked's Feather.
+    PickedFeather,
+}
+
+impl RetouchSlider {
+    const ALL: [Self; 3] = [Self::Feather, Self::Setting, Self::PickedFeather];
+
+    /// Its place among them, which its ids go by.
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|slider| *slider == self)
+            .unwrap_or_default()
+    }
 }
 
 /// What the panel edits, as the viewer says: its header names it.
@@ -225,6 +252,12 @@ pub struct EditPanel {
     /// The upright size of the photo open, as the viewer says, which the crop is chosen in pixels
     /// of.
     photo_size: Option<(u32, u32)>,
+    /// The retouch tools' Feather, from 0 to 100, of the next selection retouched.
+    feather: f32,
+    /// The retouch picked in the list, whose settings show, and the one the pointer is on.
+    picked: Option<u64>,
+    hovered: Option<u64>,
+    retouch_sliders: Vec<(RetouchSlider, Entity<SliderState>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -294,6 +327,24 @@ impl EditPanel {
             }));
             pickers.push(picker);
         }
+        let mut retouch_sliders = Vec::new();
+        for which in RetouchSlider::ALL {
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.)
+                    .max(100.)
+                    .step(1.)
+                    .default_value(FEATHER_START)
+            });
+            subscriptions.push(cx.subscribe_in(
+                &slider,
+                window,
+                move |panel: &mut Self, _, event: &SliderEvent, _, cx| {
+                    panel.retouch_slid(which, event, cx);
+                },
+            ));
+            retouch_sliders.push((which, slider));
+        }
         let layout = cx
             .try_global::<PanelLayout>()
             .map(|layout| layout.0)
@@ -316,6 +367,10 @@ impl EditPanel {
             drawn: width,
             resizing: false,
             photo_size: None,
+            feather: FEATHER_START,
+            picked: None,
+            hovered: None,
+            retouch_sliders,
             _subscriptions: subscriptions,
         }
     }
@@ -390,6 +445,155 @@ impl EditPanel {
     pub fn cancel_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.cancel_crop() {
             self.edited(window, cx);
+        }
+    }
+
+    /// Opens `tool`, a retouch tool, applying a crop being chosen first, and shows its settings
+    /// and the retouches here. Says whether it opened.
+    pub fn start_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.curve_drag = None;
+        if !self.state.start_tool(tool) {
+            return false;
+        }
+        self.edited(window, cx);
+        true
+    }
+
+    /// Closes the retouch tool open. Says whether one was.
+    pub fn close_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.state.close_tool() {
+            return false;
+        }
+        self.picked = None;
+        self.hover_retouch(None, cx);
+        self.edited(window, cx);
+        true
+    }
+
+    /// The retouch tools' Feather, of the next selection retouched: a σ as a part of the photo's
+    /// long side.
+    pub fn tool_feather(&self) -> f32 {
+        feather_of(self.feather)
+    }
+
+    /// The retouch picked in the list, while the edit has it.
+    pub fn picked_retouch(&self) -> Option<u64> {
+        self.picked.filter(|id| {
+            self.state
+                .retouches()
+                .iter()
+                .any(|retouch| retouch.id == *id)
+        })
+    }
+
+    /// Adds a retouch of `kind` over `area`, a step of the edit's own, and picks it, so its
+    /// settings show. Gives its number.
+    pub fn add_retouch(
+        &mut self,
+        kind: Kind,
+        area: Area,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let id = self.state.add_retouch(kind, area)?;
+        self.picked = Some(id);
+        self.edited(window, cx);
+        Some(id)
+    }
+
+    /// Deletes the retouch numbered `id`, a step of the edit's own.
+    fn remove_retouch(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.remove_retouch(id) {
+            if self.hovered == Some(id) {
+                self.hover_retouch(None, cx);
+            }
+            self.edited(window, cx);
+        }
+    }
+
+    /// Fills the Remove numbered `id` again, from another seed, a step of the edit's own.
+    fn refill(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.refill(id) {
+            self.edited(window, cx);
+        }
+    }
+
+    /// Picks the retouch numbered `id` in the list: its settings show, and the photo outlines
+    /// it.
+    fn pick(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.picked = Some(id);
+        self.edited(window, cx);
+    }
+
+    /// The pointer went onto the retouch numbered `id`, or off it, the other with `None`: the
+    /// viewer outlines it while it's on it. Going from one to the next, the two come in either
+    /// order.
+    fn hover_retouch(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
+        if self.hovered != id {
+            self.hovered = id;
+            cx.emit(PanelEvent::HoverRetouch(id));
+        }
+    }
+
+    /// What the retouch slider `which` moves of the retouch picked: its number, and the setting.
+    fn picked_control(&self, which: RetouchSlider) -> Option<(u64, RetouchControl)> {
+        let id = self.picked_retouch()?;
+        let retouch = self
+            .state
+            .retouches()
+            .iter()
+            .find(|retouch| retouch.id == id)?;
+        let control = match (which, &retouch.kind) {
+            (RetouchSlider::Setting, Kind::Blur { .. }) => RetouchControl::Amount,
+            (RetouchSlider::Setting, Kind::Pixelate { .. }) => RetouchControl::Size,
+            (RetouchSlider::PickedFeather, _) => RetouchControl::Feather,
+            _ => return None,
+        };
+        Some((id, control))
+    }
+
+    /// Where the retouch slider `which` is, as the edit or the tools' Feather says.
+    fn retouch_value(&self, which: RetouchSlider) -> f32 {
+        match which {
+            RetouchSlider::Feather => self.feather,
+            _ => self
+                .picked_control(which)
+                .and_then(|(id, control)| self.state.retouch_value(id, control))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Puts each retouch slider where the edit, or the tools' Feather, says.
+    fn sync_retouch_sliders(&self, window: &mut Window, cx: &mut App) {
+        for (which, slider) in &self.retouch_sliders {
+            let value = self.retouch_value(*which);
+            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+    }
+
+    /// A retouch slider moved, or was let go: the tools' Feather, or a setting of the retouch
+    /// picked, which changes the edit at once and takes a step once let go.
+    fn retouch_slid(&mut self, which: RetouchSlider, event: &SliderEvent, cx: &mut Context<Self>) {
+        let (value, released) = match event {
+            SliderEvent::Change(value) => (value.end(), false),
+            SliderEvent::Release(value) => (value.end(), true),
+        };
+        if which == RetouchSlider::Feather {
+            self.feather = value.clamp(0., 100.).round();
+            cx.emit(PanelEvent::Edited);
+            cx.notify();
+            return;
+        }
+        let Some((id, control)) = self.picked_control(which) else {
+            return;
+        };
+        let changed = self.state.set_retouch(id, control, value);
+        if released {
+            self.state.commit();
+        }
+        if changed || released {
+            cx.emit(PanelEvent::Edited);
+            cx.notify();
         }
     }
 
@@ -613,6 +817,7 @@ impl EditPanel {
     fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_sliders(window, cx);
         self.sync_pickers(None, window, cx);
+        self.sync_retouch_sliders(window, cx);
         cx.emit(PanelEvent::Edited);
         cx.notify();
     }
@@ -1210,6 +1415,169 @@ impl EditPanel {
                             })),
                     ),
             )
+    }
+
+    /// The retouch tool's settings and the retouches, while a retouch tool is open, at the top of
+    /// what scrolls: its Feather, then each retouch, in the order they're made, with a button to
+    /// delete it, which a click picks, showing its settings under the list.
+    fn render_retouch(&self, tool: Tool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let retouches = self.state.retouches();
+        let picked = self.picked_retouch();
+        let title = match tool {
+            Tool::Lasso => "Lasso",
+            Tool::Crop => "Crop",
+        };
+        let rows = retouches.iter().map(|retouch| {
+            let id = retouch.id;
+            let label = SharedString::from(retouch_label(retouch));
+            let delete = Button::new(("retouch-delete", id))
+                .icon(Lucide::Trash)
+                .ghost()
+                .xsmall()
+                .tooltip(format!("Delete {label}"))
+                .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                    // The row's click would pick it.
+                    cx.stop_propagation();
+                    panel.remove_retouch(id, window, cx);
+                }));
+            h_flex()
+                .id(("retouch-row", id))
+                .test_support()
+                .aria_label(label.clone())
+                .justify_between()
+                .gap_2()
+                .pl_2()
+                .pr_1()
+                .py_0p5()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .text_sm()
+                .when(picked == Some(id), |row| row.bg(theme.list_active))
+                .when(picked != Some(id), |row| {
+                    row.hover(|row| row.bg(theme.list_hover))
+                })
+                .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
+                    if *hovered {
+                        panel.hover_retouch(Some(id), cx);
+                    } else if panel.hovered == Some(id) {
+                        panel.hover_retouch(None, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                    panel.pick(id, window, cx);
+                }))
+                .child(div().truncate().child(label))
+                .child(delete)
+        });
+        let settings = picked
+            .and_then(|id| retouches.iter().find(|retouch| retouch.id == id))
+            .map(|retouch| {
+                let id = retouch.id;
+                let setting = match retouch.kind {
+                    Kind::Blur { .. } => self.render_retouch_slider(RetouchSlider::Setting, cx),
+                    Kind::Pixelate { .. } => self.render_retouch_slider(RetouchSlider::Setting, cx),
+                    Kind::Remove { .. } => h_flex()
+                        .child(
+                            Button::new("retouch-refill")
+                                .label("Fill again")
+                                .outline()
+                                .xsmall()
+                                .tooltip("Fill it from around it another way")
+                                .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                                    panel.refill(id, window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                };
+                v_flex()
+                    .id("retouch-settings")
+                    .test_support()
+                    .gap_1()
+                    .child(setting)
+                    .child(self.render_retouch_slider(RetouchSlider::PickedFeather, cx))
+            });
+        v_flex()
+            .id("edit-retouch")
+            .test_support()
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Draw round what to retouch. Shift adds to it, Alt takes away."),
+            )
+            .child(self.render_retouch_slider(RetouchSlider::Feather, cx))
+            .when(!retouches.is_empty(), |block| {
+                block.child(
+                    v_flex()
+                        .id("retouch-list")
+                        .test_support()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Retouches"),
+                        )
+                        .children(rows),
+                )
+            })
+            .children(settings)
+    }
+
+    /// A retouch slider, with its name and value, as the edit's sliders are drawn.
+    fn render_retouch_slider(&self, which: RetouchSlider, cx: &Context<Self>) -> AnyElement {
+        let Some((_, slider)) = self.retouch_sliders.iter().find(|(each, _)| *each == which) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let label = match (which, self.picked_control(which)) {
+            (RetouchSlider::Setting, Some((_, control))) => control.label(),
+            _ => "Feather",
+        };
+        let text = SharedString::from(format!("{:.0}", self.retouch_value(which)));
+        let bar = div()
+            .id(("retouch-slider-bar", which.index()))
+            .test_support()
+            .child(Slider::new(slider).accessibility_label(label));
+        let value = div().text_color(theme.muted_foreground).child(text.clone());
+        let row = if self.rows() {
+            h_flex()
+                .gap_2()
+                .min_h(px(30.))
+                .text_sm()
+                .child(div().flex_none().w(px(LABEL_WIDTH)).child(label))
+                .child(bar.flex_1().min_w_0())
+                .child(value.flex_none().w(px(VALUE_WIDTH)).text_right())
+        } else {
+            v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_2()
+                        .text_sm()
+                        .child(label)
+                        .child(value),
+                )
+                .child(bar)
+        };
+        row.id(("retouch-slider", which.index()))
+            .test_support()
+            .aria_label(SharedString::from(format!("{label} {text}")))
+            .into_any_element()
     }
 
     /// The look picked, at the top: its thumbnail, its name and group, Browse while the looks
@@ -1959,6 +2327,11 @@ impl Render for EditPanel {
                 .child(text)
         });
         let cropping = self.state.is_cropping();
+        // A retouch tool's settings and the retouches lead what scrolls, as the list grows.
+        let retouch = self
+            .state
+            .retouch_tool()
+            .map(|tool| self.render_retouch(tool, cx));
         let body = div()
             .id("edit-panel-body")
             .flex_1()
@@ -1967,7 +2340,12 @@ impl Render for EditPanel {
             // it by 12: a slider's end stays within reach.
             .pr_3()
             .overflow_y_scrollbar()
-            .child(v_flex().child(self.render_look(cx)).child(sections));
+            .child(
+                v_flex()
+                    .children(retouch)
+                    .child(self.render_look(cx))
+                    .child(sections),
+            );
         v_flex()
             .id("edit-panel")
             .test_support()

@@ -1297,6 +1297,8 @@ impl Browser {
                 edit_colors: edit.is_some_and(|edit| edit.colors),
                 cropping: edit.is_some_and(|edit| edit.cropping),
                 cropped: edit.is_some_and(|edit| edit.cropped),
+                lasso: edit.is_some_and(|edit| edit.lasso),
+                selection: edit.is_some_and(|edit| edit.selection),
                 can_pin: self.can_pin(),
                 ..Availability::default()
             };
@@ -2031,8 +2033,8 @@ mod tests {
     use super::undo_stack::Direction;
     use super::{Browser, ThumbnailShape};
     use crate::commands::{
-        self, CopyTo, FlipVertical, OpenSettings, PinToTaskbar, ShowDetails, ShowShortcuts,
-        SortBySize, SortDescending, SquareThumbnails, ThreeByTwoThumbnails,
+        self, CopyTo, FlipVertical, OpenSettings, PinToTaskbar, Redo, ShowDetails, ShowShortcuts,
+        SortBySize, SortDescending, SquareThumbnails, ThreeByTwoThumbnails, Undo,
     };
     use crate::delete::tests::TestBin;
     use crate::dialogs;
@@ -10328,5 +10330,305 @@ mod tests {
         let kept = cx.update(|cx| viewer::patches(cx).bytes());
         assert_eq!(kept, 0, "nothing was filled");
         assert!(is_red(middle(&viewer_picture(&browser, cx))));
+    }
+
+    /// Where the photo open is drawn in the window, its frame as the edit shows it.
+    fn photo_on_screen(browser: &Entity<Browser>, cx: &TestAppContext) -> Bounds<Pixels> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).photo_on_screen().expect("the photo drawn")
+        })
+    }
+
+    /// Whether anything is selected for the retouch tools.
+    fn has_selection(browser: &Entity<Browser>, cx: &TestAppContext) -> bool {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).has_selection()
+        })
+    }
+
+    /// Points round the part of `bounds` from `from` to `to` of its width and height each way,
+    /// as a lasso drawn round it goes.
+    fn round(bounds: Bounds<Pixels>, from: f32, to: f32) -> Vec<Point<Pixels>> {
+        let at = |x: f32, y: f32| {
+            point(
+                bounds.left() + bounds.size.width * x,
+                bounds.top() + bounds.size.height * y,
+            )
+        };
+        let along = |step: usize| from + (to - from) * step as f32 / 8.;
+        let mut points = Vec::new();
+        points.extend((0..8).map(|step| at(along(step), from)));
+        points.extend((0..8).map(|step| at(to, along(step))));
+        points.extend((0..8).map(|step| at(along(8 - step), to)));
+        points.extend((0..8).map(|step| at(from, along(8 - step))));
+        points
+    }
+
+    /// Draws a lasso through `points` with the left button, `modifiers` held: pressed at the
+    /// first, moved through the others, let go at the last.
+    fn draw_lasso(
+        points: &[Point<Pixels>],
+        modifiers: Modifiers,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        act(window, cx, |window, cx| {
+            window.render_frame(cx);
+            let first = points[0];
+            let moved = MouseMoveEvent {
+                position: first,
+                pressed_button: None,
+                modifiers,
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: first,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            };
+            window.dispatch_event(down.to_platform_input(), cx);
+            for &position in &points[1..] {
+                let moved = MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers,
+                };
+                window.dispatch_event(moved.to_platform_input(), cx);
+            }
+            let up = MouseUpEvent {
+                button: MouseButton::Left,
+                position: points[points.len() - 1],
+                modifiers,
+                click_count: 1,
+            };
+            window.dispatch_event(up.to_platform_input(), cx);
+        });
+    }
+
+    /// Holds Space down, with `held`, or lets it go.
+    fn hold_space(held: bool, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        act(window, cx, |window, cx| {
+            let keystroke = gpui_kit::Keystroke::parse("space").unwrap();
+            let event = if held {
+                gpui_kit::KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input()
+            } else {
+                gpui_kit::KeyUpEvent { keystroke }.to_platform_input()
+            };
+            window.dispatch_event(event, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_lasso_opens_with_q_or_from_the_rail_and_its_bar_removes_what_it_selects(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+
+        // Q, from the viewer, opens the edit panel with the Lasso; again, it closes it.
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert!(editing(&browser, cx));
+        assert!(shows("edit-retouch", window, cx));
+        assert_eq!(menu("Tools", cx)[1], "✓ Lasso");
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert!(!shows("edit-retouch", window, cx));
+        assert!(editing(&browser, cx));
+        act(window, cx, |window, cx| window.click("edit-tool-lasso", cx));
+        assert!(shows("edit-retouch", window, cx));
+
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
+
+        assert!(has_selection(&browser, cx));
+        assert!(shows("retouch-bar", window, cx));
+        assert_eq!(
+            submenu("Tools", "Selection", cx),
+            ["Remove", "Blur", "Pixelate", "Drop"]
+        );
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+
+        assert!(!has_selection(&browser, cx));
+        assert!(!shows("retouch-bar", window, cx));
+        let filled = drawn(&browser, cx);
+        assert!(!has_red(&filled), "the square is gone");
+        assert!(is_the_grey(middle(&filled)), "{:?}", middle(&filled));
+        assert_eq!(menu("Edit", cx)[0], "Undo Remove");
+        // The panel lists it, picked, with what a Remove has: Fill again and its Feather.
+        assert_eq!(says(("retouch-row", 1_u64), window, cx), "Remove");
+        assert!(shows("retouch-refill", window, cx));
+        assert_eq!(says(("retouch-slider", 2_usize), window, cx), "Feather 10");
+    }
+
+    #[gpui_kit::test]
+    fn enter_retouches_the_selection_and_esc_drops_it_closes_the_tool_then_leaves(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+
+        // Esc drops the selection, then closes the tool, then leaves edit mode.
+        draw_lasso(&round(photo, 0.2, 0.4), Modifiers::default(), window, cx);
+        assert!(has_selection(&browser, cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!has_selection(&browser, cx));
+        assert!(shows("edit-retouch", window, cx), "the tool stays open");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!shows("edit-retouch", window, cx));
+        assert!(editing(&browser, cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!editing(&browser, cx), "nothing to save");
+
+        // Enter removes what's selected, as the bar's Remove does.
+        act(window, cx, |window, cx| window.press("q", cx));
+        draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!has_selection(&browser, cx));
+        assert!(!has_red(&drawn(&browser, cx)));
+        assert_eq!(adjustments(&browser, cx).retouches.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn space_held_a_drag_pans_with_the_lasso_open_as_a_drag_does_without_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        // At 100%, larger than the pane, as the test's display has 2 pixels to a point.
+        png(&dir.path().join("a.png"), 3000, 2000);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("ctrl-alt-0", cx));
+        let before = photo_on_screen(&browser, cx);
+        let start = bounds_of("viewer-picture", window, cx).center();
+        let to = point(start.x + px(40.), start.y + px(30.));
+
+        // Without the Lasso, a drag pans.
+        drag_between(start, to, window, cx);
+        let panned = photo_on_screen(&browser, cx);
+        assert_ne!(panned.origin, before.origin);
+
+        // With it open, a drag draws a lasso; with Space held, it pans.
+        act(window, cx, |window, cx| window.press("q", cx));
+        let open = photo_on_screen(&browser, cx);
+        let start = bounds_of("viewer-picture", window, cx).center();
+        let to = point(start.x + px(40.), start.y + px(30.));
+        hold_space(true, window, cx);
+        drag_between(start, to, window, cx);
+        hold_space(false, window, cx);
+        assert_ne!(photo_on_screen(&browser, cx).origin, open.origin);
+        assert!(!has_selection(&browser, cx), "no lasso was drawn");
+        let still = photo_on_screen(&browser, cx);
+        draw_lasso(&round(still, 0.45, 0.55), Modifiers::default(), window, cx);
+        assert_eq!(photo_on_screen(&browser, cx).origin, still.origin);
+        assert!(has_selection(&browser, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_lasso_over_the_photo_turned_and_cropped_selects_the_part_under_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        halves(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        // Turned a quarter clockwise, the red left half is the top; cropped to the top left
+        // quarter of that, it's the photo's bottom left quarter, red.
+        act(window, cx, |window, cx| window.press("ctrl-]", cx));
+        act(window, cx, |window, cx| window.press("c", cx));
+        let crop = crops_on_screen(&browser, cx)[0];
+        let corner = point(crop.right() - px(1.), crop.bottom() - px(1.));
+        drag_between(corner, crop.center(), window, cx);
+
+        // The Lasso applies the crop as it opens.
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert!(!shows("edit-crop", window, cx));
+        assert_eq!(menu("Edit", cx)[0], "Undo Crop");
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| {
+            window.click("retouch-pixelate", cx)
+        });
+
+        let retouches = adjustments(&browser, cx).retouches;
+        assert_eq!(retouches.len(), 1);
+        let retouch::Shape::Lasso(points) = &retouches[0].area.shapes[0].1;
+        for &[x, y] in points.iter() {
+            assert!(
+                x < 0.5 && y > 0.5,
+                "({x}, {y}) is in the bottom left quarter"
+            );
+        }
+        assert!(is_red(middle(&drawn(&browser, cx))));
+    }
+
+    #[gpui_kit::test]
+    fn crop_drops_the_selection_and_the_list_deletes_a_retouch_as_a_step(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-blur", cx));
+
+        // The list shows the Blur, picked, with its Amount.
+        assert_eq!(says(("retouch-row", 1_u64), window, cx), "Blur 40");
+        assert_eq!(says(("retouch-slider", 1_usize), window, cx), "Amount 40");
+        assert_eq!(menu("Edit", cx)[0], "Undo Blur");
+
+        // Undo and Redo, as the Edit menu dispatches them.
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(Undo), cx)
+        });
+        assert!(adjustments(&browser, cx).retouches.is_empty());
+        assert!(!shows(("retouch-row", 1_u64), window, cx));
+        assert_eq!(menu("Edit", cx)[1], "Redo Blur");
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(Redo), cx)
+        });
+        assert_eq!(adjustments(&browser, cx).retouches.len(), 1);
+
+        // A selection not acted on goes as the crop opens, which shows the photo retouched.
+        draw_lasso(&round(photo, 0.1, 0.25), Modifiers::default(), window, cx);
+        assert!(has_selection(&browser, cx));
+        act(window, cx, |window, cx| window.press("c", cx));
+        assert!(shows("edit-crop", window, cx));
+        assert!(!has_selection(&browser, cx));
+        assert!(!shows("retouch-bar", window, cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+
+        // Deleted from the list, it's a step of its own.
+        act(window, cx, |window, cx| window.press("q", cx));
+        act(window, cx, |window, cx| {
+            window.click(("retouch-delete", 1_u64), cx)
+        });
+        assert!(adjustments(&browser, cx).retouches.is_empty());
+        assert_eq!(menu("Edit", cx)[0], "Undo Delete Blur");
     }
 }

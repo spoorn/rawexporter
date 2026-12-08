@@ -216,6 +216,27 @@ fn cover(row: &mut [f64], start: f64, end: f64, weight: f64) {
 }
 
 impl Coverage {
+    /// A picture of it in one color, as a selection shows: four samples a pixel, `color`'s in the
+    /// order given, row by row, the last, its alpha, as much less as the area covers less of the
+    /// pixel.
+    pub fn painted(&self, color: [u8; 4]) -> Vec<u8> {
+        let [first, second, third, alpha] = color;
+        let alpha = f32::from(alpha);
+        self.alpha
+            .iter()
+            .flat_map(|&covered| {
+                let level = (alpha * covered.clamp(0.0, 1.0)).round() as u8;
+                [first, second, third, level]
+            })
+            .collect()
+    }
+
+    /// How much of a picture `size` it covers, from 0 to 1.
+    pub fn share_of(&self, (width, height): (u32, u32)) -> f64 {
+        let covered: f64 = self.alpha.iter().map(|&alpha| f64::from(alpha)).sum();
+        covered / (f64::from(width) * f64::from(height)).max(1.0)
+    }
+
     /// The pixels it covers at all, as a hole to fill, grown by `widening` pixels each way, a
     /// Euclidean distance, within a picture `size`, or `None` when it covers none.
     pub fn hole(&self, widening: f64, size: (u32, u32)) -> Option<fill::Mask> {
@@ -451,5 +472,16 @@ mod tests {
         let hole = corner.hole(4.0, (100, 100)).unwrap();
         assert_eq!((hole.bounds.left, hole.bounds.top), (0, 0));
         assert_eq!((hole.bounds.width, hole.bounds.height), (6, 6));
+    }
+
+    #[test]
+    fn paints_itself_in_one_color_and_says_how_much_it_covers() {
+        let coverage = square(0.0, 0.0, 0.5, 1.0).mask(10, 10).unwrap();
+
+        let painted = coverage.painted([1, 2, 3, 200]);
+
+        assert_eq!(painted.len(), coverage.alpha.len() * 4);
+        assert_eq!(painted[..4], [1, 2, 3, 200]);
+        assert!((coverage.share_of((10, 10)) - 0.5).abs() < 1e-6);
     }
 }

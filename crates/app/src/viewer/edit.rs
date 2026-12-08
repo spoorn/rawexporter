@@ -24,9 +24,7 @@ use std::sync::Arc;
 
 use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
-#[cfg(test)]
-use imangoe_core::retouch::Area;
-use imangoe_core::retouch::{Kind, Retouch};
+use imangoe_core::retouch::{Area, Kind, Retouch};
 
 /// The most colors a palette has.
 pub const PALETTE_COLORS: usize = 3;
@@ -1223,6 +1221,16 @@ impl Changed {
 pub enum Tool {
     /// The photo shows whole, turned as the edit says, with the crop over it to drag.
     Crop,
+    /// Lassos drawn over the photo select a part of it to retouch.
+    Lasso,
+}
+
+impl Tool {
+    /// Whether it retouches parts of the photo, rather than cropping it: the photo shows as
+    /// edited meanwhile, and the rest of the edit stays in use.
+    pub fn retouches(self) -> bool {
+        matches!(self, Self::Lasso)
+    }
 }
 
 /// What the edit shows of the photo, for the viewer to make its pictures by. While the original
@@ -1493,6 +1501,31 @@ impl EditState {
     /// Whether the crop tool is open.
     pub fn is_cropping(&self) -> bool {
         self.tool == Some(Tool::Crop)
+    }
+
+    /// The retouch tool open, if one is.
+    pub fn retouch_tool(&self) -> Option<Tool> {
+        self.tool.filter(|tool| tool.retouches())
+    }
+
+    /// Opens `tool`, a retouch tool, in place of the one open: the crop, while it's chosen, is
+    /// applied first, as a step of its own. Says whether it opened.
+    pub fn start_tool(&mut self, tool: Tool) -> bool {
+        if !tool.retouches() || self.tool == Some(tool) {
+            return false;
+        }
+        self.apply_crop();
+        self.tool = Some(tool);
+        true
+    }
+
+    /// Closes the retouch tool open. Says whether one was.
+    pub fn close_tool(&mut self) -> bool {
+        if self.retouch_tool().is_none() {
+            return false;
+        }
+        self.tool = None;
+        true
     }
 
     /// Opens the crop tool: the photo shows whole, turned as the edit says, with the crop over
@@ -1937,11 +1970,24 @@ impl EditState {
 
 /// How soft an area's edge is at its Feather's 100: the σ of the blur it takes, as a part of the
 /// photo's long side.
-#[cfg(test)]
 const FEATHER_MOST: f32 = 0.01;
 
+/// Where the retouch tools' Feather starts: a σ of 0.1% of the photo's long side, which softens
+/// a lasso's edge a little.
+pub const FEATHER_START: f32 = 10.0;
+/// A Blur's Amount as it's made: σ 0.8% of the photo's long side, enough to hide a face.
+pub const BLUR_START: f32 = 40.0;
+/// A Pixelate's Size as it's made: blocks 1.4% of the photo's long side, as large as a face
+/// takes a few of across.
+pub const PIXELATE_START: f32 = 20.0;
+
+/// The feather of an area whose Feather is `value`, from 0 to 100: a σ as a part of the photo's
+/// long side.
+pub fn feather_of(value: f32) -> f32 {
+    value.clamp(0.0, 100.0) / 100.0 * FEATHER_MOST
+}
+
 /// A setting of a retouch, with a slider of its own, from 0 to 100 in steps of 1.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetouchControl {
     /// A Blur's Amount.
@@ -1952,9 +1998,26 @@ pub enum RetouchControl {
     Feather,
 }
 
-/// The retouches' changes, which the retouch tools make, and the tests until they're on the rail.
-/// None is made while the crop is chosen.
-#[cfg(test)]
+impl RetouchControl {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Amount => "Amount",
+            Self::Size => "Size",
+            Self::Feather => "Feather",
+        }
+    }
+}
+
+/// What a retouch is called in the panel's list, with its setting, as `Blur 40`.
+pub fn retouch_label(retouch: &Retouch) -> String {
+    match retouch.kind {
+        Kind::Remove { .. } => "Remove".to_owned(),
+        Kind::Blur { amount } => format!("Blur {amount:.0}"),
+        Kind::Pixelate { size } => format!("Pixelate {size:.0}"),
+    }
+}
+
+/// The retouches' changes, which the retouch tools make. None is made while the crop is chosen.
 impl EditState {
     /// Adds a retouch of `kind` over `area`, after those the edit has, as a step of its own named
     /// for it, as `Undo Remove`, with a number no retouch of the edit's history has. Gives its
@@ -3258,6 +3321,54 @@ mod tests {
         state.undo();
         state.undo();
         assert_ne!(state.showing().retouches, Some(second));
+    }
+
+    #[test]
+    fn a_retouch_tool_opens_in_place_of_the_crop_which_it_applies() {
+        let mut state = EditState::default();
+        assert!(state.start_tool(Tool::Lasso));
+        assert_eq!(state.retouch_tool(), Some(Tool::Lasso));
+        assert!(!state.is_cropping());
+        assert!(!state.start_tool(Tool::Lasso), "open already");
+        assert!(
+            !state.start_tool(Tool::Crop),
+            "the crop opens as it always has"
+        );
+
+        // The crop opened takes its place; the Lasso opened again applies the crop.
+        assert!(state.start_crop());
+        assert_eq!(state.retouch_tool(), None);
+        state.rotate(true);
+        assert!(state.start_tool(Tool::Lasso));
+        assert!(!state.is_cropping());
+        assert_eq!(state.undo_label(), Some("Undo Rotate"));
+        assert!(!state.geometry().is_identity());
+
+        // With it open, the colors change, and retouches are made, as without it.
+        assert!(state.set(Control::Exposure, 1.0));
+        assert!(
+            state
+                .add_retouch(blur(), square(0.1, 0.1, 0.3, 0.3))
+                .is_some()
+        );
+        assert_eq!(state.undo_label(), Some("Undo Blur"));
+        assert!(state.close_tool());
+        assert!(!state.close_tool());
+        assert_eq!(state.retouch_tool(), None);
+    }
+
+    #[test]
+    fn a_retouch_is_listed_with_its_setting() {
+        let mut state = EditState::default();
+        state.add_retouch(Kind::Remove { seed: 1 }, square(0.1, 0.1, 0.2, 0.2));
+        state.add_retouch(blur(), square(0.1, 0.1, 0.2, 0.2));
+        state.add_retouch(Kind::Pixelate { size: 20.0 }, square(0.1, 0.1, 0.2, 0.2));
+
+        let labels: Vec<String> = state.retouches().iter().map(retouch_label).collect();
+
+        assert_eq!(labels, ["Remove", "Blur 40", "Pixelate 20"]);
+        assert_eq!(feather_of(FEATHER_START), 0.001);
+        assert_eq!(feather_of(200.0), FEATHER_MOST);
     }
 
     #[test]

@@ -516,7 +516,9 @@ For the explorer, `core` also has:
   taking in exactly as much of each pixel as its spans cross, shapes added
   (the larger) and taken away (the smaller) in turn, then feathered by
   blurring the coverage; `Coverage::hole` is every pixel it covers at all,
-  grown by an exact Euclidean distance, for a Remove. `blur.rs` blurs by three
+  grown by an exact Euclidean distance, for a Remove, `painted` a picture of
+  it in one color, as a selection shows, and `share_of` how much of a
+  picture it covers. `blur.rs` blurs by three
   box blurs, running sums across then down, the widths as Kovesi chose them,
   the area grown by their reach read and mixed back by the coverage;
   `pixelate.rs` puts blocks on a grid from the photo's top left, a smaller
@@ -821,7 +823,8 @@ in `crates/app/src/viewer/`:
   on the way the size the screen shows first (`shown_halvings`: the coarsest
   as sharp as the fitted picture), telling of each as it lands; its
   `Outcome` says how it ended. `next_to_fill` picks the newest Remove a
-  photo needs filled.
+  photo needs filled. A `Fill` is `shown` once a patch of it has landed,
+  so its area no longer shimmers.
 - `edit.rs`: `EditState`, edit mode's model, UI-free and unit-tested: the
   `Adjustments` the panel says (the look `Picked`: a built-in one by its
   place in `looks()`, or one of My looks by its id, with its grades as they
@@ -890,10 +893,17 @@ in `crates/app/src/viewer/`:
   changed them (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo
   Blur Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, or
   `Undo Retouch`. `retouches_committed` says whether they're as the step the
-  edit is at has them. Nothing in the app makes retouches yet: their changes
-  (`add_retouch`, with a number no retouch of the history has,
-  `remove_retouch`, `set_retouch` by `RetouchControl`, `refill`) are for the
-  tests until the retouch tools are on the rail.
+  edit is at has them. A retouch is added (`add_retouch`, with a number no
+  retouch of the history has), deleted (`remove_retouch`), filled again from
+  another seed (`refill`), and its settings moved as a slider does
+  (`set_retouch` by `RetouchControl`, 0 to 100, a Feather of `feather_of`:
+  σ up to 1% of the long side); `retouch_label` names it in the panel's
+  list, as `Blur 40`, and `FEATHER_START`, `BLUR_START` and `PIXELATE_START`
+  are where a selection's Feather, a Blur's Amount and a Pixelate's Size
+  start. The Lasso is a `Tool` too, a retouch tool (`Tool::retouches`):
+  `start_tool` opens it, applying a crop being chosen first, `close_tool`
+  closes it, and `retouch_tool` says which is open. Unlike the crop, nothing
+  waits while it's open.
   The panel's
   sections are `PanelSection`s: `section_changes` says whether one's settings
   change the photo, as grading goes by them, `section_is_default` whether
@@ -936,8 +946,25 @@ in `crates/app/src/viewer/`:
   frame) and the orientation swapped (`swapped`); and the crop put on whole
   pixels (`snapped`), a ratio of whole numbers kept exactly where the frame
   has room for its steps; a move is snapped without one, keeping its size.
+- `selection.rs`: the retouch tools' selection, UI-free and unit-tested
+  (`Selection`): the lassos closed, each added or taken away in turn, and the
+  one being drawn, its points in the upright photo, as an area's are. A
+  lasso begins at a press (`begin`), with Shift to add to the selection and
+  Alt to take away from it (`Making`), goes on with the pointer, leaving out
+  points less than a screen pixel from the last (`extend`), and closes as the
+  button is let go (`close`): one reaching less than 4 pixels either way, as
+  a click, is let go of, and taking away from nothing selects nothing.
+  `area` is what a retouch takes, with the tools' Feather. `upright_at`
+  takes a point of the window to the upright photo, the frame drawn at a
+  `Drawn` through `Geometry::upright_point`, and `drawn_at` the other way.
 - `tools.rs`: the rail of tools on the photo's left while editing (`rail`,
-  `RAIL_WIDTH`, its Crop button `edit-tool-crop`), and what the crop tool
+  `RAIL_WIDTH`, a button for each tool, `edit-tool-crop` and
+  `edit-tool-lasso`, the one open pressed), what a retouch tool draws over
+  each photo shown (`RetouchOverlay`, `paint_retouch`, in the frame drawn
+  and its cell: the areas waiting for their fills shimmering, white, the
+  selection's picture filled with the accent, the retouch picked or hovered
+  in the panel outlined in white, and the lassos selected and being drawn
+  outlined in the accent, over a darker line), and what the crop tool
   draws over each photo shown (`CropOverlay`, `paint_crop`): the photo dimmed
   outside the crop, the crop's border, a handle at each corner, as an L, and
   in the middle of each side, and while it's dragged, lines at its thirds.
@@ -976,7 +1003,18 @@ in `crates/app/src/viewer/`:
   middle, as the tool opens or once the photo's size is read
   (`start_at_aspect`, part of the tool's step). The viewer gives the panel
   the photo's upright size (`set_photo_size`) and drags the crop through
-  `set_geometry`. Each section's header is an element of the panel's
+  `set_geometry`. While a retouch tool is open (`start_tool`,
+  `close_tool`), its settings and the retouches lead what scrolls
+  (`render_retouch`, `edit-retouch`), the rest staying in use: the tools'
+  Feather (`tool_feather`, of the next selection retouched), then a row for
+  each retouch (`("retouch-row", id)`, its `retouch_label`), with a button
+  that deletes it (`("retouch-delete", id)`), which a click picks
+  (`picked_retouch`), showing its settings (`retouch-settings`): a Blur's
+  Amount or a Pixelate's Size, and its Feather, or for a Remove, Fill again
+  (`retouch-refill`). Their sliders are a `RetouchSlider` each
+  (`("retouch-slider", index)`), moving the edit at once and committing it
+  once let go (`retouch_slid`). A retouch the viewer adds is picked
+  (`add_retouch`). Each section's header is an element of the panel's
   (`render_section_title`, `("edit-section", index)`): its title with a dot
   while it changes the photo, closed, its summary (`render_summary`,
   `("edit-section-summary", index)`), and while it isn't where it starts, a
@@ -1017,7 +1055,8 @@ in `crates/app/src/viewer/`:
   with the name dialog's `Rules::Look` (`save_as_look`). It tells the viewer
   through `PanelEvent`: `Edited` whenever the edit, its history or the
   preview changed, `Done`, `Copy`, `Save`, `WholeShot`, `Browse` (the look's
-  thumbnail or Browse) and `LookSaved`.
+  thumbnail or Browse), `LookSaved`, and `HoverRetouch` as the pointer goes
+  onto a retouch in the list or off them all, which the photo outlines.
 - `look_thumbnails.rs`: `LookThumbnails`, the looks' thumbnails, a model the
   strip and the panel observe: made in the background of the photo edited's
   fitted picture, turned and cropped as the edit says, shrunk to 288 pixels
@@ -1171,7 +1210,40 @@ double-click inside applies it, and the canvas's mouse listeners drag it
 (`crop_dragged`), in pixels of the photo's frame (`CropFrame`, `in_frame`),
 setting the panel's geometry at each move; zooming, the wheel and the
 original wait, and the window's cursor follows the drag
-(`crop_drag_cursor`). `done_editing` leaves at once, or asks first
+(`crop_drag_cursor`).
+The Lasso (`lasso_command`, from Q, the rail or the Tools menu) opens the
+edit panel if it isn't, then the tool, applying a crop being chosen first;
+with it open, it closes it (`close_tool`), as its rail button does
+(`tool_command`). While it's open, `Seen::retouching` says so, the viewer's
+key context is `VIEWER_RETOUCHING_CONTEXT`, and the pointer is a crosshair:
+a press begins a lasso over the photo under it (`lasso_pressed`, a point of
+the frame drawn, `frame_bounds`, `drawn_of`, taken to the upright photo
+through the geometry shown), the canvas's listeners carry it on
+(`lasso_dragged`), and letting go closes it (`end_drag`), the photo it was
+drawn on kept (`selected_on`) for the action bar, which then shows beside
+the selection, under it or over it, inside the pane (`render_action_bar`,
+`retouch-bar`): Remove (`retouch-remove`), Blur (`retouch-blur`), Pixelate
+(`retouch-pixelate`), which make a retouch of the selection with the tools'
+Feather and drop it (`retouch_selection`, as Remove Selection, Blur
+Selection and Pixelate Selection do), and a button that drops it
+(`retouch-close`, `drop_selection`). A Remove of more than `LARGE_REMOVE`
+(15%) of the photo is made, and a notification says it fills better in
+parts (`tell_large_remove`). Esc lets go of the lasso being drawn, drops
+the selection, or with none closes the tool (Drop Selection). A
+double-click with nothing selected zooms, as without the tool. With Space
+held (`space`, from the viewer's key listeners, as nothing binds it) a drag
+pans instead, as one with the middle button does (`pan_pressed`,
+`drag_button`). Crop drops the selection, as closing the tool does. The
+canvas draws what the tool shows (`retouch_overlays`,
+`tools::paint_retouch`): the selection's picture over each photo shown
+(`SelectionPicture`, made as
+the selection, its Feather, the accent or the turn changes,
+`update_selection_pictures`: its area's `Coverage::painted` at
+`SELECTION_SIDE` (1024) pixels, turned through `gather`), its lassos and the
+one being drawn, the retouch picked or hovered in the panel (`hovered`,
+from `PanelEvent::HoverRetouch`), and the areas whose fills haven't landed,
+shimmering as a timer steps it while any is (`update_shimmer`,
+`SHIMMER_STEP`). `done_editing` leaves at once, or asks first
 (`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
 close the photo. `SaveEdit` asks the browser for the save dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
@@ -1220,11 +1292,18 @@ Around the explorer and the viewer, in `crates/app/src/`:
   from Close Photo; `in_cropping`'s (`CROP_CONTEXT`, the viewer's element
   `VIEWER_CROPPING_CONTEXT` while the crop tool is open) are bound after
   edit mode's, as Cancel Crop takes Esc from Done Editing and Apply Crop has
-  Enter. Edit mode's tools are in a Tools menu of their own
+  Enter, and so are `in_retouching`'s (`RETOUCH_CONTEXT`, the viewer's
+  element `VIEWER_RETOUCHING_CONTEXT` while a retouch tool is open), as Drop
+  Selection takes Esc and Remove Selection has Enter. Edit mode's tools are
+  in a Tools menu of their own
   (`MenuName::Tools`, between View and Go): Crop (C, in the viewer, which
-  opens edit mode first), Rotate Left and Right (Ctrl+[ and Ctrl+]), Flip
+  opens edit mode first), Lasso (Q, `UseLasso`, the same), Rotate Left and
+  Right (Ctrl+[ and Ctrl+]), Flip
   Horizontal and Vertical, Apply Crop, Cancel Crop, Swap Crop Orientation (X)
-  and Reset Crop; Crop is in the viewer's right-click menu too. `FileAction`
+  and Reset Crop, and a Selection submenu of Remove, Blur, Pixelate and Drop
+  (`RemoveSelection`, `BlurSelection`, `PixelateSelection`,
+  `DropSelection`); `Availability::lasso` and `selection` say what they can
+  do. Crop is in the viewer's right-click menu too. `FileAction`
   names the file commands, for the viewer's menu, which runs them on a photo
   of its choosing. A command whose menu items say more than its label, as
   Undo's `Undo Move`, takes it from
@@ -3138,7 +3217,13 @@ entries stay until trimmed; say so, or clean up only what the check added.
   so a test adding one in an `update_window` of its own sees it under way
   (`fills_under_way`), and can leave edit mode before it runs.
   `viewer/fills.rs` tests the fill itself on a PNG in a temp folder, and
-  which Remove comes first.
+  which Remove comes first. The Lasso is drawn with mouse events
+  (`draw_lasso`, pressed, moved and let go with keys held, through points
+  `round` gives round a part of the photo as `photo_on_screen` says it's
+  drawn); `has_selection` says whether anything's selected, and
+  `hold_space` holds Space down, or lets it go, with a key event of its own,
+  as a key pressed in a test goes up at once. `viewer/selection.rs` tests the
+  selection without a window.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without
