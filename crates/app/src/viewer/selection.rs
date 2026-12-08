@@ -1,6 +1,7 @@
 //! The retouch tools' selection, UI-free: the lassos drawn over the photo, each closed as the
 //! button is let go, taking the place of the selection or, with Shift or Alt held as it began,
-//! added to it or taken away from it. Their points are kept in the upright photo's coordinates,
+//! added to it or taken away from it, and the brush's strokes, added to it or with Alt taken away
+//! from it, or taken whole for Heal. Their points are kept in the upright photo's coordinates,
 //! as parts of its width and height, as a retouch's area is, so the selection is the same part
 //! of every picture of the photo, and of every format of a shot, however the edit turns and crops
 //! it. A point of the window goes there from the frame drawn on screen, through the crop and the
@@ -68,26 +69,45 @@ impl Making {
             _ => Self::New,
         }
     }
+
+    /// What a brush's stroke begun with `alt` held does: Alt takes away; otherwise, Shift held
+    /// or not, it adds, as a brush paints on.
+    pub fn painting(alt: bool) -> Self {
+        if alt { Self::Subtract } else { Self::Add }
+    }
 }
 
-/// A lasso being drawn.
+/// What draws over the photo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pen {
+    /// A lasso, closed from its last point back to its first.
+    Lasso,
+    /// A round brush `radius` across, a part of the photo's long side.
+    Brush { radius: f32 },
+}
+
+/// A lasso or a stroke being drawn.
 #[derive(Debug, Clone, PartialEq)]
-struct Lasso {
+struct Drawing {
+    pen: Pen,
     making: Making,
     /// Its points in the upright photo.
     points: Vec<[f32; 2]>,
+    /// How far apart its points are at least, in logical pixels.
+    step: f64,
     /// Where the last point was in the window, and how far its points reach there each way.
     last: (f64, f64),
     least: (f64, f64),
     most: (f64, f64),
 }
 
-/// The selection of the retouch tools: the lassos closed, in turn, and the one being drawn.
+/// The selection of the retouch tools: the lassos and strokes closed, in turn, and the one being
+/// drawn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Selection {
     shapes: Vec<(Op, Shape)>,
-    drawing: Option<Lasso>,
-    /// Goes up whenever the lassos closed change.
+    drawing: Option<Drawing>,
+    /// Goes up whenever the shapes closed change.
     version: u64,
 }
 
@@ -107,24 +127,53 @@ impl Selection {
         self.version
     }
 
-    /// The lassos closed, each added or taken away, in turn.
+    /// The lassos and strokes closed, each added or taken away, in turn.
     pub fn shapes(&self) -> &[(Op, Shape)] {
         &self.shapes
     }
 
-    /// The points of the lasso being drawn, in the upright photo, and what it does.
-    pub fn drawing(&self) -> Option<(&[[f32; 2]], Making)> {
+    /// The points of the lasso or stroke being drawn, in the upright photo, what draws it, and
+    /// what it does.
+    pub fn drawing(&self) -> Option<(&[[f32; 2]], Pen, Making)> {
         self.drawing
             .as_ref()
-            .map(|lasso| (lasso.points.as_slice(), lasso.making))
+            .map(|drawing| (drawing.points.as_slice(), drawing.pen, drawing.making))
     }
 
     /// Begins a lasso at `point` of the upright photo, which is `screen` in the window, doing what
     /// `making` says once it's closed. Taking away from nothing selected, it makes nothing.
     pub fn begin(&mut self, point: [f32; 2], screen: (f64, f64), making: Making) {
-        self.drawing = Some(Lasso {
+        self.begin_with(Pen::Lasso, point, screen, making, LEAST_STEP);
+    }
+
+    /// Begins a stroke of a round brush `radius` across, a part of the photo's long side, at
+    /// `point` of the upright photo, which is `screen` in the window, its points at least `step`
+    /// logical pixels apart, doing what `making` says once it's closed.
+    pub fn begin_stroke(
+        &mut self,
+        radius: f32,
+        point: [f32; 2],
+        screen: (f64, f64),
+        making: Making,
+        step: f64,
+    ) {
+        let pen = Pen::Brush { radius };
+        self.begin_with(pen, point, screen, making, step.max(LEAST_STEP));
+    }
+
+    fn begin_with(
+        &mut self,
+        pen: Pen,
+        point: [f32; 2],
+        screen: (f64, f64),
+        making: Making,
+        step: f64,
+    ) {
+        self.drawing = Some(Drawing {
+            pen,
             making,
             points: vec![point],
+            step,
             last: screen,
             least: screen,
             most: screen,
@@ -132,37 +181,36 @@ impl Selection {
     }
 
     /// The pointer went on to `point` of the upright photo, `screen` in the window, while a lasso
-    /// is drawn: a point of it, unless it's within [`LEAST_STEP`] of the last. Says whether it
-    /// took the point.
+    /// or stroke is drawn: a point of it, unless it's closer to the last than its points' step,
+    /// [`LEAST_STEP`] for a lasso. Says whether it took the point.
     pub fn extend(&mut self, point: [f32; 2], screen: (f64, f64)) -> bool {
-        let Some(lasso) = &mut self.drawing else {
+        let Some(drawing) = &mut self.drawing else {
             return false;
         };
-        let (dx, dy) = (screen.0 - lasso.last.0, screen.1 - lasso.last.1);
-        if dx.hypot(dy) < LEAST_STEP {
+        let (dx, dy) = (screen.0 - drawing.last.0, screen.1 - drawing.last.1);
+        if dx.hypot(dy) < drawing.step {
             return false;
         }
-        lasso.points.push(point);
-        lasso.last = screen;
-        lasso.least = (lasso.least.0.min(screen.0), lasso.least.1.min(screen.1));
-        lasso.most = (lasso.most.0.max(screen.0), lasso.most.1.max(screen.1));
+        drawing.points.push(point);
+        drawing.last = screen;
+        drawing.least = (drawing.least.0.min(screen.0), drawing.least.1.min(screen.1));
+        drawing.most = (drawing.most.0.max(screen.0), drawing.most.1.max(screen.1));
         true
     }
 
-    /// Closes the lasso being drawn, as the button is let go: it's the selection, or added to it,
-    /// or taken away from it, as it began. One that reaches less than [`LEAST_LASSO`] either way,
-    /// as a click, or that has fewer than three points, is let go of. Says whether the selection
-    /// changed.
+    /// Closes the lasso or stroke being drawn, as the button is let go: it's the selection, or
+    /// added to it, or taken away from it, as it began. A lasso that reaches less than
+    /// [`LEAST_LASSO`] either way, as a click, or that has fewer than three points, is let go
+    /// of; a stroke of a point alone is a dot. Says whether the selection changed.
     pub fn close(&mut self) -> bool {
-        let Some(lasso) = self.drawing.take() else {
+        let Some(drawing) = self.drawing.take() else {
             return false;
         };
-        let (width, height) = (lasso.most.0 - lasso.least.0, lasso.most.1 - lasso.least.1);
-        if lasso.points.len() < 3 || width.max(height) < LEAST_LASSO {
+        let making = drawing.making;
+        let Some(shape) = drawing.shape() else {
             return false;
-        }
-        let shape = Shape::Lasso(Arc::from(lasso.points));
-        match lasso.making {
+        };
+        match making {
             Making::New => self.shapes = vec![(Op::Add, shape)],
             Making::Add => self.shapes.push((Op::Add, shape)),
             Making::Subtract if self.shapes.is_empty() => return false,
@@ -170,6 +218,12 @@ impl Selection {
         }
         self.version += 1;
         true
+    }
+
+    /// Takes the stroke or lasso being drawn whole, as Heal does, the selection staying as it
+    /// is: its shape, unless it's a lasso let go of, as [`Selection::close`] would.
+    pub fn take(&mut self) -> Option<Shape> {
+        self.drawing.take()?.shape()
     }
 
     /// Lets go of the lasso being drawn, keeping what was selected. Says whether one was drawn.
@@ -195,6 +249,23 @@ impl Selection {
             shapes: self.shapes.clone(),
             feather,
         })
+    }
+}
+
+impl Drawing {
+    /// What it makes once it's done: a lasso, unless it's taken for a click, or a stroke.
+    fn shape(self) -> Option<Shape> {
+        match self.pen {
+            Pen::Lasso => {
+                let (width, height) = (self.most.0 - self.least.0, self.most.1 - self.least.1);
+                let lasso = self.points.len() >= 3 && width.max(height) >= LEAST_LASSO;
+                lasso.then(|| Shape::Lasso(Arc::from(self.points)))
+            }
+            Pen::Brush { radius } => Some(Shape::Stroke {
+                points: Arc::from(self.points),
+                radius,
+            }),
+        }
     }
 }
 
@@ -275,8 +346,8 @@ mod tests {
         let area = selection.area(0.001).expect("an area");
         assert_eq!(area.shapes.len(), 1);
         assert_eq!(area.feather, 0.001);
-        let Shape::Lasso(points) = &area.shapes[0].1;
-        assert_eq!(points.len(), 4);
+        assert!(matches!(area.shapes[0].1, Shape::Lasso(_)));
+        assert_eq!(area.shapes[0].1.points().len(), 4);
 
         // A click, or a lasso of a few pixels, keeps what's selected.
         let version = selection.version();
@@ -295,7 +366,10 @@ mod tests {
         assert!(!selection.extend([0.001, 0.0], (0.5, 0.0)));
         assert!(selection.extend([0.002, 0.0], (1.0, 0.0)));
         assert!(!selection.extend([0.0025, 0.002], (1.3, 0.6)));
-        assert_eq!(selection.drawing().map(|(points, _)| points.len()), Some(2));
+        assert_eq!(
+            selection.drawing().map(|(points, ..)| points.len()),
+            Some(2)
+        );
     }
 
     #[test]
@@ -339,5 +413,52 @@ mod tests {
         assert!(selection.cancel_drawing());
         assert_eq!(selection.version(), version);
         assert_eq!(selection.shapes().len(), 1);
+    }
+
+    #[test]
+    fn a_brush_paints_on_and_alt_takes_away_a_click_making_a_dot() {
+        assert_eq!(Making::painting(false), Making::Add);
+        assert_eq!(Making::painting(true), Making::Subtract);
+        let mut selection = Selection::default();
+        // A click paints a dot.
+        selection.begin_stroke(0.01, [0.5, 0.5], (50.0, 50.0), Making::Add, 2.0);
+        assert!(selection.close());
+        assert_eq!(selection.shapes()[0].1.points().len(), 1);
+
+        // Its points are as far apart as its step says.
+        selection.begin_stroke(0.02, [0.1, 0.1], (10.0, 10.0), Making::Subtract, 3.0);
+        assert!(!selection.extend([0.12, 0.1], (12.0, 10.0)));
+        assert!(selection.extend([0.13, 0.1], (13.0, 10.0)));
+        assert!(matches!(
+            selection.drawing(),
+            Some((_, Pen::Brush { radius: 0.02 }, Making::Subtract))
+        ));
+        assert!(selection.close());
+        let shapes = selection.shapes();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[1].0, Op::Subtract);
+        assert!(matches!(
+            &shapes[1].1,
+            Shape::Stroke { points, radius } if points.len() == 2 && *radius == 0.02
+        ));
+    }
+
+    #[test]
+    fn a_stroke_taken_whole_leaves_the_selection_as_it_was() {
+        let mut selection = Selection::default();
+        lasso(&mut selection, Making::New, (10.0, 10.0, 50.0, 50.0));
+        selection.close();
+        let version = selection.version();
+
+        selection.begin_stroke(0.01, [0.7, 0.7], (70.0, 70.0), Making::Add, 1.0);
+        let taken = selection.take();
+
+        assert!(matches!(taken, Some(Shape::Stroke { .. })));
+        assert!(!selection.is_drawing());
+        assert_eq!(selection.version(), version);
+        assert_eq!(selection.shapes().len(), 1);
+        // A click with the lasso takes nothing.
+        selection.begin([0.2, 0.2], (20.0, 20.0), Making::New);
+        assert_eq!(selection.take(), None);
     }
 }

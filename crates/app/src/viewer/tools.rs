@@ -19,7 +19,8 @@ use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, v_fle
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Bounds, ClickEvent, ContentMask, Corners, CursorStyle, Hitbox, HitboxBehavior, Hsla,
-    PathBuilder, Pixels, Point, RenderImage, Window, black, fill, point, px, size, white,
+    LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, RenderImage, StrokeOptions, Window,
+    black, fill, point, px, size, white,
 };
 
 use super::crop::{Grip, Handle, Rect};
@@ -78,6 +79,26 @@ pub fn rail(
             "Lasso",
             Tool::Lasso,
         ))
+        .child(button(
+            "edit-tool-brush",
+            Lucide::Brush,
+            "Brush",
+            Tool::Brush,
+        ))
+        .child(button(
+            "edit-tool-heal",
+            Lucide::Bandage,
+            "Heal",
+            Tool::Heal,
+        ))
+}
+
+/// A shape of an area as it's drawn in the window.
+pub enum Drawn {
+    /// A lasso through its points.
+    Lasso(Vec<Point<Pixels>>),
+    /// A brush's stroke through its points, this wide across.
+    Stroke(Vec<Point<Pixels>>, Pixels),
 }
 
 /// What the retouch tools draw over a photo shown, in the window.
@@ -86,46 +107,112 @@ pub struct RetouchOverlay {
     pub clip: Bounds<Pixels>,
     /// A picture of the selection, filled with the accent, and where it's drawn.
     pub fill: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
-    /// The lassos selected, closed, and the one being drawn, open.
-    pub outlines: Vec<Vec<Point<Pixels>>>,
-    pub drawing: Option<Vec<Point<Pixels>>>,
-    /// The lassos of the retouch picked or hovered in the panel.
-    pub marked: Vec<Vec<Point<Pixels>>>,
-    /// The lassos added to the areas whose fills haven't landed, and how bright the shimmer
+    /// The shapes selected, and the one being drawn.
+    pub outlines: Vec<Drawn>,
+    pub drawing: Option<Drawn>,
+    /// The shapes of the retouch picked or hovered in the panel.
+    pub marked: Vec<Drawn>,
+    /// The shapes added to the areas whose fills haven't landed, and how bright the shimmer
     /// over them is now.
-    pub waiting: Vec<Vec<Point<Pixels>>>,
+    pub waiting: Vec<Drawn>,
     pub shimmer: f32,
+    /// The brush where the pointer is, its middle and its radius, while it's over this photo.
+    pub brush: Option<(Point<Pixels>, Pixels)>,
 }
 
 /// Draws each of `overlays` in its frame: the areas waiting shimmering, the selection filled,
-/// the retouch marked outlined in white, and the lassos selected and being drawn in `accent`.
+/// the retouch marked in white, the lassos selected outlined in `accent`, the lasso or stroke
+/// being drawn, and the brush where the pointer is.
 pub fn paint_retouch(overlays: Vec<RetouchOverlay>, accent: Hsla, window: &mut Window) {
     for overlay in overlays {
         let mask = ContentMask {
             bounds: overlay.clip,
         };
         window.with_content_mask(Some(mask), |window| {
-            for points in &overlay.waiting {
-                let mut shape = PathBuilder::fill();
-                shape.add_polygon(points, true);
-                if let Ok(shape) = shape.build() {
-                    window.paint_path(shape, white().opacity(overlay.shimmer));
+            let shimmer = white().opacity(overlay.shimmer);
+            for drawn in &overlay.waiting {
+                match drawn {
+                    Drawn::Lasso(points) => fill_polygon(points, shimmer, window),
+                    Drawn::Stroke(points, width) => paint_stroke(points, *width, shimmer, window),
                 }
             }
             if let Some((image, at)) = overlay.fill {
                 let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
             }
-            for points in &overlay.marked {
-                outline(points, true, white(), window);
+            for drawn in &overlay.marked {
+                match drawn {
+                    Drawn::Lasso(points) => outline(points, true, white(), window),
+                    Drawn::Stroke(points, width) => {
+                        paint_stroke(points, *width, white().opacity(0.35), window);
+                    }
+                }
             }
-            for points in &overlay.outlines {
-                outline(points, true, accent, window);
+            // A stroke selected shows in the selection's fill.
+            for drawn in &overlay.outlines {
+                if let Drawn::Lasso(points) = drawn {
+                    outline(points, true, accent, window);
+                }
             }
-            if let Some(points) = &overlay.drawing {
-                outline(points, false, accent, window);
+            match &overlay.drawing {
+                Some(Drawn::Lasso(points)) => outline(points, false, accent, window),
+                Some(Drawn::Stroke(points, width)) => {
+                    paint_stroke(points, *width, accent.opacity(0.4), window);
+                }
+                None => {}
+            }
+            if let Some((middle, radius)) = overlay.brush {
+                outline(&circle_points(middle, radius), true, white(), window);
             }
         });
     }
+}
+
+/// Fills the polygon through `points` with `color`.
+fn fill_polygon(points: &[Point<Pixels>], color: Hsla, window: &mut Window) {
+    if points.len() < 3 {
+        return;
+    }
+    let mut shape = PathBuilder::fill();
+    shape.add_polygon(points, true);
+    if let Ok(shape) = shape.build() {
+        window.paint_path(shape, color);
+    }
+}
+
+/// Paints what a round brush `width` across paints through `points` in `color`: its line, round
+/// at its ends and corners, or a disc for a point alone.
+fn paint_stroke(points: &[Point<Pixels>], width: Pixels, color: Hsla, window: &mut Window) {
+    match points {
+        [] => {}
+        [middle] => fill_polygon(&circle_points(*middle, width / 2.), color, window),
+        _ => {
+            let style = PathStyle::Stroke(StrokeOptions {
+                line_width: width.as_f32(),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..StrokeOptions::default()
+            });
+            let mut line = PathBuilder::fill().with_style(style);
+            line.add_polygon(points, false);
+            if let Ok(line) = line.build() {
+                window.paint_path(line, color);
+            }
+        }
+    }
+}
+
+/// Points round a circle about `middle`, `radius` from it.
+fn circle_points(middle: Point<Pixels>, radius: Pixels) -> Vec<Point<Pixels>> {
+    const SIDES: usize = 48;
+    (0..SIDES)
+        .map(|side| {
+            let angle = std::f32::consts::TAU * side as f32 / SIDES as f32;
+            point(
+                middle.x + radius * angle.cos(),
+                middle.y + radius * angle.sin(),
+            )
+        })
+        .collect()
 }
 
 /// Draws a line through `points`, back to the first with `closed`, in `color` over a darker one,

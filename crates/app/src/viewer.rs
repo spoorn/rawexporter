@@ -104,11 +104,12 @@ use crate::commands::{
     self, ActualSize, ApplyCrop, Availability, BlurSelection, CancelCrop, ClosePhoto, ContextItem,
     ContextMenu, CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto, DeletePhoto, DoneEditing,
     DropSelection, EditPhoto, EditWholeShot, FileAction, FirstPhoto, FitToWindow, FlipHorizontal,
-    FlipVertical, LastPhoto, MoveTo, NextPhoto, PixelateSelection, PreviousPhoto, Redo,
-    RemoveSelection, Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook,
-    ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties, SwapCropOrientation,
-    ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, UseLasso, VIEWER_CONTEXT,
-    VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
+    FlipVertical, LargerBrush, LastPhoto, MoveTo, NextPhoto, PixelateSelection, PreviousPhoto,
+    Redo, RemoveSelection, Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight, SaveAsJpeg,
+    SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties,
+    SmallerBrush, SwapCropOrientation, ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo,
+    UseBrush, UseHeal, UseLasso, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT,
+    VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use crop::Aspect;
@@ -124,7 +125,7 @@ use fills::Fill;
 use look_thumbnails::LookThumbnails;
 use looks_strip::{LooksStrip, StripEvent, Tile};
 use pictures::{First, Have, Picture, Wanted};
-use selection::{Drawn, Making, Selection};
+use selection::{Drawn, Making, Pen, Selection};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
@@ -233,6 +234,10 @@ pub struct EditAvailability {
     pub cropped: bool,
     /// The Lasso is open.
     pub lasso: bool,
+    /// The Brush is open.
+    pub brush: bool,
+    /// Heal is open.
+    pub heal: bool,
     /// A part of the photo is selected, to retouch.
     pub selection: bool,
 }
@@ -736,6 +741,8 @@ pub struct Viewer {
     drag_button: MouseButton,
     /// Space is held: a drag pans, while a retouch tool is open.
     space: bool,
+    /// Where the pointer is in the window, while a brush is open, which follows it.
+    pointer: Option<Point<Pixels>>,
     /// The photo under the pointer when it last pressed the right button, which its menu's file
     /// commands act on.
     menu_photo: Option<PathBuf>,
@@ -780,6 +787,7 @@ impl Viewer {
             drag: None,
             drag_button: MouseButton::Left,
             space: false,
+            pointer: None,
             menu_photo: None,
             availability: None,
             job: None,
@@ -902,6 +910,8 @@ impl Viewer {
             cropping: state.is_cropping(),
             cropped: !state.geometry().is_identity(),
             lasso: state.retouch_tool() == Some(Tool::Lasso),
+            brush: state.retouch_tool() == Some(Tool::Brush),
+            heal: state.retouch_tool() == Some(Tool::Heal),
             selection: !editing.selection.is_empty(),
         })
     }
@@ -1425,24 +1435,25 @@ impl Viewer {
         }
     }
 
-    /// A tool's button on the rail: Crop, or the Lasso.
+    /// A tool's button on the rail: Crop, or a retouch tool.
     fn tool_command(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         match tool {
             Tool::Crop => self.crop_command(None, window, cx),
-            Tool::Lasso => self.lasso_command(window, cx),
+            _ => self.retouch_command(tool, window, cx),
         }
     }
 
-    /// The Lasso, as its key, its menu item or the rail's button asks: opens it, opening the edit
-    /// panel first, and applying a crop being chosen; with it open, closes it.
-    fn lasso_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// A retouch tool, the Lasso, the Brush or Heal, as its key, its menu item or the rail's
+    /// button asks: opens it, opening the edit panel first, applying a crop being chosen, and
+    /// dropping a selection made with another; with it open, closes it.
+    fn retouch_command(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_none() {
             self.start_editing(false, None, window, cx);
         }
         let Some(editing) = &mut self.editing else {
             return;
         };
-        let open = editing.panel.read(cx).state().retouch_tool() == Some(Tool::Lasso);
+        let open = editing.panel.read(cx).state().retouch_tool() == Some(tool);
         if open {
             self.close_tool(window, cx);
             return;
@@ -1451,7 +1462,7 @@ impl Viewer {
         editing.selection.clear();
         let opened = editing
             .panel
-            .update(cx, |panel, cx| panel.start_tool(Tool::Lasso, window, cx));
+            .update(cx, |panel, cx| panel.start_tool(tool, window, cx));
         if opened {
             self.drag = None;
             window.focus(&self.focus_handle, cx);
@@ -2713,8 +2724,12 @@ impl Viewer {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_cropping() {
             self.crop_pressed(event, window, cx);
-        } else if self.retouch_tool().is_some() && !self.space {
-            self.lasso_pressed(event, cx);
+        } else if let Some(tool) = self.retouch_tool().filter(|_| !self.space) {
+            if tool.brushes() {
+                self.stroke_pressed(tool, event, cx);
+            } else {
+                self.lasso_pressed(event, cx);
+            }
         } else if event.click_count == 2 {
             self.drag = None;
             let anchor = self.local(event.position);
@@ -2775,12 +2790,52 @@ impl Viewer {
         cx.notify();
     }
 
+    /// A press while the Brush or Heal is open, `tool`, begins a stroke over the photo under it,
+    /// of the brush's size: with the Brush, painting on the selection, or with Alt taking away
+    /// from it; with Heal, to take out what it goes over once it's let go. Every click paints:
+    /// a click alone, a dot.
+    fn stroke_pressed(&mut self, tool: Tool, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(path) = self.photo_at(event.position) else {
+            return;
+        };
+        let (Some(drawn), Some(whole)) = (self.drawn_of(&path), self.state.size_of(&path)) else {
+            return;
+        };
+        let at = (
+            f64::from(event.position.x.as_f32()),
+            f64::from(event.position.y.as_f32()),
+        );
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let geometry = editing.seen.showing.geometry;
+        let radius = editing.panel.read(cx).brush_radius();
+        let point = selection::upright_at(drawn, &geometry, at);
+        let making = if tool == Tool::Heal {
+            Making::Add
+        } else {
+            Making::painting(event.modifiers.alt)
+        };
+        // A point every quarter of the brush, as drawn: closer adds nothing to see.
+        let step = brush_on_screen(radius, whole, drawn, &geometry) / 4.0;
+        editing
+            .selection
+            .begin_stroke(radius, point, at, making, step);
+        editing.lasso_on = Some(path);
+        cx.notify();
+    }
+
     /// The pointer moved while a lasso is drawn: it goes on to where the pointer is, a point a
     /// screen pixel or more from the last.
-    fn lasso_dragged(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn lasso_dragged(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Let go of outside the window, the button can come up without an event to say so.
         if event.pressed_button != Some(MouseButton::Left) {
-            self.end_drag(cx);
+            self.end_drag(window, cx);
             return;
         }
         let Some(path) = self
@@ -2807,28 +2862,29 @@ impl Viewer {
     }
 
     /// Moves the picture with the pointer while it's dragged, or the crop, or draws the lasso.
-    fn drag_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn drag_to(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_moved(event.position, cx);
         let Some(editing) = &self.editing else {
-            self.pan_to(event, cx);
+            self.pan_to(event, window, cx);
             return;
         };
         if editing.crop_drag.is_some() {
-            self.crop_dragged(event, cx);
+            self.crop_dragged(event, window, cx);
         } else if editing.selection.is_drawing() {
-            self.lasso_dragged(event, cx);
+            self.lasso_dragged(event, window, cx);
         } else {
-            self.pan_to(event, cx);
+            self.pan_to(event, window, cx);
         }
     }
 
     /// Moves the picture with the pointer while it's dragged.
-    fn pan_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn pan_to(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(from) = self.drag else {
             return;
         };
         // Let go of outside the window, the button can come up without an event to say so.
         if event.pressed_button != Some(self.drag_button) {
-            self.end_drag(cx);
+            self.end_drag(window, cx);
             return;
         }
         self.drag = Some(event.position);
@@ -2837,21 +2893,45 @@ impl Viewer {
         cx.notify();
     }
 
-    /// The button was let go: a drag ends, of the picture or the crop, and a lasso being drawn
-    /// closes.
-    fn end_drag(&mut self, cx: &mut Context<Self>) {
+    /// The button was let go: a drag ends, of the picture or the crop, and a lasso or stroke
+    /// being drawn closes, or with Heal, is taken out of the photo at once.
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = self.drag.take().is_some();
+        let healing = self.retouch_tool() == Some(Tool::Heal);
+        let mut healed = None;
         if let Some(editing) = &mut self.editing {
             changed |= editing.crop_drag.take().is_some();
             if editing.selection.is_drawing() {
-                if editing.selection.close() {
+                if healing {
+                    healed = editing.selection.take();
+                } else if editing.selection.close() {
                     editing.selected_on = editing.lasso_on.clone();
                 }
                 editing.lasso_on = None;
                 changed = true;
             }
         }
+        if let (Some(shape), Some(editing)) = (healed, &self.editing) {
+            let feather = editing.panel.read(cx).tool_feather();
+            let area = Area {
+                shapes: vec![(Op::Add, shape)],
+                feather,
+            };
+            editing.panel.update(cx, |panel, cx| {
+                panel.add_retouch(Kind::Remove { seed: 1 }, area, window, cx)
+            });
+        }
         if changed {
+            cx.notify();
+        }
+    }
+
+    /// The pointer went to `position` in the window: a brush follows it, while one is open.
+    fn pointer_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let brushing = self.retouch_tool().is_some_and(Tool::brushes);
+        let at = brushing.then_some(position);
+        if self.pointer != at {
+            self.pointer = at;
             cx.notify();
         }
     }
@@ -2949,10 +3029,15 @@ impl Viewer {
     /// The pointer moved while the crop is dragged: the crop follows it, as the crop tool's rules
     /// say, on whole pixels, keeping the aspect ratio picked, or with Shift its own shape, and
     /// with Alt resizing around its middle.
-    fn crop_dragged(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn crop_dragged(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Let go of outside the window, the button can come up without an event to say so.
         if event.pressed_button != Some(MouseButton::Left) {
-            self.end_drag(cx);
+            self.end_drag(window, cx);
             return;
         }
         let Some(drag) = self
@@ -3465,9 +3550,9 @@ impl Viewer {
     }
 
     /// What the retouch tools draw over each photo shown, while one is open, in the window with
-    /// the pane at `pane`: the selection, filled and its lassos outlined, the lasso being drawn,
-    /// the retouch picked or hovered in the panel, and the areas waiting for their fills,
-    /// shimmering.
+    /// the pane at `pane`: the selection, filled and its lassos outlined, the lasso or stroke
+    /// being drawn, the retouch picked or hovered in the panel, the areas waiting for their
+    /// fills, shimmering, and a brush's circle where the pointer is.
     fn retouch_overlays(&self, pane: Bounds<Pixels>, cx: &App) -> Vec<RetouchOverlay> {
         let Some(editing) = self
             .editing
@@ -3478,6 +3563,7 @@ impl Viewer {
         };
         let panel = editing.panel.read(cx);
         let retouches = panel.state().retouches();
+        let brush = panel.brush_radius();
         let marked = editing
             .hovered
             .or(panel.picked_retouch())
@@ -3490,18 +3576,29 @@ impl Viewer {
             .filter(|(photo, _)| photo.error.is_none())
             .filter_map(|(photo, cell)| {
                 let frame = self.frame_bounds(&photo.path)?;
+                let whole = self.state.size_of(&photo.path)?;
                 let drawn = drawn(frame);
+                let clip = frame.intersect(&cell_in(pane, cell));
                 let on_screen = |points: &[[f32; 2]]| -> Vec<Point<Pixels>> {
                     points
                         .iter()
                         .map(|&at| window_point(selection::drawn_at(drawn, &geometry, at)))
                         .collect()
                 };
-                let lassos = |area: &Area, added: bool| -> Vec<Vec<Point<Pixels>>> {
+                let across = |radius: f32| {
+                    px((2.0 * brush_on_screen(radius, whole, drawn, &geometry)) as f32)
+                };
+                let shown = |shape: &Shape| match shape {
+                    Shape::Lasso(points) => tools::Drawn::Lasso(on_screen(points)),
+                    Shape::Stroke { points, radius } => {
+                        tools::Drawn::Stroke(on_screen(points), across(*radius))
+                    }
+                };
+                let shapes = |area: &Area, added: bool| -> Vec<tools::Drawn> {
                     area.shapes
                         .iter()
                         .filter(|(op, _)| !added || *op == Op::Add)
-                        .map(|(_, Shape::Lasso(points))| on_screen(points))
+                        .map(|(_, shape)| shown(shape))
                         .collect()
                 };
                 let fill = editing
@@ -3527,25 +3624,37 @@ impl Viewer {
                     .iter()
                     .filter(|fill| fill.photo == photo.path && !fill.shown)
                     .filter_map(|fill| retouches.iter().find(|retouch| retouch.id == fill.retouch))
-                    .flat_map(|retouch| lassos(&retouch.area, true))
+                    .flat_map(|retouch| shapes(&retouch.area, true))
                     .collect();
                 let outlines = editing
                     .selection
                     .shapes()
                     .iter()
-                    .map(|(_, Shape::Lasso(points))| on_screen(points))
+                    .map(|(_, shape)| shown(shape))
                     .collect();
+                let drawing = editing
+                    .selection
+                    .drawing()
+                    .map(|(points, pen, _)| match pen {
+                        Pen::Lasso => tools::Drawn::Lasso(on_screen(points)),
+                        Pen::Brush { radius } => {
+                            tools::Drawn::Stroke(on_screen(points), across(radius))
+                        }
+                    });
+                // The brush where the pointer is, over this photo.
+                let brush = self
+                    .pointer
+                    .filter(|pointer| clip.contains(pointer))
+                    .map(|pointer| (pointer, across(brush) / 2.));
                 Some(RetouchOverlay {
-                    clip: frame.intersect(&cell_in(pane, cell)),
+                    clip,
                     fill,
                     outlines,
-                    drawing: editing
-                        .selection
-                        .drawing()
-                        .map(|(points, _)| on_screen(points)),
-                    marked: marked.map_or_else(Vec::new, |retouch| lassos(&retouch.area, false)),
+                    drawing,
+                    marked: marked.map_or_else(Vec::new, |retouch| shapes(&retouch.area, false)),
                     waiting,
                     shimmer,
+                    brush,
                 })
             })
             .collect()
@@ -3569,16 +3678,23 @@ impl Viewer {
             .filter(|path| self.shown.iter().any(|photo| photo.path == *path))
             .unwrap_or(self.state.path());
         let drawn = self.drawn_of(on)?;
+        let whole = self.state.size_of(on)?;
         let geometry = editing.seen.showing.geometry;
-        let points = selection
-            .shapes()
-            .iter()
-            .flat_map(|(_, Shape::Lasso(points))| points.iter())
-            .map(|&at| selection::drawn_at(drawn, &geometry, at));
+        // How far each shape reaches past its points: a stroke, as wide as its brush.
+        let points = selection.shapes().iter().flat_map(|(_, shape)| {
+            let reach = match shape {
+                Shape::Lasso(_) => 0.0,
+                Shape::Stroke { radius, .. } => brush_on_screen(*radius, whole, drawn, &geometry),
+            };
+            shape
+                .points()
+                .iter()
+                .map(move |&at| (selection::drawn_at(drawn, &geometry, at), reach))
+        });
         let (mut least, mut most) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
-        for (x, y) in points {
-            least = (least.0.min(x), least.1.min(y));
-            most = (most.0.max(x), most.1.max(y));
+        for ((x, y), reach) in points {
+            least = (least.0.min(x - reach), least.1.min(y - reach));
+            most = (most.0.max(x + reach), most.1.max(y + reach));
         }
         // Under the selection, or over it where there's no room under it, inside the pane.
         let (left, top) = (
@@ -4179,15 +4295,15 @@ impl Viewer {
                 }
                 // A drag goes on wherever the pointer goes, until the button is let go.
                 let viewer = dragged.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
-                        viewer.update(cx, |viewer, cx| viewer.drag_to(event, cx));
+                        viewer.update(cx, |viewer, cx| viewer.drag_to(event, window, cx));
                     }
                 });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     let button = matches!(event.button, MouseButton::Left | MouseButton::Middle);
                     if phase == DispatchPhase::Bubble && button {
-                        dragged.update(cx, |viewer, cx| viewer.end_drag(cx));
+                        dragged.update(cx, |viewer, cx| viewer.end_drag(window, cx));
                     }
                 });
             },
@@ -4574,7 +4690,27 @@ impl Render for Viewer {
                 viewer.crop_command(None, window, cx);
             }))
             .on_action(cx.listener(|viewer, _: &UseLasso, window, cx| {
-                viewer.lasso_command(window, cx);
+                viewer.retouch_command(Tool::Lasso, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &UseBrush, window, cx| {
+                viewer.retouch_command(Tool::Brush, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &UseHeal, window, cx| {
+                viewer.retouch_command(Tool::Heal, window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &SmallerBrush, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.resize_brush(false, window, cx),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|viewer, _: &LargerBrush, window, cx| {
+                viewer.with_panel(
+                    |panel, window, cx| panel.resize_brush(true, window, cx),
+                    window,
+                    cx,
+                );
             }))
             .on_action(cx.listener(|viewer, _: &RemoveSelection, window, cx| {
                 viewer.retouch_selection(Kind::Remove { seed: 1 }, window, cx);
@@ -4780,6 +4916,15 @@ fn selection_picture(
         bounds.bottom() as f32 / down,
     ];
     Some((Arc::new(RenderImage::new([Frame::new(image)])), upright))
+}
+
+/// How far a brush `radius` across, a part of the long side of a photo `whole`, upright, reaches
+/// on screen, in logical pixels, with the photo's frame, as `geometry` makes it, drawn at
+/// `drawn`.
+fn brush_on_screen(radius: f32, whole: (u32, u32), drawn: Drawn, geometry: &Geometry) -> f64 {
+    let frame = geometry.frame(whole);
+    let per_pixel = drawn.width / f64::from(frame.0.max(1));
+    f64::from(radius) * f64::from(whole.0.max(whole.1)) * per_pixel
 }
 
 /// `bounds` in the window as the selection's points are drawn by.

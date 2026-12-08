@@ -9,6 +9,8 @@ use gpui_kit::{AssetSource, Result, SharedString};
 icon_assets!(
     ExtraIcons,
     [
+        Bandage,
+        Brush,
         Columns2,
         Crop,
         FileImage,
@@ -59,6 +61,8 @@ mod tests {
     #[test]
     fn has_the_default_icons_and_the_extra_ones() {
         for icon in [
+            IconName::Bandage,
+            IconName::Brush,
             IconName::Columns2,
             IconName::Crop,
             IconName::File,

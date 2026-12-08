@@ -130,6 +130,21 @@ pub enum Shape {
     /// The inside of a lasso through its points, closed from the last back to the first: where it
     /// crosses itself, every loop of it.
     Lasso(Arc<[[f32; 2]]>),
+    /// What a round brush `radius` across, a part of the photo's long side, paints through its
+    /// points, one after the other: a disc for a point alone.
+    Stroke {
+        points: Arc<[[f32; 2]]>,
+        radius: f32,
+    },
+}
+
+impl Shape {
+    /// Its points, as parts of the upright photo's width and height.
+    pub fn points(&self) -> &[[f32; 2]] {
+        match self {
+            Self::Lasso(points) | Self::Stroke { points, .. } => points,
+        }
+    }
 }
 
 impl Area {
@@ -137,6 +152,16 @@ impl Area {
     pub fn lasso(points: impl IntoIterator<Item = [f32; 2]>) -> Self {
         Self {
             shapes: vec![(Op::Add, Shape::Lasso(points.into_iter().collect()))],
+            feather: 0.0,
+        }
+    }
+
+    /// What a round brush `radius` across, a part of the photo's long side, paints through
+    /// `points`, alone.
+    pub fn stroke(points: impl IntoIterator<Item = [f32; 2]>, radius: f32) -> Self {
+        let points = points.into_iter().collect();
+        Self {
+            shapes: vec![(Op::Add, Shape::Stroke { points, radius })],
             feather: 0.0,
         }
     }
@@ -164,14 +189,17 @@ impl Retouch {
         for (op, shape) in &self.area.shapes {
             (*op == Op::Add).hash(hasher);
             match shape {
-                Shape::Lasso(points) => {
-                    0_u8.hash(hasher);
-                    points.len().hash(hasher);
-                    for [x, y] in points.iter() {
-                        x.to_bits().hash(hasher);
-                        y.to_bits().hash(hasher);
-                    }
+                Shape::Lasso(_) => 0_u8.hash(hasher),
+                Shape::Stroke { radius, .. } => {
+                    1_u8.hash(hasher);
+                    radius.to_bits().hash(hasher);
                 }
+            }
+            let points = shape.points();
+            points.len().hash(hasher);
+            for [x, y] in points {
+                x.to_bits().hash(hasher);
+                y.to_bits().hash(hasher);
             }
         }
     }
@@ -479,6 +507,11 @@ pub(crate) mod tests {
                 kind: Kind::Pixelate { size: 12.5 },
                 area: square(0.5, 0.5, 0.6, 0.7),
             },
+            Retouch {
+                id: 6,
+                kind: Kind::Remove { seed: 2 },
+                area: Area::stroke([[0.4, 0.4], [0.45, 0.42]], 0.003),
+            },
         ];
         let json = serde_json::to_string(&retouches).unwrap();
         let read: Vec<Retouch> = serde_json::from_str(&json).unwrap();
@@ -508,6 +541,18 @@ pub(crate) mod tests {
         assert_ne!(chain(&[blur.clone(), remove(2)])[1], first[1]);
         assert_ne!(chain(&[remove(1)])[0], first[1]);
         assert_ne!(chain(&[remove(1), blur])[0], first[1]);
+        // A stroke's width tells it apart too, and a stroke from a lasso through its points.
+        let stroke = |radius| Retouch {
+            id: 1,
+            kind: Kind::Remove { seed: 1 },
+            area: Area::stroke([[0.1, 0.1], [0.2, 0.2], [0.1, 0.2]], radius),
+        };
+        let lasso = Retouch {
+            area: Area::lasso([[0.1, 0.1], [0.2, 0.2], [0.1, 0.2]]),
+            ..stroke(0.01)
+        };
+        assert_ne!(chain(&[stroke(0.01)]), chain(&[stroke(0.02)]));
+        assert_ne!(chain(&[stroke(0.01)]), chain(&[lasso]));
     }
 
     #[test]

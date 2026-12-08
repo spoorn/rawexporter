@@ -506,14 +506,19 @@ For the explorer, `core` also has:
   `Blur { amount }`, 0 to 100, its σ up to 2% of the photo's long side,
   `blur_sigma`; `Pixelate { size }`, blocks from 0.5% to 5% of the long side,
   `block_side`), and an `Area`: `Shape`s added or taken away in turn (`Op`),
-  so far `Shape::Lasso`, its points an `Arc` shared through the edit's history
+  a `Shape::Lasso` or a `Shape::Stroke`, what a round brush of a `radius`, a
+  part of the long side, paints through its points (`Area::stroke`),
+  their points (`Shape::points`) an `Arc` shared through the edit's history
   (serde's `rc`), as parts of the upright photo's width and height, so an
   area is the same part of any picture of the photo and of every format of a
   shot, and a `feather`, a σ as a part of the long side. Retouches go to
   JSON and back. `Area::mask` (`mask.rs`) draws an area at a size as a
   `Coverage`, how much of each pixel of a rectangle it covers: a lasso filled
   by the non-zero winding rule at four rows of samples to a pixel, each
-  taking in exactly as much of each pixel as its spans cross, shapes added
+  taking in exactly as much of each pixel as its spans cross, a stroke as the
+  capsules between its points, a disc for a point alone, each pixel covered
+  as far as its middle is within the radius, smoothed over a pixel
+  (`fill_stroke`), shapes added
   (the larger) and taken away (the smaller) in turn, then feathered by
   blurring the coverage; `Coverage::hole` is every pixel it covers at all,
   grown by an exact Euclidean distance, for a Remove, `painted` a picture of
@@ -900,10 +905,14 @@ in `crates/app/src/viewer/`:
   σ up to 1% of the long side); `retouch_label` names it in the panel's
   list, as `Blur 40`, and `FEATHER_START`, `BLUR_START` and `PIXELATE_START`
   are where a selection's Feather, a Blur's Amount and a Pixelate's Size
-  start. The Lasso is a `Tool` too, a retouch tool (`Tool::retouches`):
-  `start_tool` opens it, applying a crop being chosen first, `close_tool`
-  closes it, and `retouch_tool` says which is open. Unlike the crop, nothing
-  waits while it's open.
+  start. The Lasso, the Brush and Heal are `Tool`s too, retouch tools
+  (`Tool::retouches`, the last two with a brush, `brushes`, each with its
+  `name`): `start_tool` opens one, applying a crop being chosen first,
+  `close_tool` closes it, and `retouch_tool` says which is open. Unlike the
+  crop, nothing waits while one is open. A brush's Size, 1 to 100 from
+  `BRUSH_START` (20), is a radius by its square up to 10% of the long side
+  (`brush_radius`), so small ones have the finer steps, and `[` and `]` step
+  it by 15% (`brush_resized`).
   The panel's
   sections are `PanelSection`s: `section_changes` says whether one's settings
   change the photo, as grading goes by them, `section_is_default` whether
@@ -947,24 +956,32 @@ in `crates/app/src/viewer/`:
   pixels (`snapped`), a ratio of whole numbers kept exactly where the frame
   has room for its steps; a move is snapped without one, keeping its size.
 - `selection.rs`: the retouch tools' selection, UI-free and unit-tested
-  (`Selection`): the lassos closed, each added or taken away in turn, and the
-  one being drawn, its points in the upright photo, as an area's are. A
-  lasso begins at a press (`begin`), with Shift to add to the selection and
-  Alt to take away from it (`Making`), goes on with the pointer, leaving out
-  points less than a screen pixel from the last (`extend`), and closes as the
-  button is let go (`close`): one reaching less than 4 pixels either way, as
-  a click, is let go of, and taking away from nothing selects nothing.
+  (`Selection`): the lassos and strokes closed, each added or taken away in
+  turn, and the one being drawn, by a `Pen`, its points in the upright photo,
+  as an area's are. A lasso begins at a press (`begin`), with Shift to add to
+  the selection and Alt to take away from it (`Making`), goes on with the
+  pointer, leaving out points less than a screen pixel from the last
+  (`extend`), and closes as the button is let go (`close`): one reaching
+  less than 4 pixels either way, as a click, is let go of, and taking away
+  from nothing selects nothing. A brush's stroke (`begin_stroke`, its points
+  a step apart the viewer gives) adds to the selection, or with Alt takes
+  away from it (`Making::painting`), and a click alone is a dot; Heal takes
+  it whole, the selection left as it is (`take`).
   `area` is what a retouch takes, with the tools' Feather. `upright_at`
   takes a point of the window to the upright photo, the frame drawn at a
   `Drawn` through `Geometry::upright_point`, and `drawn_at` the other way.
 - `tools.rs`: the rail of tools on the photo's left while editing (`rail`,
-  `RAIL_WIDTH`, a button for each tool, `edit-tool-crop` and
-  `edit-tool-lasso`, the one open pressed), what a retouch tool draws over
-  each photo shown (`RetouchOverlay`, `paint_retouch`, in the frame drawn
-  and its cell: the areas waiting for their fills shimmering, white, the
-  selection's picture filled with the accent, the retouch picked or hovered
-  in the panel outlined in white, and the lassos selected and being drawn
-  outlined in the accent, over a darker line), and what the crop tool
+  `RAIL_WIDTH`, a button for each tool, `edit-tool-crop`,
+  `edit-tool-lasso`, `edit-tool-brush` and `edit-tool-heal`, the one open
+  pressed), what a retouch tool draws over each photo shown
+  (`RetouchOverlay`, `paint_retouch`, in the frame drawn and its cell, each
+  shape `Drawn` as a lasso or a stroke as wide as its brush: the areas
+  waiting for their fills shimmering, white, the selection's picture filled
+  with the accent, the retouch picked or hovered in the panel in white, the
+  lassos selected and being drawn outlined in the accent, over a darker
+  line, a stroke being drawn in the accent, round at its ends and corners
+  (`paint_stroke`), and the brush's circle where the pointer is), and what
+  the crop tool
   draws over each photo shown (`CropOverlay`, `paint_crop`): the photo dimmed
   outside the crop, the crop's border, a handle at each corner, as an L, and
   in the middle of each side, and while it's dragged, lines at its thirds.
@@ -1005,7 +1022,10 @@ in `crates/app/src/viewer/`:
   the photo's upright size (`set_photo_size`) and drags the crop through
   `set_geometry`. While a retouch tool is open (`start_tool`,
   `close_tool`), its settings and the retouches lead what scrolls
-  (`render_retouch`, `edit-retouch`), the rest staying in use: the tools'
+  (`render_retouch`, `edit-retouch`), the rest staying in use: the tool's
+  name and what it does, the brush's Size for the Brush and Heal
+  (`brush_radius`, `RetouchSlider::Brush`, `("retouch-slider", 3)`,
+  `resize_brush` for `[` and `]`), the tools'
   Feather (`tool_feather`, of the next selection retouched), then a row for
   each retouch (`("retouch-row", id)`, its `retouch_label`), with a button
   that deletes it (`("retouch-delete", id)`), which a click picks
@@ -1211,17 +1231,24 @@ double-click inside applies it, and the canvas's mouse listeners drag it
 setting the panel's geometry at each move; zooming, the wheel and the
 original wait, and the window's cursor follows the drag
 (`crop_drag_cursor`).
-The Lasso (`lasso_command`, from Q, the rail or the Tools menu) opens the
-edit panel if it isn't, then the tool, applying a crop being chosen first;
-with it open, it closes it (`close_tool`), as its rail button does
-(`tool_command`). While it's open, `Seen::retouching` says so, the viewer's
-key context is `VIEWER_RETOUCHING_CONTEXT`, and the pointer is a crosshair:
-a press begins a lasso over the photo under it (`lasso_pressed`, a point of
-the frame drawn, `frame_bounds`, `drawn_of`, taken to the upright photo
-through the geometry shown), the canvas's listeners carry it on
-(`lasso_dragged`), and letting go closes it (`end_drag`), the photo it was
-drawn on kept (`selected_on`) for the action bar, which then shows beside
-the selection, under it or over it, inside the pane (`render_action_bar`,
+The retouch tools, the Lasso, the Brush and Heal (`retouch_command`, from
+Q, B and J, the rail or the Tools menu), open the edit panel if it isn't,
+then the tool, applying a crop being chosen first and dropping a selection
+made with another; with it open, its key or button closes it (`close_tool`,
+`tool_command`). While one is open, `Seen::retouching` says which, the
+viewer's key context is `VIEWER_RETOUCHING_CONTEXT`, and the pointer is a
+crosshair: a press begins a lasso over the photo under it (`lasso_pressed`,
+a point of the frame drawn, `frame_bounds`, `drawn_of`, taken to the
+upright photo through the geometry shown), or with the Brush or Heal, a
+stroke of the brush's size, its points a quarter of the brush apart on
+screen (`stroke_pressed`, `brush_on_screen`); the canvas's listeners carry
+it on (`lasso_dragged`; the drag functions take the window, for Heal), and
+letting go closes it (`end_drag`), or with Heal, makes a Remove of it at
+once, a click a round spot. While a brush is open, its circle follows the
+pointer (`pointer`, `pointer_moved`). The photo the selection was drawn on
+is kept (`selected_on`) for the action bar, which then shows beside the
+selection, as far out as its strokes reach, under it or over it, inside
+the pane (`render_action_bar`,
 `retouch-bar`): Remove (`retouch-remove`), Blur (`retouch-blur`), Pixelate
 (`retouch-pixelate`), which make a retouch of the selection with the tools'
 Feather and drop it (`retouch_selection`, as Remove Selection, Blur
@@ -1297,12 +1324,15 @@ Around the explorer and the viewer, in `crates/app/src/`:
   Selection takes Esc and Remove Selection has Enter. Edit mode's tools are
   in a Tools menu of their own
   (`MenuName::Tools`, between View and Go): Crop (C, in the viewer, which
-  opens edit mode first), Lasso (Q, `UseLasso`, the same), Rotate Left and
-  Right (Ctrl+[ and Ctrl+]), Flip
+  opens edit mode first), Lasso (Q, `UseLasso`), Brush (B, `UseBrush`) and
+  Heal (J, `UseHeal`), the same, Rotate Left and Right (Ctrl+[ and Ctrl+]),
+  Flip
   Horizontal and Vertical, Apply Crop, Cancel Crop, Swap Crop Orientation (X)
-  and Reset Crop, and a Selection submenu of Remove, Blur, Pixelate and Drop
+  and Reset Crop, a Selection submenu of Remove, Blur, Pixelate and Drop
   (`RemoveSelection`, `BlurSelection`, `PixelateSelection`,
-  `DropSelection`); `Availability::lasso` and `selection` say what they can
+  `DropSelection`), and a Brush Size submenu of Smaller (`[`,
+  `SmallerBrush`) and Larger (`]`, `LargerBrush`), in `Retouching`;
+  `Availability::lasso`, `brush`, `heal` and `selection` say what they can
   do. Crop is in the viewer's right-click menu too. `FileAction`
   names the file commands, for the viewer's menu, which runs them on a photo
   of its choosing. A command whose menu items say more than its label, as
@@ -3222,8 +3252,11 @@ entries stay until trimmed; say so, or clean up only what the check added.
   `round` gives round a part of the photo as `photo_on_screen` says it's
   drawn); `has_selection` says whether anything's selected, and
   `hold_space` holds Space down, or lets it go, with a key event of its own,
-  as a key pressed in a test goes up at once. `viewer/selection.rs` tests the
-  selection without a window.
+  as a key pressed in a test goes up at once. A brush's strokes go through
+  `draw_lasso` too, and a Heal through `click_at`, on a grey picture with a
+  red dot in its middle (`grey_with_dot`); `press_times` presses `[` or `]`
+  over and over. `viewer/selection.rs` tests the selection without a window,
+  and core's `mask.rs` a stroke's capsules, dot and cut.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

@@ -33,30 +33,25 @@ impl Area {
         } else {
             0
         };
-        let in_pixels = |shape: &Shape| match shape {
-            Shape::Lasso(points) => points
-                .iter()
-                .map(|&[x, y]| (f64::from(x) * size.0, f64::from(y) * size.1))
-                .filter(|(x, y)| x.is_finite() && y.is_finite())
-                .collect::<Vec<_>>(),
-        };
-        let shapes: Vec<(Op, Vec<(f64, f64)>)> = self
+        let long = size.0.max(size.1);
+        let shapes: Vec<(Op, InPixels)> = self
             .shapes
             .iter()
-            .map(|(op, shape)| (*op, in_pixels(shape)))
-            .filter(|(_, points)| points.len() >= 3)
+            .filter_map(|(op, shape)| Some((*op, InPixels::of(shape, size, long)?)))
             .collect();
         // Only what's added can make the area larger.
         let mut edges: Option<(f64, f64, f64, f64)> = None;
-        for (_, points) in shapes.iter().filter(|(op, _)| *op == Op::Add) {
-            for &(x, y) in points {
-                edges = Some(match edges {
-                    None => (x, y, x, y),
-                    Some((left, top, right, bottom)) => {
-                        (left.min(x), top.min(y), right.max(x), bottom.max(y))
-                    }
-                });
-            }
+        for (_, shape) in shapes.iter().filter(|(op, _)| *op == Op::Add) {
+            let (left, top, right, bottom) = shape.edges();
+            edges = Some(match edges {
+                None => (left, top, right, bottom),
+                Some(edges) => (
+                    edges.0.min(left),
+                    edges.1.min(top),
+                    edges.2.max(right),
+                    edges.3.max(bottom),
+                ),
+            });
         }
         let (left, top, right, bottom) = edges?;
         let within = |at: f64, length: f64| at.clamp(0.0, length);
@@ -76,13 +71,13 @@ impl Area {
         let mut alpha = vec![0.0_f32; area];
         match shapes.as_slice() {
             // One shape added alone is its own coverage.
-            [(Op::Add, points)] => fill_lasso(points, bounds, &mut alpha),
+            [(Op::Add, shape)] => shape.fill(bounds, &mut alpha),
             _ => {
-                let mut shape = vec![0.0_f32; area];
-                for (op, points) in &shapes {
-                    shape.fill(0.0);
-                    fill_lasso(points, bounds, &mut shape);
-                    for (alpha, covered) in alpha.iter_mut().zip(&shape) {
+                let mut covering = vec![0.0_f32; area];
+                for (op, shape) in &shapes {
+                    covering.fill(0.0);
+                    shape.fill(bounds, &mut covering);
+                    for (alpha, covered) in alpha.iter_mut().zip(&covering) {
                         *alpha = match op {
                             Op::Add => alpha.max(*covered),
                             Op::Subtract => alpha.min(1.0 - covered),
@@ -109,6 +104,120 @@ impl Area {
             .any(|&alpha| alpha > 0.0)
             .then_some(Coverage { bounds, alpha })
     }
+}
+
+/// A shape in pixels of the picture an area is drawn on.
+enum InPixels {
+    /// A lasso's points, three or more.
+    Lasso(Vec<(f64, f64)>),
+    /// A stroke's points, one or more, and how far round them it paints.
+    Stroke(Vec<(f64, f64)>, f64),
+}
+
+impl InPixels {
+    /// `shape` in pixels of a picture `size`, whose longer side is `long`, or `None` when it
+    /// covers nothing: a lasso of fewer than three points, or a stroke of none or of no width.
+    fn of(shape: &Shape, size: (f64, f64), long: f64) -> Option<Self> {
+        let points: Vec<(f64, f64)> = shape
+            .points()
+            .iter()
+            .map(|&[x, y]| (f64::from(x) * size.0, f64::from(y) * size.1))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        match shape {
+            Shape::Lasso(_) => (points.len() >= 3).then_some(Self::Lasso(points)),
+            Shape::Stroke { radius, .. } => {
+                let radius = f64::from(*radius) * long;
+                let paints = !points.is_empty() && radius.is_finite() && radius > 0.0;
+                paints.then_some(Self::Stroke(points, radius))
+            }
+        }
+    }
+
+    /// The rectangle it lies in: its left, top, right and bottom.
+    fn edges(&self) -> (f64, f64, f64, f64) {
+        let (points, reach) = match self {
+            Self::Lasso(points) => (points, 0.0),
+            // A smoothed edge reaches half a pixel further.
+            Self::Stroke(points, radius) => (points, radius + 0.5),
+        };
+        let mut edges = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for &(x, y) in points {
+            edges = (
+                edges.0.min(x - reach),
+                edges.1.min(y - reach),
+                edges.2.max(x + reach),
+                edges.3.max(y + reach),
+            );
+        }
+        edges
+    }
+
+    /// Adds what it covers of each pixel of `bounds` to `covered`, row by row.
+    fn fill(&self, bounds: Rect, covered: &mut [f32]) {
+        match self {
+            Self::Lasso(points) => fill_lasso(points, bounds, covered),
+            Self::Stroke(points, radius) => fill_stroke(points, *radius, bounds, covered),
+        }
+    }
+}
+
+/// Adds what a round brush `radius` pixels across paints through `points`, in pixels, of each
+/// pixel of `bounds` to `covered`, row by row: the capsules between its points, one after the
+/// other, or a disc for a point alone, each pixel covered as far as its middle is inside, its
+/// edge smoothed over a pixel.
+fn fill_stroke(points: &[(f64, f64)], radius: f64, bounds: Rect, covered: &mut [f32]) {
+    let reach = radius + 0.5;
+    let width = bounds.width as usize;
+    let segments: Vec<((f64, f64), (f64, f64))> = match points {
+        [point] => vec![(*point, *point)],
+        _ => points.windows(2).map(|pair| (pair[0], pair[1])).collect(),
+    };
+    let within =
+        |at: f64, least: u32, most: u32| (at.max(f64::from(least)).min(f64::from(most))) as u32;
+    for (from, to) in segments {
+        let left = within(
+            (from.0.min(to.0) - reach).floor(),
+            bounds.left,
+            bounds.right(),
+        );
+        let right = within(
+            (from.0.max(to.0) + reach).ceil(),
+            bounds.left,
+            bounds.right(),
+        );
+        let top = within(
+            (from.1.min(to.1) - reach).floor(),
+            bounds.top,
+            bounds.bottom(),
+        );
+        let bottom = within(
+            (from.1.max(to.1) + reach).ceil(),
+            bounds.top,
+            bounds.bottom(),
+        );
+        for y in top..bottom {
+            let row = (y - bounds.top) as usize * width;
+            for x in left..right {
+                let middle = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let inside = (reach - distance_to(middle, from, to)).clamp(0.0, 1.0) as f32;
+                let pixel = &mut covered[row + (x - bounds.left) as usize];
+                *pixel = pixel.max(inside);
+            }
+        }
+    }
+}
+
+/// How far the point `at` is from the segment from `from` to `to`.
+fn distance_to(at: (f64, f64), from: (f64, f64), to: (f64, f64)) -> f64 {
+    let (across, down) = (to.0 - from.0, to.1 - from.1);
+    let length = across * across + down * down;
+    let along = if length > 0.0 {
+        (((at.0 - from.0) * across + (at.1 - from.1) * down) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (at.0 - (from.0 + along * across)).hypot(at.1 - (from.1 + along * down))
 }
 
 /// An edge of a lasso that isn't level, in pixels: where it starts at its top, how far it goes
@@ -472,6 +581,55 @@ mod tests {
         let hole = corner.hole(4.0, (100, 100)).unwrap();
         assert_eq!((hole.bounds.left, hole.bounds.top), (0, 0));
         assert_eq!((hole.bounds.width, hole.bounds.height), (6, 6));
+    }
+
+    #[test]
+    fn a_stroke_paints_round_its_points_its_ends_round_and_its_edge_smoothed() {
+        // Across a picture 100 by 100 at 50.3 down, 10 pixels round it, from 20 to 80 across.
+        let stroke = Area::stroke([[0.2, 0.503], [0.8, 0.503]], 0.1);
+
+        let coverage = stroke.mask(100, 100).unwrap();
+
+        assert_eq!(at(&coverage, 50, 50), 1.0);
+        assert_eq!(at(&coverage, 50, 44), 1.0, "within its reach");
+        let (below, above) = (at(&coverage, 50, 60), at(&coverage, 50, 40));
+        assert!((below - 0.3).abs() < 1e-4, "its edge crosses: {below}");
+        assert!((above - 0.7).abs() < 1e-4, "{above}");
+        assert_eq!(at(&coverage, 50, 61), 0.0, "past it");
+        // Round at its ends: beyond the end's middle, but within its reach of it.
+        assert_eq!(at(&coverage, 11, 50), 1.0);
+        assert_eq!(at(&coverage, 11, 42), 0.0, "the box's corner is past it");
+        assert_eq!(at(&coverage, 19, 42), 1.0);
+    }
+
+    #[test]
+    fn a_stroke_of_a_point_alone_is_a_disc() {
+        let dot = Area::stroke([[0.5, 0.5]], 0.05);
+
+        let coverage = dot.mask(100, 100).unwrap();
+
+        assert_eq!(at(&coverage, 50, 50), 1.0);
+        assert_eq!(at(&coverage, 56, 50), 0.0);
+        let corner = at(&coverage, 53, 53);
+        assert!(corner > 0.0 && corner < 1.0, "{corner}");
+        // As much as a disc of 5 pixels covers.
+        let covered: f32 = coverage.alpha.iter().sum();
+        assert!((covered - 78.5).abs() < 3.0, "{covered}");
+        // Of no width, it paints nothing.
+        assert_eq!(Area::stroke([[0.5, 0.5]], 0.0).mask(100, 100), None);
+    }
+
+    #[test]
+    fn a_stroke_taken_away_cuts_through_what_was_added() {
+        let mut area = square(0.1, 0.1, 0.9, 0.9);
+        let cut = Area::stroke([[0.0, 0.5], [1.0, 0.5]], 0.05);
+        area.shapes.push((Op::Subtract, cut.shapes[0].1.clone()));
+
+        let coverage = area.mask(100, 100).unwrap();
+
+        assert_eq!(at(&coverage, 50, 20), 1.0);
+        assert_eq!(at(&coverage, 50, 50), 0.0, "cut away");
+        assert_eq!(at(&coverage, 50, 80), 1.0);
     }
 
     #[test]

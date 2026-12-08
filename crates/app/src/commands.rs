@@ -170,6 +170,16 @@ gpui_kit::actions!(
         PixelateSelection,
         /// Drops the selection, or with none, closes the retouch tool.
         DropSelection,
+        /// Opens the Brush over the photo, opening the edit panel first if it isn't, or closes
+        /// it while it's open.
+        UseBrush,
+        /// Opens Heal over the photo, opening the edit panel first if it isn't, or closes it
+        /// while it's open.
+        UseHeal,
+        /// Makes the brush smaller.
+        SmallerBrush,
+        /// Makes the brush larger.
+        LargerBrush,
     ]
 );
 
@@ -361,6 +371,10 @@ pub struct Availability {
     pub cropped: bool,
     /// The Lasso is open.
     pub lasso: bool,
+    /// The Brush is open.
+    pub brush: bool,
+    /// Heal is open.
+    pub heal: bool,
     /// A part of the photo is selected, to retouch.
     pub selection: bool,
     /// Windows takes a request to pin the app to the taskbar, which isn't pinned, and none is
@@ -878,6 +892,19 @@ fn every_command() -> Vec<Command> {
             .menu(Tools, 0)
             .available_when(|available| available.editable || available.editing)
             .checked_when(|available| available.lasso),
+        // B, as brushes are in most editors, and J, Photoshop's key for healing.
+        Command::new::<UseBrush>("Brush")
+            .keys(&["b"])
+            .in_viewer()
+            .menu(Tools, 0)
+            .available_when(|available| available.editable || available.editing)
+            .checked_when(|available| available.brush),
+        Command::new::<UseHeal>("Heal")
+            .keys(&["j"])
+            .in_viewer()
+            .menu(Tools, 0)
+            .available_when(|available| available.editable || available.editing)
+            .checked_when(|available| available.heal),
         // Lightroom's keys for turning. GPUI on Windows reads the key by its character without
         // the modifiers, which is `[` on a US keyboard.
         Command::new::<RotateLeft>("Rotate Left")
@@ -950,6 +977,21 @@ fn every_command() -> Vec<Command> {
             .in_submenu("Selection", 1)
             .menu_label("Drop")
             .available_when(|available| available.selection),
+        // Photoshop's keys for the brush's size; with Ctrl they turn the photo.
+        Command::new::<SmallerBrush>("Smaller Brush")
+            .keys(&["["])
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Brush Size", 0)
+            .menu_label("Smaller")
+            .available_when(|available| available.brush || available.heal),
+        Command::new::<LargerBrush>("Larger Brush")
+            .keys(&["]"])
+            .in_retouching()
+            .menu(Tools, 3)
+            .in_submenu("Brush Size", 0)
+            .menu_label("Larger")
+            .available_when(|available| available.brush || available.heal),
         // Lightroom's key for before and after. The crop waits for neither.
         Command::new::<ShowOriginal>("Show Original")
             .keys(&["\\"])
@@ -2113,6 +2155,8 @@ mod tests {
             [
                 "(Crop)",
                 "(Lasso)",
+                "(Brush)",
+                "(Heal)",
                 "---",
                 "(Rotate Left)",
                 "(Rotate Right)",
@@ -2124,22 +2168,20 @@ mod tests {
                 "(Swap Crop Orientation)",
                 "(Reset Crop)",
                 "---",
-                "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]"
+                "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]",
+                "Brush Size [(Smaller), (Larger)]"
             ]
         );
-        // From the viewer, Crop opens the edit panel with the tool, as the Lasso does.
-        assert_eq!(tools(&viewing())[..2], ["Crop", "Lasso"]);
-        assert_eq!(
-            tools(&editing())[..4],
-            ["Crop", "Lasso", "---", "Rotate Left"]
-        );
-        assert_eq!(tools(&editing())[11], "(Reset Crop)");
+        // From the viewer, Crop opens the edit panel with the tool, as the others do.
+        assert_eq!(tools(&viewing())[..4], ["Crop", "Lasso", "Brush", "Heal"]);
+        assert_eq!(tools(&editing())[4..6], ["---", "Rotate Left"]);
+        assert_eq!(tools(&editing())[13], "(Reset Crop)");
         let cropping = Availability {
             cropping: true,
             ..editing()
         };
         assert_eq!(
-            tools(&cropping)[7..12],
+            tools(&cropping)[9..14],
             [
                 "---",
                 "Apply Crop",
@@ -2169,7 +2211,7 @@ mod tests {
             edit_colors: false,
             ..editing()
         };
-        assert_eq!(tools(&cropped)[11], "Reset Crop");
+        assert_eq!(tools(&cropped)[13], "Reset Crop");
         // A crop alone is saved, but isn't a look.
         let file = items(&menus(&cropped), "File");
         assert_eq!(file[2..4], ["Save as JPEG…", "(Save as Look…)"]);
@@ -2206,7 +2248,7 @@ mod tests {
         };
         assert_eq!(tools(&lasso)[1], "✓ Lasso");
         assert_eq!(
-            tools(&lasso)[13],
+            tools(&lasso)[15],
             "Selection [(Remove), (Blur), (Pixelate), ---, (Drop)]"
         );
         let selected = Availability {
@@ -2240,6 +2282,32 @@ mod tests {
             position("Drop Selection") > position("Done Editing"),
             "bound later, Drop Selection takes Esc at the same depth"
         );
+    }
+
+    #[test]
+    fn the_brush_and_heal_are_tools_whose_size_brackets_change() {
+        let tools = |availability: &Availability| items(&menus(availability), "Tools");
+        let brush = Availability {
+            brush: true,
+            ..editing()
+        };
+        assert_eq!(tools(&brush)[2], "✓ Brush");
+        assert_eq!(tools(&brush)[16], "Brush Size [Smaller, Larger]");
+        let heal = Availability {
+            heal: true,
+            ..editing()
+        };
+        assert_eq!(tools(&heal)[3], "✓ Heal");
+        assert_eq!(tools(&heal)[16], "Brush Size [Smaller, Larger]");
+        assert_eq!(tools(&editing())[16], "Brush Size [(Smaller), (Larger)]");
+
+        assert_eq!(command_of("b", VIEWER_CONTEXT), Some("Brush"));
+        assert_eq!(command_of("j", VIEWER_CONTEXT), Some("Heal"));
+        assert_eq!(command_of("[", RETOUCH_CONTEXT), Some("Smaller Brush"));
+        assert_eq!(command_of("]", RETOUCH_CONTEXT), Some("Larger Brush"));
+        // With Ctrl, they turn the photo still.
+        assert_eq!(command_of("ctrl-[", EDIT_CONTEXT), Some("Rotate Left"));
+        assert_eq!(tooltip("Heal"), "Heal (J)");
     }
 
     #[test]

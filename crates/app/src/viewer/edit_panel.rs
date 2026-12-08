@@ -62,9 +62,10 @@ use imangoe_core::retouch::{Area, Kind};
 use super::crop::{self, Aspect};
 use super::curves;
 use super::edit::{
-    Adjustments, Channel, Control, EditState, FEATHER_START, MAX_GRADIENT_COLORS,
+    Adjustments, BRUSH_START, Channel, Control, EditState, FEATHER_START, MAX_GRADIENT_COLORS,
     MIN_GRADIENT_COLORS, MixSetting, PALETTE_COLORS, PanelSection, RetouchControl, SummaryPart,
-    Swatch, TintSetting, ToneRange, Tool, band_name, feather_of, retouch_label, summary_text,
+    Swatch, TintSetting, ToneRange, Tool, band_name, brush_radius, brush_resized, feather_of,
+    retouch_label, summary_text,
 };
 use super::look_thumbnails::LookThumbnails;
 use super::looks_strip::{self, LooksStrip, Tile};
@@ -132,10 +133,17 @@ enum RetouchSlider {
     Setting,
     /// The retouch picked's Feather.
     PickedFeather,
+    /// The brush's Size, of the Brush and Heal.
+    Brush,
 }
 
 impl RetouchSlider {
-    const ALL: [Self; 3] = [Self::Feather, Self::Setting, Self::PickedFeather];
+    const ALL: [Self; 4] = [
+        Self::Feather,
+        Self::Setting,
+        Self::PickedFeather,
+        Self::Brush,
+    ];
 
     /// Its place among them, which its ids go by.
     fn index(self) -> usize {
@@ -254,6 +262,8 @@ pub struct EditPanel {
     photo_size: Option<(u32, u32)>,
     /// The retouch tools' Feather, from 0 to 100, of the next selection retouched.
     feather: f32,
+    /// The brush's Size, from 1 to 100, of the Brush and Heal.
+    brush: f32,
     /// The retouch picked in the list, whose settings show, and the one the pointer is on.
     picked: Option<u64>,
     hovered: Option<u64>,
@@ -329,12 +339,16 @@ impl EditPanel {
         }
         let mut retouch_sliders = Vec::new();
         for which in RetouchSlider::ALL {
+            let (least, start) = match which {
+                RetouchSlider::Brush => (1., BRUSH_START),
+                _ => (0., FEATHER_START),
+            };
             let slider = cx.new(|_| {
                 SliderState::new()
-                    .min(0.)
+                    .min(least)
                     .max(100.)
                     .step(1.)
-                    .default_value(FEATHER_START)
+                    .default_value(start)
             });
             subscriptions.push(cx.subscribe_in(
                 &slider,
@@ -368,6 +382,7 @@ impl EditPanel {
             resizing: false,
             photo_size: None,
             feather: FEATHER_START,
+            brush: BRUSH_START,
             picked: None,
             hovered: None,
             retouch_sliders,
@@ -476,6 +491,22 @@ impl EditPanel {
         feather_of(self.feather)
     }
 
+    /// The brush's radius, as a part of the photo's long side.
+    pub fn brush_radius(&self) -> f32 {
+        brush_radius(self.brush)
+    }
+
+    /// Makes the brush a step larger, with `larger`, or smaller, as `]` and `[` do.
+    pub fn resize_brush(&mut self, larger: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let size = brush_resized(self.brush, larger);
+        if size != self.brush {
+            self.brush = size;
+            self.sync_retouch_sliders(window, cx);
+            cx.emit(PanelEvent::Edited);
+            cx.notify();
+        }
+    }
+
     /// The retouch picked in the list, while the edit has it.
     pub fn picked_retouch(&self) -> Option<u64> {
         self.picked.filter(|id| {
@@ -556,6 +587,7 @@ impl EditPanel {
     fn retouch_value(&self, which: RetouchSlider) -> f32 {
         match which {
             RetouchSlider::Feather => self.feather,
+            RetouchSlider::Brush => self.brush,
             _ => self
                 .picked_control(which)
                 .and_then(|(id, control)| self.state.retouch_value(id, control))
@@ -578,8 +610,12 @@ impl EditPanel {
             SliderEvent::Change(value) => (value.end(), false),
             SliderEvent::Release(value) => (value.end(), true),
         };
-        if which == RetouchSlider::Feather {
-            self.feather = value.clamp(0., 100.).round();
+        match which {
+            RetouchSlider::Feather => self.feather = value.clamp(0., 100.).round(),
+            RetouchSlider::Brush => self.brush = value.clamp(1., 100.).round(),
+            _ => {}
+        }
+        if matches!(which, RetouchSlider::Feather | RetouchSlider::Brush) {
             cx.emit(PanelEvent::Edited);
             cx.notify();
             return;
@@ -1424,9 +1460,10 @@ impl EditPanel {
         let theme = cx.theme();
         let retouches = self.state.retouches();
         let picked = self.picked_retouch();
-        let title = match tool {
-            Tool::Lasso => "Lasso",
-            Tool::Crop => "Crop",
+        let hint = match tool {
+            Tool::Brush => "Paint over what to retouch. Alt takes away.",
+            Tool::Heal => "Click a spot, or paint over what to take out.",
+            _ => "Draw round what to retouch. Shift adds to it, Alt takes away.",
         };
         let rows = retouches.iter().map(|retouch| {
             let id = retouch.id;
@@ -1510,14 +1547,17 @@ impl EditPanel {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .child(tool.name()),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Draw round what to retouch. Shift adds to it, Alt takes away."),
+                    .child(hint),
             )
+            .when(tool.brushes(), |block| {
+                block.child(self.render_retouch_slider(RetouchSlider::Brush, cx))
+            })
             .child(self.render_retouch_slider(RetouchSlider::Feather, cx))
             .when(!retouches.is_empty(), |block| {
                 block.child(
@@ -1545,6 +1585,7 @@ impl EditPanel {
         let theme = cx.theme();
         let label = match (which, self.picked_control(which)) {
             (RetouchSlider::Setting, Some((_, control))) => control.label(),
+            (RetouchSlider::Brush, _) => "Size",
             _ => "Feather",
         };
         let text = SharedString::from(format!("{:.0}", self.retouch_value(which)));

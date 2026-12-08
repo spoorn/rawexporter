@@ -1223,14 +1223,60 @@ pub enum Tool {
     Crop,
     /// Lassos drawn over the photo select a part of it to retouch.
     Lasso,
+    /// A round brush paints over the photo the part to retouch.
+    Brush,
+    /// A round brush takes out what it's clicked or painted over at once, filled from around it.
+    Heal,
 }
 
 impl Tool {
     /// Whether it retouches parts of the photo, rather than cropping it: the photo shows as
     /// edited meanwhile, and the rest of the edit stays in use.
     pub fn retouches(self) -> bool {
-        matches!(self, Self::Lasso)
+        matches!(self, Self::Lasso | Self::Brush | Self::Heal)
     }
+
+    /// Whether it paints with a round brush, of a size `[` and `]` change.
+    pub fn brushes(self) -> bool {
+        matches!(self, Self::Brush | Self::Heal)
+    }
+
+    /// Its name, as the rail's button and the panel say.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Crop => "Crop",
+            Self::Lasso => "Lasso",
+            Self::Brush => "Brush",
+            Self::Heal => "Heal",
+        }
+    }
+}
+
+/// How large a brush is at its Size's 100: its radius, as a part of the photo's long side.
+const BRUSH_MOST: f32 = 0.1;
+/// The brush's Size at first: a radius of 0.4% of the photo's long side, about 25 pixels of an
+/// a6700's photo, as a dust spot takes.
+pub const BRUSH_START: f32 = 20.0;
+/// How much larger `]` makes the brush's Size, and `[` smaller.
+const BRUSH_STEP: f32 = 1.15;
+
+/// The radius of a brush whose Size is `size`, from 1 to 100, as a part of the photo's long side:
+/// by its square, so small sizes have the finer steps.
+pub fn brush_radius(size: f32) -> f32 {
+    let part = size.clamp(1.0, 100.0) / 100.0;
+    part * part * BRUSH_MOST
+}
+
+/// The brush's Size a step larger than `size`, with `larger`, or smaller, as `]` and `[` make it:
+/// by [`BRUSH_STEP`], at least 1 each way, from 1 to 100.
+pub fn brush_resized(size: f32, larger: bool) -> f32 {
+    let size = size.clamp(1.0, 100.0);
+    let resized = if larger {
+        (size * BRUSH_STEP).round().max(size + 1.0)
+    } else {
+        (size / BRUSH_STEP).round().min(size - 1.0)
+    };
+    resized.clamp(1.0, 100.0)
 }
 
 /// What the edit shows of the photo, for the viewer to make its pictures by. While the original
@@ -3355,6 +3401,25 @@ mod tests {
         assert!(state.close_tool());
         assert!(!state.close_tool());
         assert_eq!(state.retouch_tool(), None);
+    }
+
+    #[test]
+    fn the_brush_has_finer_steps_when_small_and_brackets_step_it() {
+        assert_eq!(brush_radius(100.0), BRUSH_MOST);
+        assert!((brush_radius(BRUSH_START) - 0.004).abs() < 1e-7);
+        assert!(brush_radius(1.0) > 0.0);
+        assert_eq!(brush_radius(0.0), brush_radius(1.0), "never less than 1");
+
+        assert_eq!(brush_resized(20.0, true), 23.0);
+        assert_eq!(brush_resized(23.0, false), 20.0);
+        // At least one each way, within 1 to 100.
+        assert_eq!(brush_resized(2.0, true), 3.0);
+        assert_eq!(brush_resized(2.0, false), 1.0);
+        assert_eq!(brush_resized(1.0, false), 1.0);
+        assert_eq!(brush_resized(95.0, true), 100.0);
+        assert!(Tool::Heal.retouches() && Tool::Heal.brushes());
+        assert!(Tool::Lasso.retouches() && !Tool::Lasso.brushes());
+        assert!(!Tool::Crop.retouches());
     }
 
     #[test]

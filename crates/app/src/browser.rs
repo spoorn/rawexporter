@@ -1298,6 +1298,8 @@ impl Browser {
                 cropping: edit.is_some_and(|edit| edit.cropping),
                 cropped: edit.is_some_and(|edit| edit.cropped),
                 lasso: edit.is_some_and(|edit| edit.lasso),
+                brush: edit.is_some_and(|edit| edit.brush),
+                heal: edit.is_some_and(|edit| edit.heal),
                 selection: edit.is_some_and(|edit| edit.selection),
                 can_pin: self.can_pin(),
                 ..Availability::default()
@@ -10574,14 +10576,142 @@ mod tests {
 
         let retouches = adjustments(&browser, cx).retouches;
         assert_eq!(retouches.len(), 1);
-        let retouch::Shape::Lasso(points) = &retouches[0].area.shapes[0].1;
-        for &[x, y] in points.iter() {
+        let lasso = &retouches[0].area.shapes[0].1;
+        assert!(matches!(lasso, retouch::Shape::Lasso(_)));
+        for &[x, y] in lasso.points() {
             assert!(
                 x < 0.5 && y > 0.5,
                 "({x}, {y}) is in the bottom left quarter"
             );
         }
         assert!(is_red(middle(&drawn(&browser, cx))));
+    }
+
+    /// Saves a grey PNG `width` by `height` with a red dot 3 pixels round its middle.
+    fn grey_with_dot(path: &Path, width: u32, height: u32) {
+        let middle = (width as f32 / 2., height as f32 / 2.);
+        RgbImage::from_fn(width, height, |x, y| {
+            let (across, down) = (x as f32 + 0.5 - middle.0, y as f32 + 0.5 - middle.1);
+            if across.hypot(down) <= 3. {
+                Rgb([220, 30, 30])
+            } else {
+                Rgb([128, 128, 128])
+            }
+        })
+        .save(path)
+        .unwrap();
+    }
+
+    /// Presses `key` `times` times.
+    fn press_times(
+        key: &'static str,
+        times: usize,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        for _ in 0..times {
+            act(window, cx, |window, cx| window.press(key, cx));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_brush_paints_strokes_which_alt_cuts_into_and_brackets_resize_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("b", cx));
+        assert!(shows("edit-retouch", window, cx));
+        assert_eq!(menu("Tools", cx)[2], "✓ Brush");
+
+        // `]` makes it larger and `[` smaller, which its Size says.
+        assert_eq!(says(("retouch-slider", 3_usize), window, cx), "Size 20");
+        act(window, cx, |window, cx| window.press("]", cx));
+        assert_eq!(says(("retouch-slider", 3_usize), window, cx), "Size 23");
+        act(window, cx, |window, cx| window.press("[", cx));
+        assert_eq!(says(("retouch-slider", 3_usize), window, cx), "Size 20");
+        // As large as it goes: 10% of the photo's long side round, 30 of its 300 pixels.
+        press_times("]", 12, window, cx);
+        assert_eq!(says(("retouch-slider", 3_usize), window, cx), "Size 100");
+
+        // Two strokes over the square, then with Alt, one through their middle.
+        let photo = photo_on_screen(&browser, cx);
+        let at = |x: f32, y: f32| {
+            point(
+                photo.left() + photo.size.width * x,
+                photo.top() + photo.size.height * y,
+            )
+        };
+        let paint = Modifiers::default();
+        draw_lasso(
+            &[at(0.3, 0.42), at(0.5, 0.42), at(0.7, 0.42)],
+            paint,
+            window,
+            cx,
+        );
+        draw_lasso(
+            &[at(0.3, 0.58), at(0.5, 0.58), at(0.7, 0.58)],
+            paint,
+            window,
+            cx,
+        );
+        assert!(shows("retouch-bar", window, cx));
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        draw_lasso(&[at(0.2, 0.5), at(0.8, 0.5)], alt, window, cx);
+        act(window, cx, |window, cx| window.click("retouch-blur", cx));
+
+        let retouches = adjustments(&browser, cx).retouches;
+        let shapes = &retouches[0].area.shapes;
+        let ops: Vec<retouch::Op> = shapes.iter().map(|(op, _)| *op).collect();
+        assert_eq!(
+            ops,
+            [retouch::Op::Add, retouch::Op::Add, retouch::Op::Subtract]
+        );
+        for (_, shape) in shapes {
+            assert!(
+                matches!(shape, retouch::Shape::Stroke { radius, .. } if (*radius - 0.1).abs() < 1e-6),
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn heal_takes_out_a_spot_at_once_where_it_is_clicked(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_dot(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("j", cx));
+        assert_eq!(menu("Tools", cx)[3], "✓ Heal");
+        // Size 46: a brush 6 of the photo's 300 pixels round, over the dot's 3.
+        press_times("]", 6, window, cx);
+        assert_eq!(says(("retouch-slider", 3_usize), window, cx), "Size 46");
+        assert!(is_red(middle(&drawn(&browser, cx))));
+
+        let photo = photo_on_screen(&browser, cx);
+        click_at(photo.center(), 1, window, cx);
+
+        let healed = drawn(&browser, cx);
+        assert!(!has_red(&healed), "the dot is gone");
+        assert!(is_the_grey(middle(&healed)), "{:?}", middle(&healed));
+        assert!(!has_selection(&browser, cx), "Heal selects nothing");
+        let retouches = adjustments(&browser, cx).retouches;
+        assert_eq!(retouches.len(), 1);
+        assert_eq!(retouches[0].kind, retouch::Kind::Remove { seed: 1 });
+        assert!(matches!(
+            &retouches[0].area.shapes[0].1,
+            retouch::Shape::Stroke { points, .. } if points.len() == 1
+        ));
+        assert_eq!(menu("Edit", cx)[0], "Undo Remove");
     }
 
     #[gpui_kit::test]
