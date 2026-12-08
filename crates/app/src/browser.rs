@@ -10283,7 +10283,7 @@ mod tests {
         assert!(!has_red(&framed), "gone, turned and cropped");
         assert!(is_the_grey(pixel_at(&framed, 85, 125)));
         assert_eq!(
-            adjustments(&browser, cx).retouches.len(),
+            adjustments(&browser, cx).retouches().len(),
             1,
             "the Remove stays"
         );
@@ -10344,7 +10344,7 @@ mod tests {
         act(window, cx, |window, cx| {
             add_remove(around_the_square(), &browser, window, cx);
         });
-        assert_eq!(adjustments(&browser, cx).retouches.len(), 1);
+        assert_eq!(adjustments(&browser, cx).retouches().len(), 1);
 
         act(window, cx, |window, cx| window.press("escape", cx));
         act(window, cx, |window, cx| window.click("unsaved-discard", cx));
@@ -10356,7 +10356,7 @@ mod tests {
 
         let previous = adjustments(&browser, cx);
         assert_eq!(previous.look, Some(Picked::BuiltIn(look_at("Warm"))));
-        assert!(previous.retouches.is_empty());
+        assert!(previous.retouches().is_empty());
     }
 
     #[gpui_kit::test]
@@ -10558,7 +10558,7 @@ mod tests {
         act(window, cx, |window, cx| window.press("enter", cx));
         assert!(!has_selection(&browser, cx));
         assert!(!has_red(&drawn(&browser, cx)));
-        assert_eq!(adjustments(&browser, cx).retouches.len(), 1);
+        assert_eq!(adjustments(&browser, cx).retouches().len(), 1);
     }
 
     #[gpui_kit::test]
@@ -10627,7 +10627,7 @@ mod tests {
             window.click("retouch-pixelate", cx)
         });
 
-        let retouches = adjustments(&browser, cx).retouches;
+        let retouches = adjustments(&browser, cx).retouches();
         assert_eq!(retouches.len(), 1);
         let lasso = &retouches[0].area.shapes[0].1;
         assert!(matches!(lasso, retouch::Shape::Lasso(_)));
@@ -10720,7 +10720,7 @@ mod tests {
         draw_lasso(&[at(0.2, 0.5), at(0.8, 0.5)], alt, window, cx);
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
 
-        let retouches = adjustments(&browser, cx).retouches;
+        let retouches = adjustments(&browser, cx).retouches();
         let shapes = &retouches[0].area.shapes;
         let ops: Vec<retouch::Op> = shapes.iter().map(|(op, _)| *op).collect();
         assert_eq!(
@@ -10757,7 +10757,7 @@ mod tests {
         assert!(!has_red(&healed), "the dot is gone");
         assert!(is_the_grey(middle(&healed)), "{:?}", middle(&healed));
         assert!(!has_selection(&browser, cx), "Heal selects nothing");
-        let retouches = adjustments(&browser, cx).retouches;
+        let retouches = adjustments(&browser, cx).retouches();
         assert_eq!(retouches.len(), 1);
         assert_eq!(retouches[0].kind, retouch::Kind::Remove { seed: 1 });
         assert!(matches!(
@@ -10835,7 +10835,7 @@ mod tests {
         let filled = drawn(&browser, cx);
         assert!(!has_red(&filled), "the square is gone");
         assert!(is_the_grey(middle(&filled)), "{:?}", middle(&filled));
-        let retouches = adjustments(&browser, cx).retouches;
+        let retouches = adjustments(&browser, cx).retouches();
         assert_eq!(retouches.len(), 1);
         assert_eq!(runs_of(&retouches[0].area.shapes[0].1), square);
         assert_eq!(menu("Edit", cx)[0], "Undo Remove");
@@ -10997,13 +10997,13 @@ mod tests {
         act(window, cx, |window, cx| {
             window.dispatch_action(Box::new(Undo), cx)
         });
-        assert!(adjustments(&browser, cx).retouches.is_empty());
+        assert!(adjustments(&browser, cx).retouches().is_empty());
         assert!(!shows(("retouch-row", 1_u64), window, cx));
         assert_eq!(menu("Edit", cx)[1], "Redo Blur");
         act(window, cx, |window, cx| {
             window.dispatch_action(Box::new(Redo), cx)
         });
-        assert_eq!(adjustments(&browser, cx).retouches.len(), 1);
+        assert_eq!(adjustments(&browser, cx).retouches().len(), 1);
 
         // A selection not acted on goes as the crop opens, which shows the photo retouched.
         draw_lasso(&round(photo, 0.1, 0.25), Modifiers::default(), window, cx);
@@ -11019,7 +11019,7 @@ mod tests {
         act(window, cx, |window, cx| {
             window.click(("retouch-delete", 1_u64), cx)
         });
-        assert!(adjustments(&browser, cx).retouches.is_empty());
+        assert!(adjustments(&browser, cx).retouches().is_empty());
         assert_eq!(menu("Edit", cx)[0], "Undo Delete Blur");
     }
 }

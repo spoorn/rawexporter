@@ -65,7 +65,7 @@ use super::edit::{
     Adjustments, BRUSH_START, Channel, Control, EditState, FEATHER_START, MAX_GRADIENT_COLORS,
     MIN_GRADIENT_COLORS, MixSetting, PALETTE_COLORS, PanelSection, RetouchControl, SummaryPart,
     Swatch, TOLERANCE_START, TintSetting, ToneRange, Tool, band_name, brush_radius, brush_resized,
-    feather_of, retouch_label, summary_text,
+    feather_of, summary_text,
 };
 use super::look_thumbnails::LookThumbnails;
 use super::looks_strip::{self, LooksStrip, Tile};
@@ -545,14 +545,9 @@ impl EditPanel {
         }
     }
 
-    /// The retouch picked in the list, while the edit has it.
+    /// The retouch picked in the list, while the edit has its layer, hidden or not.
     pub fn picked_retouch(&self) -> Option<u64> {
-        self.picked.filter(|id| {
-            self.state
-                .retouches()
-                .iter()
-                .any(|retouch| retouch.id == *id)
-        })
+        self.picked.filter(|&id| self.state.layer(id).is_some())
     }
 
     /// Adds a retouch of `kind` over `area`, a step of the edit's own, and picks it, so its
@@ -607,11 +602,7 @@ impl EditPanel {
     /// What the retouch slider `which` moves of the retouch picked: its number, and the setting.
     fn picked_control(&self, which: RetouchSlider) -> Option<(u64, RetouchControl)> {
         let id = self.picked_retouch()?;
-        let retouch = self
-            .state
-            .retouches()
-            .iter()
-            .find(|retouch| retouch.id == id)?;
+        let retouch = &self.state.layer(id)?.retouch;
         let control = match (which, &retouch.kind) {
             (RetouchSlider::Setting, Kind::Blur { .. }) => RetouchControl::Amount,
             (RetouchSlider::Setting, Kind::Pixelate { .. }) => RetouchControl::Size,
@@ -1545,7 +1536,7 @@ impl EditPanel {
     /// delete it, which a click picks, showing its settings under the list.
     fn render_retouch(&self, tool: Tool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let retouches = self.state.retouches();
+        let layers = self.state.layers();
         let picked = self.picked_retouch();
         let hint = match tool {
             Tool::Brush => "Paint over what to retouch. Alt takes away.",
@@ -1568,9 +1559,9 @@ impl EditPanel {
                         })),
                 )
         });
-        let rows = retouches.iter().map(|retouch| {
-            let id = retouch.id;
-            let label = SharedString::from(retouch_label(retouch));
+        let rows = layers.iter().map(|layer| {
+            let id = layer.id();
+            let label = SharedString::from(layer.label());
             let delete = Button::new(("retouch-delete", id))
                 .icon(Lucide::Trash)
                 .ghost()
@@ -1611,7 +1602,8 @@ impl EditPanel {
                 .child(delete)
         });
         let settings = picked
-            .and_then(|id| retouches.iter().find(|retouch| retouch.id == id))
+            .and_then(|id| self.state.layer(id))
+            .map(|layer| &layer.retouch)
             .map(|retouch| {
                 let id = retouch.id;
                 let setting = match retouch.kind {
@@ -1675,7 +1667,7 @@ impl EditPanel {
             })
             .children(wand)
             .child(self.render_retouch_slider(RetouchSlider::Feather, cx))
-            .when(!retouches.is_empty(), |block| {
+            .when(!layers.is_empty(), |block| {
                 block.child(
                     v_flex()
                         .id("retouch-list")

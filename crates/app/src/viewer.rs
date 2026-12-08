@@ -2438,7 +2438,8 @@ impl Viewer {
             return;
         };
         let state = editing.panel.read(cx).state();
-        let retouches = state.retouches().to_vec();
+        // A hidden layer has no fill, and those above it are filled without it.
+        let retouches = state.retouches();
         let start = state.retouches_committed();
         let made = retouch::chain(&retouches);
         let shown: Vec<&Photo> = self
@@ -3009,9 +3010,8 @@ impl Viewer {
         };
         let retouches: Vec<Retouch> = state
             .retouches()
-            .iter()
+            .into_iter()
             .filter(|retouch| retouch.changes_pixels())
-            .cloned()
             .collect();
         let made_by = retouch::chain(&retouches)
             .last()
@@ -3832,7 +3832,7 @@ impl Viewer {
             return;
         };
         let panel = editing.panel.read(cx);
-        let retouches = panel.state().retouches();
+        let layers = panel.state().layers();
         let marked = editing.hovered.or(panel.picked_retouch());
         let turn = editing.seen.showing.geometry.turn;
         let retouching = editing.seen.retouching.is_some();
@@ -3857,8 +3857,9 @@ impl Viewer {
             });
         let mut veils = kept;
         for photo in &shown {
-            for retouch in retouches
+            for retouch in layers
                 .iter()
+                .map(|layer| &layer.retouch)
                 .filter(|retouch| wanted(&photo.path, retouch.id))
             {
                 let made = veils
@@ -3871,8 +3872,10 @@ impl Viewer {
                     .area
                     .shapes
                     .iter()
-                    .filter(|(op, shape)| *op == Op::Add && matches!(shape, Shape::Bitmap { .. }))
-                    .cloned()
+                    .filter(|(op, _)| *op == Op::Add)
+                    .flat_map(|(_, shape)| shape.leaves())
+                    .filter(|shape| matches!(shape, Shape::Bitmap { .. }))
+                    .map(|shape| (Op::Add, shape.clone()))
                     .collect();
                 if picked.is_empty() {
                     continue;
@@ -3910,12 +3913,13 @@ impl Viewer {
             return Vec::new();
         };
         let panel = editing.panel.read(cx);
-        let retouches = panel.state().retouches();
+        let state = panel.state();
         let brush = panel.brush_radius();
         let marked = editing
             .hovered
             .or(panel.picked_retouch())
-            .and_then(|id| retouches.iter().find(|retouch| retouch.id == id));
+            .and_then(|id| state.layer(id))
+            .map(|layer| &layer.retouch);
         let geometry = editing.seen.showing.geometry;
         let shimmer = 0.2 + 0.12 * (editing.shimmer as f32 * 0.5).sin();
         self.shown
@@ -3942,13 +3946,15 @@ impl Viewer {
                     Shape::Stroke { points, radius } => {
                         Some(tools::Drawn::Stroke(on_screen(points), across(*radius)))
                     }
-                    Shape::Bitmap { .. } => None,
+                    Shape::Bitmap { .. } | Shape::Group(_) => None,
                 };
+                // A group's shapes are drawn each as it is.
                 let shapes = |area: &Area, added: bool| -> Vec<tools::Drawn> {
                     area.shapes
                         .iter()
                         .filter(|(op, _)| !added || *op == Op::Add)
-                        .filter_map(|(_, shape)| shown(shape))
+                        .flat_map(|(_, shape)| shape.leaves())
+                        .filter_map(shown)
                         .collect()
                 };
                 // Where a picture of the rectangle `upright` of the photo is drawn.
@@ -3973,7 +3979,8 @@ impl Viewer {
                     .fills
                     .iter()
                     .filter(|fill| fill.photo == photo.path && !fill.shown)
-                    .filter_map(|fill| retouches.iter().find(|retouch| retouch.id == fill.retouch))
+                    .filter_map(|fill| state.layer(fill.retouch))
+                    .map(|layer| &layer.retouch)
                     .collect();
                 let waiting = waiting_retouches
                     .iter()
@@ -3997,7 +4004,8 @@ impl Viewer {
                     .selection
                     .shapes()
                     .iter()
-                    .filter_map(|(_, shape)| shown(shape))
+                    .flat_map(|(_, shape)| shape.leaves())
+                    .filter_map(shown)
                     .collect();
                 let drawing = editing
                     .selection
@@ -4050,10 +4058,14 @@ impl Viewer {
         let geometry = editing.seen.showing.geometry;
         // How far each shape reaches past its points: a stroke, as wide as its brush. What the
         // wand picked reaches the corners of its rectangle.
-        let points = selection.shapes().iter().flat_map(|(_, shape)| {
+        let leaves = selection
+            .shapes()
+            .iter()
+            .flat_map(|(_, shape)| shape.leaves());
+        let points = leaves.flat_map(|shape| {
             let reach = match shape {
                 Shape::Stroke { radius, .. } => brush_on_screen(*radius, whole, drawn, &geometry),
-                Shape::Lasso(_) | Shape::Bitmap { .. } => 0.0,
+                _ => 0.0,
             };
             let corners = shape.bitmap_bounds().map(|[left, top, right, bottom]| {
                 [[left, top], [right, top], [right, bottom], [left, bottom]]

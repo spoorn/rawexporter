@@ -154,14 +154,30 @@ pub enum Shape {
         height: u32,
         runs: Arc<[[u32; 3]]>,
     },
+    /// Shapes added to and taken away from each other in turn, as an area's are, taken as one
+    /// shape: a selection with parts of its own taken away, added to an area or taken from it
+    /// whole, which a flat list of shapes couldn't say.
+    Group(Arc<[(Op, Shape)]>),
 }
 
 impl Shape {
-    /// Its points, as parts of the upright photo's width and height: none for a bitmap.
+    /// Its points, as parts of the upright photo's width and height: none for a bitmap or a
+    /// group, whose shapes have their own.
     pub fn points(&self) -> &[[f32; 2]] {
         match self {
             Self::Lasso(points) | Self::Stroke { points, .. } => points,
-            Self::Bitmap { .. } => &[],
+            Self::Bitmap { .. } | Self::Group(_) => &[],
+        }
+    }
+
+    /// The shapes it's made of that aren't groups, in turn: itself, or a group's, and theirs.
+    pub fn leaves(&self) -> Vec<&Shape> {
+        match self {
+            Self::Group(shapes) => shapes
+                .iter()
+                .flat_map(|(_, shape)| shape.leaves())
+                .collect(),
+            leaf => vec![leaf],
         }
     }
 
@@ -241,31 +257,40 @@ impl Retouch {
             Kind::Adjust(_) => 3_u8.hash(hasher),
         }
         self.area.feather.to_bits().hash(hasher);
-        self.area.shapes.len().hash(hasher);
-        for (op, shape) in &self.area.shapes {
-            (*op == Op::Add).hash(hasher);
-            match shape {
-                Shape::Lasso(_) => 0_u8.hash(hasher),
-                Shape::Stroke { radius, .. } => {
-                    1_u8.hash(hasher);
-                    radius.to_bits().hash(hasher);
-                }
-                Shape::Bitmap {
-                    width,
-                    height,
-                    runs,
-                } => {
-                    2_u8.hash(hasher);
-                    (width, height).hash(hasher);
-                    runs.hash(hasher);
-                }
+        feed_shapes(&self.area.shapes, hasher);
+    }
+}
+
+/// Adds `shapes`, each added or taken away, to `hasher`: what they cover, a group's by its own.
+fn feed_shapes(shapes: &[(Op, Shape)], hasher: &mut impl Hasher) {
+    shapes.len().hash(hasher);
+    for (op, shape) in shapes {
+        (*op == Op::Add).hash(hasher);
+        match shape {
+            Shape::Lasso(_) => 0_u8.hash(hasher),
+            Shape::Stroke { radius, .. } => {
+                1_u8.hash(hasher);
+                radius.to_bits().hash(hasher);
             }
-            let points = shape.points();
-            points.len().hash(hasher);
-            for [x, y] in points {
-                x.to_bits().hash(hasher);
-                y.to_bits().hash(hasher);
+            Shape::Bitmap {
+                width,
+                height,
+                runs,
+            } => {
+                2_u8.hash(hasher);
+                (width, height).hash(hasher);
+                runs.hash(hasher);
             }
+            Shape::Group(shapes) => {
+                3_u8.hash(hasher);
+                feed_shapes(shapes, hasher);
+            }
+        }
+        let points = shape.points();
+        points.len().hash(hasher);
+        for [x, y] in points {
+            x.to_bits().hash(hasher);
+            y.to_bits().hash(hasher);
         }
     }
 }
@@ -532,6 +557,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// A group of a square with a lasso taken away from it and a bitmap added.
+    pub(crate) fn group() -> Shape {
+        Shape::Group(
+            vec![
+                (Op::Add, square(0.5, 0.5, 0.9, 0.9).shapes[0].1.clone()),
+                (Op::Subtract, square(0.6, 0.6, 0.7, 0.7).shapes[0].1.clone()),
+                (Op::Add, bitmap(&[[2, 1, 4]])),
+            ]
+            .into(),
+        )
+    }
+
+    #[test]
+    fn a_groups_leaves_are_its_shapes_and_theirs_in_turn() {
+        let nested = Shape::Group(vec![(Op::Add, group()), (Op::Add, bitmap(&[[5, 1, 2]]))].into());
+
+        let leaves = nested.leaves();
+
+        assert_eq!(leaves.len(), 4);
+        assert!(matches!(leaves[0], Shape::Lasso(_)) && matches!(leaves[2], Shape::Bitmap { .. }));
+        assert!(nested.points().is_empty());
+        let lasso = &square(0.0, 0.0, 1.0, 1.0).shapes[0].1;
+        assert_eq!(lasso.leaves(), [lasso]);
+    }
+
     #[test]
     fn a_bitmap_lies_in_the_rectangle_of_its_runs() {
         let picked = bitmap(&[[3, 10, 20], [6, 4, 12], [9, 7, 7]]);
@@ -620,6 +670,17 @@ pub(crate) mod tests {
                     feather: 0.001,
                 },
             },
+            Retouch {
+                id: 9,
+                kind: Kind::Blur { amount: 20.0 },
+                area: Area {
+                    shapes: vec![
+                        (Op::Add, square(0.1, 0.1, 0.4, 0.4).shapes[0].1.clone()),
+                        (Op::Subtract, group()),
+                    ],
+                    feather: 0.0,
+                },
+            },
         ];
         let json = serde_json::to_string(&retouches).unwrap();
         let read: Vec<Retouch> = serde_json::from_str(&json).unwrap();
@@ -673,6 +734,20 @@ pub(crate) mod tests {
         assert_eq!(chain(&[picked(&[[3, 10, 20]])]), one);
         assert_ne!(chain(&[picked(&[[3, 10, 21]])]), one);
         assert_ne!(chain(&[picked(&[[3, 10, 20], [4, 10, 20]])]), one);
+        // A group from the same shapes laid flat, as they cover otherwise.
+        let shaped = |shapes: Vec<(Op, Shape)>| Retouch {
+            area: Area {
+                shapes,
+                feather: 0.0,
+            },
+            ..stroke(0.01)
+        };
+        let Shape::Group(inner) = group() else {
+            unreachable!()
+        };
+        let grouped = chain(&[shaped(vec![(Op::Subtract, group())])]);
+        assert_eq!(chain(&[shaped(vec![(Op::Subtract, group())])]), grouped);
+        assert_ne!(chain(&[shaped(inner.to_vec())]), grouped);
         // A local adjustment makes nothing of the pixels: a Remove after it makes the same.
         let adjust = Retouch {
             id: 3,

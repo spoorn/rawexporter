@@ -75,23 +75,7 @@ impl Area {
         }
         let area = (bounds.width * bounds.height) as usize;
         let mut alpha = vec![0.0_f32; area];
-        match shapes.as_slice() {
-            // One shape added alone is its own coverage.
-            [(Op::Add, shape)] => shape.fill(bounds, &mut alpha),
-            _ => {
-                let mut covering = vec![0.0_f32; area];
-                for (op, shape) in &shapes {
-                    covering.fill(0.0);
-                    shape.fill(bounds, &mut covering);
-                    for (alpha, covered) in alpha.iter_mut().zip(&covering) {
-                        *alpha = match op {
-                            Op::Add => alpha.max(*covered),
-                            Op::Subtract => alpha.min(1.0 - covered),
-                        };
-                    }
-                }
-            }
-        }
+        combine(&shapes, bounds, &mut alpha);
         if feathered {
             let mut image = Image {
                 width: bounds.width as usize,
@@ -112,6 +96,28 @@ impl Area {
     }
 }
 
+/// Sets `alpha`, all 0 as it's given, to how much of each pixel of `bounds` `shapes` cover
+/// together, row by row: each added (the larger) or taken away (the smaller) in turn.
+fn combine(shapes: &[(Op, InPixels)], bounds: Rect, alpha: &mut [f32]) {
+    match shapes {
+        // One shape added alone is its own coverage.
+        [(Op::Add, shape)] => shape.fill(bounds, alpha),
+        _ => {
+            let mut covering = vec![0.0_f32; alpha.len()];
+            for (op, shape) in shapes {
+                covering.fill(0.0);
+                shape.fill(bounds, &mut covering);
+                for (alpha, covered) in alpha.iter_mut().zip(&covering) {
+                    *alpha = match op {
+                        Op::Add => alpha.max(*covered),
+                        Op::Subtract => alpha.min(1.0 - covered),
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// A shape in pixels of the picture an area is drawn on.
 enum InPixels {
     /// A lasso's points, three or more.
@@ -120,6 +126,8 @@ enum InPixels {
     Stroke(Vec<(f64, f64)>, f64),
     /// A bitmap's pixels picked.
     Bitmap(Grid),
+    /// A group's shapes, each added or taken away, one of them at least added.
+    Group(Vec<(Op, InPixels)>),
 }
 
 /// A bitmap's pixels picked, and how large each is drawn.
@@ -136,9 +144,17 @@ struct Grid {
 
 impl InPixels {
     /// `shape` in pixels of a picture `size`, whose longer side is `long`, or `None` when it
-    /// covers nothing: a lasso of fewer than three points, a stroke of none or of no width, or a
-    /// bitmap with no pixels picked.
+    /// covers nothing: a lasso of fewer than three points, a stroke of none or of no width, a
+    /// bitmap with no pixels picked, or a group with none of its shapes added that covers any.
     fn of(shape: &Shape, size: (f64, f64), long: f64) -> Option<Self> {
+        if let Shape::Group(shapes) = shape {
+            let shapes: Vec<(Op, Self)> = shapes
+                .iter()
+                .filter_map(|(op, shape)| Some((*op, Self::of(shape, size, long)?)))
+                .collect();
+            let adds = shapes.iter().any(|(op, _)| *op == Op::Add);
+            return adds.then_some(Self::Group(shapes));
+        }
         let points: Vec<(f64, f64)> = shape
             .points()
             .iter()
@@ -157,6 +173,7 @@ impl InPixels {
                 height,
                 runs,
             } => Grid::of((*width as usize, *height as usize), runs, size).map(Self::Bitmap),
+            Shape::Group(_) => None,
         }
     }
 
@@ -167,6 +184,21 @@ impl InPixels {
             // A smoothed edge reaches half a pixel further.
             Self::Stroke(points, radius) => (points, radius + 0.5),
             Self::Bitmap(grid) => return grid.edges(),
+            // Only what's added can make it larger.
+            Self::Group(shapes) => {
+                return shapes
+                    .iter()
+                    .filter(|(op, _)| *op == Op::Add)
+                    .map(|(_, shape)| shape.edges())
+                    .fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |edges, more| {
+                        (
+                            edges.0.min(more.0),
+                            edges.1.min(more.1),
+                            edges.2.max(more.2),
+                            edges.3.max(more.3),
+                        )
+                    });
+            }
         };
         let mut edges = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for &(x, y) in points {
@@ -186,6 +218,13 @@ impl InPixels {
             Self::Lasso(points) => fill_lasso(points, bounds, covered),
             Self::Stroke(points, radius) => fill_stroke(points, *radius, bounds, covered),
             Self::Bitmap(grid) => grid.fill(bounds, covered),
+            Self::Group(shapes) => {
+                let mut group = vec![0.0_f32; covered.len()];
+                combine(shapes, bounds, &mut group);
+                for (covered, group) in covered.iter_mut().zip(group) {
+                    *covered = covered.max(group);
+                }
+            }
         }
     }
 }
@@ -958,6 +997,66 @@ mod tests {
         let seventh = area.mask(7, 7).unwrap();
         let covered: f32 = seventh.alpha.iter().sum();
         assert!((covered - 100.0 * 49.0 / 400.0).abs() < 1e-3, "{covered}");
+    }
+
+    #[test]
+    fn a_group_is_added_or_taken_away_whole_with_what_it_takes_away_of_itself() {
+        let lasso = |left: f32, top: f32, right: f32, bottom: f32| {
+            square(left, top, right, bottom).shapes[0].1.clone()
+        };
+        // A selection of a square with a hole cut in it, the hole reaching past its left edge
+        // over the area it's added to.
+        let selection = Shape::Group(
+            vec![
+                (Op::Add, lasso(0.4, 0.2, 0.9, 0.8)),
+                (Op::Subtract, lasso(0.3, 0.4, 0.5, 0.6)),
+            ]
+            .into(),
+        );
+        let mut area = square(0.1, 0.2, 0.45, 0.8);
+        area.shapes.push((Op::Add, selection.clone()));
+
+        let coverage = area.mask(100, 100).unwrap();
+
+        // The hole is the selection's own: the area it's added to keeps what's under it.
+        assert_eq!(
+            at(&coverage, 35, 50),
+            1.0,
+            "under the hole, left of the selection"
+        );
+        assert_eq!(at(&coverage, 47, 50), 0.0, "in the hole, in the selection");
+        assert_eq!(at(&coverage, 70, 50), 1.0, "the rest of the selection");
+        assert_eq!(at(&coverage, 20, 50), 1.0);
+        // As flat shapes, the hole would cut the area too.
+        let mut flat = square(0.1, 0.2, 0.45, 0.8);
+        flat.shapes.push((Op::Add, lasso(0.4, 0.2, 0.9, 0.8)));
+        flat.shapes.push((Op::Subtract, lasso(0.3, 0.4, 0.5, 0.6)));
+        assert_eq!(at(&flat.mask(100, 100).unwrap(), 35, 50), 0.0);
+
+        // Taken away whole, it leaves what its hole covered.
+        let mut cut = square(0.1, 0.1, 0.9, 0.9);
+        cut.shapes.push((Op::Subtract, selection.clone()));
+        let coverage = cut.mask(100, 100).unwrap();
+        assert_eq!(at(&coverage, 47, 50), 1.0, "the hole stays");
+        assert_eq!(at(&coverage, 70, 50), 0.0);
+        assert_eq!(at(&coverage, 20, 50), 1.0);
+        // A group alone, and a group in a group, cover what their shapes do.
+        let alone = Area {
+            shapes: vec![(Op::Add, Shape::Group(vec![(Op::Add, selection)].into()))],
+            feather: 0.0,
+        };
+        let coverage = alone.mask(100, 100).unwrap();
+        assert_eq!(at(&coverage, 47, 50), 0.0);
+        assert_eq!(at(&coverage, 70, 50), 1.0);
+        // One that adds nothing covers nothing.
+        let nothing = Area {
+            shapes: vec![(
+                Op::Add,
+                Shape::Group(vec![(Op::Subtract, lasso(0.1, 0.1, 0.9, 0.9))].into()),
+            )],
+            feather: 0.0,
+        };
+        assert_eq!(nothing.mask(100, 100), None);
     }
 
     #[test]

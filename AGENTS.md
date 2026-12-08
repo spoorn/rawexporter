@@ -534,8 +534,12 @@ For the explorer, `core` also has:
   shot, or a `Shape::Bitmap`, what the wand picks: runs of the pixels picked
   of a picture of the whole upright photo `width` by `height`, each a row and
   its first pixel and the one past its last, an `Arc` too, with no points
-  (`Shape::bitmap_bounds` is the rectangle they lie in); and a `feather`, a
-  σ as a part of the long side. Retouches go to
+  (`Shape::bitmap_bounds` is the rectangle they lie in), or a `Shape::Group`
+  of shapes added and taken away in turn, taken as one: a selection with parts
+  of its own taken away, added to an area or taken from it whole, which a flat
+  list of shapes can't say (`Shape::leaves` gives the shapes it's made of that
+  aren't groups); and a `feather`, a σ as a part of the long side. Retouches go
+  to
   JSON and back. `Area::mask` (`mask.rs`) draws an area at a size as a
   `Coverage`, how much of each pixel of a rectangle it covers: a lasso filled
   by the non-zero winding rule at four rows of samples to a pixel, each
@@ -547,8 +551,9 @@ For the explorer, `core` also has:
   its corners (`fill_shrunk`), and drawn as large or larger with its edges
   smoothed, each pixel covered as far as the bitmap's pixels around its
   middle, blended, are over half, over a pixel (`fill_enlarged`), its rows
-  shared out among threads either way; shapes added
-  (the larger) and taken away (the smaller) in turn, then feathered by
+  shared out among threads either way, a group as its shapes cover together;
+  shapes added (the larger) and taken away (the smaller) in turn
+  (`combine`), then feathered by
   blurring the coverage; `Coverage::hole` is every pixel it covers at all,
   grown by an exact Euclidean distance, for a Remove, `painted` a picture of
   it in one color, as a selection shows, `share_of` how much of a picture it
@@ -929,18 +934,38 @@ in `crates/app/src/viewer/`:
   geometry shown, whole and turned while the crop is chosen. While the
   original shows (`shows_original`, which waits while cropping), it's still
   what the edit shows: the viewer shows the photo's own colors in its frame.
-  `Adjustments::retouches` are the photo's retouches (`core::retouch`), which
+  `Adjustments::layers` are the photo's retouches (`core::retouch`) as
+  layers (`Layer`: the retouch, a name the user gave it, and whether it's
+  `hidden`; `label` is its name or what it does), the first made first, which
   stay with it as the geometry does: `with_look` and Previous
   (`with_colors_of`) keep them, `colors` leaves them out, `changes_anything`
-  counts them, `reset` clears them, and `Showing::retouches` is their own
-  version (`retouches_version`, which goes up only when the retouches shown
-  change), shown while the crop is chosen too. `Touched` names a step that
-  changed them (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo
-  Blur Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, or
-  `Undo Retouch`. `retouches_committed` says whether they're as the step the
-  edit is at has them. A retouch is added (`add_retouch`, with a number no
-  retouch of the history has), deleted (`remove_retouch`), filled again from
-  another seed (`refill`), and its settings moved as a slider does
+  counts them, hidden ones too, as leaving would lose them, `reset` clears
+  them, and `Showing::retouches` is the version of those shown
+  (`retouches_version`, which goes up only when the retouches shown change),
+  shown while the crop is chosen too. A hidden layer is left out of what the
+  photo is made of: `Adjustments::retouches`, `EditState::retouches` and the
+  `Edit` give the layers shown alone, so the screen, the fills, the wand, Save
+  and Copy go without it, and a Remove above it is filled as if it weren't
+  there, its patch kept by what the layers shown before it make; `layers`
+  and `layer` give them all. `Touched` names a step that changed them
+  (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo Blur
+  Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, `Undo Hide
+  Blur`, `Undo Show Blur`, `Undo Rename Layer`, `Undo Move Blur`, `Undo
+  Duplicate Blur`, `Undo Change to Pixelate`, `Undo Add to Blur`, `Undo Take
+  from Blur`, `Undo Reset Layers`, or `Undo Retouch` (`RetouchName::pick`
+  gives each effect's). `retouches_committed` says whether the layers are as
+  the step the edit is at has them. A retouch is added as a layer on top
+  (`add_retouch`, with a number no retouch of the history has), deleted
+  (`remove_retouch`), filled again from another seed (`refill`), hidden or
+  shown (`set_hidden`), named or given back its own (`rename_layer`), moved
+  among the layers (`move_layer`), made again just above itself with a
+  number of its own and `copy` after a name it was given (`duplicate_layer`),
+  given another effect keeping its area and name (`change_kind`), given what
+  a selection covers or has it taken away, as one shape, a `Shape::Group`
+  where the selection takes parts of itself away (`reshape_layer`), all of
+  them deleted (`reset_layers`), none of which is done while the crop is
+  chosen (`layer_at`), each a step of its own (`change_layer`), and its
+  settings moved as a slider does
   (`set_retouch` by `RetouchControl`, 0 to 100, a Feather of `feather_of`:
   σ up to 1% of the long side); a local adjustment's Light & Color move as
   the panel's do, on their steps (`set_adjust`, `adjust_value`,
@@ -3291,7 +3316,8 @@ entries stay until trimmed; say so, or clean up only what the check added.
   `apply_scaled` with a Remove (a square taken out of grey leaves grey, the
   same bytes from a patch kept and filled again, and on screen the patch on
   the way, then the full size's); `mask.rs` the coverage (a square's edges in
-  part, a star's middle and a bow tie's loops, a shape taken away, a feather
+  part, a star's middle and a bow tie's loops, a shape taken away, a group
+  added or taken away whole with what it takes away of itself, a feather
   even both ways, a hole widened round); `blur.rs` the boxes, a flat color
   staying flat, nothing outside the area changing, and a quarter's blur
   against the full size's shrunk, as PSNR; `pixelate.rs` the blocks' means and
