@@ -3,7 +3,9 @@
 //! content-aware fill ([`fill`]), a Blur blurs it, and a Pixelate makes it blocks of one color
 //! each. An area is shapes, as lassos, added and taken away in turn, their points kept as parts of
 //! the upright photo's width and height, so an area is the same part of any picture of the photo
-//! and of every format of a shot; [`Area::mask`] draws it at a size, as a [`Coverage`].
+//! and of every format of a shot; [`Area::mask`] draws it at a size, as a [`Coverage`]. What the
+//! magic wand picks ([`wand`]) is a shape of pixels of a picture of the whole photo, drawn at any
+//! size the same way.
 //!
 //! Retouches are made in turn on the whole photo, upright, each on what the ones before it made,
 //! before the edit turns, mirrors and crops it and grades its colors: [`apply`] makes them on its
@@ -18,6 +20,7 @@ mod mask;
 mod patches;
 mod pixelate;
 mod pixels;
+mod wand;
 
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher};
@@ -33,6 +36,7 @@ use self::fill::{Fill, PatchMatch};
 pub use self::mask::Coverage;
 pub use self::patches::{PATCHES_KEPT, Patch, PatchKey, Patches};
 use self::pixels::Target;
+pub use self::wand::{WAND_MOST, wand};
 use crate::grade::{ChannelOrder, Grade};
 use crate::thumbnail::FullPixels;
 
@@ -142,14 +146,53 @@ pub enum Shape {
         points: Arc<[[f32; 2]]>,
         radius: f32,
     },
+    /// The pixels a picture of the whole photo, upright, `width` by `height`, has picked, as the
+    /// wand picks them: runs of them, each a row and its first pixel and the one past its last.
+    /// Drawn larger, its edges are smoothed.
+    Bitmap {
+        width: u32,
+        height: u32,
+        runs: Arc<[[u32; 3]]>,
+    },
 }
 
 impl Shape {
-    /// Its points, as parts of the upright photo's width and height.
+    /// Its points, as parts of the upright photo's width and height: none for a bitmap.
     pub fn points(&self) -> &[[f32; 2]] {
         match self {
             Self::Lasso(points) | Self::Stroke { points, .. } => points,
+            Self::Bitmap { .. } => &[],
         }
+    }
+
+    /// The rectangle a bitmap's pixels lie in, as parts of the upright photo's width and height:
+    /// its left, top, right and bottom; none for another shape, or a bitmap of none.
+    pub fn bitmap_bounds(&self) -> Option<[f32; 4]> {
+        let Self::Bitmap {
+            width,
+            height,
+            runs,
+        } = self
+        else {
+            return None;
+        };
+        let (mut least, mut most) = ((u32::MAX, u32::MAX), (0, 0));
+        for &[row, start, end] in runs.iter() {
+            let end = end.min(*width);
+            if row < *height && start < end {
+                least = (least.0.min(start), least.1.min(row));
+                most = (most.0.max(end), most.1.max(row + 1));
+            }
+        }
+        let (across, down) = ((*width).max(1) as f32, (*height).max(1) as f32);
+        (least.0 < most.0).then(|| {
+            [
+                least.0 as f32 / across,
+                least.1 as f32 / down,
+                most.0 as f32 / across,
+                most.1 as f32 / down,
+            ]
+        })
     }
 }
 
@@ -206,6 +249,15 @@ impl Retouch {
                 Shape::Stroke { radius, .. } => {
                     1_u8.hash(hasher);
                     radius.to_bits().hash(hasher);
+                }
+                Shape::Bitmap {
+                    width,
+                    height,
+                    runs,
+                } => {
+                    2_u8.hash(hasher);
+                    (width, height).hash(hasher);
+                    runs.hash(hasher);
                 }
             }
             let points = shape.points();
@@ -471,6 +523,26 @@ pub(crate) mod tests {
         Area::lasso([[left, top], [right, top], [right, bottom], [left, bottom]])
     }
 
+    /// A bitmap 40 by 30 with `runs` picked.
+    pub(crate) fn bitmap(runs: &[[u32; 3]]) -> Shape {
+        Shape::Bitmap {
+            width: 40,
+            height: 30,
+            runs: runs.into(),
+        }
+    }
+
+    #[test]
+    fn a_bitmap_lies_in_the_rectangle_of_its_runs() {
+        let picked = bitmap(&[[3, 10, 20], [6, 4, 12], [9, 7, 7]]);
+        let [left, top, right, bottom] = picked.bitmap_bounds().unwrap();
+        assert_eq!([left, right], [4.0 / 40.0, 20.0 / 40.0]);
+        assert_eq!([top, bottom], [3.0 / 30.0, 7.0 / 30.0]);
+        assert!(picked.points().is_empty());
+        assert_eq!(bitmap(&[[2, 5, 5]]).bitmap_bounds(), None);
+        assert_eq!(square(0.0, 0.0, 1.0, 1.0).shapes[0].1.bitmap_bounds(), None);
+    }
+
     /// A key for a photo at `name` that isn't on disk.
     pub(crate) fn photo(name: &str) -> PhotoKey {
         PhotoKey {
@@ -540,6 +612,14 @@ pub(crate) mod tests {
                 })),
                 area: square(0.1, 0.1, 0.3, 0.3),
             },
+            Retouch {
+                id: 8,
+                kind: Kind::Adjust(Box::default()),
+                area: Area {
+                    shapes: vec![(Op::Add, bitmap(&[[3, 10, 20], [4, 12, 18]]))],
+                    feather: 0.001,
+                },
+            },
         ];
         let json = serde_json::to_string(&retouches).unwrap();
         let read: Vec<Retouch> = serde_json::from_str(&json).unwrap();
@@ -581,6 +661,18 @@ pub(crate) mod tests {
         };
         assert_ne!(chain(&[stroke(0.01)]), chain(&[stroke(0.02)]));
         assert_ne!(chain(&[stroke(0.01)]), chain(&[lasso]));
+        // A bitmap by its pixels.
+        let picked = |runs: &[[u32; 3]]| Retouch {
+            area: Area {
+                shapes: vec![(Op::Add, bitmap(runs))],
+                feather: 0.0,
+            },
+            ..stroke(0.01)
+        };
+        let one = chain(&[picked(&[[3, 10, 20]])]);
+        assert_eq!(chain(&[picked(&[[3, 10, 20]])]), one);
+        assert_ne!(chain(&[picked(&[[3, 10, 21]])]), one);
+        assert_ne!(chain(&[picked(&[[3, 10, 20], [4, 10, 20]])]), one);
         // A local adjustment makes nothing of the pixels: a Remove after it makes the same.
         let adjust = Retouch {
             id: 3,

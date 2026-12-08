@@ -1,18 +1,24 @@
 //! An area drawn at a size: how much of each pixel it covers, from 0 to 1. A lasso is filled as
 //! the non-zero winding rule says, so every loop of one that crosses itself is inside, at four
 //! rows of samples to a pixel's row, each taking in exactly as much of each pixel as its spans
-//! cross; the shapes are added and taken away in turn, then the edge is feathered by blurring the
-//! coverage. A Remove's hole is every pixel the area covers at all, grown by an exact Euclidean
-//! distance (Felzenszwalb and Huttenlocher's).
+//! cross. A bitmap, as the wand picks, drawn smaller takes in exactly as much of each pixel as
+//! its pixels picked cover; drawn larger, its edges are smoothed: each pixel covered as far as
+//! the bitmap's pixels around its middle, blended, are over half, over a pixel. The shapes are
+//! added and taken away in turn, then the edge is feathered by blurring the coverage. A Remove's
+//! hole is every pixel the area covers at all, grown by an exact Euclidean distance
+//! (Felzenszwalb and Huttenlocher's).
 
 use super::blur::{self, boxes};
 use super::fill::{self, Image};
 use super::{Area, Op, Rect, Shape};
+use crate::parallel;
 
 /// How many rows of samples a row of pixels is covered by.
 const SUBROWS: usize = 4;
 /// The least σ, in pixels, a feather blurs the edge by: less does nothing worth seeing.
 const LEAST_FEATHER: f64 = 0.3;
+/// How many pixels a bitmap is drawn on by a thread of their own.
+const PIXELS_PER_THREAD: usize = 1 << 16;
 
 /// How much of each pixel of a rectangle of a picture an area covers, from 0 to 1, row by row.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,11 +118,26 @@ enum InPixels {
     Lasso(Vec<(f64, f64)>),
     /// A stroke's points, one or more, and how far round them it paints.
     Stroke(Vec<(f64, f64)>, f64),
+    /// A bitmap's pixels picked.
+    Bitmap(Grid),
+}
+
+/// A bitmap's pixels picked, and how large each is drawn.
+struct Grid {
+    /// The bitmap's width and height.
+    size: (usize, usize),
+    /// The rectangle its pixels picked lie in, in its own pixels: left, top, right and bottom.
+    bounds: (usize, usize, usize, usize),
+    /// Whether each pixel of that rectangle is picked, row by row: 1 or 0.
+    picked: Vec<u8>,
+    /// How many pixels of the picture it's drawn on one of its is, across and down.
+    scale: (f64, f64),
 }
 
 impl InPixels {
     /// `shape` in pixels of a picture `size`, whose longer side is `long`, or `None` when it
-    /// covers nothing: a lasso of fewer than three points, or a stroke of none or of no width.
+    /// covers nothing: a lasso of fewer than three points, a stroke of none or of no width, or a
+    /// bitmap with no pixels picked.
     fn of(shape: &Shape, size: (f64, f64), long: f64) -> Option<Self> {
         let points: Vec<(f64, f64)> = shape
             .points()
@@ -131,6 +152,11 @@ impl InPixels {
                 let paints = !points.is_empty() && radius.is_finite() && radius > 0.0;
                 paints.then_some(Self::Stroke(points, radius))
             }
+            Shape::Bitmap {
+                width,
+                height,
+                runs,
+            } => Grid::of((*width as usize, *height as usize), runs, size).map(Self::Bitmap),
         }
     }
 
@@ -140,6 +166,7 @@ impl InPixels {
             Self::Lasso(points) => (points, 0.0),
             // A smoothed edge reaches half a pixel further.
             Self::Stroke(points, radius) => (points, radius + 0.5),
+            Self::Bitmap(grid) => return grid.edges(),
         };
         let mut edges = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for &(x, y) in points {
@@ -158,6 +185,186 @@ impl InPixels {
         match self {
             Self::Lasso(points) => fill_lasso(points, bounds, covered),
             Self::Stroke(points, radius) => fill_stroke(points, *radius, bounds, covered),
+            Self::Bitmap(grid) => grid.fill(bounds, covered),
+        }
+    }
+}
+
+impl Grid {
+    /// The pixels `runs` pick of a bitmap `size`, each a row and its first pixel and the one past
+    /// its last, drawn on a picture `drawn`: `None` when they pick none of it.
+    fn of(size: (usize, usize), runs: &[[u32; 3]], drawn: (f64, f64)) -> Option<Self> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let within = |run: &[u32; 3]| {
+            let [row, start, end] = run.map(|at| at as usize);
+            (row < height && start < end.min(width)).then_some((row, start, end.min(width)))
+        };
+        let (mut least, mut most) = ((usize::MAX, usize::MAX), (0, 0));
+        for (row, start, end) in runs.iter().filter_map(within) {
+            least = (least.0.min(start), least.1.min(row));
+            most = (most.0.max(end), most.1.max(row + 1));
+        }
+        if least.0 >= most.0 {
+            return None;
+        }
+        let across = most.0 - least.0;
+        let mut picked = vec![0_u8; across * (most.1 - least.1)];
+        for (row, start, end) in runs.iter().filter_map(within) {
+            let at = (row - least.1) * across;
+            picked[at + start - least.0..at + end - least.0].fill(1);
+        }
+        Some(Self {
+            size,
+            bounds: (least.0, least.1, most.0, most.1),
+            picked,
+            scale: (drawn.0 / width as f64, drawn.1 / height as f64),
+        })
+    }
+
+    /// The rectangle it lies in, in pixels of the picture it's drawn on: its left, top, right and
+    /// bottom, half a pixel of its further, as far as a smoothed edge reaches.
+    fn edges(&self) -> (f64, f64, f64, f64) {
+        let (left, top, right, bottom) = self.bounds;
+        let (across, down) = self.scale;
+        (
+            (left as f64 - 0.5) * across,
+            (top as f64 - 0.5) * down,
+            (right as f64 + 0.5) * across,
+            (bottom as f64 + 0.5) * down,
+        )
+    }
+
+    /// Whether its pixel `(x, y)` is picked: 1 or 0.
+    fn at(&self, x: usize, y: usize) -> f64 {
+        let (left, top, right, bottom) = self.bounds;
+        if (left..right).contains(&x) && (top..bottom).contains(&y) {
+            f64::from(self.picked[(y - top) * (right - left) + x - left])
+        } else {
+            0.0
+        }
+    }
+
+    /// Adds what it covers of each pixel of `bounds` of the picture it's drawn on to `covered`,
+    /// row by row, the rows shared out among threads.
+    fn fill(&self, bounds: Rect, covered: &mut [f32]) {
+        let width = bounds.width as usize;
+        let threads = parallel::threads(covered.len(), PIXELS_PER_THREAD, usize::MAX);
+        let (across, down) = self.scale;
+        if across >= 1.0 && down >= 1.0 {
+            parallel::in_parallel(covered, width.max(1), threads, |first, rows| {
+                self.fill_enlarged(bounds, first, rows);
+            });
+        } else {
+            let sums = self.sums();
+            parallel::in_parallel(covered, width.max(1), threads, |first, rows| {
+                self.fill_shrunk(&sums, bounds, first, rows);
+            });
+        }
+    }
+
+    /// Drawn as large or larger: each pixel of `rows`, rows of `bounds` from its `first`, covered
+    /// as far as its middle is inside the bitmap's pixels around it blended, smoothed over a
+    /// pixel, as a straight edge between pixels picked and not crosses it.
+    fn fill_enlarged(&self, bounds: Rect, first: usize, rows: &mut [f32]) {
+        let (across, down) = self.scale;
+        // Which of the bitmap's pixels a pixel's middle lies between, and how far from the first,
+        // at the bitmap's edges the edge's own.
+        let between = |at: u32, scale: f64, length: usize| {
+            let at = ((f64::from(at) + 0.5) / scale - 0.5).clamp(0.0, (length - 1) as f64);
+            let before = at.floor() as usize;
+            (before, (before + 1).min(length - 1), at - before as f64)
+        };
+        let columns: Vec<(usize, usize, f64)> = (bounds.left..bounds.right())
+            .map(|x| between(x, across, self.size.0))
+            .collect();
+        let steep = across.min(down);
+        let width = bounds.width as usize;
+        for (index, row) in rows.chunks_exact_mut(width.max(1)).enumerate() {
+            let y = bounds.top + (first + index) as u32;
+            let (above, below, downward) = between(y, down, self.size.1);
+            for (out, &(left, right, rightward)) in row.iter_mut().zip(&columns) {
+                let corners = [
+                    self.at(left, above),
+                    self.at(right, above),
+                    self.at(left, below),
+                    self.at(right, below),
+                ];
+                let covers = if corners.iter().all(|&corner| corner == corners[0]) {
+                    corners[0]
+                } else {
+                    let upper = corners[0] + (corners[1] - corners[0]) * rightward;
+                    let lower = corners[2] + (corners[3] - corners[2]) * rightward;
+                    let blended = upper + (lower - upper) * downward;
+                    ((blended - 0.5) * steep + 0.5).clamp(0.0, 1.0)
+                };
+                *out = out.max(covers as f32);
+            }
+        }
+    }
+
+    /// How many pixels are picked in each rectangle from the top left of the rectangle they lie
+    /// in, to each corner between its pixels: a table a pixel wider and higher than it.
+    fn sums(&self) -> Vec<u32> {
+        let (left, top, right, bottom) = self.bounds;
+        let (width, height) = (right - left, bottom - top);
+        let mut sums = vec![0_u32; (width + 1) * (height + 1)];
+        for y in 0..height {
+            let mut along = 0;
+            for x in 0..width {
+                along += u32::from(self.picked[y * width + x]);
+                sums[(y + 1) * (width + 1) + x + 1] = sums[y * (width + 1) + x + 1] + along;
+            }
+        }
+        sums
+    }
+
+    /// Drawn smaller: each pixel of `rows`, rows of `bounds` from its `first`, covered as much as
+    /// the bitmap's pixels picked cover of it, from `sums`. The pixels picked within a rectangle
+    /// from the top left, to any point, are the table's, blended between the corners around the
+    /// point: exactly, as each pixel is picked whole.
+    fn fill_shrunk(&self, sums: &[u32], bounds: Rect, first: usize, rows: &mut [f32]) {
+        let (left, top, right, bottom) = self.bounds;
+        let (width, height) = (right - left, bottom - top);
+        let (across, down) = self.scale;
+        // A place along a side of the rectangle the pixels lie in, from its start: the corners
+        // either side of it, and how far from the first.
+        let place = |at: f64, start: usize, length: usize| {
+            let at = (at - start as f64).clamp(0.0, length as f64);
+            let before = (at.floor() as usize).min(length.saturating_sub(1));
+            (before, (before + 1).min(length), at - before as f64)
+        };
+        // How much of one of the picture's pixels one of the bitmap's is.
+        let share = across * down;
+        let row_width = bounds.width as usize;
+        let mut band = vec![0.0_f64; width + 1];
+        for (index, row) in rows.chunks_exact_mut(row_width.max(1)).enumerate() {
+            let y = f64::from(bounds.top + (first + index) as u32);
+            let ((upper, upper_next, upper_part), (lower, lower_next, lower_part)) = (
+                place(y / down, top, height),
+                place((y + 1.0) / down, top, height),
+            );
+            // The pixels picked from the left to each corner between columns, within this row's
+            // reach down.
+            let at = |row: usize, column: usize| f64::from(sums[row * (width + 1) + column]);
+            for (column, band) in band.iter_mut().enumerate() {
+                let sum = |row: usize, next: usize, part: f64| {
+                    at(row, column) + (at(next, column) - at(row, column)) * part
+                };
+                *band = sum(lower, lower_next, lower_part) - sum(upper, upper_next, upper_part);
+            }
+            let band_at = |(before, after, part): (usize, usize, f64)| {
+                band[before] + (band[after] - band[before]) * part
+            };
+            for (out, x) in row.iter_mut().zip(bounds.left..bounds.right()) {
+                let x = f64::from(x);
+                let start = band_at(place(x / across, left, width));
+                let end = band_at(place((x + 1.0) / across, left, width));
+                let covers = ((end - start) * share).clamp(0.0, 1.0);
+                *out = out.max(covers as f32);
+            }
         }
     }
 }
@@ -642,6 +849,115 @@ mod tests {
         assert_eq!(at(&coverage, 50, 20), 1.0);
         assert_eq!(at(&coverage, 50, 50), 0.0, "cut away");
         assert_eq!(at(&coverage, 50, 80), 1.0);
+    }
+
+    /// A bitmap `width` by `height` with the pixels `picked` says picked, as an area alone.
+    fn bitmap(width: u32, height: u32, picked: impl Fn(u32, u32) -> bool) -> Area {
+        let mut runs = Vec::new();
+        for y in 0..height {
+            let mut x = 0;
+            while x < width {
+                if !picked(x, y) {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < width && picked(x, y) {
+                    x += 1;
+                }
+                runs.push([y, start, x]);
+            }
+        }
+        Area {
+            shapes: vec![(
+                Op::Add,
+                Shape::Bitmap {
+                    width,
+                    height,
+                    runs: runs.into(),
+                },
+            )],
+            feather: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_bitmap_drawn_at_its_size_covers_its_pixels_alone() {
+        let picked = |x: u32, y: u32| (3..9).contains(&x) && (2..5).contains(&y) || x == 15;
+        let area = bitmap(20, 10, picked);
+
+        let coverage = area.mask(20, 10).unwrap();
+
+        for y in 0..10 {
+            for x in 0..20 {
+                let expected = if picked(x, y) { 1.0 } else { 0.0 };
+                assert_eq!(at(&coverage, x, y), expected, "({x}, {y})");
+            }
+        }
+        // None picked, or none within the bitmap, it covers nothing.
+        assert_eq!(bitmap(20, 10, |_, _| false).mask(20, 10), None);
+        let outside = Area {
+            shapes: vec![(
+                Op::Add,
+                Shape::Bitmap {
+                    width: 20,
+                    height: 10,
+                    runs: vec![[12, 0, 5], [3, 25, 30]].into(),
+                },
+            )],
+            feather: 0.0,
+        };
+        assert_eq!(outside.mask(20, 10), None);
+    }
+
+    #[test]
+    fn a_bitmap_drawn_larger_has_its_edges_smoothed() {
+        // Picked above a staircase down from the top left, drawn four times as large.
+        let area = bitmap(16, 16, |x, y| x > y);
+
+        let coverage = area.mask(64, 64).unwrap();
+
+        // Each row's edge, where it's half covered, moves on about a pixel a row, as a straight
+        // edge does, where a staircase would move four every fourth row.
+        let edge = |y: u32| (0..64).find(|&x| at(&coverage, x, y) >= 0.5).unwrap();
+        for y in 8..55 {
+            let step = edge(y + 1) - edge(y);
+            assert!(step <= 2, "{y}: {} then {}", edge(y), edge(y + 1));
+        }
+        assert!(edge(40) > edge(20) + 15);
+        // Well inside and outside, all and none.
+        assert_eq!(at(&coverage, 60, 4), 1.0);
+        assert_eq!(at(&coverage, 4, 60), 0.0);
+        // A straight edge between pixels stays where it was, sharp.
+        let square = bitmap(10, 10, |x, y| (2..8).contains(&x) && (2..8).contains(&y));
+        let coverage = square.mask(40, 40).unwrap();
+        assert_eq!(at(&coverage, 7, 20), 0.0);
+        assert_eq!(at(&coverage, 8, 20), 1.0);
+        assert_eq!(at(&coverage, 31, 20), 1.0);
+        assert_eq!(at(&coverage, 32, 20), 0.0);
+        // Picked to the photo's edge, it covers to the edge.
+        let left = bitmap(10, 10, |x, _| x < 5).mask(40, 40).unwrap();
+        assert_eq!(at(&left, 0, 0), 1.0);
+        assert_eq!(at(&left, 0, 39), 1.0);
+    }
+
+    #[test]
+    fn a_bitmap_drawn_smaller_covers_as_much_as_its_pixels_do() {
+        let area = bitmap(20, 20, |x, y| (5..15).contains(&x) && (5..15).contains(&y));
+
+        let half = area.mask(10, 10).unwrap();
+
+        assert_eq!(at(&half, 2, 2), 0.25);
+        assert_eq!(at(&half, 3, 3), 1.0);
+        assert_eq!(at(&half, 2, 5), 0.5);
+        assert_eq!(at(&half, 7, 7), 0.25);
+        assert_eq!(at(&half, 0, 0), 0.0);
+        let covered: f32 = half.alpha.iter().sum();
+        assert!((covered - 25.0).abs() < 1e-4, "{covered}");
+        // At a size its pixels don't divide, exactly as much in all.
+        let seventh = area.mask(7, 7).unwrap();
+        let covered: f32 = seventh.alpha.iter().sum();
+        assert!((covered - 100.0 * 49.0 / 400.0).abs() < 1e-3, "{covered}");
     }
 
     #[test]

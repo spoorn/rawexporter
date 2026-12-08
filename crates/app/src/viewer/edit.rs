@@ -1241,6 +1241,8 @@ pub enum Tool {
     Lasso,
     /// A round brush paints over the photo the part to retouch.
     Brush,
+    /// A click selects the part of the photo like the pixel clicked.
+    Wand,
     /// A round brush takes out what it's clicked or painted over at once, filled from around it.
     Heal,
 }
@@ -1249,7 +1251,7 @@ impl Tool {
     /// Whether it retouches parts of the photo, rather than cropping it: the photo shows as
     /// edited meanwhile, and the rest of the edit stays in use.
     pub fn retouches(self) -> bool {
-        matches!(self, Self::Lasso | Self::Brush | Self::Heal)
+        matches!(self, Self::Lasso | Self::Brush | Self::Wand | Self::Heal)
     }
 
     /// Whether it paints with a round brush, of a size `[` and `]` change.
@@ -1263,10 +1265,15 @@ impl Tool {
             Self::Crop => "Crop",
             Self::Lasso => "Lasso",
             Self::Brush => "Brush",
+            Self::Wand => "Wand",
             Self::Heal => "Heal",
         }
     }
 }
+
+/// The wand's Tolerance at first: colors up to 0.1 apart in OKLab, a band of a sky or of a wall
+/// in light falling off.
+pub const TOLERANCE_START: f32 = 20.0;
 
 /// How large a brush is at its Size's 100: its radius, as a part of the photo's long side.
 const BRUSH_MOST: f32 = 0.1;
@@ -3526,6 +3533,7 @@ mod tests {
         assert_eq!(brush_resized(95.0, true), 100.0);
         assert!(Tool::Heal.retouches() && Tool::Heal.brushes());
         assert!(Tool::Lasso.retouches() && !Tool::Lasso.brushes());
+        assert!(Tool::Wand.retouches() && !Tool::Wand.brushes());
         assert!(!Tool::Crop.retouches());
     }
 

@@ -175,6 +175,9 @@ gpui_kit::actions!(
         /// Opens the Brush over the photo, opening the edit panel first if it isn't, or closes
         /// it while it's open.
         UseBrush,
+        /// Opens the Wand over the photo, opening the edit panel first if it isn't, or closes it
+        /// while it's open.
+        UseWand,
         /// Opens Heal over the photo, opening the edit panel first if it isn't, or closes it
         /// while it's open.
         UseHeal,
@@ -375,6 +378,8 @@ pub struct Availability {
     pub lasso: bool,
     /// The Brush is open.
     pub brush: bool,
+    /// The Wand is open.
+    pub wand: bool,
     /// Heal is open.
     pub heal: bool,
     /// A part of the photo is selected, to retouch.
@@ -894,13 +899,20 @@ fn every_command() -> Vec<Command> {
             .menu(Tools, 0)
             .available_when(|available| available.editable || available.editing)
             .checked_when(|available| available.lasso),
-        // B, as brushes are in most editors, and J, Photoshop's key for healing.
+        // B, as brushes are in most editors, W, Photoshop's key for the magic wand, and J, its
+        // key for healing.
         Command::new::<UseBrush>("Brush")
             .keys(&["b"])
             .in_viewer()
             .menu(Tools, 0)
             .available_when(|available| available.editable || available.editing)
             .checked_when(|available| available.brush),
+        Command::new::<UseWand>("Wand")
+            .keys(&["w"])
+            .in_viewer()
+            .menu(Tools, 0)
+            .available_when(|available| available.editable || available.editing)
+            .checked_when(|available| available.wand),
         Command::new::<UseHeal>("Heal")
             .keys(&["j"])
             .in_viewer()
@@ -2164,6 +2176,7 @@ mod tests {
                 "(Crop)",
                 "(Lasso)",
                 "(Brush)",
+                "(Wand)",
                 "(Heal)",
                 "---",
                 "(Rotate Left)",
@@ -2181,15 +2194,18 @@ mod tests {
             ]
         );
         // From the viewer, Crop opens the edit panel with the tool, as the others do.
-        assert_eq!(tools(&viewing())[..4], ["Crop", "Lasso", "Brush", "Heal"]);
-        assert_eq!(tools(&editing())[4..6], ["---", "Rotate Left"]);
-        assert_eq!(tools(&editing())[13], "(Reset Crop)");
+        assert_eq!(
+            tools(&viewing())[..5],
+            ["Crop", "Lasso", "Brush", "Wand", "Heal"]
+        );
+        assert_eq!(tools(&editing())[5..7], ["---", "Rotate Left"]);
+        assert_eq!(tools(&editing())[14], "(Reset Crop)");
         let cropping = Availability {
             cropping: true,
             ..editing()
         };
         assert_eq!(
-            tools(&cropping)[9..14],
+            tools(&cropping)[10..15],
             [
                 "---",
                 "Apply Crop",
@@ -2219,7 +2235,7 @@ mod tests {
             edit_colors: false,
             ..editing()
         };
-        assert_eq!(tools(&cropped)[13], "Reset Crop");
+        assert_eq!(tools(&cropped)[14], "Reset Crop");
         // A crop alone is saved, but isn't a look.
         let file = items(&menus(&cropped), "File");
         assert_eq!(file[2..4], ["Save as JPEG…", "(Save as Look…)"]);
@@ -2256,7 +2272,7 @@ mod tests {
         };
         assert_eq!(tools(&lasso)[1], "✓ Lasso");
         assert_eq!(
-            tools(&lasso)[15],
+            tools(&lasso)[16],
             "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]"
         );
         let selected = Availability {
@@ -2300,14 +2316,14 @@ mod tests {
             ..editing()
         };
         assert_eq!(tools(&brush)[2], "✓ Brush");
-        assert_eq!(tools(&brush)[16], "Brush Size [Smaller, Larger]");
+        assert_eq!(tools(&brush)[17], "Brush Size [Smaller, Larger]");
         let heal = Availability {
             heal: true,
             ..editing()
         };
-        assert_eq!(tools(&heal)[3], "✓ Heal");
-        assert_eq!(tools(&heal)[16], "Brush Size [Smaller, Larger]");
-        assert_eq!(tools(&editing())[16], "Brush Size [(Smaller), (Larger)]");
+        assert_eq!(tools(&heal)[4], "✓ Heal");
+        assert_eq!(tools(&heal)[17], "Brush Size [Smaller, Larger]");
+        assert_eq!(tools(&editing())[17], "Brush Size [(Smaller), (Larger)]");
 
         assert_eq!(command_of("b", VIEWER_CONTEXT), Some("Brush"));
         assert_eq!(command_of("j", VIEWER_CONTEXT), Some("Heal"));
@@ -2316,6 +2332,25 @@ mod tests {
         // With Ctrl, they turn the photo still.
         assert_eq!(command_of("ctrl-[", EDIT_CONTEXT), Some("Rotate Left"));
         assert_eq!(tooltip("Heal"), "Heal (J)");
+    }
+
+    #[test]
+    fn the_wand_is_a_tool_between_the_brush_and_heal() {
+        let tools = |availability: &Availability| items(&menus(availability), "Tools");
+        let wand = Availability {
+            wand: true,
+            ..editing()
+        };
+        assert_eq!(tools(&wand)[2..5], ["Brush", "✓ Wand", "Heal"]);
+        // Its selection is the Lasso's; it has no brush.
+        assert_eq!(
+            tools(&wand)[16],
+            "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]"
+        );
+        assert_eq!(tools(&wand)[17], "Brush Size [(Smaller), (Larger)]");
+
+        assert_eq!(command_of("w", VIEWER_CONTEXT), Some("Wand"));
+        assert_eq!(tooltip("Wand"), "Wand (W)");
     }
 
     #[test]

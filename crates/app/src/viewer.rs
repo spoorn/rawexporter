@@ -67,6 +67,7 @@ mod state;
 mod tools;
 mod unsaved;
 
+use std::collections::VecDeque;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -96,7 +97,7 @@ use image::{Frame, ImageBuffer};
 use imangoe_core::browse::Entry;
 use imangoe_core::format::ImageFormat;
 use imangoe_core::geometry::{Geometry, Turn, gather};
-use imangoe_core::grade::{Edit, Histogram};
+use imangoe_core::grade::{ChannelOrder, Edit, Histogram};
 use imangoe_core::retouch::{self, Area, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape};
 
 use crate::browser::{Job, job_status, notice};
@@ -108,7 +109,7 @@ use crate::commands::{
     PixelateSelection, PreviousPhoto, Redo, RemoveSelection, Rename, ResetCrop, ResetEdit,
     RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal,
     ShowPhotoDetails, ShowProperties, SmallerBrush, SwapCropOrientation, ToggleFullScreen,
-    ToggleSideBySide, ToggleStepByShot, Undo, UseBrush, UseHeal, UseLasso, VIEWER_CONTEXT,
+    ToggleSideBySide, ToggleStepByShot, Undo, UseBrush, UseHeal, UseLasso, UseWand, VIEWER_CONTEXT,
     VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
@@ -156,6 +157,9 @@ const SHIMMER_STEP: Duration = Duration::from_millis(60);
 const SELECTION_SIDE: u32 = 1024;
 /// How much of the selection's color its fill has.
 const SELECTION_OPACITY: f32 = 0.3;
+/// The color what the wand picked of a retouch marked, or waiting for its fill, is drawn in:
+/// white at about a third, as a stroke marked is.
+const VEIL_COLOR: [u8; 4] = [255, 255, 255, 90];
 /// More of the photo than this, a Remove is slow and fills less well: the user is told so.
 const LARGE_REMOVE: f64 = 0.15;
 /// About how large the action bar beside the selection is, in logical pixels, to keep it inside
@@ -236,6 +240,8 @@ pub struct EditAvailability {
     pub lasso: bool,
     /// The Brush is open.
     pub brush: bool,
+    /// The Wand is open.
+    pub wand: bool,
     /// Heal is open.
     pub heal: bool,
     /// A part of the photo is selected, to retouch.
@@ -381,6 +387,50 @@ struct SelectionPicture {
     upright: [f32; 4],
 }
 
+/// A picture of what the wand picked of a retouch's area over a photo shown, in white, for the
+/// retouch marked in the panel or an area waiting for its fill: a lasso's and a stroke's lines
+/// show where they are, and the wand's picks have none.
+struct Veil {
+    photo: PathBuf,
+    retouch: u64,
+    /// The photo's turn it was made for.
+    turn: Turn,
+    image: Arc<RenderImage>,
+    /// The rectangle it lies in, upright, as parts of the photo's width and height: left, top,
+    /// right and bottom.
+    upright: [f32; 4],
+}
+
+/// The picture of a photo the wand picks from: the whole photo, upright, at most
+/// [`retouch::WAND_MOST`] long, with the retouches that change pixels made of it; `None` if it
+/// couldn't be made, which isn't tried again for the same retouches but for a click.
+struct WandSource {
+    photo: PathBuf,
+    /// What the retouches make of the photo ([`retouch::chain`]'s last), and how many patches of
+    /// fills had landed then.
+    retouches: u64,
+    patches: u64,
+    picture: Option<Arc<image::RgbaImage>>,
+}
+
+/// A click of the wand waiting for what it picks: the photo it's over, the point of the upright
+/// photo, as parts of its width and height, what it does to the selection, and the wand's
+/// Tolerance and Contiguous then.
+struct WandClick {
+    photo: PathBuf,
+    at: [f32; 2],
+    making: Making,
+    tolerance: f32,
+    contiguous: bool,
+}
+
+/// What the wand does in the background: picks what a click picks, or makes ahead the picture
+/// to pick from.
+struct Wanding {
+    picking: bool,
+    _task: Task<()>,
+}
+
 /// What a picture's retouches are made with, in the background: those that change pixels, what
 /// they make of the photo ([`retouch::chain`]'s last), the photo's full size and its file, the
 /// patches kept, and the picture made of the same picture with them before, if one is kept.
@@ -461,6 +511,15 @@ struct Editing {
     selected_on: Option<PathBuf>,
     /// The pictures of the selection drawn over each photo shown.
     selection_pictures: Vec<SelectionPicture>,
+    /// The pictures of what the wand picked of the retouch marked and of the areas waiting for
+    /// their fills, over each photo shown.
+    veils: Vec<Veil>,
+    /// The wand's clicks waiting for what they pick, in turn, what it does in the background, one
+    /// thing at a time, and the pictures it picks from, one for each photo shown it was clicked
+    /// on, or made ahead for.
+    wand_clicks: VecDeque<WandClick>,
+    wanding: Option<Wanding>,
+    wand_sources: Vec<WandSource>,
     /// The retouch the pointer is on in the panel's list, which is outlined over the photo.
     hovered: Option<u64>,
     /// The picture being made: of which picture, for which version of the edit.
@@ -490,6 +549,17 @@ impl Editing {
             .iter()
             .find(|(photo, _)| photo == path)
             .and_then(|(_, file)| file.clone())
+    }
+
+    /// Drops what's selected, the lasso being drawn, and the wand's clicks waiting, with what one
+    /// is picking. Says whether anything was selected or being drawn.
+    fn drop_selection(&mut self) -> bool {
+        self.lasso_on = None;
+        self.wand_clicks.clear();
+        if self.wanding.as_ref().is_some_and(|wanding| wanding.picking) {
+            self.wanding = None;
+        }
+        self.selection.clear()
     }
 }
 
@@ -913,6 +983,7 @@ impl Viewer {
             cropped: !state.geometry().is_identity(),
             lasso: state.retouch_tool() == Some(Tool::Lasso),
             brush: state.retouch_tool() == Some(Tool::Brush),
+            wand: state.retouch_tool() == Some(Tool::Wand),
             heal: state.retouch_tool() == Some(Tool::Heal),
             selection: !editing.selection.is_empty(),
         })
@@ -1424,8 +1495,7 @@ impl Viewer {
             return;
         };
         // A selection not acted on goes with the tool it was made in.
-        editing.selection.clear();
-        editing.lasso_on = None;
+        editing.drop_selection();
         let opened = editing
             .panel
             .update(cx, |panel, cx| panel.start_crop(window, cx));
@@ -1461,7 +1531,7 @@ impl Viewer {
             return;
         }
         editing.crop_drag = None;
-        editing.selection.clear();
+        editing.drop_selection();
         let opened = editing
             .panel
             .update(cx, |panel, cx| panel.start_tool(tool, window, cx));
@@ -1477,8 +1547,7 @@ impl Viewer {
         let Some(editing) = &mut self.editing else {
             return;
         };
-        editing.selection.clear();
-        editing.lasso_on = None;
+        editing.drop_selection();
         let closed = editing
             .panel
             .update(cx, |panel, cx| panel.close_tool(window, cx));
@@ -1493,8 +1562,18 @@ impl Viewer {
         let Some(editing) = &mut self.editing else {
             return;
         };
-        if editing.selection.cancel_drawing() || editing.selection.clear() {
+        if editing.selection.cancel_drawing() {
             editing.lasso_on = None;
+            cx.notify();
+            return;
+        }
+        // The wand's clicks waiting go too.
+        let waiting = !editing.wand_clicks.is_empty()
+            || editing
+                .wanding
+                .as_ref()
+                .is_some_and(|wanding| wanding.picking);
+        if editing.drop_selection() || waiting {
             cx.notify();
             return;
         }
@@ -1518,8 +1597,7 @@ impl Viewer {
         };
         let large = matches!(kind, Kind::Remove { .. })
             && whole.is_some_and(|whole| covers_much(&area, whole));
-        editing.selection.clear();
-        editing.lasso_on = None;
+        editing.drop_selection();
         editing
             .panel
             .update(cx, |panel, cx| panel.add_retouch(kind, area, window, cx));
@@ -1616,6 +1694,10 @@ impl Viewer {
             lasso_on: None,
             selected_on: None,
             selection_pictures: Vec::new(),
+            veils: Vec::new(),
+            wand_clicks: VecDeque::new(),
+            wanding: None,
+            wand_sources: Vec::new(),
             hovered: None,
             grading: None,
             worked_out: None,
@@ -2043,11 +2125,15 @@ impl Viewer {
         if !state.is_previewing() {
             editing.previewing = None;
         }
-        // What was selected goes with the retouch tool.
+        // What was selected goes with the retouch tool, and what the wand does with the wand.
         if state.retouch_tool().is_none() {
-            editing.selection.clear();
-            editing.lasso_on = None;
+            editing.drop_selection();
             editing.hovered = None;
+        }
+        if state.retouch_tool() != Some(Tool::Wand) {
+            editing.wand_clicks.clear();
+            editing.wanding = None;
+            editing.wand_sources.clear();
         }
         editing
             .strip
@@ -2116,6 +2202,7 @@ impl Viewer {
         self.update_files(cx);
         self.update_fills(cx);
         self.update_shimmer(cx);
+        self.update_wand(cx);
         let patches = patches(cx);
         let Some(editing) = &self.editing else {
             return;
@@ -2747,6 +2834,8 @@ impl Viewer {
         } else if let Some(tool) = self.retouch_tool().filter(|_| !self.space) {
             if tool.brushes() {
                 self.stroke_pressed(tool, event, cx);
+            } else if tool == Tool::Wand {
+                self.wand_pressed(event, cx);
             } else {
                 self.lasso_pressed(event, cx);
             }
@@ -2843,6 +2932,167 @@ impl Viewer {
             .begin_stroke(radius, point, at, making, step);
         editing.lasso_on = Some(path);
         cx.notify();
+    }
+
+    /// A press while the Wand is open, on the photo drawn under it, picks the part of it like the
+    /// pixel pressed, in the background, which is the selection, or with Shift is added to it, or
+    /// with Alt is taken away from it. The second press of a double-click picks nothing more.
+    fn wand_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if event.click_count >= 2 {
+            return;
+        }
+        let Some(path) = self.photo_at(event.position) else {
+            return;
+        };
+        let Some(frame) = self
+            .frame_bounds(&path)
+            .filter(|frame| frame.contains(&event.position))
+        else {
+            return;
+        };
+        let at = (
+            f64::from(event.position.x.as_f32()),
+            f64::from(event.position.y.as_f32()),
+        );
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let point = selection::upright_at(drawn(frame), &editing.seen.showing.geometry, at);
+        let (tolerance, contiguous) = editing.panel.read(cx).wand();
+        editing.wand_clicks.push_back(WandClick {
+            photo: path,
+            at: point,
+            making: Making::of(event.modifiers.shift, event.modifiers.alt),
+            tolerance,
+            contiguous,
+        });
+        self.update_wand(cx);
+    }
+
+    /// Picks what the wand's first click waiting picks, in the background, making the picture it
+    /// picks from first, unless it's kept for the photo with the retouches it has now; or with
+    /// none waiting, while the Wand is open, makes that picture ahead for the photo open, so a
+    /// click picks at once. One thing at a time; a click waits for its photo's file to be known
+    /// if the photo has retouches.
+    fn update_wand(&mut self, cx: &mut Context<Self>) {
+        let patches = patches(cx);
+        let open = self.state.path().to_path_buf();
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if editing.wanding.is_some() {
+            return;
+        }
+        let state = editing.panel.read(cx).state();
+        if state.retouch_tool() != Some(Tool::Wand) {
+            editing.wand_clicks.clear();
+            return;
+        }
+        // A click on a photo no longer shown, as after a step, picks nothing.
+        let shown = &self.shown;
+        editing.wand_clicks.retain(|click| {
+            shown
+                .iter()
+                .any(|photo| photo.path == click.photo && photo.error.is_none())
+        });
+        // Made ahead for the photo open, once it's shown and the retouches are let go of, as a
+        // slider dragged changes them at every move.
+        let ahead = state.retouches_committed() && shown.iter().any(|photo| photo.path == open);
+        let path = match editing.wand_clicks.front() {
+            Some(click) => click.photo.clone(),
+            None if ahead => open,
+            None => return,
+        };
+        let retouches: Vec<Retouch> = state
+            .retouches()
+            .iter()
+            .filter(|retouch| retouch.changes_pixels())
+            .cloned()
+            .collect();
+        let made_by = retouch::chain(&retouches)
+            .last()
+            .copied()
+            .unwrap_or_default();
+        let landed = editing.seen.patches;
+        // Those of photos no longer shown go.
+        editing
+            .wand_sources
+            .retain(|source| shown.iter().any(|photo| photo.path == source.photo));
+        let kept = editing
+            .wand_sources
+            .iter()
+            .find(|source| {
+                source.photo == path && source.retouches == made_by && source.patches == landed
+            })
+            .map(|source| source.picture.clone());
+        let picking = !editing.wand_clicks.is_empty();
+        if !picking && kept.is_some() {
+            return;
+        }
+        let file = editing.file_of(&path);
+        if !retouches.is_empty() && file.is_none() {
+            return;
+        }
+        let click = editing.wand_clicks.pop_front();
+        let work = cx.background_spawn(async move {
+            let (picture, made) = match kept.flatten() {
+                Some(picture) => (Some(picture), None),
+                None => {
+                    let picture = wand_picture(&path, &retouches, &patches, file.as_ref())
+                        .ok()
+                        .map(Arc::new);
+                    let source = WandSource {
+                        photo: path,
+                        retouches: made_by,
+                        patches: landed,
+                        picture: picture.clone(),
+                    };
+                    (picture, Some(source))
+                }
+            };
+            let picked = click.as_ref().zip(picture).and_then(|(click, picture)| {
+                retouch::wand(&picture, click.at, click.tolerance, click.contiguous)
+            });
+            (made, click, picked)
+        });
+        let task = cx.spawn(async move |viewer, cx| {
+            let (made, click, picked) = work.await;
+            let _ = viewer.update(cx, |viewer, cx| viewer.wand_done(made, click, picked, cx));
+        });
+        editing.wanding = Some(Wanding {
+            picking,
+            _task: task,
+        });
+    }
+
+    /// The wand's work in the background ended: the picture it made to pick from is kept, and
+    /// what its click picked goes into the selection, as the click says, while the Wand is open.
+    /// The next click is picked then.
+    fn wand_done(
+        &mut self,
+        made: Option<WandSource>,
+        click: Option<WandClick>,
+        picked: Option<Shape>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing.wanding = None;
+        if let Some(made) = made {
+            editing
+                .wand_sources
+                .retain(|source| source.photo != made.photo);
+            editing.wand_sources.push(made);
+        }
+        let open = editing.panel.read(cx).state().retouch_tool() == Some(Tool::Wand);
+        if let (true, Some(click), Some(shape)) = (open, click, picked)
+            && editing.selection.put(shape, click.making)
+        {
+            editing.selected_on = Some(click.photo);
+            cx.notify();
+        }
+        self.update_wand(cx);
     }
 
     /// The pointer moved while a lasso is drawn: it goes on to where the pointer is, a point a
@@ -3569,10 +3819,84 @@ impl Viewer {
             .extend(gone.into_iter().map(|picture| picture.image));
     }
 
+    /// Makes the pictures of what the wand picked of the retouch marked in the panel, picked or
+    /// hovered, and of the areas waiting for their fills, over each photo shown that has none of
+    /// them: in white, turned as the photo is, while a retouch tool is open. Those no longer
+    /// marked or waiting, of another turn, or of a photo no longer shown go.
+    fn update_veils(&mut self, cx: &App) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let panel = editing.panel.read(cx);
+        let retouches = panel.state().retouches();
+        let marked = editing.hovered.or(panel.picked_retouch());
+        let turn = editing.seen.showing.geometry.turn;
+        let retouching = editing.seen.retouching.is_some();
+        let fills = &editing.fills;
+        let wanted = |photo: &Path, retouch: u64| {
+            retouching
+                && (marked == Some(retouch)
+                    || fills
+                        .iter()
+                        .any(|fill| fill.photo == photo && fill.retouch == retouch && !fill.shown))
+        };
+        let shown: Vec<&Photo> = self
+            .shown
+            .iter()
+            .filter(|photo| photo.error.is_none())
+            .collect();
+        let (kept, gone): (Vec<Veil>, Vec<Veil>) =
+            mem::take(&mut editing.veils).into_iter().partition(|veil| {
+                veil.turn == turn
+                    && shown.iter().any(|photo| photo.path == veil.photo)
+                    && wanted(&veil.photo, veil.retouch)
+            });
+        let mut veils = kept;
+        for photo in &shown {
+            for retouch in retouches
+                .iter()
+                .filter(|retouch| wanted(&photo.path, retouch.id))
+            {
+                let made = veils
+                    .iter()
+                    .any(|veil| veil.photo == photo.path && veil.retouch == retouch.id);
+                let Some(whole) = self.state.size_of(&photo.path).filter(|_| !made) else {
+                    continue;
+                };
+                let picked: Vec<(Op, Shape)> = retouch
+                    .area
+                    .shapes
+                    .iter()
+                    .filter(|(op, shape)| *op == Op::Add && matches!(shape, Shape::Bitmap { .. }))
+                    .cloned()
+                    .collect();
+                if picked.is_empty() {
+                    continue;
+                }
+                let area = Area {
+                    shapes: picked,
+                    feather: 0.0,
+                };
+                if let Some((image, upright)) = selection_picture(&area, whole, turn, VEIL_COLOR) {
+                    veils.push(Veil {
+                        photo: photo.path.clone(),
+                        retouch: retouch.id,
+                        turn,
+                        image,
+                        upright,
+                    });
+                }
+            }
+        }
+        editing.veils = veils;
+        self.retired.extend(gone.into_iter().map(|veil| veil.image));
+    }
+
     /// What the retouch tools draw over each photo shown, while one is open, in the window with
     /// the pane at `pane`: the selection, filled and its lassos outlined, the lasso or stroke
     /// being drawn, the retouch picked or hovered in the panel, the areas waiting for their
-    /// fills, shimmering, and a brush's circle where the pointer is.
+    /// fills, shimmering, what the wand picked of either in white, and a brush's circle where
+    /// the pointer is.
     fn retouch_overlays(&self, pane: Bounds<Pixels>, cx: &App) -> Vec<RetouchOverlay> {
         let Some(editing) = self
             .editing
@@ -3608,49 +3932,68 @@ impl Viewer {
                 let across = |radius: f32| {
                     px((2.0 * brush_on_screen(radius, whole, drawn, &geometry)) as f32)
                 };
+                // What the wand picked has no lines: its pictures show it.
                 let shown = |shape: &Shape| match shape {
-                    Shape::Lasso(points) => tools::Drawn::Lasso(on_screen(points)),
+                    Shape::Lasso(points) => Some(tools::Drawn::Lasso(on_screen(points))),
                     Shape::Stroke { points, radius } => {
-                        tools::Drawn::Stroke(on_screen(points), across(*radius))
+                        Some(tools::Drawn::Stroke(on_screen(points), across(*radius)))
                     }
+                    Shape::Bitmap { .. } => None,
                 };
                 let shapes = |area: &Area, added: bool| -> Vec<tools::Drawn> {
                     area.shapes
                         .iter()
                         .filter(|(op, _)| !added || *op == Op::Add)
-                        .map(|(_, shape)| shown(shape))
+                        .filter_map(|(_, shape)| shown(shape))
                         .collect()
+                };
+                // Where a picture of the rectangle `upright` of the photo is drawn.
+                let placed_at = |[left, top, right, bottom]: [f32; 4]| {
+                    let corners = [[left, top], [right, top], [right, bottom], [left, bottom]]
+                        .map(|corner| selection::drawn_at(drawn, &geometry, corner));
+                    let xs = corners.map(|(x, _)| x);
+                    let ys = corners.map(|(_, y)| y);
+                    let least = |values: [f64; 4]| values.into_iter().fold(f64::MAX, f64::min);
+                    let most = |values: [f64; 4]| values.into_iter().fold(f64::MIN, f64::max);
+                    Bounds::from_corners(
+                        window_point((least(xs), least(ys))),
+                        window_point((most(xs), most(ys))),
+                    )
                 };
                 let fill = editing
                     .selection_pictures
                     .iter()
                     .find(|picture| picture.photo == photo.path)
-                    .map(|picture| {
-                        let [left, top, right, bottom] = picture.upright;
-                        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]]
-                            .map(|corner| selection::drawn_at(drawn, &geometry, corner));
-                        let xs = corners.map(|(x, _)| x);
-                        let ys = corners.map(|(_, y)| y);
-                        let least = |values: [f64; 4]| values.into_iter().fold(f64::MAX, f64::min);
-                        let most = |values: [f64; 4]| values.into_iter().fold(f64::MIN, f64::max);
-                        let at = Bounds::from_corners(
-                            window_point((least(xs), least(ys))),
-                            window_point((most(xs), most(ys))),
-                        );
-                        (picture.image.clone(), at)
-                    });
-                let waiting = editing
+                    .map(|picture| (picture.image.clone(), placed_at(picture.upright)));
+                let waiting_retouches: Vec<&Retouch> = editing
                     .fills
                     .iter()
                     .filter(|fill| fill.photo == photo.path && !fill.shown)
                     .filter_map(|fill| retouches.iter().find(|retouch| retouch.id == fill.retouch))
+                    .collect();
+                let waiting = waiting_retouches
+                    .iter()
                     .flat_map(|retouch| shapes(&retouch.area, true))
+                    .collect();
+                let veiled = |veil: &&Veil| {
+                    veil.photo == photo.path
+                        && veil.turn == geometry.turn
+                        && (marked.is_some_and(|retouch| retouch.id == veil.retouch)
+                            || waiting_retouches
+                                .iter()
+                                .any(|retouch| retouch.id == veil.retouch))
+                };
+                let veils = editing
+                    .veils
+                    .iter()
+                    .filter(veiled)
+                    .map(|veil| (veil.image.clone(), placed_at(veil.upright)))
                     .collect();
                 let outlines = editing
                     .selection
                     .shapes()
                     .iter()
-                    .map(|(_, shape)| shown(shape))
+                    .filter_map(|(_, shape)| shown(shape))
                     .collect();
                 let drawing = editing
                     .selection
@@ -3668,6 +4011,7 @@ impl Viewer {
                     .map(|pointer| (pointer, across(brush) / 2.));
                 Some(RetouchOverlay {
                     clip,
+                    veils,
                     fill,
                     outlines,
                     drawing,
@@ -3700,16 +4044,22 @@ impl Viewer {
         let drawn = self.drawn_of(on)?;
         let whole = self.state.size_of(on)?;
         let geometry = editing.seen.showing.geometry;
-        // How far each shape reaches past its points: a stroke, as wide as its brush.
+        // How far each shape reaches past its points: a stroke, as wide as its brush. What the
+        // wand picked reaches the corners of its rectangle.
         let points = selection.shapes().iter().flat_map(|(_, shape)| {
             let reach = match shape {
-                Shape::Lasso(_) => 0.0,
                 Shape::Stroke { radius, .. } => brush_on_screen(*radius, whole, drawn, &geometry),
+                Shape::Lasso(_) | Shape::Bitmap { .. } => 0.0,
             };
+            let corners = shape.bitmap_bounds().map(|[left, top, right, bottom]| {
+                [[left, top], [right, top], [right, bottom], [left, bottom]]
+            });
             shape
                 .points()
                 .iter()
-                .map(move |&at| (selection::drawn_at(drawn, &geometry, at), reach))
+                .copied()
+                .chain(corners.into_iter().flatten())
+                .map(move |at| (selection::drawn_at(drawn, &geometry, at), reach))
         });
         let (mut least, mut most) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
         for ((x, y), reach) in points {
@@ -3945,6 +4295,22 @@ impl Viewer {
         self.editing
             .as_ref()
             .is_some_and(|editing| !editing.selection.is_empty())
+    }
+
+    /// The shapes selected, each added or taken away, in turn, for a test.
+    #[cfg(test)]
+    pub fn selected(&self) -> Vec<(Op, Shape)> {
+        self.editing
+            .as_ref()
+            .map_or_else(Vec::new, |editing| editing.selection.shapes().to_vec())
+    }
+
+    /// Whether what the wand picked of a retouch shows in white over a photo, for a test.
+    #[cfg(test)]
+    pub fn has_veils(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|editing| !editing.veils.is_empty())
     }
 
     /// The fills under way, each as its photo's file name and the number of its Remove, for a
@@ -4266,6 +4632,7 @@ impl Viewer {
                     let crops = viewer.crop_overlays(bounds, scale, cx);
                     let dragging = viewer.crop_drag_cursor();
                     viewer.update_selection_pictures(cx);
+                    viewer.update_veils(cx);
                     let retouch = viewer.retouch_overlays(bounds, cx);
                     let drawing = Drawing {
                         pictures,
@@ -4724,6 +5091,9 @@ impl Render for Viewer {
             .on_action(cx.listener(|viewer, _: &UseBrush, window, cx| {
                 viewer.retouch_command(Tool::Brush, window, cx);
             }))
+            .on_action(cx.listener(|viewer, _: &UseWand, window, cx| {
+                viewer.retouch_command(Tool::Wand, window, cx);
+            }))
             .on_action(cx.listener(|viewer, _: &UseHeal, window, cx| {
                 viewer.retouch_command(Tool::Heal, window, cx);
             }))
@@ -5014,6 +5384,33 @@ fn tell_large_remove(window: &mut Window, cx: &mut App) {
 
 /// Names the notification that says much of the photo was removed at once.
 struct LargeRemove;
+
+/// The picture of the photo at `path` the wand picks from: the whole photo, upright, at most
+/// [`retouch::WAND_MOST`] long, with `retouches` made of it, a Remove's patch as `patches` keep it
+/// for `file`, the photo's file. Decodes the photo, so call it off the UI thread.
+fn wand_picture(
+    path: &Path,
+    retouches: &[Retouch],
+    patches: &Patches,
+    file: Option<&PhotoKey>,
+) -> anyhow::Result<image::RgbaImage> {
+    let made = imangoe_core::thumbnail::thumbnail(path, retouch::WAND_MOST)?;
+    let mut picture = made.image;
+    if let Some(file) = file.filter(|_| !retouches.is_empty()) {
+        let size = picture.dimensions();
+        let full = (made.full_width, made.full_height);
+        retouch::apply_scaled(
+            &mut picture,
+            size,
+            ChannelOrder::Rgba,
+            full,
+            retouches,
+            patches,
+            file,
+        );
+    }
+    Ok(picture)
+}
 
 /// Starts filling what `request` asks for, the Remove numbered `retouch`, `made` as
 /// [`retouch::chain`] says it makes the photo, in the background, its patches kept in `patches`:

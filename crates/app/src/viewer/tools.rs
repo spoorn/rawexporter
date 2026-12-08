@@ -1,5 +1,6 @@
-//! Edit mode's tools: the rail of their buttons on the left of the photo, Crop and the Lasso, and
-//! what they draw over the photo, with the pointer's shape over each part of the crop.
+//! Edit mode's tools: the rail of their buttons on the left of the photo, Crop, the Lasso, the
+//! Brush, the Wand and Heal, and what they draw over the photo, with the pointer's shape over each
+//! part of the crop.
 //!
 //! While the crop is chosen, the photo shows whole, turned as the edit says, inside a margin
 //! ([`CROP_MARGIN`]) that leaves room for the handles. What's outside the crop is dimmed; the
@@ -8,7 +9,8 @@
 //!
 //! While a retouch tool is open, the photo shows as edited, with the selection over it: filled
 //! with the accent, its lassos outlined, the one being drawn too, and the retouch picked or
-//! hovered in the panel outlined in white. An area whose fill hasn't landed shimmers.
+//! hovered in the panel outlined in white. An area whose fill hasn't landed shimmers. What the
+//! wand picked has no lines: of the retouch marked, and of an area waiting, it shows in white.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -86,6 +88,12 @@ pub fn rail(
             Tool::Brush,
         ))
         .child(button(
+            "edit-tool-wand",
+            Lucide::WandSparkles,
+            "Wand",
+            Tool::Wand,
+        ))
+        .child(button(
             "edit-tool-heal",
             Lucide::Bandage,
             "Heal",
@@ -105,6 +113,9 @@ pub enum Drawn {
 pub struct RetouchOverlay {
     /// Where the photo's frame is drawn, within its cell: nothing is drawn outside it.
     pub clip: Bounds<Pixels>,
+    /// Pictures of what the wand picked of the retouch marked and of the areas waiting for their
+    /// fills, in white, which have no lines to draw, and where they're drawn.
+    pub veils: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
     /// A picture of the selection, filled with the accent, and where it's drawn.
     pub fill: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     /// The shapes selected, and the one being drawn.
@@ -120,15 +131,19 @@ pub struct RetouchOverlay {
     pub brush: Option<(Point<Pixels>, Pixels)>,
 }
 
-/// Draws each of `overlays` in its frame: the areas waiting shimmering, the selection filled,
-/// the retouch marked in white, the lassos selected outlined in `accent`, the lasso or stroke
-/// being drawn, and the brush where the pointer is.
+/// Draws each of `overlays` in its frame: what the wand picked of the retouch marked and of the
+/// areas waiting, the areas waiting shimmering, the selection filled, the retouch marked in
+/// white, the lassos selected outlined in `accent`, the lasso or stroke being drawn, and the
+/// brush where the pointer is.
 pub fn paint_retouch(overlays: Vec<RetouchOverlay>, accent: Hsla, window: &mut Window) {
     for overlay in overlays {
         let mask = ContentMask {
             bounds: overlay.clip,
         };
         window.with_content_mask(Some(mask), |window| {
+            for (image, at) in overlay.veils {
+                let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
+            }
             let shimmer = white().opacity(overlay.shimmer);
             for drawn in &overlay.waiting {
                 match drawn {

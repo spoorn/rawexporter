@@ -1299,6 +1299,7 @@ impl Browser {
                 cropped: edit.is_some_and(|edit| edit.cropped),
                 lasso: edit.is_some_and(|edit| edit.lasso),
                 brush: edit.is_some_and(|edit| edit.brush),
+                wand: edit.is_some_and(|edit| edit.wand),
                 heal: edit.is_some_and(|edit| edit.heal),
                 selection: edit.is_some_and(|edit| edit.selection),
                 can_pin: self.can_pin(),
@@ -10691,7 +10692,7 @@ mod tests {
             window.double_click(("tile", 0_usize), cx)
         });
         act(window, cx, |window, cx| window.press("j", cx));
-        assert_eq!(menu("Tools", cx)[3], "✓ Heal");
+        assert_eq!(menu("Tools", cx)[4], "✓ Heal");
         // Size 46: a brush 6 of the photo's 300 pixels round, over the dot's 3.
         press_times("]", 6, window, cx);
         assert_eq!(says(("retouch-slider", 3_usize), window, cx), "Size 46");
@@ -10712,6 +10713,165 @@ mod tests {
             retouch::Shape::Stroke { points, .. } if points.len() == 1
         ));
         assert_eq!(menu("Edit", cx)[0], "Undo Remove");
+    }
+
+    /// The shapes the retouch tools have selected, each added or taken away, in turn.
+    fn selected_shapes(
+        browser: &Entity<Browser>,
+        cx: &TestAppContext,
+    ) -> Vec<(retouch::Op, retouch::Shape)> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).selected()
+        })
+    }
+
+    /// The runs of the pixels a bitmap picks, which it has to be.
+    fn runs_of(shape: &retouch::Shape) -> Vec<[u32; 3]> {
+        match shape {
+            retouch::Shape::Bitmap { runs, .. } => runs.to_vec(),
+            _ => panic!("not what the wand picks: {shape:?}"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_wand_selects_what_is_like_the_pixel_clicked_and_its_bar_removes_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+
+        // W, from the viewer, opens the edit panel with the Wand, its Tolerance and Contiguous
+        // among its settings.
+        act(window, cx, |window, cx| window.press("w", cx));
+        assert!(editing(&browser, cx));
+        assert_eq!(menu("Tools", cx)[3], "✓ Wand");
+        assert_eq!(
+            says(("retouch-slider", 4_usize), window, cx),
+            "Tolerance 20"
+        );
+        assert!(shows("wand-contiguous", window, cx));
+        act(window, cx, |window, cx| window.press("w", cx));
+        assert!(!shows("edit-retouch", window, cx));
+        act(window, cx, |window, cx| window.click("edit-tool-wand", cx));
+        assert!(shows("edit-retouch", window, cx));
+
+        // A click on the square picks it, at the photo's own size, as it's small.
+        let photo = photo_on_screen(&browser, cx);
+        click_at(photo.center(), 1, window, cx);
+
+        let shapes = selected_shapes(&browser, cx);
+        assert_eq!(shapes.len(), 1);
+        let square: Vec<[u32; 3]> = (66..133).map(|row| [row, 100, 200]).collect();
+        assert_eq!(runs_of(&shapes[0].1), square);
+        assert!(matches!(
+            shapes[0].1,
+            retouch::Shape::Bitmap {
+                width: 300,
+                height: 200,
+                ..
+            }
+        ));
+        assert!(shows("retouch-bar", window, cx));
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+
+        assert!(!has_selection(&browser, cx));
+        let filled = drawn(&browser, cx);
+        assert!(!has_red(&filled), "the square is gone");
+        assert!(is_the_grey(middle(&filled)), "{:?}", middle(&filled));
+        let retouches = adjustments(&browser, cx).retouches;
+        assert_eq!(retouches.len(), 1);
+        assert_eq!(runs_of(&retouches[0].area.shapes[0].1), square);
+        assert_eq!(menu("Edit", cx)[0], "Undo Remove");
+        // Picked in the panel, what the wand picked of it shows in white.
+        assert!(cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).has_veils()
+        }));
+    }
+
+    /// Saves a grey PNG `width` by `height` with two red squares, in its left and right thirds.
+    fn grey_with_two_squares(path: &Path, width: u32, height: u32) {
+        RgbImage::from_fn(width, height, |x, y| {
+            let across = (width / 10..3 * width / 10).contains(&x)
+                || (7 * width / 10..9 * width / 10).contains(&x);
+            if across && (height / 3..2 * height / 3).contains(&y) {
+                Rgb([220, 30, 30])
+            } else {
+                Rgb([128, 128, 128])
+            }
+        })
+        .save(path)
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shift_adds_to_what_the_wand_picks_alt_takes_away_and_unticked_it_picks_all_alike(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_two_squares(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("w", cx));
+        let photo = photo_on_screen(&browser, cx);
+        let at = |x: f32| {
+            point(
+                photo.left() + photo.size.width * x,
+                photo.top() + photo.size.height * 0.5,
+            )
+        };
+        let left: Vec<[u32; 3]> = (66..133).map(|row| [row, 30, 90]).collect();
+        let right: Vec<[u32; 3]> = (66..133).map(|row| [row, 210, 270]).collect();
+
+        // One square, then with Shift the other, then with Alt the first taken away.
+        click_at(at(0.2), 1, window, cx);
+        assert_eq!(runs_of(&selected_shapes(&browser, cx)[0].1), left);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        draw_lasso(&[at(0.8)], shift, window, cx);
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        draw_lasso(&[at(0.2)], alt, window, cx);
+        let shapes = selected_shapes(&browser, cx);
+        let ops: Vec<retouch::Op> = shapes.iter().map(|(op, _)| *op).collect();
+        assert_eq!(
+            ops,
+            [retouch::Op::Add, retouch::Op::Add, retouch::Op::Subtract]
+        );
+        assert_eq!(runs_of(&shapes[1].1), right);
+        assert_eq!(runs_of(&shapes[2].1), left);
+
+        // Contiguous unticked, a click picks both squares, in place of what was selected.
+        act(window, cx, |window, cx| window.click("wand-contiguous", cx));
+        click_at(at(0.2), 1, window, cx);
+        let shapes = selected_shapes(&browser, cx);
+        assert_eq!(shapes.len(), 1);
+        let mut both = left.clone();
+        both.extend(&right);
+        both.sort_unstable();
+        assert_eq!(runs_of(&shapes[0].1), both);
+
+        // Beside the photo, drawn at its own size, smaller than the pane, a click picks nothing;
+        // Esc drops what's selected.
+        let pane = bounds_of("viewer-picture", window, cx);
+        let beside = point(pane.left() + px(4.), pane.top() + px(4.));
+        assert!(!photo.contains(&beside));
+        click_at(beside, 1, window, cx);
+        assert_eq!(runs_of(&selected_shapes(&browser, cx)[0].1), both);
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(!has_selection(&browser, cx));
+        assert!(shows("edit-retouch", window, cx), "the Wand stays open");
     }
 
     #[gpui_kit::test]

@@ -29,6 +29,7 @@ icon_assets!(
         RotateCwSquare,
         SlidersHorizontal,
         Trash,
+        WandSparkles,
         ZoomIn,
         ZoomOut
     ]
@@ -84,6 +85,7 @@ mod tests {
             IconName::SlidersHorizontal,
             IconName::Eye,
             IconName::Trash,
+            IconName::WandSparkles,
             IconName::ZoomIn,
             IconName::ZoomOut,
         ] {

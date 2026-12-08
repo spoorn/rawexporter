@@ -14,7 +14,7 @@ use crate::retouch::{Area, Coverage, Kind};
 use crate::thumbnail::FullPixels;
 
 /// The linear light of each level an 8-bit channel has: what the first stage starts from.
-static DECODED: LazyLock<[f64; 256]> =
+pub(super) static DECODED: LazyLock<[f64; 256]> =
     LazyLock::new(|| std::array::from_fn(|level| decode(level as f64 / 255.0)));
 
 /// The linear light of each level a 16-bit channel has, half a megabyte, made the first time a

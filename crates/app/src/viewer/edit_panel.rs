@@ -64,8 +64,8 @@ use super::curves;
 use super::edit::{
     Adjustments, BRUSH_START, Channel, Control, EditState, FEATHER_START, MAX_GRADIENT_COLORS,
     MIN_GRADIENT_COLORS, MixSetting, PALETTE_COLORS, PanelSection, RetouchControl, SummaryPart,
-    Swatch, TintSetting, ToneRange, Tool, band_name, brush_radius, brush_resized, feather_of,
-    retouch_label, summary_text,
+    Swatch, TOLERANCE_START, TintSetting, ToneRange, Tool, band_name, brush_radius, brush_resized,
+    feather_of, retouch_label, summary_text,
 };
 use super::look_thumbnails::LookThumbnails;
 use super::looks_strip::{self, LooksStrip, Tile};
@@ -135,14 +135,17 @@ enum RetouchSlider {
     PickedFeather,
     /// The brush's Size, of the Brush and Heal.
     Brush,
+    /// The wand's Tolerance.
+    Tolerance,
 }
 
 impl RetouchSlider {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Feather,
         Self::Setting,
         Self::PickedFeather,
         Self::Brush,
+        Self::Tolerance,
     ];
 
     /// Its place among them, which its ids go by.
@@ -264,6 +267,10 @@ pub struct EditPanel {
     feather: f32,
     /// The brush's Size, from 1 to 100, of the Brush and Heal.
     brush: f32,
+    /// The wand's Tolerance, from 0 to 100, and whether it takes only the pixels reached from the
+    /// one clicked through others it takes.
+    tolerance: f32,
+    contiguous: bool,
     /// The retouch picked in the list, whose settings show, and the one the pointer is on.
     picked: Option<u64>,
     hovered: Option<u64>,
@@ -343,6 +350,7 @@ impl EditPanel {
         for which in RetouchSlider::ALL {
             let (least, start) = match which {
                 RetouchSlider::Brush => (1., BRUSH_START),
+                RetouchSlider::Tolerance => (0., TOLERANCE_START),
                 _ => (0., FEATHER_START),
             };
             let slider = cx.new(|_| {
@@ -404,6 +412,8 @@ impl EditPanel {
             photo_size: None,
             feather: FEATHER_START,
             brush: BRUSH_START,
+            tolerance: TOLERANCE_START,
+            contiguous: true,
             picked: None,
             hovered: None,
             retouch_sliders,
@@ -518,6 +528,12 @@ impl EditPanel {
         brush_radius(self.brush)
     }
 
+    /// The wand's Tolerance, from 0 to 100, and whether it takes only the pixels reached from the
+    /// one clicked.
+    pub fn wand(&self) -> (f32, bool) {
+        (self.tolerance, self.contiguous)
+    }
+
     /// Makes the brush a step larger, with `larger`, or smaller, as `]` and `[` do.
     pub fn resize_brush(&mut self, larger: bool, window: &mut Window, cx: &mut Context<Self>) {
         let size = brush_resized(self.brush, larger);
@@ -610,6 +626,7 @@ impl EditPanel {
         match which {
             RetouchSlider::Feather => self.feather,
             RetouchSlider::Brush => self.brush,
+            RetouchSlider::Tolerance => self.tolerance,
             _ => self
                 .picked_control(which)
                 .and_then(|(id, control)| self.state.retouch_value(id, control))
@@ -640,9 +657,14 @@ impl EditPanel {
         match which {
             RetouchSlider::Feather => self.feather = value.clamp(0., 100.).round(),
             RetouchSlider::Brush => self.brush = value.clamp(1., 100.).round(),
+            RetouchSlider::Tolerance => self.tolerance = value.clamp(0., 100.).round(),
             _ => {}
         }
-        if matches!(which, RetouchSlider::Feather | RetouchSlider::Brush) {
+        let tools = matches!(
+            which,
+            RetouchSlider::Feather | RetouchSlider::Brush | RetouchSlider::Tolerance
+        );
+        if tools {
             cx.emit(PanelEvent::Edited);
             cx.notify();
             return;
@@ -1490,8 +1512,24 @@ impl EditPanel {
         let hint = match tool {
             Tool::Brush => "Paint over what to retouch. Alt takes away.",
             Tool::Heal => "Click a spot, or paint over what to take out.",
+            Tool::Wand => "Click a color to select it. Shift adds to it, Alt takes away.",
             _ => "Draw round what to retouch. Shift adds to it, Alt takes away.",
         };
+        let wand = (tool == Tool::Wand).then(|| {
+            v_flex()
+                .gap_1()
+                .child(self.render_retouch_slider(RetouchSlider::Tolerance, cx))
+                .child(
+                    Checkbox::new("wand-contiguous")
+                        .label("Contiguous")
+                        .checked(self.contiguous)
+                        .tooltip("Only colors reached from the one clicked")
+                        .on_click(cx.listener(|panel, checked: &bool, _, cx| {
+                            panel.contiguous = *checked;
+                            cx.notify();
+                        })),
+                )
+        });
         let rows = retouches.iter().map(|retouch| {
             let id = retouch.id;
             let label = SharedString::from(retouch_label(retouch));
@@ -1597,6 +1635,7 @@ impl EditPanel {
             .when(tool.brushes(), |block| {
                 block.child(self.render_retouch_slider(RetouchSlider::Brush, cx))
             })
+            .children(wand)
             .child(self.render_retouch_slider(RetouchSlider::Feather, cx))
             .when(!retouches.is_empty(), |block| {
                 block.child(
@@ -1726,6 +1765,7 @@ impl EditPanel {
         let label = match (which, self.picked_control(which)) {
             (RetouchSlider::Setting, Some((_, control))) => control.label(),
             (RetouchSlider::Brush, _) => "Size",
+            (RetouchSlider::Tolerance, _) => "Tolerance",
             _ => "Feather",
         };
         let text = SharedString::from(format!("{:.0}", self.retouch_value(which)));

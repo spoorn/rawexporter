@@ -36,6 +36,13 @@ pub use lut::{ChannelOrder, Histogram, Lut};
 pub use pipeline::Pipeline;
 pub use save::{edit_name, edit_name_in, edited_jpeg, save_jpeg};
 
+/// The OKLab color of the display color `rgb`, 8 bits a channel, as the grades work colors out:
+/// its lightness, from 0 for black to 1 for white, then its green to red and blue to yellow
+/// components.
+pub(crate) fn oklab_of(rgb: [u8; 3]) -> [f64; 3] {
+    color::oklab(rgb.map(|level| pipeline::DECODED[usize::from(level)]))
+}
+
 /// A color of the color mixer, in the order they go round the color wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Band {

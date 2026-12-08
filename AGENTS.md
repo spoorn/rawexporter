@@ -523,14 +523,23 @@ For the explorer, `core` also has:
   their points (`Shape::points`) an `Arc` shared through the edit's history
   (serde's `rc`), as parts of the upright photo's width and height, so an
   area is the same part of any picture of the photo and of every format of a
-  shot, and a `feather`, a σ as a part of the long side. Retouches go to
+  shot, or a `Shape::Bitmap`, what the wand picks: runs of the pixels picked
+  of a picture of the whole upright photo `width` by `height`, each a row and
+  its first pixel and the one past its last, an `Arc` too, with no points
+  (`Shape::bitmap_bounds` is the rectangle they lie in); and a `feather`, a
+  σ as a part of the long side. Retouches go to
   JSON and back. `Area::mask` (`mask.rs`) draws an area at a size as a
   `Coverage`, how much of each pixel of a rectangle it covers: a lasso filled
   by the non-zero winding rule at four rows of samples to a pixel, each
   taking in exactly as much of each pixel as its spans cross, a stroke as the
   capsules between its points, a disc for a point alone, each pixel covered
   as far as its middle is within the radius, smoothed over a pixel
-  (`fill_stroke`), shapes added
+  (`fill_stroke`), a bitmap (`Grid`) drawn smaller as much as its pixels
+  picked cover of each pixel, exactly, from a table of sums blended between
+  its corners (`fill_shrunk`), and drawn as large or larger with its edges
+  smoothed, each pixel covered as far as the bitmap's pixels around its
+  middle, blended, are over half, over a pixel (`fill_enlarged`), its rows
+  shared out among threads either way; shapes added
   (the larger) and taken away (the smaller) in turn, then feathered by
   blurring the coverage; `Coverage::hole` is every pixel it covers at all,
   grown by an exact Euclidean distance, for a Remove, `painted` a picture of
@@ -558,7 +567,13 @@ For the explorer, `core` also has:
   `Patches::shown` scaled for a Remove, or nothing until one's made, a Blur
   and a Pixelate as they'd be at the full size, scaled. `removed` fills a
   Remove's hole, grown by `WIDENING`, telling of each size on the way
-  (`OnTheWay`, its `patch` made on asking).
+  (`OnTheWay`, its `patch` made on asking). `wand` (`wand.rs`) is the magic
+  wand: of a picture of the whole photo, upright, at most `WAND_MOST` (2048)
+  pixels long, the pixels whose colors are within a Tolerance, 0 to 100, of
+  the one clicked, by their distance in OKLab with their opacity (0.5 apart
+  at 100, `reach`, through `grade::oklab_of`), worked out on threads, and
+  with Contiguous, only those reached from it across their sides (a scanline
+  flood fill), as a `Shape::Bitmap` of that picture's size.
   The content-aware fill, `retouch/fill.rs`: a hole in a picture filled from
   the pixels around it, as removing something does.
   `Mask` is a hole in a picture (its rectangle and pixels, `trimmed`,
@@ -924,14 +939,15 @@ in `crates/app/src/viewer/`:
   panel's list, as `Blur 40` or `Adjust`, and `FEATHER_START`, `BLUR_START`
   and `PIXELATE_START`
   are where a selection's Feather, a Blur's Amount and a Pixelate's Size
-  start. The Lasso, the Brush and Heal are `Tool`s too, retouch tools
-  (`Tool::retouches`, the last two with a brush, `brushes`, each with its
-  `name`): `start_tool` opens one, applying a crop being chosen first,
-  `close_tool` closes it, and `retouch_tool` says which is open. Unlike the
-  crop, nothing waits while one is open. A brush's Size, 1 to 100 from
-  `BRUSH_START` (20), is a radius by its square up to 10% of the long side
-  (`brush_radius`), so small ones have the finer steps, and `[` and `]` step
-  it by 15% (`brush_resized`).
+  start. The Lasso, the Brush, the Wand and Heal are `Tool`s too, retouch
+  tools (`Tool::retouches`, the Brush and Heal with a brush, `brushes`, each
+  with its `name`): `start_tool` opens one, applying a crop being chosen
+  first, `close_tool` closes it, and `retouch_tool` says which is open.
+  Unlike the crop, nothing waits while one is open. A brush's Size, 1 to 100
+  from `BRUSH_START` (20), is a radius by its square up to 10% of the long
+  side (`brush_radius`), so small ones have the finer steps, and `[` and `]`
+  step it by 15% (`brush_resized`). The wand's Tolerance starts at
+  `TOLERANCE_START` (20), colors 0.1 apart in OKLab.
   The panel's
   sections are `PanelSection`s: `section_changes` says whether one's settings
   change the photo, as grading goes by them, `section_is_default` whether
@@ -985,16 +1001,20 @@ in `crates/app/src/viewer/`:
   from nothing selects nothing. A brush's stroke (`begin_stroke`, its points
   a step apart the viewer gives) adds to the selection, or with Alt takes
   away from it (`Making::painting`), and a click alone is a dot; Heal takes
-  it whole, the selection left as it is (`take`).
+  it whole, the selection left as it is (`take`). What the wand picks goes
+  in as a lasso closed does (`put`): the selection, added to it with Shift,
+  or taken away from it with Alt.
   `area` is what a retouch takes, with the tools' Feather. `upright_at`
   takes a point of the window to the upright photo, the frame drawn at a
   `Drawn` through `Geometry::upright_point`, and `drawn_at` the other way.
 - `tools.rs`: the rail of tools on the photo's left while editing (`rail`,
   `RAIL_WIDTH`, a button for each tool, `edit-tool-crop`,
-  `edit-tool-lasso`, `edit-tool-brush` and `edit-tool-heal`, the one open
-  pressed), what a retouch tool draws over each photo shown
-  (`RetouchOverlay`, `paint_retouch`, in the frame drawn and its cell, each
-  shape `Drawn` as a lasso or a stroke as wide as its brush: the areas
+  `edit-tool-lasso`, `edit-tool-brush`, `edit-tool-wand` and
+  `edit-tool-heal`, the one open pressed), what a retouch tool draws over
+  each photo shown (`RetouchOverlay`, `paint_retouch`, in the frame drawn and
+  its cell, each shape `Drawn` as a lasso or a stroke as wide as its brush:
+  what the wand picked of the retouch marked and of the areas waiting, which
+  has no lines, as pictures in white (`veils`), the areas
   waiting for their fills shimmering, white, the selection's picture filled
   with the accent, the retouch picked or hovered in the panel in white, the
   lassos selected and being drawn outlined in the accent, over a darker
@@ -1044,7 +1064,9 @@ in `crates/app/src/viewer/`:
   (`render_retouch`, `edit-retouch`), the rest staying in use: the tool's
   name and what it does, the brush's Size for the Brush and Heal
   (`brush_radius`, `RetouchSlider::Brush`, `("retouch-slider", 3)`,
-  `resize_brush` for `[` and `]`), the tools'
+  `resize_brush` for `[` and `]`), the Wand's Tolerance and Contiguous, which
+  the viewer reads as it clicks (`wand`, `RetouchSlider::Tolerance`,
+  `("retouch-slider", 4)`, and a `Checkbox`, `wand-contiguous`), the tools'
   Feather (`tool_feather`, of the next selection retouched), then a row for
   each retouch (`("retouch-row", id)`, its `retouch_label`), with a button
   that deletes it (`("retouch-delete", id)`), which a click picks
@@ -1258,8 +1280,9 @@ double-click inside applies it, and the canvas's mouse listeners drag it
 setting the panel's geometry at each move; zooming, the wheel and the
 original wait, and the window's cursor follows the drag
 (`crop_drag_cursor`).
-The retouch tools, the Lasso, the Brush and Heal (`retouch_command`, from
-Q, B and J, the rail or the Tools menu), open the edit panel if it isn't,
+The retouch tools, the Lasso, the Brush, the Wand and Heal
+(`retouch_command`, from Q, B, W and J, the rail or the Tools menu), open
+the edit panel if it isn't,
 then the tool, applying a crop being chosen first and dropping a selection
 made with another; with it open, its key or button closes it (`close_tool`,
 `tool_command`). While one is open, `Seen::retouching` says which, the
@@ -1271,11 +1294,27 @@ stroke of the brush's size, its points a quarter of the brush apart on
 screen (`stroke_pressed`, `brush_on_screen`); the canvas's listeners carry
 it on (`lasso_dragged`; the drag functions take the window, for Heal), and
 letting go closes it (`end_drag`), or with Heal, makes a Remove of it at
-once, a click a round spot. While a brush is open, its circle follows the
+once, a click a round spot. With the Wand, a press inside the frame drawn
+(`wand_pressed`; the second of a double-click does nothing) is a
+`WandClick` waiting in turn (`wand_clicks`), with what it does to the
+selection, as a lasso begun with the keys held does, and the panel's
+Tolerance and Contiguous then: `update_wand` picks what the first picks in
+the background, one thing at a time (`Wanding`), from the photo's
+`WandSource`, a picture of it `WAND_MOST` long with the retouches that
+change pixels made (`wand_picture`: `thumbnail`, then `apply_scaled` with
+the shared patches), kept for each photo shown by what the retouches make
+of it and the patches landed, made then unless it's kept, and made ahead
+for the photo open while the Wand is open and nothing waits, once the
+retouches are let go of, so a click picks in tens of milliseconds; one that
+couldn't be made isn't made ahead again. `wand_done` puts what was picked in
+the selection (`Selection::put`) while the Wand is open, then picks the
+next. Dropping the selection drops the clicks waiting and what's being
+picked (`Editing::drop_selection`), and closing the Wand all its work and
+pictures. While a brush is open, its circle follows the
 pointer (`pointer`, `pointer_moved`). The photo the selection was drawn on
 is kept (`selected_on`) for the action bar, which then shows beside the
-selection, as far out as its strokes reach, under it or over it, inside
-the pane (`render_action_bar`,
+selection, as far out as its strokes reach, or the rectangle the wand's
+picks lie in, under it or over it, inside the pane (`render_action_bar`,
 `retouch-bar`): Remove (`retouch-remove`), Blur (`retouch-blur`), Pixelate
 (`retouch-pixelate`) and Adjust (`retouch-adjust`, a local adjustment that
 changes nothing yet, picked so the panel shows its sliders), which make a
@@ -1299,8 +1338,12 @@ the selection, its Feather, the accent or the turn changes,
 one being drawn, the retouch picked or hovered in the panel (`hovered`,
 from `PanelEvent::HoverRetouch`), and the areas whose fills haven't landed,
 shimmering as a timer steps it while any is (`update_shimmer`,
-`SHIMMER_STEP`). `done_editing` leaves at once, or asks first
-(`unsaved::ask`), then does as a `Then` says: keep editing, stop editing, or
+`SHIMMER_STEP`); what the wand picked of the retouch marked and of the
+areas waiting is a picture of its own in white (`Veil`, `VEIL_COLOR`, made as
+`update_veils` finds it wanted, kept by photo, retouch and turn), as it has
+no lines to draw, and doesn't shimmer. `done_editing` leaves at once, or
+asks first (`unsaved::ask`), then does as a `Then` says: keep editing, stop
+editing, or
 close the photo. `SaveEdit` asks the browser for the save dialog, with the
 photos to save: the one open, then while the whole shot is edited, the other
 formats shown that can be, and the panel the edit is of. The dialog opens at
@@ -1353,16 +1396,17 @@ Around the explorer and the viewer, in `crates/app/src/`:
   Selection takes Esc and Remove Selection has Enter. Edit mode's tools are
   in a Tools menu of their own
   (`MenuName::Tools`, between View and Go): Crop (C, in the viewer, which
-  opens edit mode first), Lasso (Q, `UseLasso`), Brush (B, `UseBrush`) and
-  Heal (J, `UseHeal`), the same, Rotate Left and Right (Ctrl+[ and Ctrl+]),
+  opens edit mode first), Lasso (Q, `UseLasso`), Brush (B, `UseBrush`),
+  Wand (W, `UseWand`) and Heal (J, `UseHeal`), the same, Rotate Left and
+  Right (Ctrl+[ and Ctrl+]),
   Flip
   Horizontal and Vertical, Apply Crop, Cancel Crop, Swap Crop Orientation (X)
   and Reset Crop, a Selection submenu of Remove, Blur, Pixelate, Adjust and
   Drop (`RemoveSelection`, `BlurSelection`, `PixelateSelection`,
   `AdjustSelection`, `DropSelection`), and a Brush Size submenu of Smaller
   (`[`, `SmallerBrush`) and Larger (`]`, `LargerBrush`), in `Retouching`;
-  `Availability::lasso`, `brush`, `heal` and `selection` say what they can
-  do. Crop is in the viewer's right-click menu too. `FileAction`
+  `Availability::lasso`, `brush`, `wand`, `heal` and `selection` say what
+  they can do. Crop is in the viewer's right-click menu too. `FileAction`
   names the file commands, for the viewer's menu, which runs them on a photo
   of its choosing. A command whose menu items say more than its label, as
   Undo's `Undo Move`, takes it from
@@ -3176,7 +3220,15 @@ entries stay until trimmed; say so, or clean up only what the check added.
   a Remove, each alone, at the full size (`retouch::apply`) and on a picture
   2560 pixels long (`apply_scaled`, the Remove from the patch the full size
   kept), timing both and keeping a crop of each: `cargo test -p imangoe-core
-  --release --test real_photos fills_holes -- --ignored --nocapture`.
+  --release --test real_photos fills_holes -- --ignored --nocapture`. The
+  ignored `picks_parts_of_the_sample_photos_with_the_wand` picks with the
+  wand from each photo's picture `WAND_MOST` long, as the viewer does,
+  clicked in the middle, a third of the way in and near the top, at
+  Tolerances of 10 and 30, and 30 not contiguous, timing the picture, each
+  pick (10 to 15 ms in WSL for the a6700 pair), and drawing it at the full
+  size (up to 45 ms) and 2560 long (up to 8 ms), and keeps the picture with
+  what each picked tinted red in a folder it prints: `--test real_photos
+  picks_parts -- --ignored --nocapture`.
 - Color grading: `tests/fixtures/grade-reference.txt` holds what each
   built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
   prototype made them; the engine has to match within half a level, which is
@@ -3284,8 +3336,16 @@ entries stay until trimmed; say so, or clean up only what the check added.
   as a key pressed in a test goes up at once. A brush's strokes go through
   `draw_lasso` too, and a Heal through `click_at`, on a grey picture with a
   red dot in its middle (`grey_with_dot`); `press_times` presses `[` or `]`
-  over and over. `viewer/selection.rs` tests the selection without a window,
-  and core's `mask.rs` a stroke's capsules, dot and cut. A local adjustment's
+  over and over. The Wand is clicked with `click_at`, or with keys held
+  through `draw_lasso` at one point, on `grey_with_red` and on a picture of
+  two red squares (`grey_with_two_squares`); `selected_shapes` reads what's
+  selected and `runs_of` a bitmap's runs, which a PNG smaller than
+  `WAND_MOST` gives at its own size, pixel for pixel. `viewer/selection.rs`
+  tests the selection without a window, and core's `mask.rs` a stroke's
+  capsules, dot and cut, and a bitmap drawn at its size, larger and smaller,
+  and `wand.rs` the wand on synthetic pictures: a square picked exactly, a
+  gradient reached further as the Tolerance rises, Contiguous, corners and
+  opacity. A local adjustment's
   slider is clicked near its end (`("adjust-slider-bar", index)`), and core's
   `pipeline.rs` tests one inside and outside its area, its feather between,
   the screen's tables within a level of `render`, and with the photo turned

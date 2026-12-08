@@ -1,7 +1,8 @@
 //! The retouch tools' selection, UI-free: the lassos drawn over the photo, each closed as the
 //! button is let go, taking the place of the selection or, with Shift or Alt held as it began,
-//! added to it or taken away from it, and the brush's strokes, added to it or with Alt taken away
-//! from it, or taken whole for Heal. Their points are kept in the upright photo's coordinates,
+//! added to it or taken away from it, the brush's strokes, added to it or with Alt taken away
+//! from it, or taken whole for Heal, and what the wand picks, put in it as a lasso is
+//! ([`Selection::put`]). Their points are kept in the upright photo's coordinates,
 //! as parts of its width and height, as a retouch's area is, so the selection is the same part
 //! of every picture of the photo, and of every format of a shot, however the edit turns and crops
 //! it. A point of the window goes there from the frame drawn on screen, through the crop and the
@@ -207,9 +208,13 @@ impl Selection {
             return false;
         };
         let making = drawing.making;
-        let Some(shape) = drawing.shape() else {
-            return false;
-        };
+        drawing.shape().is_some_and(|shape| self.put(shape, making))
+    }
+
+    /// Puts `shape`, as the wand picks one, in the selection, as `making` says: it's the
+    /// selection, or it's added to it, or taken away from it. Taking away from nothing selected,
+    /// it does nothing. Says whether the selection changed.
+    pub fn put(&mut self, shape: Shape, making: Making) -> bool {
         match making {
             Making::New => self.shapes = vec![(Op::Add, shape)],
             Making::Add => self.shapes.push((Op::Add, shape)),
@@ -441,6 +446,29 @@ mod tests {
             &shapes[1].1,
             Shape::Stroke { points, radius } if points.len() == 2 && *radius == 0.02
         ));
+    }
+
+    #[test]
+    fn what_the_wand_picks_goes_in_as_a_lasso_does() {
+        let picked = |row: u32| Shape::Bitmap {
+            width: 10,
+            height: 10,
+            runs: vec![[row, 2, 6]].into(),
+        };
+        let mut selection = Selection::default();
+        // Taken away from nothing, nothing.
+        assert!(!selection.put(picked(1), Making::Subtract));
+        assert!(selection.is_empty());
+
+        assert!(selection.put(picked(1), Making::New));
+        assert!(selection.put(picked(2), Making::Add));
+        assert!(selection.put(picked(3), Making::Subtract));
+        let ops: Vec<Op> = selection.shapes().iter().map(|(op, _)| *op).collect();
+        assert_eq!(ops, [Op::Add, Op::Add, Op::Subtract]);
+        let version = selection.version();
+        assert!(selection.put(picked(4), Making::New));
+        assert_eq!(selection.shapes(), [(Op::Add, picked(4))]);
+        assert!(selection.version() > version);
     }
 
     #[test]

@@ -25,7 +25,9 @@ use imangoe_core::grade::{
 };
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::retouch::fill::{self, Fill, Mask, PatchMatch, Rect, Region};
-use imangoe_core::retouch::{Area, Kind, Patches, PhotoKey, Retouch, apply, apply_scaled};
+use imangoe_core::retouch::{
+    Area, Kind, Op, Patches, PhotoKey, Retouch, WAND_MOST, apply, apply_scaled, wand,
+};
 use imangoe_core::thumbnail::{
     FullPixels, Thumbnail, ThumbnailCache, ThumbnailRequest, full_picture, preview, thumbnail,
     thumbnail_with_tile_threads,
@@ -1015,6 +1017,91 @@ fn fills_holes_in_the_sample_photos() {
         retouch_and_keep(&path, &picture, &prefix.to_string_lossy());
     }
     eprintln!("The fills are in {}", kept.display());
+}
+
+/// Picks parts of each photo in `samples/` with the wand, as the viewer does, from a picture of
+/// it [`WAND_MOST`] pixels long: clicked in its middle, a third of the way in and near its top, at
+/// Tolerances of 10 and 30, contiguous, and 30 not, each timed, and drawn at the full size and on
+/// a picture 2560 pixels long, as on a screen, timed. Keeps the wand's picture with what each
+/// picked tinted red in a folder it prints.
+#[test]
+#[ignore = "needs full-size photos in samples/"]
+fn picks_parts_of_the_sample_photos_with_the_wand() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples");
+    let entries = fs::read_dir(&folder).unwrap_or_else(|error| {
+        panic!("{}: {error}; put full-size photos there", folder.display())
+    });
+    let mut paths: Vec<PathBuf> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| ImageFormat::from_path(path).is_some())
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "{} has no photo", folder.display());
+    let kept = tempfile::Builder::new()
+        .prefix("imangoe-wand-")
+        .tempdir()
+        .unwrap()
+        .keep();
+    for path in paths {
+        let source = timed(&path, "the wand's picture", || thumbnail(&path, WAND_MOST));
+        let picture = &source.image;
+        let full = (source.full_width, source.full_height);
+        let long = full.0.max(full.1);
+        let screen = (full.0 * 2560 / long, full.1 * 2560 / long);
+        let photo = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace('.', "-");
+        let clicks = [
+            ("middle", [0.5, 0.5]),
+            ("third", [1.0 / 3.0, 1.0 / 3.0]),
+            ("top", [0.5, 0.08]),
+        ];
+        for (name, at) in clicks {
+            for (tolerance, contiguous) in [(10.0, true), (30.0, true), (30.0, false)] {
+                let started = Instant::now();
+                let picked = wand(picture, at, tolerance, contiguous).unwrap();
+                let picking = started.elapsed();
+                let area = Area {
+                    shapes: vec![(Op::Add, picked)],
+                    feather: 0.0,
+                };
+                let started = Instant::now();
+                area.mask(full.0, full.1).unwrap();
+                let at_full = started.elapsed();
+                let started = Instant::now();
+                let shown = area.mask(screen.0, screen.1).unwrap();
+                let on_screen = started.elapsed();
+                let how = if contiguous { "" } else { " anywhere" };
+                eprintln!(
+                    "{}: the wand at the {name}, {tolerance}{how}, picked {:.1}% in {:.0} ms, \
+                     drawn at the full size in {:.0} ms and {}x{} in {:.1} ms",
+                    path.display(),
+                    shown.share_of(screen) * 100.0,
+                    picking.as_secs_f64() * 1000.0,
+                    at_full.as_secs_f64() * 1000.0,
+                    screen.0,
+                    screen.1,
+                    on_screen.as_secs_f64() * 1000.0,
+                );
+                let (width, height) = picture.dimensions();
+                let coverage = area.mask(width, height).unwrap();
+                let tinted = RgbImage::from_fn(width, height, |x, y| {
+                    let [red, green, blue, _] = picture.get_pixel(x, y).0;
+                    let covered = coverage.at(x, y);
+                    let tint = |level: u8, to: f32| {
+                        (f32::from(level) + (to - f32::from(level)) * covered * 0.6).round() as u8
+                    };
+                    Rgb([tint(red, 255.0), tint(green, 0.0), tint(blue, 0.0)])
+                });
+                let all = if contiguous { "" } else { "-anywhere" };
+                let file = format!("{photo}-{name}-{tolerance}{all}.jpg");
+                keep_jpeg(&tinted, &kept.join(file));
+            }
+        }
+    }
+    eprintln!("What the wand picked is in {}", kept.display());
 }
 
 /// A lasso round an ellipse in a photo `size`, with its middle at `middle`, parts of the photo's
