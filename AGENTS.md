@@ -490,6 +490,44 @@ For the explorer, `core` also has:
   transparency and the colors under it aren't to show. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
+- `crates/core/src/retouch.rs` and `retouch/`: retouching, which nothing in
+  the app uses yet (the plan "Retouch tools in edit mode" in the project's
+  knowledge). So far the content-aware fill, `retouch/fill.rs`: a hole in a
+  picture filled from the pixels around it, as removing something does.
+  `Mask` is a hole in a picture (its rectangle and pixels, `trimmed`,
+  `thickness`), `window` the part of the picture its sources are taken from
+  (1.5 times its thickness around it, at least 128 pixels), `Region::of` that
+  part of a `FullPixels` as an `Image` of `f32` samples, 0 to 255 with a
+  16-bit picture's fractions, alpha too where the window isn't opaque, and
+  `put` the filled hole back at the picture's precision. The `Fill` trait is
+  how a fill is asked for, with a seed, a Cancel and a callback told of each
+  size (`Level`: `halvings`, `size`, and `picture`, made on asking), so an AI
+  model could fill instead. The fill built in, `PatchMatch` (Wexler,
+  Shechtman and Irani 2007, with Barnes and others' PatchMatch 2009), copies
+  7×7 patches from the window into the hole: it halves the window until the
+  hole reaches at most 7 pixels in from its edge (`START_REACH`) or its
+  shorter side would be under 48, starts the hole there by peeling it ring by
+  ring, each pixel taking the middle of the source most like its patch where
+  that's known (`peel`), then at each size takes rounds of PatchMatch sweeps
+  (`fill/search.rs`) and votes, each pixel the weighted mean of the patches
+  over it (weights by how alike, against the cost three in four are within,
+  and Wexler's 1.3 a pixel nearer the edge, `NEARER`). The matches of one size
+  start the next (`upsample`, the nearest source where the doubled one isn't
+  one). The smaller sizes compare a texture too, two samples after the colors
+  (`texture_of`, Newson and others 2017: how much the lightness changes from
+  pixel to pixel at the full size, times `TEXTURE`), so a busy part isn't
+  filled from a smooth one a blurred start is more like; the full size
+  compares colors alone. The picture a size gives (`finish`) takes each pixel
+  of the hole from the best patch over it, which keeps the grain, then evens
+  out the light where it meets the rest (`fill/blend.rs`): the difference
+  between the picture and what the patches say around the hole's edge,
+  differences over 16 levels taken as something not carried on and damped by
+  their square (`LIGHT`), spread across the hole by Laplace's equation, solved
+  by multigrid on the rows where the hole is. The fill is the same, byte for
+  byte, on any number of threads: random numbers come from the seed
+  (`Random`, `mix`), and sweeps run in bands of 16 rows of targets
+  (`BAND_ROWS`), each reading the rows beside it as they were before the
+  sweep.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, sorted there in
@@ -2865,6 +2903,23 @@ entries stay until trimmed; say so, or clean up only what the check added.
   coarse, and Save as JPEG; a JPEG saved
   unedited has to look like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
+- The content-aware fill: `retouch/fill.rs` tests it on synthetic pictures
+  (a flat color comes out exactly, stripes carry on, a gradient has no seam,
+  a hole at the edge fills, the same bytes on 1 and 16 threads and every
+  time, Cancel stops it, the sizes come from the smallest), and
+  `fill/blend.rs` the blend and its multigrid. The ignored
+  `fills_holes_in_the_sample_photos` in `real_photos.rs` fills holes in each
+  photo in `samples/`: an ellipse in the middle, one about 1% of the photo a
+  third of the way in, a large one 20% of the long side across, a wire across
+  it, and the masks PNGs draw (white is the hole, named after the photo, as
+  `DSC00273-person.png`) in `samples/masks/` or the folder
+  `IMANGOE_FILL_MASKS` names. It times the size a 2560x1440 screen shows
+  first, its picture made, and the full size, on every core and on 8 threads,
+  which have to give the same fill, and keeps crops to look at in a folder it
+  prints: 100% before, with the hole tinted, after, what the screen shows
+  first, the whole photo after shrunk to 2560 pixels, and each size on the
+  way: `cargo test -p imangoe-core --release --test real_photos fills_holes
+  -- --ignored --nocapture`.
 - Color grading: `tests/fixtures/grade-reference.txt` holds what each
   built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
   prototype made them; the engine has to match within half a level, which is

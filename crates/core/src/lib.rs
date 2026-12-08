@@ -17,6 +17,7 @@ pub mod info;
 mod jpeg;
 mod metadata;
 mod parallel;
+pub mod retouch;
 pub mod shell;
 pub mod taskbar;
 pub mod thumbnail;
