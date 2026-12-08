@@ -157,6 +157,8 @@ gpui_kit::actions!(
         CancelCrop,
         /// Makes the crop taller than wide if it's wider, or the other way round.
         SwapCropOrientation,
+        /// Uncrops the photo, keeping how it's turned and mirrored.
+        FullPhoto,
         /// Turns the photo upright and uncrops it.
         ResetCrop,
         /// Opens the Lasso over the photo, opening the edit panel first if it isn't, or closes
@@ -374,6 +376,8 @@ pub struct Availability {
     pub cropping: bool,
     /// The edit turns, mirrors or crops the photo, so Reset Crop has something to do.
     pub cropped: bool,
+    /// The crop cuts part of the photo away, so Full Photo has something to do.
+    pub crop_cuts: bool,
     /// The Lasso is open.
     pub lasso: bool,
     /// The Brush is open.
@@ -956,6 +960,10 @@ fn every_command() -> Vec<Command> {
             .in_cropping()
             .menu(Tools, 2)
             .available_when(|available| available.cropping),
+        Command::new::<FullPhoto>("Full Photo")
+            .in_editing()
+            .menu(Tools, 2)
+            .available_when(|available| available.editing && available.crop_cuts),
         Command::new::<ResetCrop>("Reset Crop")
             .in_editing()
             .menu(Tools, 2)
@@ -2187,6 +2195,7 @@ mod tests {
                 "(Apply Crop)",
                 "(Cancel Crop)",
                 "(Swap Crop Orientation)",
+                "(Full Photo)",
                 "(Reset Crop)",
                 "---",
                 "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]",
@@ -2199,18 +2208,19 @@ mod tests {
             ["Crop", "Lasso", "Brush", "Wand", "Heal"]
         );
         assert_eq!(tools(&editing())[5..7], ["---", "Rotate Left"]);
-        assert_eq!(tools(&editing())[14], "(Reset Crop)");
+        assert_eq!(tools(&editing())[14..16], ["(Full Photo)", "(Reset Crop)"]);
         let cropping = Availability {
             cropping: true,
             ..editing()
         };
         assert_eq!(
-            tools(&cropping)[10..15],
+            tools(&cropping)[10..16],
             [
                 "---",
                 "Apply Crop",
                 "Cancel Crop",
                 "Swap Crop Orientation",
+                "(Full Photo)",
                 "Reset Crop"
             ]
         );
@@ -2235,7 +2245,13 @@ mod tests {
             edit_colors: false,
             ..editing()
         };
-        assert_eq!(tools(&cropped)[14], "Reset Crop");
+        assert_eq!(tools(&cropped)[14..16], ["(Full Photo)", "Reset Crop"]);
+        // Full Photo uncrops, keeping the turn: only while the crop cuts something away.
+        let cut = Availability {
+            crop_cuts: true,
+            ..cropped
+        };
+        assert_eq!(tools(&cut)[14], "Full Photo");
         // A crop alone is saved, but isn't a look.
         let file = items(&menus(&cropped), "File");
         assert_eq!(file[2..4], ["Save as JPEG…", "(Save as Look…)"]);
@@ -2272,7 +2288,7 @@ mod tests {
         };
         assert_eq!(tools(&lasso)[1], "✓ Lasso");
         assert_eq!(
-            tools(&lasso)[16],
+            tools(&lasso)[17],
             "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]"
         );
         let selected = Availability {
@@ -2316,14 +2332,14 @@ mod tests {
             ..editing()
         };
         assert_eq!(tools(&brush)[2], "✓ Brush");
-        assert_eq!(tools(&brush)[17], "Brush Size [Smaller, Larger]");
+        assert_eq!(tools(&brush)[18], "Brush Size [Smaller, Larger]");
         let heal = Availability {
             heal: true,
             ..editing()
         };
         assert_eq!(tools(&heal)[4], "✓ Heal");
-        assert_eq!(tools(&heal)[17], "Brush Size [Smaller, Larger]");
-        assert_eq!(tools(&editing())[17], "Brush Size [(Smaller), (Larger)]");
+        assert_eq!(tools(&heal)[18], "Brush Size [Smaller, Larger]");
+        assert_eq!(tools(&editing())[18], "Brush Size [(Smaller), (Larger)]");
 
         assert_eq!(command_of("b", VIEWER_CONTEXT), Some("Brush"));
         assert_eq!(command_of("j", VIEWER_CONTEXT), Some("Heal"));
@@ -2344,10 +2360,10 @@ mod tests {
         assert_eq!(tools(&wand)[2..5], ["Brush", "✓ Wand", "Heal"]);
         // Its selection is the Lasso's; it has no brush.
         assert_eq!(
-            tools(&wand)[16],
+            tools(&wand)[17],
             "Selection [(Remove), (Blur), (Pixelate), (Adjust), ---, (Drop)]"
         );
-        assert_eq!(tools(&wand)[17], "Brush Size [(Smaller), (Larger)]");
+        assert_eq!(tools(&wand)[18], "Brush Size [(Smaller), (Larger)]");
 
         assert_eq!(command_of("w", VIEWER_CONTEXT), Some("Wand"));
         assert_eq!(tooltip("Wand"), "Wand (W)");

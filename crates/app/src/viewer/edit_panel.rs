@@ -711,6 +711,25 @@ impl EditPanel {
         }
     }
 
+    /// Uncrops the photo, keeping how it's turned and mirrored, as Full Photo does. An aspect
+    /// ratio kept that the whole photo isn't of gives way to Original, kept from now on, as a pick
+    /// of it would be, so the crop tool keeps the whole photo as it opens or is dragged.
+    pub fn uncrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let geometry = self.state.geometry();
+        if geometry.crop.is_whole() {
+            return;
+        }
+        if let Some(size) = self.photo_size {
+            let frame = geometry.turn.size(size);
+            if !AppSettings::get(cx).crop_aspect.fits_whole(frame) {
+                AppSettings::update(cx, |settings| settings.crop_aspect = Aspect::Original);
+            }
+        }
+        if self.state.uncrop() {
+            self.edited(window, cx);
+        }
+    }
+
     /// The crop in pixels of the frame it's chosen in, once the photo's size is known.
     fn crop_rect(&self) -> Option<crop::Framed> {
         let size = self.photo_size?;
@@ -1332,7 +1351,7 @@ impl EditPanel {
     }
 
     /// The crop's settings, while the crop tool is open: its aspect ratio, its orientation, the
-    /// photo's turns and mirrors, its size, and Reset, Cancel and Done.
+    /// photo's turns and mirrors, its size, Full photo and Reset, and Cancel and Done.
     fn render_crop(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let aspect = AppSettings::get(cx).crop_aspect;
@@ -1418,25 +1437,10 @@ impl EditPanel {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Crop"),
-                    )
-                    .child(
-                        Button::new("crop-reset")
-                            .icon(Lucide::RotateCcw)
-                            .ghost()
-                            .xsmall()
-                            .tooltip(commands::tooltip("Reset Crop"))
-                            .disabled(geometry.is_identity())
-                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
-                                panel.reset_geometry(window, cx);
-                            })),
-                    ),
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Crop"),
             )
             .child(aspects)
             .child(
@@ -1477,27 +1481,61 @@ impl EditPanel {
             )
             .child(
                 h_flex()
-                    .justify_end()
+                    .flex_wrap()
+                    .justify_between()
                     .gap_2()
+                    // Back to the whole photo, turned as it is, or upright and unmirrored too.
                     .child(
-                        Button::new("crop-cancel")
-                            .label("Cancel")
-                            .ghost()
-                            .small()
-                            .tooltip(commands::tooltip("Cancel Crop"))
-                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
-                                panel.cancel_crop(window, cx);
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("crop-full")
+                                    .icon(Lucide::Maximize)
+                                    .label("Full photo")
+                                    .outline()
+                                    .small()
+                                    .tooltip("The whole photo, turned as it is")
+                                    .disabled(geometry.crop.is_whole())
+                                    .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                        panel.uncrop(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("crop-reset")
+                                    .icon(Lucide::RotateCcw)
+                                    .label("Reset")
+                                    .outline()
+                                    .small()
+                                    .tooltip("The whole photo, upright and unmirrored")
+                                    .disabled(geometry.is_identity())
+                                    .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                        panel.reset_geometry(window, cx);
+                                    })),
+                            ),
                     )
                     .child(
-                        Button::new("crop-done")
-                            .label("Done")
-                            .primary()
-                            .small()
-                            .tooltip(commands::tooltip("Apply Crop"))
-                            .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
-                                panel.apply_crop(window, cx);
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("crop-cancel")
+                                    .label("Cancel")
+                                    .ghost()
+                                    .small()
+                                    .tooltip(commands::tooltip("Cancel Crop"))
+                                    .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                        panel.cancel_crop(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("crop-done")
+                                    .label("Done")
+                                    .primary()
+                                    .small()
+                                    .tooltip(commands::tooltip("Apply Crop"))
+                                    .on_click(cx.listener(|panel, _: &ClickEvent, window, cx| {
+                                        panel.apply_crop(window, cx);
+                                    })),
+                            ),
                     ),
             )
     }

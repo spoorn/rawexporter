@@ -111,6 +111,14 @@ impl Aspect {
         };
         Some(if portrait { short / long } else { long / short })
     }
+
+    /// Whether the whole of a frame `frame` keeps it: Free and Original always do, and another
+    /// where the frame is of its shape, to within a pixel.
+    pub fn fits_whole(self, frame: (u32, u32)) -> bool {
+        let portrait = frame.1 > frame.0;
+        self.ratio(frame, portrait)
+            .is_none_or(|ratio| (ratio * f64::from(frame.1) - f64::from(frame.0)).abs() < 1.0)
+    }
 }
 
 /// The largest number an exact ratio of whole pixels is kept with: a crop keeps one of 16:9 a
@@ -672,6 +680,24 @@ mod tests {
         );
         assert_eq!(Aspect::Free.ratio((300, 200), false), None);
         assert_eq!(Aspect::FourByThree.ratio((300, 200), true), Some(0.75));
+    }
+
+    #[test]
+    fn says_whether_the_whole_photo_is_of_its_shape() {
+        // An a6700's photo is 3:2, either way up; Free and Original fit any.
+        for frame in [(6192, 4128), (4128, 6192)] {
+            assert!(Aspect::ThreeByTwo.fits_whole(frame));
+            assert!(Aspect::Free.fits_whole(frame));
+            assert!(Aspect::Original.fits_whole(frame));
+            assert!(!Aspect::SixteenByNine.fits_whole(frame));
+            assert!(!Aspect::Square.fits_whole(frame));
+        }
+        // To within a pixel: 7:5 of 501 high is 701.4 wide, which whole pixels can't be.
+        assert!(Aspect::SixteenByNine.fits_whole((1920, 1080)));
+        assert!(!Aspect::SixteenByNine.fits_whole((1919, 1080)));
+        assert!(Aspect::SevenByFive.fits_whole((701, 501)));
+        assert!(!Aspect::SevenByFive.fits_whole((703, 501)));
+        assert!(Aspect::Square.fits_whole((500, 500)));
     }
 
     #[test]

@@ -105,12 +105,13 @@ use crate::commands::{
     self, ActualSize, AdjustSelection, ApplyCrop, Availability, BlurSelection, CancelCrop,
     ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto,
     DeletePhoto, DoneEditing, DropSelection, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
-    FitToWindow, FlipHorizontal, FlipVertical, LargerBrush, LastPhoto, MoveTo, NextPhoto,
-    PixelateSelection, PreviousPhoto, Redo, RemoveSelection, Rename, ResetCrop, ResetEdit,
-    RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks, ShowOriginal,
-    ShowPhotoDetails, ShowProperties, SmallerBrush, SwapCropOrientation, ToggleFullScreen,
-    ToggleSideBySide, ToggleStepByShot, Undo, UseBrush, UseHeal, UseLasso, UseWand, VIEWER_CONTEXT,
-    VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT, VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
+    FitToWindow, FlipHorizontal, FlipVertical, FullPhoto, LargerBrush, LastPhoto, MoveTo,
+    NextPhoto, PixelateSelection, PreviousPhoto, Redo, RemoveSelection, Rename, ResetCrop,
+    ResetEdit, RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks,
+    ShowOriginal, ShowPhotoDetails, ShowProperties, SmallerBrush, SwapCropOrientation,
+    ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, UseBrush, UseHeal, UseLasso,
+    UseWand, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT,
+    VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
 pub use crop::Aspect;
@@ -236,6 +237,8 @@ pub struct EditAvailability {
     pub cropping: bool,
     /// The edit turns, mirrors or crops the photo.
     pub cropped: bool,
+    /// The crop cuts part of the photo away.
+    pub crop_cuts: bool,
     /// The Lasso is open.
     pub lasso: bool,
     /// The Brush is open.
@@ -981,6 +984,7 @@ impl Viewer {
             colors: state.changes_colors(),
             cropping: state.is_cropping(),
             cropped: !state.geometry().is_identity(),
+            crop_cuts: !state.geometry().crop.is_whole(),
             lasso: state.retouch_tool() == Some(Tool::Lasso),
             brush: state.retouch_tool() == Some(Tool::Brush),
             wand: state.retouch_tool() == Some(Tool::Wand),
@@ -5151,6 +5155,9 @@ impl Render for Viewer {
             }))
             .on_action(cx.listener(|viewer, _: &SwapCropOrientation, window, cx| {
                 viewer.with_panel(|panel, _, cx| panel.swap_orientation(cx), window, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &FullPhoto, window, cx| {
+                viewer.with_panel(|panel, window, cx| panel.uncrop(window, cx), window, cx);
             }))
             .on_action(cx.listener(|viewer, _: &ResetCrop, window, cx| {
                 viewer.with_panel(

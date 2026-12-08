@@ -1297,6 +1297,7 @@ impl Browser {
                 edit_colors: edit.is_some_and(|edit| edit.colors),
                 cropping: edit.is_some_and(|edit| edit.cropping),
                 cropped: edit.is_some_and(|edit| edit.cropped),
+                crop_cuts: edit.is_some_and(|edit| edit.crop_cuts),
                 lasso: edit.is_some_and(|edit| edit.lasso),
                 brush: edit.is_some_and(|edit| edit.brush),
                 wand: edit.is_some_and(|edit| edit.wand),
@@ -2036,8 +2037,8 @@ mod tests {
     use super::undo_stack::Direction;
     use super::{Browser, ThumbnailShape};
     use crate::commands::{
-        self, CopyTo, FlipVertical, OpenSettings, PinToTaskbar, Redo, ShowDetails, ShowShortcuts,
-        SortBySize, SortDescending, SquareThumbnails, ThreeByTwoThumbnails, Undo,
+        self, CopyTo, FlipVertical, FullPhoto, OpenSettings, PinToTaskbar, Redo, ShowDetails,
+        ShowShortcuts, SortBySize, SortDescending, SquareThumbnails, ThreeByTwoThumbnails, Undo,
     };
     use crate::delete::tests::TestBin;
     use crate::dialogs;
@@ -9812,6 +9813,57 @@ mod tests {
         assert_eq!(drawn(&browser, cx).id, original.id);
         assert_eq!(label("viewer-dimensions", window, cx), "1200 × 800");
         assert_eq!(menu("Edit", cx)[1], "Redo Crop");
+    }
+
+    #[gpui_kit::test]
+    fn full_photo_uncrops_keeping_the_turn_and_a_ratio_the_photo_isnt_gives_way(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("a.png"), 1200, 800);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        // Kept at 16:9, which the 3:2 photo isn't: it starts cropped to it, then turns.
+        cx.update(|cx| {
+            AppSettings::update(cx, |settings| settings.crop_aspect = Aspect::SixteenByNine);
+        });
+        act(window, cx, |window, cx| window.press("c", cx));
+        act(window, cx, |window, cx| window.press("ctrl-]", cx));
+        let turn = geometry(&browser, cx).turn;
+        assert!(!geometry(&browser, cx).crop.is_whole());
+
+        act(window, cx, |window, cx| window.click("crop-full", cx));
+
+        let uncropped = geometry(&browser, cx);
+        assert!(uncropped.crop.is_whole());
+        assert_eq!(uncropped.turn, turn, "turned still");
+        assert_eq!(says("crop-size", window, cx), "800 × 1200 px");
+        assert_eq!(
+            cx.read(|cx| AppSettings::get(cx).crop_aspect),
+            Aspect::Original,
+            "so a drag keeps the whole photo's shape"
+        );
+        // Cancel takes it back, with the turn.
+        act(window, cx, |window, cx| window.click("crop-cancel", cx));
+        assert!(geometry(&browser, cx).is_identity());
+
+        // Outside the tool, Tools > Full Photo is a step of its own.
+        assert!(menu("Tools", cx).contains(&"(Full Photo)".to_owned()));
+        act(window, cx, |window, cx| window.press("c", cx));
+        let whole = crops_on_screen(&browser, cx)[0];
+        let corner = point(whole.right() - px(1.), whole.bottom() - px(1.));
+        drag_between(corner, whole.center(), window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(!geometry(&browser, cx).crop.is_whole());
+        assert!(menu("Tools", cx).contains(&"Full Photo".to_owned()));
+        act(window, cx, |window, cx| {
+            window.dispatch_action(Box::new(FullPhoto), cx)
+        });
+        assert!(geometry(&browser, cx).crop.is_whole());
+        assert_eq!(menu("Edit", cx)[0], "Undo Full Photo");
+        assert!(menu("Tools", cx).contains(&"(Full Photo)".to_owned()));
     }
 
     #[gpui_kit::test]

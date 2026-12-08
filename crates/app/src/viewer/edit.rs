@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use imangoe_core::geometry::Geometry;
+use imangoe_core::geometry::{Crop, Geometry};
 use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
 use imangoe_core::retouch::{Area, Kind, Retouch};
 
@@ -1137,6 +1137,8 @@ enum Changed {
     ResetSection(PanelSection),
     /// Reset Crop turned the photo upright and uncropped it.
     ResetCrop,
+    /// Full Photo uncropped it, keeping how it's turned and mirrored.
+    FullPhoto,
     /// Several things at once, as Previous moves them.
     Several,
 }
@@ -1211,6 +1213,7 @@ impl Changed {
             Self::Reset => "Undo Reset",
             Self::ResetSection(section) => section.reset_labels().0,
             Self::ResetCrop => "Undo Reset Crop",
+            Self::FullPhoto => "Undo Full Photo",
             Self::Several => "Undo Edit",
         }
     }
@@ -1227,6 +1230,7 @@ impl Changed {
             Self::Reset => "Redo Reset",
             Self::ResetSection(section) => section.reset_labels().1,
             Self::ResetCrop => "Redo Reset Crop",
+            Self::FullPhoto => "Redo Full Photo",
             Self::Several => "Redo Edit",
         }
     }
@@ -1694,6 +1698,27 @@ impl EditState {
         self.now.geometry = Geometry::default();
         self.changed();
         self.push(Changed::ResetCrop);
+        true
+    }
+
+    /// Uncrops the photo, keeping how it's turned and mirrored, as Full Photo does: while the
+    /// crop tool is open, part of its step; otherwise a step of its own, `Undo Full Photo`. Says
+    /// whether anything changed.
+    pub fn uncrop(&mut self) -> bool {
+        if self.now.geometry.crop.is_whole() {
+            return false;
+        }
+        let whole = Geometry {
+            crop: Crop::WHOLE,
+            ..self.now.geometry
+        };
+        if self.is_cropping() {
+            return self.set_geometry(whole);
+        }
+        self.commit();
+        self.now.geometry = whole;
+        self.changed();
+        self.push(Changed::FullPhoto);
         true
     }
 
@@ -3202,6 +3227,40 @@ mod tests {
         assert!(!state.reset_geometry(), "nothing to reset");
         state.undo();
         assert!(state.geometry().turn.is_mirrored());
+    }
+
+    #[test]
+    fn full_photo_uncrops_keeping_the_turn_a_step_of_its_own_or_of_the_tools() {
+        let mut state = EditState::default();
+        state.rotate(true);
+        state.flip(true);
+        let turn = state.geometry().turn;
+        state.set_geometry(left_half(state.geometry()));
+        state.commit();
+
+        // Outside the tool, a step of its own.
+        assert!(state.uncrop());
+        assert!(state.geometry().crop.is_whole());
+        assert_eq!(state.geometry().turn, turn, "turned and mirrored still");
+        assert_eq!(state.undo_label(), Some("Undo Full Photo"));
+        assert!(!state.uncrop(), "nothing left to uncrop");
+        state.undo();
+        assert!(!state.geometry().crop.is_whole());
+        assert_eq!(state.redo_label(), Some("Redo Full Photo"));
+
+        // In the tool, part of its step, which Cancel takes back.
+        let cropped = state.geometry();
+        state.start_crop();
+        assert!(state.uncrop());
+        assert!(state.geometry().crop.is_whole());
+        assert!(state.cancel_crop());
+        assert_eq!(state.geometry(), cropped);
+        // Applied, the tool's step is named for what changed.
+        state.start_crop();
+        state.uncrop();
+        state.apply_crop();
+        assert_eq!(state.undo_label(), Some("Undo Crop"));
+        assert_eq!(state.geometry().turn, turn);
     }
 
     #[test]

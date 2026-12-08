@@ -911,7 +911,8 @@ in `crates/app/src/viewer/`:
   it, which Previous carries. The crop tool is a `Tool` the state has open:
   `start_crop` commits what's pending, keeps the history as it is
   (`opened_with`) and opens it; what's done in it stays uncommitted, as a
-  slider being dragged (`set_geometry`, `rotate`, `flip`, `reset_geometry`),
+  slider being dragged (`set_geometry`, `rotate`, `flip`, `reset_geometry`,
+  `uncrop`, which keeps the turn),
   and the colors wait meanwhile (`colors_wait`): `set`, `commit`, a look
   picked or tried, a reset and every other change of the colors do nothing,
   while Undo still takes what the tool did as a step (`take_step`).
@@ -919,7 +920,8 @@ in `crates/app/src/viewer/`:
   Crop`, `Undo Rotate`, `Undo Flip`), and `cancel_crop` puts back the edit
   and its history as the tool found them, Redo's too, whatever Undo and Redo
   went through meanwhile. Outside the tool, each of those is a step of its
-  own, `reset_geometry` `Undo Reset Crop`. `showing` says what the edit
+  own, `reset_geometry` `Undo Reset Crop` and `uncrop` `Undo Full Photo`.
+  `showing` says what the edit
   shows now (`Showing`): the colors' own version (`colors_version`, which
   goes up only when the colors shown change, as `colors_of` tells, so a crop
   dragged grades nothing again), whether it's graded, whether the vignette
@@ -995,7 +997,9 @@ in `crates/app/src/viewer/`:
   way along an axis with no room that way for the least crop, as from the
   margin beside the photo (`dragged`, giving the point that stays put); an
   aspect picked (`with_ratio`: as large, around the same middle, inside the
-  frame) and the orientation swapped (`swapped`); and the crop put on whole
+  frame) and the orientation swapped (`swapped`); whether the whole frame
+  is of an aspect, to within a pixel (`Aspect::fits_whole`); and the crop put
+  on whole
   pixels (`snapped`), a ratio of whole numbers kept exactly where the frame
   has room for its steps; a move is snapped without one, keeping its size.
 - `selection.rs`: the retouch tools' selection, UI-free and unit-tested
@@ -1058,8 +1062,11 @@ in `crates/app/src/viewer/`:
   for each `Aspect` (`pick_aspect`, kept in the settings), the orientation
   (`crop-landscape`, `crop-portrait`, `swap_orientation`), the turns and
   mirrors (`crop-rotate-left`, `crop-rotate-right`, `crop-flip-horizontal`,
-  `crop-flip-vertical`), the frame's size (`crop-size`), Reset
-  (`crop-reset`), Cancel (`crop-cancel`) and Done (`crop-done`); the rest is
+  `crop-flip-vertical`), the frame's size (`crop-size`), Full photo
+  (`crop-full`, `uncrop`: the whole photo, turned as it is, an aspect ratio
+  kept that the whole photo isn't of, `Aspect::fits_whole`, giving way to
+  Original, kept in the settings), Reset (`crop-reset`, upright and
+  unmirrored too), Cancel (`crop-cancel`) and Done (`crop-done`); the rest is
   dimmed under a div that occludes it (`edit-panel-waits`), its sliders
   turned off, so Tab passes them and the keys of one that had the keyboard
   move nothing, and Show Original and Reset Edit wait. A photo not cropped
@@ -1408,8 +1415,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   Wand (W, `UseWand`) and Heal (J, `UseHeal`), the same, Rotate Left and
   Right (Ctrl+[ and Ctrl+]),
   Flip
-  Horizontal and Vertical, Apply Crop, Cancel Crop, Swap Crop Orientation (X)
-  and Reset Crop, a Selection submenu of Remove, Blur, Pixelate, Adjust and
+  Horizontal and Vertical, Apply Crop, Cancel Crop, Swap Crop Orientation
+  (X), Full Photo (`FullPhoto`, while the crop cuts part of the photo away,
+  `Availability::crop_cuts`) and Reset Crop, a Selection submenu of Remove,
+  Blur, Pixelate, Adjust and
   Drop (`RemoveSelection`, `BlurSelection`, `PixelateSelection`,
   `AdjustSelection`, `DropSelection`), and a Brush Size submenu of Smaller
   (`[`, `SmallerBrush`) and Larger (`]`, `LargerBrush`), in `Retouching`;
@@ -2676,7 +2685,12 @@ mean rewriting `crates/app`.
   picture staying on screen until one of the new frame is made; the zoom,
   the status bar, the looks' thumbnails and the histogram of Curves go by the
   crop. Rotate and Flip work outside the tool too, a step each, and Reset
-  Crop puts the photo back upright and uncropped. A crop or a turn alone is
+  Crop puts the photo back upright and uncropped. Full photo, in the panel
+  (`crop-full`) or the Tools menu, uncrops it, keeping how it's turned and
+  mirrored: in the tool part of its step, which Cancel takes back, and
+  outside it a step of its own, `Undo Full Photo`; an aspect ratio kept that
+  the whole photo isn't of, as 16:9 for a 3:2 photo, gives way to Original,
+  kept for next time. A crop or a turn alone is
   an edit to save, but no look: Save as Look… waits for colors, and Previous
   carries the colors alone. Editing the whole shot, every format is cropped
   alike, by the same parts of it.

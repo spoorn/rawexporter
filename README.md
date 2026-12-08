@@ -148,8 +148,11 @@ taking no keys, the zoom stays at Fit, and the vignette hides, as it's
 measured from the crop. Once applied, the photo shows cropped, the status
 bar says its size, as `4128 × 2752 of 6192 × 4128`, and Ctrl+Z takes back what
 the tool did in one step, named for it: Undo Crop, Undo Rotate or Undo Flip.
-Rotate and flip work from the Tools menu outside the tool too, and Tools >
-Reset Crop puts the photo back upright and uncropped. Editing the whole shot,
+Rotate and flip work from the Tools menu outside the tool too. Full photo, in
+the tool or the Tools menu, goes back to the whole photo, keeping how it's
+turned; a ratio the whole photo isn't of, such as 16:9 for a 3:2 photo, gives
+way to Original. Reset, in the tool, or Tools > Reset Crop puts the photo back
+upright and uncropped too. Editing the whole shot,
 every format is cropped alike. The crop is saved with the edit, but a look
 saved doesn't keep it, nor does Previous: it stays with the photo it was made
 for.
