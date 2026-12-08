@@ -12,7 +12,9 @@ Thumbnails show for all four formats, HIF included, and the Details list shows
 each photo's dimensions and the date it was taken. A camera card shows up in
 the folder tree when it's put in. A photo opens in a viewer that zooms, shows
 the formats of a shot side by side, and changes the photo's colors in an edit
-panel, with looks and sliders, saving the result as a new JPEG.
+panel, with looks and sliders, crops it, and retouches it: removing what
+shouldn't be there, blurring or pixelating it, or brightening part of it,
+saving the result as a new JPEG.
 
 The folder tree lists each folder's folders and then all its files, as a file
 explorer does, not only photos; the thumbnails and Details list show photos
@@ -72,7 +74,7 @@ a delete the next photo shows, and the viewer closes once no photo is left.
 E, or the sliders button on the viewer's toolbar, opens the edit panel beside
 the photo, to change its colors: darker, warmer, greener, or another mood
 altogether, and the looks in a strip under the photo. A rail of tools on the
-photo's left has Crop, below. Pick a look from 38, in
+photo's left has Crop and the retouch tools, below. Pick a look from 38, in
 groups such as Everyday, Cinematic, Moody, Film, Black & white and Duotone, each
 shown as a thumbnail of your photo; rest the pointer on one and the photo shows
 it until the pointer moves off, and click to keep it. The mouse wheel scrolls
@@ -152,6 +154,59 @@ every format is cropped alike. The crop is saved with the edit, but a look
 saved doesn't keep it, nor does Previous: it stays with the photo it was made
 for.
 
+To retouch part of the photo, the rail has four more tools after Crop, each
+also in the Tools menu, with a key of its own. The key works from the viewer
+too, opening the edit panel first, and pressed again closes the tool:
+
+- Lasso (Q): draw round what to retouch.
+- Brush (B): paint over it, with a round brush whose circle follows the
+  pointer. `[` and `]` make it smaller and larger, as its Size in the panel
+  does.
+- Wand (W): click a color, and the part of the photo of that color around the
+  click is selected, or with Contiguous unticked, every part of the photo of
+  that color. Tolerance says how far from the color clicked the colors taken
+  may be.
+- Heal (J): click a dust spot or a blemish, or paint over a line, and it's
+  taken out at once, filled from around it, the brush as large as its Size.
+
+Shift adds to what's selected and Alt takes away from it, with the Lasso and
+the Wand; the Brush always adds, and takes away with Alt. A bar beside the
+selection says what to do with it:
+
+- Remove takes out what's there and fills it from the pixels around it, with a
+  content-aware fill built into the app. It shimmers while it's filled: a
+  rough fill shows in a moment, then the full one, in a second or a few for a
+  large area. Fill again, in the panel, fills it another way. Removing more
+  than about 15% of the photo works, slowly, and comes out better in parts.
+  Enter removes what's selected too.
+- Blur blurs it, by its Amount.
+- Pixelate makes it blocks of one color, by their Size.
+- Adjust gives it Light & Color of its own, from Exposure to Saturation, on
+  top of the edit's, to brighten a face or deepen a sky.
+
+The panel's Feather softens the edge of the next retouch. The retouches are
+listed in the panel in the order they were made: click one to change its
+settings and its own Feather, rest the pointer on it to see its area on the
+photo, and use its trash button to delete it. Each retouch, and each change
+to one, is a step of the edit that Ctrl+Z takes back, as Undo Remove or Undo
+Blur Amount. Esc drops what's selected; pressed again, it closes the tool,
+then leaves edit mode. Unlike Crop, the rest of the panel, the looks and the
+zoom stay in use while a tool is open; hold Space and drag, or drag with the
+middle button, to move a zoomed photo. Crop, or another retouch tool, drops a
+selection not acted on.
+
+Retouches are part of the edit. They show at any zoom and in any crop or
+turn: they're made before the crop and the turn, so changing those never makes
+them again. The JPEG saved, and Copy, have them at full size, and a fill not
+finished yet is finished for them. Editing the whole shot, each format gets
+the same retouches, each filled from its own pixels. Show Original hides them,
+and Reset Edit clears them. Previous and saved looks leave them out, as
+they're of one photo, and the looks' thumbnails don't show them yet.
+
+Blurring or pixelating hides less than it seems: text under a light blur or
+small blocks, such as a number plate or a name, can sometimes be read back. To
+hide text for good, remove it, or pixelate it with large blocks.
+
 The photo itself never changes. Save as JPEG… (Ctrl+S) saves the edit as a new
 JPEG, named as `DSC01234 edit.jpg` unless you type another name, in the folder
 under Save in: beside the photo the first time, then wherever you last saved.
@@ -162,10 +217,10 @@ save there, such as a name already taken. On a network drive that's slow to
 answer, it says it's still looking at the folder, and Save waits for it. A
 folder in the photo's is remembered by its name, so the next shoot's edits go
 to its own `Edits`; any other is remembered as it is, while it's there. The
-JPEG is the photo at full size, turned and cropped as you chose, at quality 95
-with every colour detail kept, with its camera details, but for where the
-camera found the subject once the photo is turned or cropped, and never over a
-file that's there. A HIF's edit is worked out
+JPEG is the photo at full size, retouched, turned and cropped as you chose, at
+quality 95 with every colour detail kept, with its camera details, but for
+where the camera found the subject once the photo is turned or cropped, and
+never over a file that's there. A HIF's edit is worked out
 from all 10 bits the camera recorded, so skies and shadows pushed hard stay
 smooth rather than banding. A JPEG's or PNG's colour profile goes with its
 edit. A PNG's transparent parts come out white. Ctrl+Z after editing

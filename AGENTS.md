@@ -17,10 +17,12 @@ Scope for now:
   these files only; the folder tree shows every file, as a file explorer does.
 - ARW displays the camera's embedded JPEG, and edit mode grades that JPEG. No
   RAW development (demosaicing).
-- Edits are color grading, and turning a quarter at a time, mirroring and
-  cropping, in the viewer's edit mode, saved as new JPEGs; the photo never
-  changes. Not yet: retouching, straightening by any angle, keeping an edit
-  with its photo, or a catalog database.
+- Edits are color grading, turning a quarter at a time, mirroring and
+  cropping, and retouching: removing part of the photo, filled from around
+  it, blurring or pixelating it, or giving it Light & Color of its own, in the
+  viewer's edit mode, saved as new JPEGs; the photo never changes. Not yet:
+  straightening by any angle, selecting the subject or sky by a model, keeping
+  an edit with its photo, or a catalog database.
 
 ## Current state
 
@@ -95,7 +97,13 @@ from the viewer too): the photo shows whole and turned, with the crop over it
 to drag by its handles, move or draw anew, keeping an aspect ratio picked in
 the panel, which also turns and mirrors the photo; Enter applies it and Esc
 takes it back. Rotate and Flip work outside the tool too, and the JPEG saved
-is turned and cropped as the photo shows.
+is turned and cropped as the photo shows. The rail and the Tools menu have
+the retouch tools too: the Lasso (Q), the Brush (B) and the Wand (W) select
+part of the photo, which a bar beside the selection removes, filled from
+around it by a content-aware fill of the app's own, blurs, pixelates or gives
+Light & Color of its own, and Heal (J) takes out a spot or a stroke at once.
+Each retouch is a step of the edit, listed in the panel with its settings,
+and shows at any zoom, in any crop, and in the JPEG saved.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
 side, and saves a JPEG of each; a cell's right-click menu edits that format.
 
@@ -1896,10 +1904,12 @@ mean rewriting `crates/app`.
   greyed-out photo commands show no key, and the other way round.
 - A key context can hold several names: the viewer's element is `Viewer
   Editing` while editing, and bindings for `Editing` match it as well as
-  those for `Viewer`. At the same depth the binding added last wins
+  those for `Viewer`; with a tool open it's `Viewer Editing Cropping` or
+  `Viewer Editing Retouching`. At the same depth the binding added last wins
   (`Keymap::bindings_for_input` sorts by depth, then by place), and the menu
   shows a key only where it isn't shadowed, so Close Photo shows no Esc while
-  editing.
+  editing, and Drop Selection takes Esc from Done Editing while a retouch
+  tool is open.
 - An action handler that calls `cx.propagate()` lets the key go on: to the
   next binding, then to the `on_key_down` listeners, as a focused `Slider`'s,
   which moves it a step. The viewer's stepping does that while editing.
@@ -2670,6 +2680,61 @@ mean rewriting `crates/app`.
   an edit to save, but no look: Save as Look… waits for colors, and Previous
   carries the colors alone. Editing the whole shot, every format is cropped
   alike, by the same parts of it.
+- Retouch tools: Q, B, W and J, the rail's buttons after Crop, or Tools >
+  Lasso, Brush, Wand and Heal open the Lasso, the Brush, the Wand and Heal,
+  from the viewer opening edit mode first, applying a crop being chosen and
+  dropping a selection made with another tool; the tool's key or button again
+  closes it. The photo shows as edited, turned and cropped, and unlike with
+  the crop, the rest of the panel, the looks strip, zooming and Show Original
+  stay in use. Under the panel's header are the tool's name and what it does,
+  the brush's Size for the Brush and Heal (1 to 100 from 20, a radius by its
+  square up to 10% of the photo's long side, `[` and `]` a step of 15%), the
+  Wand's Tolerance (0 to 100 from 20, colors up to 0.5 apart in OKLab at 100)
+  and Contiguous (ticked), and Feather (0 to 100 from 10, a σ up to 1% of the
+  long side), for the next retouch. Over the photo the pointer is a
+  crosshair. A press with the Lasso draws round what to select, a click or a
+  lasso less than 4 pixels either way selecting nothing; the Brush paints, its
+  circle following the pointer, a click a dot; the Wand selects the pixels like
+  the one clicked, those reached from it across their sides, or with
+  Contiguous unticked, every one in the photo, from a picture of the photo
+  2048 pixels long with the retouches before it, made ahead as the Wand
+  opens, a click beside the photo selecting nothing; Heal paints a stroke, or
+  with a click a round spot, taken out at once as it's let go. With the Lasso
+  and the Wand, Shift adds to the selection and Alt takes away from it, both
+  or neither making a new one; the Brush always adds, and takes away with
+  Alt. With Space held, or with the middle button, a drag pans; a
+  double-click with the Lasso and nothing selected zooms, as with no tool,
+  and the other tools take every click.
+- The selection, filled with the accent and its lassos outlined, has a bar
+  beside it, under it or over it, inside the pane: Remove (Enter), Blur,
+  Pixelate, Adjust and ✕, which make a retouch of it with the Feather, a step
+  of the edit's own, as `Undo Remove`, picked in the panel's list, or drop
+  it. Remove fills it from the pixels around it, widened a little to take its
+  soft edge, with the content-aware fill: the area shimmers until a fill as
+  sharp as Fit draws lands, then the full size's takes its place; a Remove of
+  more than 15% of the photo is made, and a notification says it fills
+  better in parts. Blur's Amount, from 40, reaches a σ up to 2% of the long
+  side; Pixelate's Size, from 20, makes blocks from 0.5% to 5% of it, on a
+  grid from the photo's top left; Adjust is a local adjustment, Light & Color
+  of its own, starting where they change nothing, after the edit's grades,
+  mixed in by its area. Esc lets go of a lasso being drawn, else drops the
+  selection and the wand's clicks waiting, else closes the tool, then leaves
+  edit mode. The panel lists the retouches in the order made, as `Remove`,
+  `Blur 40`, `Pixelate 20` or `Adjust`, each with a button that deletes it
+  (`Undo Delete Blur`); the one the pointer is on and the one picked show
+  their areas over the photo in white. Picked, a retouch shows its settings:
+  a Blur's Amount, a Pixelate's Size, a Remove's Fill again, from another
+  seed, or an adjustment's Light & Color, and its own Feather, each a step
+  once let go, as `Undo Blur Amount` or `Undo Adjust Exposure`.
+- Retouches are part of the edit, made on the whole photo, upright, before
+  it's turned, cropped and graded: they show at any zoom, while the crop is
+  chosen too, and in any crop and turn, which never makes them again, and in
+  the JPEG saved and the edit's Copy, at full size, a fill not landed yet
+  made then. Editing the whole shot, every format has the same areas, each
+  filled from its own pixels with the same seed. Show Original hides them,
+  and Reset Edit clears them; Previous and Save as Look… leave them out, and
+  a look picked or tried keeps them. Leaving edit mode, or deleting a Remove,
+  stops its fill. The looks' thumbnails don't show them.
 - The formats of a shot in edit mode: Edit Photo edits one photo alone, the
   one open, or from a cell's right-click menu, side by side, the one in that
   cell, which becomes the photo open and is selected in the folder; the
@@ -2865,6 +2930,25 @@ mean rewriting `crates/app`.
   and `imir` (axis 0 swaps top and bottom, as libheif reads it) and ignores
   EXIF orientation, as the format says, so nothing turns twice. Whether the
   a6700 sets `irot` on a portrait shot still needs a portrait sample.
+- Retouches: each pixel of an edit goes from the photo, whole and upright,
+  through the retouches that change pixels in turn (Remove, Blur, Pixelate),
+  then the geometry's turn, mirror and crop, then the look and the panel's
+  grades, local adjustments mixed in by their areas, then the vignette and
+  grain, measured from the frame. So a fill takes from the photo as shot,
+  outside the crop too, grading after it leaves no seam, a slider, a crop or a
+  turn never fills again, and grain covers fills and blurs as it does the
+  rest. Areas are kept in the whole upright photo's coordinates, 0 to 1 across
+  and down, before the geometry, and a brush's radius and a feather as parts
+  of its long side, so an area is the same part of the photo at any size, in
+  any crop, and of every format of a shot. A Remove's patch is made once and
+  kept in `Patches` (256 MB), by the photo's file and what the retouches up to
+  it make of it, never by the geometry. The fill comes out the same, byte for
+  byte, on any number of threads and every time (its random numbers from its
+  seed, its sweeps in bands of rows of a fixed height), so a patch let go of
+  is made again the same, and a save makes a patch the screen hasn't yet as
+  the screen would have. On screen, retouches are made on a picture of the
+  whole photo at its size (`apply_scaled`), a Blur and a Pixelate as at the
+  full size, scaled, so the screen shows what's saved.
 - Thumbnails: prefer embedded previews to full decodes. Load visible cells
   first and cancel work for cells that scroll away.
   `core::thumbnail::thumbnail(path, max_side)` gives RGBA pixels, the right
@@ -2999,7 +3083,8 @@ These are original photos. Every action follows these rules:
   only if it's as the
   undo left it. A JPEG Save as JPEG made goes as a copy does, and comes back
   from the Recycle Bin on a redo.
-- An edit never changes the photo: Save as JPEG writes a new JPEG in the
+- An edit never changes the photo: its retouches are made on a picture of it
+  in memory, and Save as JPEG writes a new JPEG in the
   folder chosen, beside the photo at first (`grade::save_jpeg`), at a name
   nothing has, and fails rather than go over a file made meanwhile. A folder
   it makes for it (`fileops::make_folders`, each in turn, counting only those

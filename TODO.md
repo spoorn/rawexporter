@@ -259,6 +259,65 @@ What the crop tool left out, in `crates/app/src/viewer/crop.rs`,
   parts of each photo's frame, so the same part of a 3:2 ARW and of a 4:3 JPEG
   of the shot isn't the same ratio. An a6700's ARW and HIF are the same size.
 
+## The retouch tools, further
+
+What the retouch tools left out (their plan, "Retouch tools in edit mode", is
+in the project's knowledge), in `core::retouch`, `viewer/selection.rs`,
+`viewer/tools.rs` and `viewer.rs`:
+
+- Reshaping an area once it's made: a retouch's area can't be added to, taken
+  from or drawn again, only deleted and made anew.
+- Changing the order of the retouches, which are made in the order they were
+  added, and hiding one for a moment without deleting it.
+- Choosing where a Remove's fill takes from: it takes from a window round its
+  hole, 1.5 times the hole's thickness and at least 128 pixels
+  (`fill::window`). Photoshop's content-aware fill lets the user paint where
+  it may take from, or may not.
+- A polygon lasso, its sides straight from click to click.
+- Retouches in the looks strip's thumbnails, which are made of the photo as
+  edited, without them.
+- Telling the user when a fill fails, as when the photo can't be read: its
+  area stops shimmering, and nothing is filled. Nor is a click of the wand
+  told when its picture can't be made: it selects nothing.
+- A double-click on a local adjustment's slider, or its name, doesn't put it
+  back, as the panel's sliders do.
+- The Wand's Tolerance and Contiguous count for the next click: moving the
+  slider doesn't pick the last click again, as Lightroom's range masks follow
+  theirs.
+- The Wand compares colors with the pixel clicked alone; the mean of the few
+  round it would be steadier where there's noise. It picks from the photo's
+  own colors, with the retouches before it, not as they're graded.
+- What the wand picked of an area waiting for its fill shows in white, still,
+  where a lasso's or a stroke's area shimmers: GPUI draws a picture at one
+  opacity, as `Window::with_element_opacity` is private to it.
+- Showing a retouch's area as a mask, as Lightroom's O shows one in red,
+  rather than its outline, or for what the wand picked, a veil of white.
+
+## Selecting the subject or the sky
+
+The retouch tools select by hand, with a lasso, a brush or the wand. Lightroom
+and Photoshop also select the subject, the sky or the people in a photo with a
+click, through models trained for it.
+
+What's known:
+
+- A selection is shapes in the whole upright photo's coordinates, and
+  `retouch::Shape::Bitmap`, what the wand picks, holds any mask of a picture
+  of the photo as runs of its pixels: a model's mask can go into a selection,
+  and a retouch, as it is.
+- The retouch plan's step 10 tries two models for Remove, MI-GAN and LaMa,
+  through ONNX Runtime (`ort`) and through pure-Rust runtimes, tract and rten:
+  what it finds about running a model in the app, and shipping one, holds for
+  a model that selects too.
+
+Ways to do it:
+
+1. A model that finds the subject (salient object detection), one that finds
+   the sky (segmentation), or one that selects what's clicked (Segment
+   Anything), run on a picture of the photo in the background, its mask a
+   `Shape::Bitmap`, from Select Subject and Select Sky in the Tools menu's
+   Selection submenu. Their licenses and sizes need checking first.
+
 ## The colour profile of a HEIF file
 
 A JPEG's or PNG's ICC profile goes with its saved edit, but a HEIF file's
