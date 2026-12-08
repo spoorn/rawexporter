@@ -15,6 +15,7 @@ use image::{Frame, ImageBuffer, Rgba, RgbaImage, imageops};
 use imangoe_core::geometry::{Geometry, gather};
 use imangoe_core::grade::{ChannelOrder, Histogram, Lut, Pipeline, looks};
 use imangoe_core::info::image_info;
+use imangoe_core::retouch::{self, Patches, PhotoKey, Retouch};
 use imangoe_core::thumbnail::{preview, thumbnail};
 
 use super::state::{PictureSize, ViewerState};
@@ -212,6 +213,38 @@ pub fn graded(
         true,
         scale,
     )
+}
+
+/// A copy of `source`, a picture of the whole photo, upright, `full` at the photo's full size,
+/// with `retouches` made of it as they'd be at the full size, scaled: a Remove's patch as
+/// `patches` keeps it for `photo`, the photo's file, or nothing until one's made. Its pixels are
+/// BGRA, as the source's are.
+pub fn retouched(
+    source: &Picture,
+    full: (u32, u32),
+    retouches: &[Retouch],
+    patches: &Patches,
+    photo: &PhotoKey,
+) -> Option<Picture> {
+    let size = source.image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let mut pixels = source.image.as_bytes(0)?.to_vec();
+    let order = ChannelOrder::Bgra;
+    retouch::apply_scaled(
+        &mut pixels,
+        (width, height),
+        order,
+        full,
+        retouches,
+        patches,
+        photo,
+    );
+    let retouched = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
+    Some(Picture {
+        side: width.max(height),
+        image: Arc::new(RenderImage::new([Frame::new(retouched)])),
+    })
 }
 
 /// A copy of `source`, a picture of the whole photo, as an edit shows it, for the screen: the

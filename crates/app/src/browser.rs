@@ -2046,11 +2046,12 @@ mod tests {
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
     use crate::viewer::{
-        Adjustments, Aspect, Control, MAX_CURVE_SIDE, MixSetting, PanelSection, Picked, ROWS_FROM,
-        TintSetting, ToneRange, open_sections,
+        self, Adjustments, Aspect, Control, MAX_CURVE_SIDE, MixSetting, PanelSection, Picked,
+        ROWS_FROM, TintSetting, ToneRange, open_sections,
     };
     use imangoe_core::geometry::Geometry;
     use imangoe_core::grade::Band;
+    use imangoe_core::retouch;
 
     /// Sets up what the app sets up before its window opens. The settings are kept in memory, so
     /// the test never touches the real settings file.
@@ -10082,5 +10083,250 @@ mod tests {
         settle(window, cx);
         assert!(cropping(cx), "the job done, still cropping");
         assert_eq!(geometry(&browser, cx), turned);
+    }
+
+    /// Saves a grey picture `width` by `height` with a red square in its middle third, as a PNG
+    /// or a JPEG by its extension.
+    fn grey_with_red(path: &Path, width: u32, height: u32) {
+        RgbImage::from_fn(width, height, |x, y| {
+            let inside = (width / 3..2 * width / 3).contains(&x)
+                && (height / 3..2 * height / 3).contains(&y);
+            if inside {
+                Rgb([220, 30, 30])
+            } else {
+                Rgb([128, 128, 128])
+            }
+        })
+        .save(path)
+        .unwrap();
+    }
+
+    /// A lasso round the square [`grey_with_red`] draws, wider than it each way.
+    fn around_the_square() -> retouch::Area {
+        retouch::Area::lasso([[0.3, 0.3], [0.7, 0.3], [0.7, 0.7], [0.3, 0.7]])
+    }
+
+    /// Adds a Remove of `area` to the edit, through the edit panel, as the retouch tools will.
+    fn add_remove(
+        area: retouch::Area,
+        browser: &Entity<Browser>,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        let viewer = browser.read(cx).viewer.clone().expect("an open photo");
+        viewer.update(cx, |viewer, cx| {
+            let kind = retouch::Kind::Remove { seed: 1 };
+            viewer.change_edit(|state| state.add_retouch(kind, area).is_some(), window, cx);
+        });
+    }
+
+    /// The fills under way, each as its photo's file name and the number of its Remove.
+    fn fills_under_way(browser: &Entity<Browser>, cx: &gpui_kit::App) -> Vec<(String, u64)> {
+        let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+        viewer.read(cx).fills_under_way()
+    }
+
+    /// Whether any pixel of a picture the viewer draws, whose pixels are BGRA, is red.
+    fn has_red(image: &RenderImage) -> bool {
+        let bytes = image.as_bytes(0).expect("the picture's pixels");
+        bytes
+            .chunks_exact(4)
+            .any(|bgra| is_red([bgra[2], bgra[1], bgra[0]]))
+    }
+
+    /// Whether a color is about the grey [`grey_with_red`] draws.
+    fn is_the_grey([r, g, b]: [u8; 3]) -> bool {
+        [r, g, b].iter().all(|level| level.abs_diff(128) <= 6)
+    }
+
+    #[gpui_kit::test]
+    fn a_remove_fills_its_area_on_screen_and_in_the_jpeg_as_a_step_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        assert!(is_red(middle(&drawn(&browser, cx))));
+
+        // Its fill starts at once, and runs once the test lets it.
+        cx.update_window(window, |_, window, cx| {
+            add_remove(around_the_square(), &browser, window, cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| fills_under_way(&browser, cx)),
+            [("a.png".to_owned(), 1)]
+        );
+        settle(window, cx);
+
+        let filled = drawn(&browser, cx);
+        assert!(!has_red(&filled), "the square is gone");
+        assert!(is_the_grey(middle(&filled)), "{:?}", middle(&filled));
+        assert!(cx.read(|cx| fills_under_way(&browser, cx)).is_empty());
+        assert_eq!(menu("Edit", cx)[0], "Undo Remove");
+
+        // Undone, the square is back; done again, its fill shows at once, kept.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert!(is_red(middle(&drawn(&browser, cx))));
+        assert_eq!(menu("Edit", cx)[1], "Redo Remove");
+        cx.update_window(window, |_, window, cx| window.press("ctrl-y", cx))
+            .unwrap();
+        assert!(cx.read(|cx| fills_under_way(&browser, cx)).is_empty());
+        settle(window, cx);
+        assert!(!has_red(&drawn(&browser, cx)));
+
+        // Saved, the JPEG has the square filled too.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let saved = image::open(dir.path().join("a edit.jpg"))
+            .unwrap()
+            .to_rgb8();
+        assert!(!saved.pixels().any(|pixel| is_red(pixel.0)));
+        assert!(is_the_grey(saved.get_pixel(150, 100).0));
+    }
+
+    #[gpui_kit::test]
+    fn a_remove_stays_on_its_part_of_the_photo_turned_and_cropped(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        act(window, cx, |window, cx| {
+            add_remove(around_the_square(), &browser, window, cx);
+        });
+
+        // The crop tool shows the photo whole, retouched.
+        act(window, cx, |window, cx| window.press("c", cx));
+        assert!(shows("edit-crop", window, cx));
+        let whole = drawn(&browser, cx);
+        assert_eq!(size_of(&whole), (300, 200));
+        assert!(!has_red(&whole));
+
+        // Turned a quarter clockwise, the square's from (67, 100) to (133, 200), and the top left
+        // quarter kept takes in its corner.
+        act(window, cx, |window, cx| window.press("ctrl-]", cx));
+        let crop = crops_on_screen(&browser, cx)[0];
+        let corner = point(crop.right() - px(1.), crop.bottom() - px(1.));
+        drag_between(corner, crop.center(), window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+
+        let framed = drawn(&browser, cx);
+        let (width, height) = size_of(&framed);
+        assert!(
+            width.abs_diff(100) <= 2 && height.abs_diff(150) <= 2,
+            "{width} × {height}"
+        );
+        assert!(!has_red(&framed), "gone, turned and cropped");
+        assert!(is_the_grey(pixel_at(&framed, 85, 125)));
+        assert_eq!(
+            adjustments(&browser, cx).retouches.len(),
+            1,
+            "the Remove stays"
+        );
+
+        // Saved, the JPEG is turned and cropped, with the square gone.
+        act(window, cx, |window, cx| window.press("ctrl-s", cx));
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let saved = image::open(dir.path().join("a edit.jpg"))
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(saved.dimensions(), (width, height));
+        assert!(!saved.pixels().any(|pixel| is_red(pixel.0)));
+        assert!(is_the_grey(saved.get_pixel(85, 125).0));
+    }
+
+    #[gpui_kit::test]
+    fn the_whole_shot_has_each_format_filled(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("DSC00001.jpg"), 300, 200);
+        grey_with_red(&dir.path().join("DSC00001.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("shift-e", cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+
+        cx.update_window(window, |_, window, cx| {
+            add_remove(around_the_square(), &browser, window, cx);
+        })
+        .unwrap();
+        let mut under_way = cx.read(|cx| fills_under_way(&browser, cx));
+        under_way.sort();
+        assert_eq!(
+            under_way,
+            [
+                ("DSC00001.jpg".to_owned(), 1),
+                ("DSC00001.png".to_owned(), 1)
+            ],
+            "a fill for each format"
+        );
+        settle(window, cx);
+
+        for (name, picture) in drawn_shown(&browser, cx) {
+            assert!(!has_red(&picture), "{name}");
+            assert!(
+                is_the_grey(middle(&picture)),
+                "{name}: {:?}",
+                middle(&picture)
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn previous_carries_the_colors_of_an_edit_but_not_its_retouches(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        pick_look("Warm", window, cx);
+        act(window, cx, |window, cx| {
+            add_remove(around_the_square(), &browser, window, cx);
+        });
+        assert_eq!(adjustments(&browser, cx).retouches.len(), 1);
+
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| window.click("unsaved-discard", cx));
+        act(window, cx, |window, cx| window.press("right", cx));
+        act(window, cx, |window, cx| window.press("e", cx));
+        act(window, cx, |window, cx| {
+            window.click("edit-look-previous", cx)
+        });
+
+        let previous = adjustments(&browser, cx);
+        assert_eq!(previous.look, Some(Picked::BuiltIn(look_at("Warm"))));
+        assert!(previous.retouches.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn leaving_edit_mode_cancels_a_fill_under_way(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+
+        // The fill runs only once the test lets it: meanwhile, the edit is left without saving.
+        cx.update_window(window, |_, window, cx| {
+            add_remove(around_the_square(), &browser, window, cx);
+        })
+        .unwrap();
+        assert_eq!(cx.read(|cx| fills_under_way(&browser, cx)).len(), 1);
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| window.click("unsaved-discard", cx))
+            .unwrap();
+        settle(window, cx);
+
+        assert!(!editing(&browser, cx));
+        let kept = cx.update(|cx| viewer::patches(cx).bytes());
+        assert_eq!(kept, 0, "nothing was filled");
+        assert!(is_red(middle(&viewer_picture(&browser, cx))));
     }
 }

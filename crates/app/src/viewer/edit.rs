@@ -1,10 +1,10 @@
 //! Edit mode's model: the look picked, built in or one of My looks, and its Amount, and the
 //! panel's own settings, from Light and Color to the color mixer, the palette, color grading, the
 //! gradient map, curves, the vignette and grain; how the photo is turned, mirrored and cropped;
-//! the edit's own history, which Undo and Redo go through while editing, whether the edit has
-//! been saved, the tool open over the photo, and whether the original shows in its place, or a
-//! look tried before it's picked. It has no UI code: the panel shows it, and the viewer grades
-//! the photo as it says.
+//! its retouches; the edit's own history, which Undo and Redo go through while editing, whether
+//! the edit has been saved, the tool open over the photo, and whether the original shows in its
+//! place, or a look tried before it's picked. It has no UI code: the panel shows it, and the
+//! viewer grades the photo as it says.
 //!
 //! A slider or a curve dragged changes the edit at once, so the photo follows, and the edit's
 //! history takes a step once it's let go ([`EditState::commit`]). Picking a look, Previous, Reset,
@@ -13,12 +13,20 @@
 //! is one step once it's applied, and goes once it's cancelled. Each section of the panel says
 //! whether it changes the photo, and what it changes, for its header
 //! ([`Adjustments::section_summary`]).
+//!
+//! Retouches, a Remove, a Blur or a Pixelate of part of the photo, stay with the photo, as its
+//! geometry does: Previous and a look saved carry neither, and trying or picking a look keeps
+//! them. Adding or deleting one is a step of its own, as `Undo Remove` or `Undo Delete Blur`, and
+//! so is filling a Remove again; a retouch's slider is a step once it's let go.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
+#[cfg(test)]
+use imangoe_core::retouch::Area;
+use imangoe_core::retouch::{Kind, Retouch};
 
 /// The most colors a palette has.
 pub const PALETTE_COLORS: usize = 3;
@@ -551,8 +559,8 @@ impl Picked {
     }
 }
 
-/// Everything the panel says: the look picked, its Amount, the panel's own settings, and how the
-/// photo is turned, mirrored and cropped. A step of the edit's history.
+/// Everything the panel says: the look picked, its Amount, the panel's own settings, how the
+/// photo is turned, mirrored and cropped, and its retouches. A step of the edit's history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adjustments {
     pub look: Option<Picked>,
@@ -563,6 +571,10 @@ pub struct Adjustments {
     /// How the photo is turned, mirrored and cropped. It stays with the photo: Previous and a
     /// look saved carry only the rest.
     pub geometry: Geometry,
+    /// The changes to parts of the photo, made in turn before its colors are graded, of the
+    /// photo upright. They stay with the photo, as the geometry does. Their areas' points are
+    /// shared, so the history's steps are cheap to keep.
+    pub retouches: Vec<Retouch>,
 }
 
 impl Default for Adjustments {
@@ -572,6 +584,7 @@ impl Default for Adjustments {
             amount: Control::Amount.default_value(),
             grade: Grade::default(),
             geometry: Geometry::default(),
+            retouches: Vec::new(),
         }
     }
 }
@@ -584,13 +597,14 @@ impl Adjustments {
             amount: self.amount / 100.0,
             settings: self.grade.clone(),
             geometry: self.geometry,
-            retouches: Vec::new(),
+            retouches: self.retouches.clone(),
         }
     }
 
-    /// Whether it changes the photo: its colors, or how it's turned, mirrored or cropped.
+    /// Whether it changes the photo: its colors, how it's turned, mirrored or cropped, or a part
+    /// of it.
     pub fn changes_anything(&self) -> bool {
-        self.changes_colors() || !self.geometry.is_identity()
+        self.changes_colors() || !self.geometry.is_identity() || !self.retouches.is_empty()
     }
 
     /// Whether it changes the photo's colors: a look at more than 0%, or a setting that changes
@@ -600,10 +614,12 @@ impl Adjustments {
         Pipeline::new(&self.edit()).changes_anything()
     }
 
-    /// The edit's colors alone, with the photo as it lies: what Previous carries to another photo.
+    /// The edit's colors alone, with the photo as it lies and none of it retouched: what Previous
+    /// carries to another photo.
     pub fn colors(&self) -> Self {
         Self {
             geometry: Geometry::default(),
+            retouches: Vec::new(),
             ..self.clone()
         }
     }
@@ -681,8 +697,8 @@ impl Adjustments {
         }
     }
 
-    /// The edit with `look` picked, as picking it makes it: at 100%, with the panel's settings
-    /// and the photo's geometry kept. The look it has already keeps its Amount.
+    /// The edit with `look` picked, as picking it makes it: at 100%, with the panel's settings,
+    /// the photo's geometry and its retouches kept. The look it has already keeps its Amount.
     pub fn with_look(&self, look: Option<Picked>) -> Self {
         if look == self.look {
             return self.clone();
@@ -690,8 +706,17 @@ impl Adjustments {
         Self {
             look,
             amount: Control::Amount.default_value(),
-            grade: self.grade.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The edit with the colors of `colors`, as Previous gives them, the photo staying turned,
+    /// mirrored, cropped and retouched as it is.
+    pub fn with_colors_of(&self, colors: &Self) -> Self {
+        Self {
             geometry: self.geometry,
+            retouches: self.retouches.clone(),
+            ..colors.clone()
         }
     }
 
@@ -978,6 +1003,108 @@ impl Shaping {
     }
 }
 
+/// What a retouch does, as its name says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetouchName {
+    Remove,
+    Blur,
+    Pixelate,
+}
+
+impl RetouchName {
+    fn of(kind: &Kind) -> Self {
+        match kind {
+            Kind::Remove { .. } => Self::Remove,
+            Kind::Blur { .. } => Self::Blur,
+            Kind::Pixelate { .. } => Self::Pixelate,
+        }
+    }
+}
+
+/// What a step did to a retouch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touched {
+    /// One was added.
+    Added(RetouchName),
+    Deleted(RetouchName),
+    /// A Blur's Amount moved.
+    BlurAmount,
+    /// A Pixelate's Size moved.
+    PixelateSize,
+    /// An area's Feather moved.
+    Feather,
+    /// A Remove was filled again, from another seed.
+    FillAgain,
+    /// Anything else, as the retouches in another order.
+    Other,
+}
+
+impl Touched {
+    /// What changed from the retouches `before` to those `after`: each added or deleted, by its
+    /// number, and what changed of each kept.
+    fn between(before: &[Retouch], after: &[Retouch]) -> Vec<Self> {
+        let mut touched = Vec::new();
+        for retouch in after {
+            match before.iter().find(|was| was.id == retouch.id) {
+                None => touched.push(Self::Added(RetouchName::of(&retouch.kind))),
+                Some(was) => touched.extend(Self::of_one(was, retouch)),
+            }
+        }
+        for was in before {
+            if !after.iter().any(|retouch| retouch.id == was.id) {
+                touched.push(Self::Deleted(RetouchName::of(&was.kind)));
+            }
+        }
+        if touched.is_empty() && before != after {
+            touched.push(Self::Other);
+        }
+        touched
+    }
+
+    /// What changed of the retouch `was`, now `is`.
+    fn of_one(was: &Retouch, is: &Retouch) -> Vec<Self> {
+        let mut touched = Vec::new();
+        match (&was.kind, &is.kind) {
+            (Kind::Blur { amount: was }, Kind::Blur { amount: is }) if was != is => {
+                touched.push(Self::BlurAmount);
+            }
+            (Kind::Pixelate { size: was }, Kind::Pixelate { size: is }) if was != is => {
+                touched.push(Self::PixelateSize);
+            }
+            (Kind::Remove { seed: was }, Kind::Remove { seed: is }) if was != is => {
+                touched.push(Self::FillAgain);
+            }
+            (was, is) if RetouchName::of(was) != RetouchName::of(is) => touched.push(Self::Other),
+            _ => {}
+        }
+        if was.area.feather != is.area.feather {
+            touched.push(Self::Feather);
+        }
+        if was.area.shapes != is.area.shapes {
+            touched.push(Self::Other);
+        }
+        touched
+    }
+
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Added(RetouchName::Remove) => ("Undo Remove", "Redo Remove"),
+            Self::Added(RetouchName::Blur) => ("Undo Blur", "Redo Blur"),
+            Self::Added(RetouchName::Pixelate) => ("Undo Pixelate", "Redo Pixelate"),
+            Self::Deleted(RetouchName::Remove) => ("Undo Delete Remove", "Redo Delete Remove"),
+            Self::Deleted(RetouchName::Blur) => ("Undo Delete Blur", "Redo Delete Blur"),
+            Self::Deleted(RetouchName::Pixelate) => {
+                ("Undo Delete Pixelate", "Redo Delete Pixelate")
+            }
+            Self::BlurAmount => ("Undo Blur Amount", "Redo Blur Amount"),
+            Self::PixelateSize => ("Undo Pixelate Size", "Redo Pixelate Size"),
+            Self::Feather => ("Undo Feather", "Redo Feather"),
+            Self::FillAgain => ("Undo Fill Again", "Redo Fill Again"),
+            Self::Other => ("Undo Retouch", "Redo Retouch"),
+        }
+    }
+}
+
 /// What a step of the history changed, for the Edit menu's Undo and Redo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Changed {
@@ -988,6 +1115,8 @@ enum Changed {
     Section(Section),
     /// How the photo is turned, mirrored or cropped.
     Shape(Shaping),
+    /// A retouch, as one added.
+    Retouch(Touched),
     /// Reset put everything back where it changes nothing.
     Reset,
     /// A section's reset put its settings back where they start.
@@ -1004,6 +1133,7 @@ enum Part {
     Control(Control),
     Section(Section),
     Shape(Shaping),
+    Retouch(Touched),
 }
 
 impl Changed {
@@ -1038,6 +1168,8 @@ impl Changed {
             let shaping = Shaping::between(&before.geometry, &after.geometry);
             parts.push(Part::Shape(shaping));
         }
+        let touched = Touched::between(&before.retouches, &after.retouches);
+        parts.extend(touched.into_iter().map(Part::Retouch));
         let mut different: Vec<Part> = Vec::new();
         for part in parts {
             if !different.contains(&part) {
@@ -1048,6 +1180,7 @@ impl Changed {
             [Part::Control(control)] => Self::Control(*control),
             [Part::Section(section)] => Self::Section(*section),
             [Part::Shape(shaping)] => Self::Shape(*shaping),
+            [Part::Retouch(touched)] => Self::Retouch(*touched),
             _ => Self::Several,
         }
     }
@@ -1060,6 +1193,7 @@ impl Changed {
             Self::Shape(Shaping::Crop) => "Undo Crop",
             Self::Shape(Shaping::Rotate) => "Undo Rotate",
             Self::Shape(Shaping::Flip) => "Undo Flip",
+            Self::Retouch(touched) => touched.labels().0,
             Self::Reset => "Undo Reset",
             Self::ResetSection(section) => section.reset_labels().0,
             Self::ResetCrop => "Undo Reset Crop",
@@ -1075,6 +1209,7 @@ impl Changed {
             Self::Shape(Shaping::Crop) => "Redo Crop",
             Self::Shape(Shaping::Rotate) => "Redo Rotate",
             Self::Shape(Shaping::Flip) => "Redo Flip",
+            Self::Retouch(touched) => touched.labels().1,
             Self::Reset => "Redo Reset",
             Self::ResetSection(section) => section.reset_labels().1,
             Self::ResetCrop => "Redo Reset Crop",
@@ -1105,12 +1240,15 @@ pub struct Showing {
     /// How the photo is turned and cropped as it shows: whole and turned while the crop is
     /// chosen.
     pub geometry: Geometry,
+    /// The version of the retouches it shows, which goes up whenever they change, or none while
+    /// it has none. They show while the crop is chosen too, as they come before it.
+    pub retouches: Option<u64>,
 }
 
 impl Showing {
     /// Whether the photo shows otherwise than as it is.
     pub fn changes(&self) -> bool {
-        self.graded || !self.geometry.is_identity()
+        self.graded || !self.geometry.is_identity() || self.retouches.is_some()
     }
 }
 
@@ -1175,6 +1313,10 @@ pub struct EditState {
     colors_of: Adjustments,
     /// What those colors do.
     shades: Shades,
+    /// Goes up at every change of the retouches the photo shows: see [`Showing::retouches`].
+    retouches_version: u64,
+    /// The retouches the photo shows, which `retouches_version` is of.
+    retouches_of: Vec<Retouch>,
     /// Whether the edit changes the photo, worked out at every change.
     changes: bool,
     /// Whether the edit changes the photo's colors.
@@ -1199,6 +1341,8 @@ impl Default for EditState {
             colors_version: 0,
             colors_of: Adjustments::default(),
             shades: Shades::default(),
+            retouches_version: 0,
+            retouches_of: Vec::new(),
             changes: false,
             colors_change: false,
         }
@@ -1242,16 +1386,30 @@ impl EditState {
         self.now.geometry
     }
 
+    /// The edit's retouches, in the order they're made.
+    pub fn retouches(&self) -> &[Retouch] {
+        &self.now.retouches
+    }
+
+    /// Whether the retouches are as the step the edit is at has them: not while a retouch's
+    /// slider is being dragged.
+    pub fn retouches_committed(&self) -> bool {
+        self.history[self.at].adjustments.retouches == self.now.retouches
+    }
+
     /// The edit changed: a preview made of it goes, its version goes up, and whether it changes
     /// the photo is worked out again: its colors only when they're others, as a drag of the crop
     /// leaves them.
     fn changed(&mut self) {
         self.preview = None;
         self.version += 1;
-        // With no preview, the colors shown are the edit's.
+        // With no preview, the colors and retouches shown are the edit's.
         self.note_colors();
+        self.note_retouches();
         self.colors_change = self.shades.change_anything();
-        self.changes = self.colors_change || !self.now.geometry.is_identity();
+        self.changes = self.colors_change
+            || !self.now.geometry.is_identity()
+            || !self.now.retouches.is_empty();
     }
 
     /// Whether the colors wait, as they do while the crop is chosen: what's done meanwhile is the
@@ -1271,6 +1429,16 @@ impl EditState {
         }
     }
 
+    /// The edit or the preview changed: if the retouches the photo shows are others now, their
+    /// version goes up.
+    fn note_retouches(&mut self) {
+        let shown = &self.preview.as_ref().unwrap_or(&self.now).retouches;
+        if *shown != self.retouches_of {
+            self.retouches_of = shown.clone();
+            self.retouches_version += 1;
+        }
+    }
+
     /// Shows `preview` in place of the edit, as a look tried before it's picked, or the edit
     /// again with `None`. The edit and its history stay as they are, and any change to the edit
     /// ends the preview. Says whether what the photo shows changed.
@@ -1282,6 +1450,7 @@ impl EditState {
         self.preview = preview;
         self.version += 1;
         self.note_colors();
+        self.note_retouches();
         true
     }
 
@@ -1297,9 +1466,9 @@ impl EditState {
     }
 
     /// What the edit shows of the photo now, for the viewer: the preview or the edit, and while
-    /// the crop is chosen, the whole photo turned, without the vignette. While the original shows
-    /// in its place ([`EditState::shows_original`]), it's still what the edit shows, which the
-    /// viewer keeps the frame of.
+    /// the crop is chosen, the whole photo turned, without the vignette, with its retouches. While
+    /// the original shows in its place ([`EditState::shows_original`]), it's still what the edit
+    /// shows, which the viewer keeps the frame of.
     pub fn showing(&self) -> Showing {
         let shown = self.preview.as_ref().unwrap_or(&self.now);
         let cropping = self.is_cropping();
@@ -1317,6 +1486,7 @@ impl EditState {
             } else {
                 shown.geometry
             },
+            retouches: (!shown.retouches.is_empty()).then_some(self.retouches_version),
         }
     }
 
@@ -1499,16 +1669,13 @@ impl EditState {
     }
 
     /// Takes the colors of `adjustments` whole, as Previous does, the photo staying turned,
-    /// mirrored and cropped as it is. A step of its own.
+    /// mirrored, cropped and retouched as it is. A step of its own.
     pub fn apply(&mut self, adjustments: &Adjustments) {
         if self.colors_wait() {
             return;
         }
         self.commit();
-        let adjustments = Adjustments {
-            geometry: self.now.geometry,
-            ..adjustments.clone()
-        };
+        let adjustments = self.now.with_colors_of(adjustments);
         if self.now != adjustments {
             self.now = adjustments;
             self.changed();
@@ -1765,6 +1932,146 @@ impl EditState {
         if !self.is_cropping() {
             self.original = !self.original;
         }
+    }
+}
+
+/// How soft an area's edge is at its Feather's 100: the σ of the blur it takes, as a part of the
+/// photo's long side.
+#[cfg(test)]
+const FEATHER_MOST: f32 = 0.01;
+
+/// A setting of a retouch, with a slider of its own, from 0 to 100 in steps of 1.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetouchControl {
+    /// A Blur's Amount.
+    Amount,
+    /// A Pixelate's Size.
+    Size,
+    /// The area's Feather, its edge's blur from none to [`FEATHER_MOST`].
+    Feather,
+}
+
+/// The retouches' changes, which the retouch tools make, and the tests until they're on the rail.
+/// None is made while the crop is chosen.
+#[cfg(test)]
+impl EditState {
+    /// Adds a retouch of `kind` over `area`, after those the edit has, as a step of its own named
+    /// for it, as `Undo Remove`, with a number no retouch of the edit's history has. Gives its
+    /// number.
+    pub fn add_retouch(&mut self, kind: Kind, area: Area) -> Option<u64> {
+        if self.is_cropping() {
+            return None;
+        }
+        self.commit();
+        let id = self.next_retouch_id();
+        let name = RetouchName::of(&kind);
+        self.now.retouches.push(Retouch { id, kind, area });
+        self.changed();
+        self.push(Changed::Retouch(Touched::Added(name)));
+        Some(id)
+    }
+
+    /// A number for a new retouch: higher than any retouch of the edit's history has.
+    fn next_retouch_id(&self) -> u64 {
+        self.history
+            .iter()
+            .map(|step| &step.adjustments)
+            .chain([&self.now])
+            .flat_map(|adjustments| &adjustments.retouches)
+            .map(|retouch| retouch.id)
+            .max()
+            .map_or(1, |id| id + 1)
+    }
+
+    /// Deletes the retouch numbered `id`, as a step of its own, as `Undo Delete Blur`. Says
+    /// whether it did.
+    pub fn remove_retouch(&mut self, id: u64) -> bool {
+        let at = self
+            .now
+            .retouches
+            .iter()
+            .position(|retouch| retouch.id == id);
+        let Some(at) = at.filter(|_| !self.is_cropping()) else {
+            return false;
+        };
+        self.commit();
+        let gone = self.now.retouches.remove(at);
+        self.changed();
+        let name = RetouchName::of(&gone.kind);
+        self.push(Changed::Retouch(Touched::Deleted(name)));
+        true
+    }
+
+    /// Moves `control` of the retouch numbered `id` to `value`, as its slider does, on its steps
+    /// and within its range: the edit changes at once, and Undo goes back to before it once it's
+    /// committed. Says whether anything changed.
+    pub fn set_retouch(&mut self, id: u64, control: RetouchControl, value: f32) -> bool {
+        if !value.is_finite() || self.is_cropping() {
+            return false;
+        }
+        let value = value.clamp(0.0, 100.0).round();
+        let Some(retouch) = self
+            .now
+            .retouches
+            .iter_mut()
+            .find(|retouch| retouch.id == id)
+        else {
+            return false;
+        };
+        let slot = match (control, &mut retouch.kind) {
+            (RetouchControl::Amount, Kind::Blur { amount }) => amount,
+            (RetouchControl::Size, Kind::Pixelate { size }) => size,
+            (RetouchControl::Feather, _) => {
+                let feather = value / 100.0 * FEATHER_MOST;
+                if retouch.area.feather == feather {
+                    return false;
+                }
+                retouch.area.feather = feather;
+                self.changed();
+                return true;
+            }
+            _ => return false,
+        };
+        if *slot == value {
+            return false;
+        }
+        *slot = value;
+        self.changed();
+        true
+    }
+
+    /// Where the slider of `control` of the retouch numbered `id` is, if it has one.
+    pub fn retouch_value(&self, id: u64, control: RetouchControl) -> Option<f32> {
+        let retouch = self.now.retouches.iter().find(|retouch| retouch.id == id)?;
+        match (control, &retouch.kind) {
+            (RetouchControl::Amount, Kind::Blur { amount }) => Some(*amount),
+            (RetouchControl::Size, Kind::Pixelate { size }) => Some(*size),
+            (RetouchControl::Feather, _) => Some(retouch.area.feather / FEATHER_MOST * 100.0),
+            _ => None,
+        }
+    }
+
+    /// Fills the Remove numbered `id` again, from another seed, as a step of its own,
+    /// `Undo Fill Again`. Says whether it did.
+    pub fn refill(&mut self, id: u64) -> bool {
+        if self.is_cropping() {
+            return false;
+        }
+        let remove =
+            self.now.retouches.iter().position(|retouch| {
+                retouch.id == id && matches!(retouch.kind, Kind::Remove { .. })
+            });
+        let Some(at) = remove else {
+            return false;
+        };
+        self.commit();
+        if let Kind::Remove { seed } = &mut self.now.retouches[at].kind {
+            *seed = seed.wrapping_add(1);
+        }
+        self.changed();
+        self.push(Changed::Retouch(Touched::FillAgain));
+        true
     }
 }
 
@@ -2810,5 +3117,162 @@ mod tests {
         // A look tried keeps it too.
         let tried = state.adjustments().with_look(built_in("Vivid"));
         assert_eq!(tried.geometry, state.geometry());
+    }
+
+    /// A square area from `(left, top)` to `(right, bottom)`, parts of the photo.
+    fn square(left: f32, top: f32, right: f32, bottom: f32) -> Area {
+        Area::lasso([[left, top], [right, top], [right, bottom], [left, bottom]])
+    }
+
+    fn blur() -> Kind {
+        Kind::Blur { amount: 40.0 }
+    }
+
+    #[test]
+    fn each_retouch_added_or_deleted_is_a_step_named_for_it() {
+        let mut state = EditState::default();
+
+        let remove = state.add_retouch(Kind::Remove { seed: 1 }, square(0.1, 0.1, 0.2, 0.2));
+        let blur = state.add_retouch(blur(), square(0.5, 0.5, 0.7, 0.7));
+
+        let (remove, blur) = (remove.unwrap(), blur.unwrap());
+        assert_ne!(remove, blur);
+        assert_eq!(state.retouches().len(), 2);
+        assert_eq!(state.undo_label(), Some("Undo Blur"));
+        assert!(state.changes_anything());
+        assert!(!state.changes_colors(), "a retouch is no color");
+        assert!(state.edit().retouches.iter().any(|made| made.id == remove));
+
+        assert!(state.remove_retouch(blur));
+        assert_eq!(state.undo_label(), Some("Undo Delete Blur"));
+        state.undo();
+        assert_eq!(state.retouches().len(), 2);
+        assert_eq!(state.redo_label(), Some("Redo Delete Blur"));
+        state.undo();
+        state.undo();
+        assert_eq!(state.redo_label(), Some("Redo Remove"));
+        assert!(!state.changes_anything());
+        // A retouch added after an undo takes a number of its own still.
+        let pixelate = state.add_retouch(Kind::Pixelate { size: 20.0 }, square(0.0, 0.0, 0.5, 0.5));
+        assert_eq!(state.undo_label(), Some("Undo Pixelate"));
+        assert!(pixelate.is_some_and(|id| id != remove));
+    }
+
+    #[test]
+    fn a_retouchs_slider_is_a_step_once_let_go_and_fill_again_is_one_of_its_own() {
+        let mut state = EditState::default();
+        let blur = state
+            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+        let remove = state
+            .add_retouch(Kind::Remove { seed: 1 }, square(0.5, 0.5, 0.6, 0.6))
+            .unwrap();
+
+        assert!(state.set_retouch(blur, RetouchControl::Amount, 60.4));
+        assert!(!state.retouches_committed(), "dragged, not yet a step");
+        assert!(state.set_retouch(blur, RetouchControl::Amount, 75.0));
+        assert_eq!(
+            state.retouch_value(blur, RetouchControl::Amount),
+            Some(75.0)
+        );
+        assert!(
+            !state.set_retouch(blur, RetouchControl::Size, 30.0),
+            "a blur has no size"
+        );
+        assert!(state.commit());
+        assert!(state.retouches_committed());
+        assert_eq!(state.undo_label(), Some("Undo Blur Amount"));
+
+        assert!(state.set_retouch(blur, RetouchControl::Feather, 50.0));
+        state.commit();
+        assert_eq!(state.undo_label(), Some("Undo Feather"));
+        assert_eq!(state.retouches()[0].area.feather, 0.005);
+
+        assert!(state.refill(remove));
+        assert_eq!(state.undo_label(), Some("Undo Fill Again"));
+        assert_eq!(state.retouches()[1].kind, Kind::Remove { seed: 2 });
+        assert!(!state.refill(blur), "a blur has nothing to fill");
+        state.undo();
+        assert_eq!(state.retouches()[1].kind, Kind::Remove { seed: 1 });
+        state.undo();
+        state.undo();
+        assert_eq!(
+            state.retouch_value(blur, RetouchControl::Amount),
+            Some(40.0)
+        );
+    }
+
+    #[test]
+    fn retouches_stay_with_the_photo_through_looks_and_go_with_reset() {
+        let mut state = EditState::default();
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let retouches = state.retouches().to_vec();
+
+        // A look tried, or picked, keeps them; Previous keeps the photo's own.
+        let tried = state.adjustments().with_look(built_in("Mono"));
+        assert_eq!(tried.retouches, retouches);
+        state.pick_look(built_in("Mono"));
+        assert_eq!(state.retouches(), retouches);
+        let previous = Adjustments {
+            look: built_in("Vivid"),
+            ..Adjustments::default()
+        };
+        state.apply(&previous);
+        assert_eq!(state.retouches(), retouches);
+        // What Previous carries from it has none, as a look saved has none.
+        assert!(state.adjustments().colors().retouches.is_empty());
+
+        // Reset clears them, as a step Undo takes back.
+        state.reset();
+        assert!(state.retouches().is_empty());
+        assert_eq!(state.undo_label(), Some("Undo Reset"));
+        state.undo();
+        assert_eq!(state.retouches(), retouches);
+    }
+
+    #[test]
+    fn the_photo_shows_its_retouches_by_their_version_the_crop_chosen_too() {
+        let mut state = EditState::default();
+        assert_eq!(state.showing().retouches, None);
+        assert!(!state.showing().changes());
+
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let first = state.showing().retouches.expect("a version");
+        assert!(state.showing().changes());
+        assert!(!state.showing().graded, "graded by no colors");
+        // A color changes nothing of them, nor does a look tried.
+        state.set(Control::Exposure, 1.0);
+        state.commit();
+        assert_eq!(state.showing().retouches, Some(first));
+        state.preview(Some(state.adjustments().with_look(built_in("Mono"))));
+        assert_eq!(state.showing().retouches, Some(first));
+        state.preview(None);
+        // Another retouch shows another version, and they show while the crop is chosen.
+        state.add_retouch(Kind::Pixelate { size: 10.0 }, square(0.5, 0.5, 0.9, 0.9));
+        let second = state.showing().retouches.expect("a version");
+        assert_ne!(second, first);
+        state.start_crop();
+        assert_eq!(state.showing().retouches, Some(second));
+        assert_eq!(state.add_retouch(blur(), square(0.0, 0.0, 0.1, 0.1)), None);
+        state.cancel_crop();
+        state.undo();
+        state.undo();
+        assert_ne!(state.showing().retouches, Some(second));
+    }
+
+    #[test]
+    fn an_edit_of_retouches_alone_is_unsaved_until_saved_as_it_is() {
+        let photo = [PathBuf::from("a.png")];
+        let mut state = EditState::default();
+        let blur = state
+            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+        assert!(state.is_unsaved(&photo));
+
+        state.mark_saved(&state.adjustments().clone(), &photo);
+        assert!(!state.is_unsaved(&photo));
+        state.set_retouch(blur, RetouchControl::Amount, 80.0);
+        state.commit();
+        assert!(state.is_unsaved(&photo));
     }
 }

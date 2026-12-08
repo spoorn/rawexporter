@@ -36,7 +36,7 @@ use crate::photo_details;
 use crate::save_dialog::{self, Chosen};
 use crate::settings::{AppSettings, SavedSort};
 use crate::transfer::{self, Origin};
-use crate::viewer::SaveEdit;
+use crate::viewer::{self, SaveEdit};
 
 /// The extension Save as JPEG gives its JPEGs.
 const JPEG_EXTENSION: &str = ".jpg";
@@ -536,10 +536,11 @@ impl Browser {
         let mut job = Job::new(JobKind::MakingJpegs, 1);
         job.start_on(name_of(&photo));
         let clipboard = self.system.clipboard.clone();
+        let patches = viewer::patches(cx);
         let task = cx.spawn_in(window, async move |browser, cx| {
             let made = {
                 let (clipboard, photo) = (clipboard.clone(), photo.clone());
-                cx.background_spawn(async move { clipboard.edited_jpeg(&photo, &edit) })
+                cx.background_spawn(async move { clipboard.edited_jpeg(&photo, &edit, &patches) })
                     .await
             };
             let cancelled = browser.update(cx, |browser, cx| {
@@ -674,6 +675,9 @@ impl Browser {
         let mut job = Job::new(JobKind::SavingJpeg, saves.len());
         job.start_on(name_of(first));
         let edit = save.edit();
+        // A Remove's fill made for the screen is saved as it is, and one still to be made is
+        // made here.
+        let patches = viewer::patches(cx);
         let (save, folder) = (save.clone(), chosen.folder.clone());
         let task = cx.spawn_in(window, async move |browser, cx| {
             let making = {
@@ -692,9 +696,10 @@ impl Browser {
                             break;
                         }
                         let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
+                        let patches = patches.clone();
                         let made = cx
                             .background_spawn(async move {
-                                grade::save_jpeg(&photo, &edit, &output, None)?;
+                                grade::save_jpeg(&photo, &edit, &output, Some(&patches))?;
                                 Ok::<_, anyhow::Error>((undo::made_file(&output), output))
                             })
                             .await;

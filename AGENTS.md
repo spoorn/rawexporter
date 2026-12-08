@@ -495,13 +495,14 @@ For the explorer, `core` also has:
   turned and cropped as the edit's geometry says, so what a PNG has
   transparent goes over white, as a JPEG has no transparency and the colors
   under it aren't to show. `save_jpeg` and `clipboard::edited_jpeg_for` take
-  the `Patches` too; the app gives none yet. The engine is a
+  the `Patches` too, the app's shared ones. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
 - `crates/core/src/retouch.rs` and `retouch/`: retouching, which the app
-  doesn't offer yet (the plan "Retouch tools in edit mode" in the project's
-  knowledge). A `Retouch` is a change to part of the photo, made before its
-  colors are graded: a `Kind` (`Remove { seed }`, filled from around it;
+  shows and saves but has no tools for yet (the plan "Retouch tools in edit
+  mode" in the project's knowledge). A `Retouch` is a change to part of the
+  photo, made before its colors are graded: a `Kind` (`Remove { seed }`,
+  filled from around it;
   `Blur { amount }`, 0 to 100, its σ up to 2% of the photo's long side,
   `blur_sigma`; `Pixelate { size }`, blocks from 0.5% to 5% of the long side,
   `block_side`), and an `Area`: `Shape`s added or taken away in turn (`Op`),
@@ -532,7 +533,9 @@ For the explorer, `core` also has:
   `chain`'s number for what the retouches up to it make of it, never the
   geometry; one on the way shows until the full size's is in. `apply` makes
   retouches in turn on a full picture, a Remove's patch kept or filled then
-  (`removed`, the same either way); `apply_scaled` on a picture on screen,
+  (`removed`, the same either way), and `apply_until_cancelled` the same,
+  stopping once its Cancel is set, as a fill no longer wanted does;
+  `apply_scaled` on a picture on screen,
   `Patches::shown` scaled for a Remove, or nothing until one's made, a Blur
   and a Pixelate as they'd be at the full size, scaled. `removed` fills a
   Remove's hole, grown by `WIDENING`, telling of each size on the way
@@ -653,7 +656,9 @@ the order it has then, and its modules in `crates/app/src/browser/`:
   each photo the edit names, after one name with what `edit_endings` gives
   each, as ` ARW.jpg` for a shot, in that folder, made first
   (`fileops::make_folders`), saved one
-  at a time and recorded as one action with the folders made, which
+  at a time, a Remove's patch the viewer's fill made taken as it is and one
+  still to make made then (`viewer::patches`, as Copy takes them too), and
+  recorded as one action with the folders made, which
   `finish_saving` reports, keeping the folder for the next save; folders
   made for JPEGs none of which were saved are removed again), which
   works through photos in the background while the
@@ -800,9 +805,23 @@ in `crates/app/src/viewer/`:
   vignette unless the crop is being chosen, measured from that frame; with
   the histogram of the part kept, which the table counted or `Histogram::of`
   did. `graded` is the same for a picture as it lies, as the looks'
-  thumbnails are, and `framed` the part kept alone. `histogram` counts a
-  picture as it is, and `look_grades` works out each built-in look with its
-  table once a session, for the looks' thumbnails.
+  thumbnails are, and `framed` the part kept alone. `retouched` makes a copy
+  of a picture of the whole photo, upright, with an edit's retouches made of
+  it (`core::retouch::apply_scaled`), a Remove's patch as the shared
+  `Patches` keep it, which `edited` then turns, crops and grades.
+  `histogram` counts a picture as it is, and `look_grades` works out each
+  built-in look with its table once a session, for the looks' thumbnails.
+- `fills.rs`: the fills of an edit's Removes, for the photos shown. A
+  `Fill` is one under way, of a photo and a Remove by its id and what the
+  retouches up to it make of the photo (`retouch::chain`), with the task
+  making it and a Cancel set as it's dropped. `fill` does the work, in the
+  background, as a `Request` asks: reads the photo's full picture, makes the
+  retouches before the Remove (`retouch::apply_until_cancelled`), fills its
+  hole (`retouch::removed`), and keeps its patch in the shared `Patches`, and
+  on the way the size the screen shows first (`shown_halvings`: the coarsest
+  as sharp as the fitted picture), telling of each as it lands; its
+  `Outcome` says how it ended. `next_to_fill` picks the newest Remove a
+  photo needs filled.
 - `edit.rs`: `EditState`, edit mode's model, UI-free and unit-tested: the
   `Adjustments` the panel says (the look `Picked`: a built-in one by its
   place in `looks()`, or one of My looks by its id, with its grades as they
@@ -862,6 +881,19 @@ in `crates/app/src/viewer/`:
   geometry shown, whole and turned while the crop is chosen. While the
   original shows (`shows_original`, which waits while cropping), it's still
   what the edit shows: the viewer shows the photo's own colors in its frame.
+  `Adjustments::retouches` are the photo's retouches (`core::retouch`), which
+  stay with it as the geometry does: `with_look` and Previous
+  (`with_colors_of`) keep them, `colors` leaves them out, `changes_anything`
+  counts them, `reset` clears them, and `Showing::retouches` is their own
+  version (`retouches_version`, which goes up only when the retouches shown
+  change), shown while the crop is chosen too. `Touched` names a step that
+  changed them (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo
+  Blur Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, or
+  `Undo Retouch`. `retouches_committed` says whether they're as the step the
+  edit is at has them. Nothing in the app makes retouches yet: their changes
+  (`add_retouch`, with a number no retouch of the history has,
+  `remove_retouch`, `set_retouch` by `RetouchControl`, `refill`) are for the
+  tests until the retouch tools are on the rail.
   The panel's
   sections are `PanelSection`s: `section_changes` says whether one's settings
   change the photo, as grading goes by them, `section_is_default` whether
@@ -1053,10 +1085,17 @@ the photo shows while the pointer is on its tile (`previewing`, which
 edits the whole shot (`shot`), whether side by side was on
 (`show_side_by_side` turns it on or off for the edit and back after, without
 the setting), what the panel last said of the edit (`Seen`, with its
-`Showing`), the shown photos' pictures as the edit shows them (`Edited`, by
-its photo, the picture it was made of and that picture's side, what it shows,
-an `EditKey` of the colors' version, the vignette and the geometry, and the
-edit's version), and the crop being dragged (`CropDrag`). The rail of tools
+`Showing` and how many patches of fills have landed), the shown photos'
+pictures as the edit shows them (`Edited`, by its photo, the picture it was
+made of and that picture's side, what it shows, an `EditKey` of the colors'
+version, the vignette, the retouches' version with the patches landed, and
+the geometry, and the edit's version), those pictures with their retouches
+made, before they're turned, cropped and graded (`Retouched`, so a change of
+the colors or the frame doesn't make the retouches again), what each shown
+photo's file is (`files`, `core::retouch::PhotoKey`, looked at in the
+background, `update_files`), the fills under way (`fills::Fill`), those that
+ran to their end (`finished`), and the crop being dragged (`CropDrag`). The
+rail of tools
 is on the photo's left (`tools::rail`), and the photo and the strip
 are a column beside the panel, so the strip is as wide as the photo, and
 folding it (`show_looks`, from Show Looks, L, or the strip's `Fold`) gives the
@@ -1102,6 +1141,24 @@ of the part a crop keeps, goes to the panel, for Curves, the newest
 version's (`histogram_of`), never the original's shown in its place; while
 the edit changes nothing, that picture is counted as it is
 (`count_histogram`).
+With retouches, a picture is made of the photo's picture with them made
+first (`pictures::retouched`), once the photo's size and file are known, and
+kept (`Retouched`) for the same retouches and patches; the original shows
+without them. The patches of Removes' fills are a global the viewer shares
+with Save as JPEG and Copy (`SharedPatches`, from `patches`).
+`update_fills`, run with `update_grading`, starts a fill (`start_fill`) for
+each photo shown that has none under way, of its newest Remove whose patch
+isn't kept, and drops those no longer wanted: their Removes gone, or making
+something else of the photo, as when a retouch before one changed, or their
+photos no longer shown, as leaving edit mode drops them all. None starts
+while a retouch's slider is dragged (`retouches_committed`). A fill runs in
+the background (`fills::fill`), and tells of each patch as it lands through
+an `async-channel` channel: `fill_landed` counts it (`Seen`'s patches), so
+the pictures with retouches are made again, the patch shown in them. Once
+it's done (`fill_ended`), the next starts, and one that ran to its end isn't
+asked for again: with nothing to fill, or a photo that couldn't be read, or
+its patch gone from the shared patches past their budget, as two fills
+evicting each other in turn would otherwise go on for ever.
 Crop (`crop_command`, from C, the rail, the Tools menu or the right-click
 menu) opens the edit panel if it isn't, then the crop tool; with it open, it
 applies the crop (`finish_crop`), which leaving, saving, copying and
@@ -1177,8 +1234,9 @@ Around the explorer and the viewer, in `crates/app/src/`:
   `menu_label`, which nothing else uses.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
-  JPEG makes and the JPEG of an edit (`edited_jpeg`, which the test's records
-  in `edited` and names without making), a `Shell` for Explorer's windows and
+  JPEG makes and the JPEG of an edit (`edited_jpeg`, with the shared patches
+  of Removes' fills, which the test's records in `edited` and names without
+  making), a `Shell` for Explorer's windows and
   the apps that open files,
   `Drag`, which drags files out of the window, and `Taskbar`, which pins the
   app to the taskbar. The app's call core; tests have `TestClipboard`,
@@ -3070,7 +3128,17 @@ entries stay until trimmed; say so, or clean up only what the check added.
   turn and a mirror apart, on screen and in the JPEG saved. `crop.rs` and
   `state.rs` test the crop's rules and the frame's fit and pictures without
   a window, and `core::geometry` and `Pipeline::render` the turns and crops
-  against the `image` crate's own.
+  against the `image` crate's own. Retouches are made through the panel's
+  state, as the retouch tools will make them (`Viewer::change_edit`, which
+  `add_remove` calls with a Remove), on a grey picture with a red square in
+  its middle third (`grey_with_red`, a PNG or a JPEG by its extension), a
+  lasso round it (`around_the_square`); `has_red` says whether a picture
+  drawn has any red left, and `is_the_grey` whether a color is the grey. A
+  fill starts as its Remove is added and runs only once the test lets it,
+  so a test adding one in an `update_window` of its own sees it under way
+  (`fills_under_way`), and can leave edit mode before it runs.
+  `viewer/fills.rs` tests the fill itself on a PNG in a temp folder, and
+  which Remove comes first.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

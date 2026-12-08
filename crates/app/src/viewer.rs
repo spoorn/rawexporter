@@ -40,6 +40,11 @@
 //! whole photo, cut out and turned in the background like the grading, the last picture staying on
 //! screen until one for the new frame is made.
 //!
+//! An edit's retouches, made of the whole photo upright, come before all that: each picture has
+//! them made first, the crop chosen or not, but for the original. A Remove's fill is made in the
+//! background at the full size, as a JPEG saved has it, and shows once it lands, a smaller size
+//! first; Save as JPEG and Copy take the fills made rather than filling again.
+//!
 //! A photo shows first as the quick picture built into it, if it has one, then as a picture the
 //! size it's fitted at. Zoomed in, it's drawn from its full picture, or below 50% from a copy of
 //! that shrunk to the zoom. All are made in the background. Meanwhile the photos before and after
@@ -52,6 +57,7 @@ mod crop;
 mod curves;
 mod edit;
 mod edit_panel;
+mod fills;
 mod look_thumbnails;
 mod looks_strip;
 mod my_looks;
@@ -64,6 +70,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -85,6 +92,7 @@ use imangoe_core::browse::Entry;
 use imangoe_core::format::ImageFormat;
 use imangoe_core::geometry::Geometry;
 use imangoe_core::grade::{Edit, Histogram, Lut, Pipeline};
+use imangoe_core::retouch::{self, PatchKey, Patches, PhotoKey, Retouch};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
@@ -102,10 +110,11 @@ use crop::Grip;
 pub use edit::Adjustments;
 use edit::Showing;
 #[cfg(test)]
-pub use edit::{Control, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
+pub use edit::{Control, EditState, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
 use edit_panel::{EditPanel, PanelEvent, Subject};
 #[cfg(test)]
 pub use edit_panel::{MAX_CURVE_SIDE, ROWS_FROM, open_sections};
+use fills::Fill;
 use look_thumbnails::LookThumbnails;
 use looks_strip::{LooksStrip, StripEvent, Tile};
 use pictures::{First, Have, Picture, Wanted};
@@ -221,45 +230,69 @@ struct PreviousEdit(Option<Adjustments>);
 
 impl Global for PreviousEdit {}
 
-/// What a picture of a photo is made to show of the edit: its colors, its vignette, and how it's
-/// turned and cropped.
+/// The patches the fills of Removes made, kept while the app is open, which the screen shows and
+/// Save as JPEG and Copy take, rather than filling again.
+#[derive(Default)]
+struct SharedPatches(Arc<Patches>);
+
+impl Global for SharedPatches {}
+
+/// The patches the fills of Removes made, shared: see [`SharedPatches`].
+pub fn patches(cx: &mut App) -> Arc<Patches> {
+    cx.default_global::<SharedPatches>().0.clone()
+}
+
+/// What a picture of a photo is made to show of the edit: its colors, its vignette, its retouches,
+/// and how it's turned and cropped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct EditKey {
     /// The version of the colors it's graded with, or none when they change nothing.
     colors: Option<u64>,
     /// It has the vignette.
     vignette: bool,
+    /// The version of the retouches made of it, or none without any.
+    retouches: Option<u64>,
+    /// With retouches, how many patches of fills had landed: one landed since has it made again.
+    patches: u64,
     geometry: Geometry,
 }
 
 impl EditKey {
-    /// What the edit shows.
-    fn of(showing: &Showing) -> Self {
+    /// What the edit shows, once `patches` patches of its fills have landed.
+    fn of(showing: &Showing, patches: u64) -> Self {
         Self {
             colors: showing.graded.then_some(showing.colors),
             vignette: showing.graded && showing.vignette,
+            retouches: showing.retouches,
+            patches: if showing.retouches.is_some() {
+                patches
+            } else {
+                0
+            },
             geometry: showing.geometry,
         }
     }
 
-    /// The photo's own colors in the frame the edit shows: what the original shows while the
-    /// photo is edited, so the zoom stays.
+    /// The photo as it is in the frame the edit shows: what the original shows while the photo
+    /// is edited, so the zoom stays.
     fn original(showing: &Showing) -> Self {
         Self {
             colors: None,
             vignette: false,
+            retouches: None,
+            patches: 0,
             geometry: showing.geometry,
         }
     }
 
     /// Whether a picture made for it differs from the photo as it is.
     fn changes(&self) -> bool {
-        self.colors.is_some() || !self.geometry.is_identity()
+        self.colors.is_some() || self.retouches.is_some() || !self.geometry.is_identity()
     }
 
-    /// Whether it's graded, rather than the photo's own colors.
-    fn graded(&self) -> bool {
-        self.colors.is_some()
+    /// Whether it shows the edit's colors or retouches, rather than the photo's own pixels.
+    fn shows_edit(&self) -> bool {
+        self.colors.is_some() || self.retouches.is_some()
     }
 }
 
@@ -288,6 +321,30 @@ struct EditOf {
     key: EditKey,
     version: u64,
     of_edit: bool,
+}
+
+/// A picture of a photo shown with its retouches made, whole and upright, before it's turned,
+/// cropped and graded: kept, so a change of its colors or frame grades it again without making
+/// them again.
+struct Retouched {
+    /// The photo it's of, and the picture it was made of, by its image's id.
+    photo: PathBuf,
+    source: ImageId,
+    /// The version of the retouches made of it, and how many patches of fills had landed then.
+    retouches: u64,
+    patches: u64,
+    picture: Picture,
+}
+
+/// What a picture's retouches are made with, in the background: the retouches, the photo's full
+/// size and its file, the patches kept, and the picture made of the same picture with them
+/// before, if one is kept.
+struct Retouching {
+    retouches: Vec<Retouch>,
+    full: (u32, u32),
+    photo: PhotoKey,
+    patches: Arc<Patches>,
+    made: Option<Picture>,
 }
 
 /// Where a photo is drawn while the crop is chosen, whole and turned, in the window, with the size
@@ -332,6 +389,20 @@ struct Editing {
     side_by_side: bool,
     /// The pictures of the photos shown as the edit shows them, the newest of each.
     edited: Vec<Edited>,
+    /// The pictures of the photos shown with their retouches made, the newest of each.
+    retouched: Vec<Retouched>,
+    /// What the file of each photo shown is, by its path, once looked at, which its fills' patches
+    /// are kept by: none if it couldn't be.
+    files: Vec<(PathBuf, Option<PhotoKey>)>,
+    /// Looks at the files of photos shown whose files aren't known yet.
+    looking: Option<Task<()>>,
+    /// The fills of Removes under way, one at a time for each photo shown.
+    fills: Vec<Fill>,
+    /// The fills that ran to their end, by photo and what they make of it, which aren't asked for
+    /// again: those that filled nothing, as their areas cover none of the photo or it couldn't be
+    /// read, and those that filled, even once their patches have gone from the shared patches
+    /// past their budget, which would otherwise fill them one after the other for ever.
+    finished: Vec<(PathBuf, u64)>,
     /// The picture being made: of which picture, for which version of the edit.
     grading: Option<(ImageId, u64, Task<()>)>,
     /// The edit's colors as last worked out, for their version, to grade more pictures with.
@@ -352,6 +423,16 @@ struct Editing {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Editing {
+    /// What the file of the photo at `path` is, once it's been looked at, if it could be.
+    fn file_of(&self, path: &Path) -> Option<PhotoKey> {
+        self.files
+            .iter()
+            .find(|(photo, _)| photo == path)
+            .and_then(|(_, file)| file.clone())
+    }
+}
+
 /// What the edit panel last said of the edit, for drawing the photo.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Seen {
@@ -363,9 +444,22 @@ struct Seen {
     showing: Showing,
     /// The crop tool is open.
     cropping: bool,
+    /// How many patches of fills have landed while editing.
+    patches: u64,
 }
 
 impl Seen {
+    /// What the edit panel says of the edit in `state`, `patches` patches of its fills landed.
+    fn of(state: &edit::EditState, patches: u64) -> Self {
+        Self {
+            version: state.version(),
+            original: state.shows_original(),
+            showing: state.showing(),
+            cropping: state.is_cropping(),
+            patches,
+        }
+    }
+
     /// Whether the photo shows otherwise than as it is: as the edit shows it, or while the
     /// original shows, in a frame the edit turns or crops.
     fn changes(&self) -> bool {
@@ -373,7 +467,7 @@ impl Seen {
     }
 
     /// What a picture made of the photo shows now: what the edit shows, or while the original
-    /// shows, the photo's own colors in the edit's frame.
+    /// shows, the photo as it is in the edit's frame.
     fn key(&self) -> EditKey {
         if self.original {
             EditKey::original(&self.showing)
@@ -385,7 +479,7 @@ impl Seen {
     /// What the edit shows, the original shown or not: its pictures are made and kept while the
     /// original shows, to show again at once.
     fn edit_key(&self) -> EditKey {
-        EditKey::of(&self.showing)
+        EditKey::of(&self.showing, self.patches)
     }
 
     /// Whether the edit changes the photo at all.
@@ -1327,15 +1421,7 @@ impl Viewer {
             cx.subscribe_in(&panel, window, Self::on_panel_event),
             cx.subscribe_in(&strip, window, Self::on_strip_event),
         ];
-        let seen = {
-            let state = panel.read(cx).state();
-            Seen {
-                version: state.version(),
-                original: state.shows_original(),
-                showing: state.showing(),
-                cropping: state.is_cropping(),
-            }
-        };
+        let seen = Seen::of(panel.read(cx).state(), 0);
         self.editing = Some(Editing {
             panel,
             strip,
@@ -1344,6 +1430,11 @@ impl Viewer {
             shot,
             side_by_side,
             edited: Vec::new(),
+            retouched: Vec::new(),
+            files: Vec::new(),
+            looking: None,
+            fills: Vec::new(),
+            finished: Vec::new(),
             grading: None,
             worked_out: None,
             crop_drag: None,
@@ -1752,12 +1843,7 @@ impl Viewer {
             return;
         };
         let state = editing.panel.read(cx).state();
-        let seen = Seen {
-            version: state.version(),
-            original: state.shows_original(),
-            showing: state.showing(),
-            cropping: state.is_cropping(),
-        };
+        let seen = Seen::of(state, editing.seen.patches);
         // Save as Look… keeps the colors alone.
         let (look, colors) = (state.look().cloned(), state.changes_colors());
         if !state.is_previewing() {
@@ -1771,6 +1857,9 @@ impl Viewer {
             // stands in for the next edit. The original shown keeps it.
             editing.edited.clear();
             editing.grading = None;
+        }
+        if seen.showing.retouches.is_none() {
+            editing.retouched.clear();
         }
         if !seen.cropping {
             editing.crop_drag = None;
@@ -1814,12 +1903,19 @@ impl Viewer {
     }
 
     /// Makes what the photos shown need next while editing, unless a picture is being made: the
-    /// fitted pictures as the edit shows the photos now, graded, turned and cropped, the photo
-    /// open's first, then, once the edit keeps still, the pictures zoomed in past Fit, where those
-    /// are others. While the original shows in the edit's frame, its pictures come first, then
-    /// the edit's, to show again at once. The looks' thumbnails are made of the photo open's
-    /// fitted picture, as the edit turns and crops it, but not while the crop is chosen.
+    /// fitted pictures as the edit shows the photos now, retouched, graded, turned and cropped,
+    /// the photo open's first, then, once the edit keeps still, the pictures zoomed in past Fit,
+    /// where those are others. While the original shows in the edit's frame, its pictures come
+    /// first, then the edit's, to show again at once. The looks' thumbnails are made of the photo
+    /// open's fitted picture, as the edit turns and crops it, but not while the crop is chosen.
+    /// The fills the photos' Removes need start too.
     fn update_grading(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_none() {
+            return;
+        }
+        self.update_files(cx);
+        self.update_fills(cx);
+        let patches = patches(cx);
         let Some(editing) = &self.editing else {
             return;
         };
@@ -1865,12 +1961,18 @@ impl Viewer {
                     .iter()
                     .any(|edited| edited.source == picture.image.id && edited.key == key)
             };
+            // Retouched, a photo's size and file have to be known, its file for its patches.
+            let ready = |photo: &Photo| {
+                key.retouches.is_none()
+                    || (photo.dimensions.is_some() && editing.file_of(&photo.path).is_some())
+            };
             let fitted = photos
                 .iter()
+                .filter(|photo| ready(photo))
                 .filter_map(|&photo| photo.fitted.as_ref().map(|picture| (photo, picture)));
             let drawn = photos
                 .iter()
-                .filter(|_| editing.settled)
+                .filter(|photo| editing.settled && ready(photo))
                 .filter_map(|&photo| self.current(photo).map(|(picture, _)| (photo, picture)));
             fitted
                 .chain(drawn)
@@ -1892,6 +1994,32 @@ impl Viewer {
         let id = source.image.id;
         let source_side = source.side;
         let version = seen.version;
+        let retouching = match key.retouches {
+            None => None,
+            Some(retouches) => {
+                let (Some(full), Some(file)) = (photo.dimensions, editing.file_of(&path)) else {
+                    return;
+                };
+                // Made of this picture before, for the same retouches and patches, they're kept.
+                let made = editing
+                    .retouched
+                    .iter()
+                    .find(|made| {
+                        made.photo == path
+                            && made.source == id
+                            && made.retouches == retouches
+                            && made.patches == key.patches
+                    })
+                    .map(|made| made.picture.clone());
+                Some(Retouching {
+                    retouches: edit.retouches.clone(),
+                    full,
+                    photo: file,
+                    patches,
+                    made,
+                })
+            }
+        };
         let make = cx.background_spawn(async move {
             // The colors are worked out once a version, if they change anything.
             let grading = key.colors.map(|_| match worked_out {
@@ -1905,11 +2033,29 @@ impl Viewer {
             let colors = grading
                 .as_ref()
                 .map(|(pipeline, table)| (pipeline.as_ref(), table.as_ref()));
-            let picture = pictures::edited(&source, &key.geometry, colors, key.vignette, scale);
-            (grading, picture)
+            // The retouches are made of the whole picture first, unless they're kept.
+            let retouched = retouching.as_ref().and_then(|retouching| {
+                if retouching.made.is_some() {
+                    return None;
+                }
+                let Retouching {
+                    retouches,
+                    full,
+                    photo,
+                    patches,
+                    ..
+                } = retouching;
+                pictures::retouched(&source, *full, retouches, patches, photo)
+            });
+            let kept = retouching
+                .as_ref()
+                .and_then(|retouching| retouching.made.as_ref());
+            let from = retouched.as_ref().or(kept).unwrap_or(&source);
+            let picture = pictures::edited(from, &key.geometry, colors, key.vignette, scale);
+            (grading, retouched, picture)
         });
         let task = cx.spawn(async move |viewer, cx| {
-            let (grading, picture) = make.await;
+            let (grading, retouched, picture) = make.await;
             let _ = viewer.update(cx, |viewer, cx| {
                 let made = EditOf {
                     photo: path,
@@ -1919,12 +2065,156 @@ impl Viewer {
                     version,
                     of_edit: key == edit_key,
                 };
-                viewer.made_edited(made, grading, picture, cx);
+                viewer.made_edited(made, grading, retouched, picture, cx);
             });
         });
         if let Some(editing) = &mut self.editing {
             editing.grading = Some((id, version, task));
         }
+    }
+
+    /// Looks at the file of each photo shown whose file isn't known yet, in the background: its
+    /// fills' patches are kept by it.
+    fn update_files(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        if editing.looking.is_some() {
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .shown
+            .iter()
+            .filter(|photo| photo.error.is_none())
+            .filter(|photo| !editing.files.iter().any(|(path, _)| *path == photo.path))
+            .map(|photo| photo.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let look = cx.background_spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let file = PhotoKey::of(&path).ok();
+                    (path, file)
+                })
+                .collect::<Vec<_>>()
+        });
+        editing.looking = Some(cx.spawn(async move |viewer, cx| {
+            let files = look.await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                if let Some(editing) = &mut viewer.editing {
+                    editing.looking = None;
+                    editing.files.extend(files);
+                }
+                viewer.update_grading(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Starts the fills the Removes need for the photos shown, the newest Remove first, one at a
+    /// time for each photo, and stops those no longer needed: their Removes gone, or making
+    /// something else of the photo, as when a retouch before them changed, or their photos no
+    /// longer shown. None starts while a retouch's slider is dragged, which would change what's
+    /// filled at every move.
+    fn update_fills(&mut self, cx: &mut Context<Self>) {
+        let patches = patches(cx);
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        let state = editing.panel.read(cx).state();
+        let retouches = state.retouches().to_vec();
+        let start = state.retouches_committed();
+        let made = retouch::chain(&retouches);
+        let shown: Vec<&Photo> = self
+            .shown
+            .iter()
+            .filter(|photo| photo.error.is_none())
+            .collect();
+        editing.fills.retain(|fill| {
+            shown.iter().any(|photo| photo.path == fill.photo)
+                && retouches
+                    .iter()
+                    .zip(&made)
+                    .any(|(retouch, &made)| fill.fills(&fill.photo, retouch.id, made))
+        });
+        if !start {
+            return;
+        }
+        for photo in shown {
+            if editing.fills.iter().any(|fill| fill.photo == photo.path) {
+                continue;
+            }
+            let Some(file) = editing.file_of(&photo.path) else {
+                continue;
+            };
+            let finished = &editing.finished;
+            let next = fills::next_to_fill(&retouches, &made, |made| {
+                let ended = finished
+                    .iter()
+                    .any(|(path, filled)| *path == photo.path && *filled == made);
+                let key = PatchKey {
+                    photo: file.clone(),
+                    made,
+                };
+                !ended && patches.full(&key).is_none()
+            });
+            let Some(at) = next else {
+                continue;
+            };
+            // What the screen shows first: as sharp as the picture Fit draws.
+            let shown = match (photo.dimensions, &photo.fitted) {
+                (Some((width, height)), Some(fitted)) => {
+                    fills::shown_halvings(width.max(height), fitted.side)
+                }
+                _ => 0,
+            };
+            let request = fills::Request {
+                path: photo.path.clone(),
+                photo: file,
+                retouches: retouches.clone(),
+                at,
+                shown,
+            };
+            let (retouch, made) = (retouches[at].id, made[at]);
+            let fill = start_fill(request, retouch, made, patches.clone(), cx);
+            editing.fills.push(fill);
+        }
+    }
+
+    /// A patch of a fill landed in the shared patches: the pictures with retouches are made
+    /// again.
+    fn fill_landed(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = &mut self.editing {
+            editing.seen.patches += 1;
+        }
+        self.update_grading(cx);
+        cx.notify();
+    }
+
+    /// The fill of the Remove numbered `retouch` of the photo at `path`, as `made` says it makes
+    /// the photo, ended as `outcome` says: the next starts, and one that ran to its end isn't
+    /// asked for again.
+    fn fill_ended(
+        &mut self,
+        path: &Path,
+        retouch: u64,
+        made: u64,
+        outcome: fills::Outcome,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing
+            .fills
+            .retain(|fill| !fill.fills(path, retouch, made));
+        if outcome != fills::Outcome::Cancelled {
+            editing.finished.push((path.to_path_buf(), made));
+        }
+        self.update_grading(cx);
     }
 
     /// Counts the histogram of `fitted`, the photo open's fitted picture as it is, for Curves,
@@ -1957,12 +2247,14 @@ impl Viewer {
     }
 
     /// Takes the picture made of a photo's picture as the edit shows it, with its histogram,
-    /// `made` says which and for what, its colors worked out as `grading`, if it's graded. The
-    /// histogram of the photo open's fitted picture is for Curves: of the part a crop keeps.
+    /// `made` says which and for what, its colors worked out as `grading`, if it's graded, and its
+    /// retouches made of the whole picture as `retouched`, if they were made for it. The histogram
+    /// of the photo open's fitted picture is for Curves: of the part a crop keeps.
     fn made_edited(
         &mut self,
         made: EditOf,
         grading: Option<(Arc<Pipeline>, Arc<Lut>)>,
+        retouched: Option<Picture>,
         picture: Option<(Picture, Histogram)>,
         cx: &mut Context<Self>,
     ) {
@@ -1992,6 +2284,19 @@ impl Viewer {
         {
             editing.worked_out = Some((colors, pipeline, table));
         }
+        // The newest retouched of each picture is kept.
+        if let (Some(retouched), Some(retouches)) = (retouched, key.retouches) {
+            editing
+                .retouched
+                .retain(|kept| kept.photo != photo || kept.source != source);
+            editing.retouched.push(Retouched {
+                photo: photo.clone(),
+                source,
+                retouches,
+                patches: key.patches,
+                picture: retouched,
+            });
+        }
         if let Some((picture, histogram)) = picture {
             let newer = editing
                 .histogram_of
@@ -2003,10 +2308,11 @@ impl Viewer {
                     .panel
                     .update(cx, |panel, cx| panel.set_histogram(histogram, cx));
             }
-            // Only the newest made of each picture is kept, graded, and in the edit's frame with
-            // the photo's own colors, for the original.
-            let kind = key.graded();
-            let alike = |edited: &Edited| edited.source == source && edited.key.graded() == kind;
+            // Only the newest made of each picture is kept, as the edit shows it, and in the edit's
+            // frame as the photo is, for the original.
+            let kind = key.shows_edit();
+            let alike =
+                |edited: &Edited| edited.source == source && edited.key.shows_edit() == kind;
             if !editing
                 .edited
                 .iter()
@@ -2063,6 +2369,12 @@ impl Viewer {
             let shown = pictures.iter().any(|(path, _)| *path == edited.photo);
             shown && (current(edited) || !stood_in_for.contains(&edited.photo))
         });
+        // What was retouched of a picture its photo no longer has goes with it.
+        editing.retouched.retain(|retouched| {
+            pictures
+                .iter()
+                .any(|(path, ids)| *path == retouched.photo && ids.contains(&retouched.source))
+        });
     }
 
     /// The picture to draw of `photo` in place of its own, as the edit shows it, or while the
@@ -2105,10 +2417,10 @@ impl Viewer {
         if !now.is_empty() {
             return sharpest(now, drawn);
         }
-        // Graded for the edit, or the original's colors, as now, in the same frame.
+        // As the edit shows it, or as the photo is for the original, as now, in the same frame.
         let framed = || {
             of_photo().filter(|edited| {
-                edited.key.geometry == key.geometry && edited.key.graded() == key.graded()
+                edited.key.geometry == key.geometry && edited.key.shows_edit() == key.shows_edit()
             })
         };
         let newest = framed().map(|edited| edited.version).max()?;
@@ -2859,6 +3171,35 @@ impl Viewer {
     pub fn adjustments(&self, cx: &App) -> Option<Adjustments> {
         let editing = self.editing.as_ref()?;
         Some(editing.panel.read(cx).state().adjustments().clone())
+    }
+
+    /// Changes the edit as `change` does, which says whether it did, through the edit panel, which
+    /// tells the viewer, as the retouch tools will, for a test.
+    #[cfg(test)]
+    pub fn change_edit(
+        &mut self,
+        change: impl FnOnce(&mut EditState) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editing) = &self.editing {
+            editing
+                .panel
+                .update(cx, |panel, cx| panel.change(change, window, cx));
+        }
+    }
+
+    /// The fills under way, each as its photo's file name and the number of its Remove, for a
+    /// test.
+    #[cfg(test)]
+    pub fn fills_under_way(&self) -> Vec<(String, u64)> {
+        self.editing.as_ref().map_or_else(Vec::new, |editing| {
+            editing
+                .fills
+                .iter()
+                .map(|fill| (file_name(&fill.photo), fill.retouch))
+                .collect()
+        })
     }
 
     /// Whether the looks' thumbnails are made, for a test.
@@ -3721,6 +4062,48 @@ impl Render for Viewer {
 }
 
 /// A toolbar button for a command, with its label and key in a tooltip.
+/// Starts filling what `request` asks for, the Remove numbered `retouch`, `made` as
+/// [`retouch::chain`] says it makes the photo, in the background, its patches kept in `patches`:
+/// the viewer is told as each lands, and how it ended.
+fn start_fill(
+    request: fills::Request,
+    retouch: u64,
+    made: u64,
+    patches: Arc<Patches>,
+    cx: &mut Context<Viewer>,
+) -> Fill {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let photo = request.path.clone();
+    let (landed, landings) = async_channel::unbounded();
+    let work = {
+        let cancel = cancel.clone();
+        cx.background_spawn(async move {
+            fills::fill(&request, &patches, &cancel, &mut || {
+                let _ = landed.try_send(());
+            })
+        })
+    };
+    let task = cx.spawn({
+        let photo = photo.clone();
+        async move |viewer, cx| {
+            // The work's end closes the channel.
+            while landings.recv().await.is_ok() {
+                if viewer
+                    .update(cx, |viewer, cx| viewer.fill_landed(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let outcome = work.await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                viewer.fill_ended(&photo, retouch, made, outcome, cx);
+            });
+        }
+    });
+    Fill::new(photo, retouch, made, cancel, task)
+}
+
 fn tool_button(
     id: &'static str,
     icon: impl Into<Icon>,

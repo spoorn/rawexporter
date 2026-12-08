@@ -23,7 +23,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result};
@@ -237,9 +237,26 @@ pub fn apply(
     patches: Option<&Patches>,
     photo: &PhotoKey,
 ) {
+    apply_until_cancelled(picture, retouches, patches, photo, &AtomicBool::new(false));
+}
+
+/// Makes `retouches` of `picture` as [`apply`] does, stopping once `cancel` is set, as a fill no
+/// longer wanted does, before a retouch or while a Remove is filled. Says whether it made them
+/// all; stopped, `picture` has those made before it stopped.
+pub fn apply_until_cancelled(
+    picture: &mut FullPixels,
+    retouches: &[Retouch],
+    patches: Option<&Patches>,
+    photo: &PhotoKey,
+    cancel: &AtomicBool,
+) -> bool {
     let size = picture.dimensions();
     let long = size.0.max(size.1);
+    let cancelled = || cancel.load(Ordering::Relaxed);
     for (retouch, made) in retouches.iter().zip(chain(retouches)) {
+        if cancelled() {
+            return false;
+        }
         match retouch.kind {
             Kind::Remove { seed } => {
                 let key = PatchKey {
@@ -253,10 +270,10 @@ pub fn apply(
                     Some(patch) => patch,
                     None => {
                         let fill = PatchMatch::default();
-                        let never = AtomicBool::new(false);
                         let made =
-                            removed(picture, &retouch.area, seed, &fill, &never, &mut |_| {});
+                            removed(picture, &retouch.area, seed, &fill, cancel, &mut |_| {});
                         let Some(patch) = made else {
+                            // Cancelled, or with no part of the picture to fill.
                             continue;
                         };
                         match patches {
@@ -284,6 +301,7 @@ pub fn apply(
             }
         }
     }
+    !cancelled()
 }
 
 /// Makes `retouches` of `pixels`, a picture `size` of the whole photo `photo`, upright, which is
@@ -539,6 +557,47 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(kept.halvings, 0);
+    }
+
+    #[test]
+    fn cancelled_it_stops_before_the_next_retouch_and_keeps_nothing_unfinished() {
+        let original = grey_with_red(100, 80, (40, 30, 60, 50));
+        let retouches = [
+            Retouch {
+                id: 1,
+                kind: Kind::Pixelate { size: 50.0 },
+                area: square(0.0, 0.0, 0.3, 0.3),
+            },
+            Retouch {
+                id: 2,
+                kind: Kind::Remove { seed: 5 },
+                area: square(0.38, 0.35, 0.62, 0.65),
+            },
+        ];
+        let patches = Patches::default();
+        let key = photo("grey.png");
+        let cancel = AtomicBool::new(true);
+
+        let mut picture = original.clone();
+        let made = apply_until_cancelled(&mut picture, &retouches, Some(&patches), &key, &cancel);
+
+        assert!(!made);
+        let bytes = |picture: &FullPixels| match picture {
+            FullPixels::Rgba8(image) => image.as_raw().clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(bytes(&picture), bytes(&original), "nothing was made");
+        assert_eq!(patches.bytes(), 0, "no patch was kept");
+        // Not cancelled, it makes them all.
+        cancel.store(false, Ordering::Relaxed);
+        assert!(apply_until_cancelled(
+            &mut picture,
+            &retouches,
+            Some(&patches),
+            &key,
+            &cancel
+        ));
+        assert!(patches.bytes() > 0);
     }
 
     #[test]

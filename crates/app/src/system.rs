@@ -12,6 +12,7 @@ use anyhow::Result;
 use imangoe_core::clipboard::{self, ClipboardFiles, Shared};
 use imangoe_core::dragdrop::{self, DragRequest, Ended};
 use imangoe_core::grade::Edit;
+use imangoe_core::retouch::Patches;
 use imangoe_core::shell::{self, Opener};
 use imangoe_core::taskbar::{self, Pinning};
 
@@ -27,9 +28,9 @@ pub trait Clipboard: Send + Sync {
     /// clipboard as files: it makes room for them first, so call it off the UI thread.
     fn jpegs(&self, paths: &[PathBuf]) -> Box<dyn Jpegs>;
     /// A JPEG to share of the photo at `path` as `edit` grades it, named as `DSC00273 edit.jpg`,
-    /// for edit mode's Copy. It grades the whole photo, a second or more, so call it off the UI
-    /// thread.
-    fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf>;
+    /// for edit mode's Copy, its Removes' patches as `patches` keeps them or filled then. It
+    /// grades the whole photo, a second or more, so call it off the UI thread.
+    fn edited_jpeg(&self, path: &Path, edit: &Edit, patches: &Patches) -> Result<PathBuf>;
     /// The files on the clipboard, if it holds any, and whether they were cut.
     fn files(&self) -> Result<Option<ClipboardFiles>>;
     /// Whether the clipboard holds files. Quick: it doesn't open the clipboard.
@@ -100,8 +101,8 @@ impl Clipboard for SystemClipboard {
         Box::new(clipboard::JpegBatch::new(paths, &clipboard::temp_folder()))
     }
 
-    fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf> {
-        clipboard::edited_jpeg_for(path, edit, &clipboard::temp_folder(), None)
+    fn edited_jpeg(&self, path: &Path, edit: &Edit, patches: &Patches) -> Result<PathBuf> {
+        clipboard::edited_jpeg_for(path, edit, &clipboard::temp_folder(), Some(patches))
     }
 
     fn files(&self) -> Result<Option<ClipboardFiles>> {
@@ -351,7 +352,7 @@ pub mod tests {
         }
 
         /// Makes no file: it gives the name the JPEG would have, beside the photo.
-        fn edited_jpeg(&self, path: &Path, edit: &Edit) -> Result<PathBuf> {
+        fn edited_jpeg(&self, path: &Path, edit: &Edit, _: &Patches) -> Result<PathBuf> {
             let edited = (path.to_path_buf(), edit.clone());
             self.edited.lock().unwrap().push(edited);
             if let Some((_, reason)) = self

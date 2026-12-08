@@ -489,6 +489,20 @@ impl EditPanel {
         cx.emit(PanelEvent::Edited);
     }
 
+    /// Changes the edit as `change` does, which says whether it did, as the retouch tools will,
+    /// and tells the viewer, for a test.
+    #[cfg(test)]
+    pub fn change(
+        &mut self,
+        change: impl FnOnce(&mut EditState) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if change(&mut self.state) {
+            self.edited(window, cx);
+        }
+    }
+
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.undo() {
             self.edited(window, cx);
@@ -548,11 +562,11 @@ impl EditPanel {
             None => None,
             Some(Tile::NoLook) => Some(now.with_look(None)),
             Some(Tile::Look(look)) => Some(now.with_look(Some(look.clone()))),
-            // Its colors, the photo staying as it lies.
-            Some(Tile::Previous) => self.previous.as_ref().map(|previous| Adjustments {
-                geometry: now.geometry,
-                ..previous.clone()
-            }),
+            // Its colors, the photo staying as it lies, retouched as it is.
+            Some(Tile::Previous) => self
+                .previous
+                .as_ref()
+                .map(|previous| now.with_colors_of(previous)),
         };
         if self.state.preview(preview) {
             cx.emit(PanelEvent::Edited);
