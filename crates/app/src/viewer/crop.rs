@@ -457,11 +457,20 @@ fn resized(
             )
         }
         Some(ratio) => {
-            // A corner follows the side the pointer took further; a side's handle that side.
+            // A corner follows the side the pointer moved further, as the ratio weighs them,
+            // either way: in as well as out. A side's handle follows that side.
             let width = match (across, down) {
                 (0, _) => want_height * ratio,
                 (_, 0) => want_width,
-                _ => want_width.max(want_height * ratio),
+                _ => {
+                    let by_width = want_width - start.width();
+                    let by_height = (want_height - start.height()) * ratio;
+                    if by_width.abs() >= by_height.abs() {
+                        want_width
+                    } else {
+                        want_height * ratio
+                    }
+                }
             };
             let most = most_width.min(most_height * ratio);
             let least = limits.least.max(limits.least * ratio).min(most);
@@ -486,7 +495,9 @@ fn resized(
 }
 
 /// A new crop drawn from `from` to `to`, as [`dragged`] says outside the crop: from the point
-/// pressed, kept inside the frame, as far as the pointer went.
+/// pressed, kept inside the frame, as far as the pointer went. Along an axis with no room the way
+/// the pointer went for the least crop, as from the frame's edge, it goes the other way, so a
+/// drag in the margin beside the photo still draws a crop of the least size.
 fn drawn(from: (f64, f64), to: (f64, f64), limits: &Limits, ratio: Option<f64>) -> Dragged {
     let (frame_width, frame_height) = limits.frame;
     let from = (
@@ -494,7 +505,19 @@ fn drawn(from: (f64, f64), to: (f64, f64), limits: &Limits, ratio: Option<f64>) 
         from.1.clamp(0.0, frame_height),
     );
     let to = (to.0.clamp(0.0, frame_width), to.1.clamp(0.0, frame_height));
-    let (rightward, downward) = (to.0 >= from.0, to.1 >= from.1);
+    let way = |from: f64, to: f64, length: f64| {
+        let forward = to >= from;
+        let room = if forward { length - from } else { from };
+        if room < limits.least.min(length) {
+            !forward
+        } else {
+            forward
+        }
+    };
+    let (rightward, downward) = (
+        way(from.0, to.0, frame_width),
+        way(from.1, to.1, frame_height),
+    );
     let most_width = if rightward {
         frame_width - from.0
     } else {
@@ -736,6 +759,21 @@ mod tests {
             &keeping(1.5),
         );
         assert_eq!(made, rect(1000.0, 1000.0, 5500.0, 4000.0));
+        // In as well as out, along one side alone.
+        let made = drag(
+            Grip::Handle(Handle::BottomRight),
+            &start,
+            (-300.0, 0.0),
+            &keeping(1.5),
+        );
+        assert_eq!(made, rect(1000.0, 1000.0, 2200.0, 1800.0));
+        let made = drag(
+            Grip::Handle(Handle::TopLeft),
+            &start,
+            (0.0, 200.0),
+            &keeping(1.5),
+        );
+        assert_eq!(made, rect(1300.0, 1200.0, 2500.0, 2000.0));
     }
 
     #[test]
@@ -804,6 +842,28 @@ mod tests {
             false,
         );
         assert_eq!(made.rect, rect(5000.0, 3000.0, 6000.0, 4000.0));
+        // Down the margin beside the photo, from its edge, the least crop wide.
+        let made = dragged(
+            Grip::Outside,
+            &start,
+            (6100.0, 1000.0),
+            (6100.0, 3000.0),
+            &free(),
+            false,
+            false,
+        );
+        assert_eq!(made.rect, rect(5900.0, 1000.0, 6000.0, 3000.0));
+        assert_eq!(made.anchor, (1.0, 0.0));
+        let made = dragged(
+            Grip::Outside,
+            &start,
+            (6100.0, 1000.0),
+            (6100.0, 1500.0),
+            &keeping(1.0),
+            false,
+            false,
+        );
+        assert_eq!(made.rect, rect(5500.0, 1000.0, 6000.0, 1500.0));
     }
 
     /// Whether two rects are the same but for how floating point rounds.

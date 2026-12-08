@@ -9,6 +9,16 @@
 
 use crate::parallel::{self, BYTES_PER_COPY, COPYING};
 
+/// How finely a crop's edges are kept: on a grid of 2⁻³² of the picture's width and height. Whole
+/// pixels of any picture round back from it exactly, and on it the turns and mirrors, `1 − x`,
+/// are exact, so a crop turned and turned back is the crop it was.
+const GRID: f64 = 4_294_967_296.0;
+
+/// `part` on the grid crops are kept on.
+fn on_grid(part: f64) -> f64 {
+    (part * GRID).round() / GRID
+}
+
 /// How a picture is turned and mirrored: mirrored left to right first, if it's mirrored, then
 /// turned clockwise a quarter at a time. Each of the eight ways a picture can lie is one of these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -162,9 +172,10 @@ impl Crop {
         [left, top, right, bottom]
     }
 
-    /// The crop of whole pixels `[left, top, right, bottom]` of a picture `(width, height)`.
+    /// The crop of whole pixels `[left, top, right, bottom]` of a picture `(width, height)`, on
+    /// the grid crops are kept on.
     pub fn of_pixels([left, top, right, bottom]: [u32; 4], (width, height): (u32, u32)) -> Self {
-        let part = |at: u32, length: u32| f64::from(at) / f64::from(length.max(1));
+        let part = |at: u32, length: u32| on_grid(f64::from(at) / f64::from(length.max(1)));
         Self {
             left: part(left, width),
             top: part(top, height),
@@ -174,16 +185,16 @@ impl Crop {
     }
 
     /// The crop that keeps the same part of a picture turned as `turn` says, from one kept turned
-    /// as `from` says.
+    /// as `from` says, on the grid crops are kept on.
     fn carried(&self, from: Turn, turn: Turn) -> Self {
         let corners = [(self.left, self.top), (self.right, self.bottom)]
             .map(|corner| turn.forward(from.back(corner)));
         let [(x0, y0), (x1, y1)] = corners;
         Self {
-            left: x0.min(x1),
-            top: y0.min(y1),
-            right: x0.max(x1),
-            bottom: y0.max(y1),
+            left: on_grid(x0.min(x1)),
+            top: on_grid(y0.min(y1)),
+            right: on_grid(x0.max(x1)),
+            bottom: on_grid(y0.max(y1)),
         }
     }
 }
@@ -251,8 +262,12 @@ impl Geometry {
         let at = |x: i64, y: i64| self.turn.back_pixel((x, y), framed);
         let origin = at(0, 0);
         let (across, down) = (at(1, 0), at(0, 1));
-        // Within the part kept, which a whole-pixel step through the frame stays in.
-        debug_assert!((0..kept.0).contains(&origin.0) && (0..kept.1).contains(&origin.1));
+        // Within the part kept, which a whole-pixel step through the frame stays in, unless the
+        // picture is empty, which has no pixel to start from.
+        let empty = kept.0 == 0 || kept.1 == 0;
+        debug_assert!(
+            empty || ((0..kept.0).contains(&origin.0) && (0..kept.1).contains(&origin.1))
+        );
         Mapping {
             width,
             height,
@@ -505,6 +520,46 @@ mod tests {
             bottom: 0.0,
         };
         assert_eq!(past.pixels((10, 4)), [9, 0, 10, 1]);
+    }
+
+    #[test]
+    fn a_crop_turned_and_turned_back_is_the_crop_it_was() {
+        // Edges a tenth of the way in, which floating point can't hold exactly.
+        let start = Geometry {
+            turn: Turn::default(),
+            crop: Crop::of_pixels([619, 413, 5573, 3715], (6192, 4128)),
+        };
+        assert_eq!(start.rotated(true).rotated(false), start);
+        assert_eq!(start.rotated(false).rotated(true), start);
+        let mut turned = start;
+        for _ in 0..4 {
+            turned = turned.rotated(true);
+        }
+        assert_eq!(turned, start);
+        assert_eq!(start.flipped(true).flipped(true), start);
+        assert_eq!(
+            start
+                .flipped(false)
+                .rotated(true)
+                .flipped(false)
+                .rotated(true),
+            start
+        );
+        assert_eq!(start.crop.pixels((6192, 4128)), [619, 413, 5573, 3715]);
+    }
+
+    #[test]
+    fn an_empty_picture_has_an_empty_frame() {
+        let turned = Geometry {
+            turn: Turn::new(1, true),
+            crop: Crop::of_pixels([1, 1, 3, 3], (4, 4)),
+        };
+        for size in [(0, 0), (0, 5), (5, 0)] {
+            let mapping = turned.mapping(size);
+            let (width, height) = mapping.size();
+            assert!(width == 0 || height == 0, "{size:?}: {width} × {height}");
+            assert!(gather::<u8>(&[], 4, &mapping).is_empty());
+        }
     }
 
     #[test]

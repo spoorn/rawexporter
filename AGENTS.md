@@ -117,7 +117,11 @@ tool has been removed, and its code is the start of `core`:
   component, which `image`'s decoder, zune-jpeg, reads tens of levels off on
   flat areas.
 - `crates/core/src/metadata.rs` copies the ARW's standard EXIF fields with
-  `kamadak-exif`, dropping MakerNotes.
+  `kamadak-exif`, dropping MakerNotes. For a JPEG of pixels turned upright
+  (`encode_upright_exif`), Orientation is 1; where the stored orientation
+  turned them, and always for pixels an edit crops or turns
+  (`encode_edited_exif`), SubjectArea and SubjectLocation go, as they're in
+  the stored picture's pixels.
 - `crates/core/src/export.rs` writes an ARW's embedded JPEG to a file of its
   own, through `fileops::write_new`, never over anything, even a file made
   meanwhile. Copy as JPEG makes an ARW's JPEG with it; it becomes the app's
@@ -416,7 +420,9 @@ For the explorer, `core` also has:
   `Crop` is the part kept, its edges as parts of the turned picture's width
   and height, so it's the same part of a fitted picture, the full one and
   another format of the shot; `Crop::of_pixels` and `pixels` go to and from
-  whole pixels, which round back exactly. A `Geometry` is a turn with a crop,
+  whole pixels, which round back exactly. Its edges lie on a grid of 2⁻³²
+  (`GRID`), which `1 - edge` keeps exactly, so turns and mirrors bring a crop
+  back as it was. A `Geometry` is a turn with a crop,
   its default leaving the photo as it is; `rotated` and `flipped` carry the
   crop with what the picture shows (`with_turn`), `frame` gives the size of a
   picture turned and cropped, and `mapping` works out, for a picture of one
@@ -476,7 +482,8 @@ For the explorer, `core` also has:
   `looks` are the 38 built-in
   looks, in their `GROUPS`. `save_jpeg` saves an edit as a new JPEG, never over
   anything, at the name `edit_name` suggests, `DSC01234 edit.jpg` beside the
-  photo, with its EXIF, Orientation 1, the frame's size, the ICC profile of a
+  photo, with its EXIF, Orientation 1, the frame's size, without the
+  subject's place once turned or cropped, the ICC profile of a
   JPEG or PNG and its modified time; `edited_jpeg` makes it from
   `full_picture` through `render`, turned and cropped as the edit's geometry
   says, so what a PNG has transparent goes over white, as a JPEG has no
@@ -736,9 +743,11 @@ in `crates/app/src/viewer/`:
   and `redo` go through them, and `undo_label` names the step, as `Undo
   Exposure`, or for a section's settings the section, as `Undo Color Mixer`.
   `version` goes up at every change, for the graded pictures, and
-  `changes_anything`, worked out with it through a `Pipeline`, says whether
-  the edit changes the photo: a palette without a pull or a mute, a gradient
-  map at 0%, a vignette's shape without one, or a look at 0% don't.
+  `changes_anything`, worked out with it, says whether the edit changes the
+  photo: a palette without a pull or a mute, a gradient map at 0%, a
+  vignette's shape without one, or a look at 0% don't. What its colors do is
+  worked out through a `Pipeline` only when they're others (`Shades`), so a
+  crop dragged works out nothing.
   `is_unsaved` says whether leaving would lose an edit that changes the photo
   and isn't what was last saved for each of the photos it's of now
   (`mark_saved`, with the photos the save offered, ticked or not, which add
@@ -752,18 +761,25 @@ in `crates/app/src/viewer/`:
   `changes_anything` counts and `changes_colors` doesn't: a look tried keeps
   it, Previous (`apply`) leaves it as it is, and `colors` is the edit without
   it, which Previous carries. The crop tool is a `Tool` the state has open:
-  `start_crop` commits what's pending and opens it, what's done in it stays
-  uncommitted, as a slider being dragged (`set_geometry`, `rotate`, `flip`,
-  `reset_geometry`), `apply_crop` makes it one step, named by what changed
-  (`Shaping`: `Undo Crop`, `Undo Rotate`, `Undo Flip`), and `cancel_crop`
-  goes back to the step it's at. Outside the tool, each of those is a step of
-  its own, `reset_geometry` `Undo Reset Crop`. `showing` says what the photo
+  `start_crop` commits what's pending, keeps the history as it is
+  (`opened_with`) and opens it; what's done in it stays uncommitted, as a
+  slider being dragged (`set_geometry`, `rotate`, `flip`, `reset_geometry`),
+  and the colors wait meanwhile (`colors_wait`): `set`, `commit`, a look
+  picked or tried, a reset and every other change of the colors do nothing,
+  while Undo still takes what the tool did as a step (`take_step`).
+  `apply_crop` makes it one step, named by what changed (`Shaping`: `Undo
+  Crop`, `Undo Rotate`, `Undo Flip`), and `cancel_crop` puts back the edit
+  and its history as the tool found them, Redo's too, whatever Undo and Redo
+  went through meanwhile. Outside the tool, each of those is a step of its
+  own, `reset_geometry` `Undo Reset Crop`. `showing` says what the edit
   shows now (`Showing`): the colors' own version (`colors_version`, which
   goes up only when the colors shown change, as `colors_of` tells, so a crop
   dragged grades nothing again), whether it's graded, whether the vignette
   shows (not while the crop is chosen: it's measured from the crop), and the
-  geometry shown, whole and turned while the crop is chosen, the photo as it
-  is while the original shows, which can't while cropping. The panel's
+  geometry shown, whole and turned while the crop is chosen. While the
+  original shows (`shows_original`, which waits while cropping), it's still
+  what the edit shows: the viewer shows the photo's own colors in its frame.
+  The panel's
   sections are `PanelSection`s: `section_changes` says whether one's settings
   change the photo, as grading goes by them, `section_is_default` whether
   they're where they start, and `section_summary` what they change, as
@@ -796,12 +812,15 @@ in `crates/app/src/viewer/`:
   press takes (`grip_at`: a `Handle` within reach, the corners first, inside
   a small crop no further than a quarter of it; the crop; or outside it); a
   handle's drag, its opposite sides staying or with Alt its middle, keeping
-  the ratio picked or with Shift its own, at least `Limits::least` and inside
-  the frame; a move; and a crop drawn anew from the press (`dragged`, giving
-  the point that stays put); an aspect picked (`with_ratio`: as large, around
-  the same middle, inside the frame) and the orientation swapped (`swapped`);
-  and the crop put on whole pixels (`snapped`), a ratio of whole numbers kept
-  exactly where the frame has room for its steps.
+  the ratio picked or with Shift its own, a corner then following the side
+  the pointer moved further, in as well as out, at least `Limits::least` and
+  inside the frame; a move; and a crop drawn anew from the press, the other
+  way along an axis with no room that way for the least crop, as from the
+  margin beside the photo (`dragged`, giving the point that stays put); an
+  aspect picked (`with_ratio`: as large, around the same middle, inside the
+  frame) and the orientation swapped (`swapped`); and the crop put on whole
+  pixels (`snapped`), a ratio of whole numbers kept exactly where the frame
+  has room for its steps; a move is snapped without one, keeping its size.
 - `tools.rs`: the rail of tools on the photo's left while editing (`rail`,
   `RAIL_WIDTH`, its Crop button `edit-tool-crop`), and what the crop tool
   draws over each photo shown (`CropOverlay`, `paint_crop`): the photo dimmed
@@ -835,9 +854,13 @@ in `crates/app/src/viewer/`:
   mirrors (`crop-rotate-left`, `crop-rotate-right`, `crop-flip-horizontal`,
   `crop-flip-vertical`), the frame's size (`crop-size`), Reset
   (`crop-reset`), Cancel (`crop-cancel`) and Done (`crop-done`); the rest is
-  dimmed under a div that occludes it (`edit-panel-waits`), and Show
-  Original and Reset Edit wait. The viewer gives the panel the photo's
-  upright size (`set_photo_size`) and drags the crop through
+  dimmed under a div that occludes it (`edit-panel-waits`), its sliders
+  turned off, so Tab passes them and the keys of one that had the keyboard
+  move nothing, and Show Original and Reset Edit wait. A photo not cropped
+  yet starts cropped to the aspect ratio kept, as large as it can be, in the
+  middle, as the tool opens or once the photo's size is read
+  (`start_at_aspect`, part of the tool's step). The viewer gives the panel
+  the photo's upright size (`set_photo_size`) and drags the crop through
   `set_geometry`. Each section's header is an element of the panel's
   (`render_section_title`, `("edit-section", index)`): its title with a dot
   while it changes the photo, closed, its summary (`render_summary`,
@@ -975,24 +998,32 @@ edit's place is graded as an edit is: the fitted pictures at every change,
 the photo open's first, and once the edit has kept still for
 `EDIT_SETTLE_DELAY` (150 ms), the pictures zoomed in past Fit, where they're
 others. A picture made for the same `EditKey` isn't made again, so a crop
-dragged makes nothing. A photo that can't be shown isn't graded. The edit's
+dragged makes nothing. While the original shows, it's the photo's own colors
+in the edit's frame (`EditKey::original`), so the zoom and the part in view
+stay: those pictures are made first, then the edit's, which are kept, to
+show again at once. A photo that can't be shown isn't graded. The edit's
 `Pipeline` and table are worked out once a version of its colors
 (`worked_out`). `edited_picture` draws each photo's sharpest made for what
-the edit shows now, by the side of the picture it was made of, or else its
-newest made in the same frame, so the last grade stays on screen; the
-original while it shows or the edit changes nothing, and while it isn't
+the photo shows now, by the side of the picture it was made of, or else its
+newest made in the same frame, graded or not as now, so the last grade stays
+on screen; the photo as it is while the edit changes nothing, or the
+original shows of an edit that neither turns nor crops, and while it isn't
 turned or cropped and has none yet. A photo in a frame of another shape,
 with none yet, stays as the last frame drew it (`last_drawing`), as when a
-crop is applied. Pictures made of photos no longer shown go, and of pictures
-a photo no longer has once one it has is made (`prune_graded`), and
-everything made once the edit changes nothing. The histogram the photo
-open's fitted picture made counts, of the part a crop keeps, goes to the
-panel, for Curves, the newest version's (`histogram_of`); while the edit
-changes nothing, that picture is counted as it is (`count_histogram`).
+crop is applied. Of each picture, the newest graded and the newest with its
+own colors are kept (`made_edited`). Pictures made of photos no longer shown
+go, and of pictures a photo no longer has once one it has is made
+(`prune_graded`), and everything made once the edit changes nothing. The
+histogram the photo open's fitted picture made counts as the edit shows it,
+of the part a crop keeps, goes to the panel, for Curves, the newest
+version's (`histogram_of`), never the original's shown in its place; while
+the edit changes nothing, that picture is counted as it is
+(`count_histogram`).
 Crop (`crop_command`, from C, the rail, the Tools menu or the right-click
 menu) opens the edit panel if it isn't, then the crop tool; with it open, it
 applies the crop (`finish_crop`), which leaving, saving, copying and
-switching to or from the whole shot do first, and Esc takes it back. While
+switching to or from the whole shot do first, but for a save or a copy the
+browser refuses as a job runs, and Esc takes it back. While
 it's open, the picture canvas draws the crop over each photo shown
 (`crop_overlays`) and inserts its hitboxes as it lays out; a press takes the
 crop (`crop_pressed`, by `crop::grip_at` on the crop as drawn), a
@@ -1556,7 +1587,13 @@ mean rewriting `crates/app`.
   delivered after the listeners have run; `Release` comes with the button's
   release, with the value then. `SliderState::set_value` emits nothing.
   `Slider::bg` colors its bar: transparent, it shows what's drawn behind, as
-  the edit panel's hue strip, at the track's middle, 9 pixels down.
+  the edit panel's hue strip, at the track's middle, 9 pixels down. A
+  disabled slider is no tab stop and takes no keys, even one that had the
+  keyboard, as the edit panel's are while the crop is chosen.
+- Tab, which GPUI Kit's root binds for the whole window, goes through every
+  tab stop in it, the menu bar's titles too, after the viewer's: a key
+  pressed there doesn't reach the viewer, so a test that tabs around gives
+  the keyboard back to it (`FocusHandle::focus`) before pressing its keys.
 - `overflow_y_scrollbar` (`ScrollableElement`) lays its scrollbar over the
   content's right 16 pixels, taking presses there, once the content
   overflows: pad the content clear of it, as the edit panel does.
@@ -2181,7 +2218,8 @@ mean rewriting `crates/app`.
   Fit, the sharper picture is graded once the edit has kept still for 150 ms;
   the last graded picture stays on screen meanwhile. A double-click on a
   slider or its name puts it back. Backslash, or the eye in the panel's
-  header, shows the original, and
+  header, shows the original: its own colors, cropped and turned as the edit
+  is, at the same zoom, the edit coming back at once; and
   Reset Edit (the arrow beside it) clears everything. Ctrl+Z and Ctrl+Y, and
   the Edit menu's items, as `Undo Exposure`, go through the edit's own steps:
   one per slider let go, per look picked, Previous, Reset or a section's
@@ -2209,9 +2247,10 @@ mean rewriting `crates/app`.
   starts the next save only while it's there, as a card may be taken out,
   else beside the photo. It saves the full-size photo graded, each pixel
   exactly from every bit it has, a HIF's 10 and a 16-bit PNG's 16, rounded
-  once, as a JPEG of quality 95, with its EXIF, Orientation 1, a JPEG's or
-  PNG's colour profile and the photo's modified time, over white where a PNG
-  is transparent, never over anything:
+  once, as a JPEG of quality 95, with its EXIF, Orientation 1, without where
+  the camera found the subject once the photo is turned or cropped, a JPEG's
+  or PNG's colour profile and the photo's modified time, over white where a
+  PNG is transparent, never over anything:
   a job, which Undo takes back after editing, the folders it made with it.
   A JPEG saved in the folder open, or a folder made there, joins it; folders
   made for JPEGs none of which were saved are removed again. Only
@@ -2279,22 +2318,28 @@ mean rewriting `crates/app`.
   is measured from the crop, and with what's outside the crop dimmed, its
   border, and a handle at each corner and on each side. A handle dragged moves
   its sides, the opposite ones staying, or with Alt the middle; the crop
-  dragged moves; a drag outside it draws a new one. It keeps the aspect ratio
+  dragged moves, keeping its size; a drag outside it draws a new one, from
+  the margin beside the photo too. It keeps the aspect ratio
   picked under the panel's header, Free (the default), Original, 1:1, 5:4,
   7:5, 3:2, 4:3 or 16:9, kept in the settings, or with Shift its own, its
-  orientation following the crop's (X or the panel's buttons swap it); it's
+  orientation following the crop's (X or the panel's buttons swap it), a
+  corner following the side dragged further, in or out; a photo not cropped
+  yet starts at the ratio kept, as large as it can be, in the middle. It's
   never smaller than 24 pixels on screen, stays inside the photo, and comes
   out on whole pixels, a ratio exactly where the photo has room for its
   steps. The panel also turns the photo a quarter either way (Ctrl+[ and
   Ctrl+]) and mirrors it, the crop going with what it covers, and says the
   crop's size in pixels; the status bar says it too, as `4128 × 2752 of 6192
   × 4128`. Meanwhile the rest of the panel and the looks strip are dimmed and
-  take no input, zooming, the wheel, Show Original and Reset Edit wait, and
-  Ctrl+Z takes back what the tool did so far. Enter, C, the panel's Done or a
-  double-click inside the crop applies it, as one step of the edit's history,
-  `Undo Crop`, `Undo Rotate` or `Undo Flip`; Esc or Cancel takes it back.
-  Leaving edit mode, saving, copying and switching to or from the whole shot
-  apply it first. Applied, the photo shows cropped and turned, its last
+  take no input, their sliders no keys either, zooming, the wheel, Fit to
+  Window, 100%, Show Original and Reset Edit wait, and Ctrl+Z takes back what
+  the tool did so far. Enter, C, the panel's Done or a double-click inside
+  the crop applies it, as one step of the edit's history, `Undo Crop`, `Undo
+  Rotate` or `Undo Flip`; Esc or Cancel takes back everything done in it,
+  the edit's Undo and Redo as they were too. Leaving edit mode, saving,
+  copying and switching to or from the whole shot apply it first, but for a
+  save or copy refused while a job runs. Applied, the photo shows cropped and
+  turned, its last
   picture staying on screen until one of the new frame is made; the zoom,
   the status bar, the looks' thumbnails and the histogram of Curves go by the
   crop. Rotate and Flip work outside the tool too, a step each, and Reset

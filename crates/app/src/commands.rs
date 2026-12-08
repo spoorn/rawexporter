@@ -975,12 +975,13 @@ fn every_command() -> Vec<Command> {
             .in_viewer()
             .menu(View, 3)
             .available_when(|available| available.zoom_out),
+        // The crop is chosen at Fit.
         Command::new::<FitToWindow>("Fit to Window")
             .keys(&["ctrl-0"])
             .in_viewer()
             .menu(View, 3)
             .in_context_menus(&[(Viewer, 4)])
-            .available_when(|available| available.viewing)
+            .available_when(|available| available.viewing && !available.cropping)
             .checked_when(|available| available.fitted),
         // Not Ctrl+1, though the browser's Ctrl+1 can't reach the viewer: one key, one meaning.
         Command::new::<ActualSize>("100%")
@@ -988,7 +989,7 @@ fn every_command() -> Vec<Command> {
             .in_viewer()
             .menu(View, 3)
             .in_context_menus(&[(Viewer, 4)])
-            .available_when(|available| available.viewing)
+            .available_when(|available| available.viewing && !available.cropping)
             .checked_when(|available| available.actual_size),
         // The photo is edited alone, in the window, with the panel beside it.
         Command::new::<ToggleSideBySide>("Formats Side by Side")
@@ -2074,10 +2075,21 @@ mod tests {
             ]
         );
         assert_eq!(tools(&cropping)[0], "✓ Crop");
-        // Meanwhile the original and Reset Edit wait.
+        // Meanwhile the original, Reset Edit and the zoom wait.
         let edit = items(&menus(&cropping), "Edit");
         assert!(edit.contains(&"(Show Original)".to_owned()));
         assert!(edit.contains(&"(Reset Edit)".to_owned()));
+        let at_fit = Availability {
+            zoom_in: false,
+            ..cropping
+        };
+        let view = items(&menus(&at_fit), "View");
+        assert_eq!(
+            view[9..13],
+            ["(Zoom In)", "(Zoom Out)", "(Fit to Window)", "(100%)"]
+        );
+        let menu = context_items(ContextMenu::Viewer, &at_fit);
+        assert!(menu.contains(&"(Fit to Window)".to_owned()), "{menu:?}");
         let cropped = Availability {
             cropped: true,
             edit_colors: false,

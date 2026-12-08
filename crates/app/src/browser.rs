@@ -9918,4 +9918,169 @@ mod tests {
             assert_eq!(size, (200, 200), "{name}");
         }
     }
+
+    #[gpui_kit::test]
+    fn a_new_crop_starts_at_the_ratio_kept_and_moving_a_crop_keeps_its_size(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.crop_aspect = Aspect::Square));
+
+        // Not cropped yet, the photo starts at the ratio kept, as large as it can be, in the
+        // middle.
+        act(window, cx, |window, cx| window.press("c", cx));
+
+        assert_eq!(
+            geometry(&browser, cx).crop.pixels((300, 200)),
+            [50, 0, 250, 200]
+        );
+        assert_eq!(says("crop-size", window, cx), "200 × 200 px");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(geometry(&browser, cx).is_identity());
+
+        // A crop of another shape, as another photo's ratio was kept since, moves as it is.
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.crop_aspect = Aspect::Free));
+        act(window, cx, |window, cx| window.press("c", cx));
+        let whole = crops_on_screen(&browser, cx)[0];
+        let corner = point(whole.right() - px(1.), whole.bottom() - px(1.));
+        let to = point(whole.center().x + px(10.), whole.center().y + px(20.));
+        drag_between(corner, to, window, cx);
+        let drawn_crop = geometry(&browser, cx).frame((300, 200));
+        assert_ne!(drawn_crop.0, drawn_crop.1, "{drawn_crop:?} isn't square");
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.crop_aspect = Aspect::Square));
+        let crop = crops_on_screen(&browser, cx)[0];
+        let middle = crop.center();
+        drag_between(middle, point(middle.x + px(15.), middle.y), window, cx);
+
+        let moved = geometry(&browser, cx);
+        assert_eq!(moved.frame((300, 200)), drawn_crop);
+        assert!(moved.crop.pixels((300, 200))[0] > 0, "it moved right");
+    }
+
+    #[gpui_kit::test]
+    fn the_original_shows_in_the_crop_at_the_same_zoom_and_the_edit_comes_back_at_once(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("a.png"), 2400, 1600);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        pick_look("Mono", window, cx);
+        act(window, cx, |window, cx| window.press("c", cx));
+        let whole = crops_on_screen(&browser, cx)[0];
+        let corner = point(whole.right() - px(1.), whole.bottom() - px(1.));
+        drag_between(corner, whole.center(), window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        let frame = geometry(&browser, cx).frame((2400, 1600));
+        act(window, cx, |window, cx| window.press("ctrl-=", cx));
+        let zoomed = zoom(&browser, cx);
+        let bounds = photo_bounds(&browser, cx);
+        let graded = drawn(&browser, cx);
+        assert!(is_grey(middle(&graded)), "{:?}", middle(&graded));
+
+        // The original shows its own colors in the crop, at the same zoom, in the same place.
+        act(window, cx, |window, cx| window.press("\\", cx));
+
+        assert_eq!(zoom(&browser, cx), zoomed);
+        assert_eq!(photo_bounds(&browser, cx), bounds);
+        let original = drawn(&browser, cx);
+        assert_eq!(size_of(&original), size_of(&graded));
+        assert!(!is_grey(middle(&original)), "{:?}", middle(&original));
+        assert_eq!(
+            label("viewer-dimensions", window, cx),
+            format!("{} × {} of 2400 × 1600", frame.0, frame.1)
+        );
+
+        // The edit comes back as it was, not made again.
+        act(window, cx, |window, cx| window.press("\\", cx));
+        assert_eq!(zoom(&browser, cx), zoomed);
+        assert_eq!(drawn(&browser, cx).id, graded.id);
+    }
+
+    #[gpui_kit::test]
+    fn while_the_crop_is_chosen_the_keyboard_changes_no_colors(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        // A press gives a slider the keyboard, and its arrows move it.
+        click_at(
+            on_slider(Control::Exposure, false, window, cx),
+            1,
+            window,
+            cx,
+        );
+        let pressed = adjustments(&browser, cx).grade.exposure;
+        act(window, cx, |window, cx| window.press("right", cx));
+        let before = adjustments(&browser, cx);
+        assert!(
+            before.grade.exposure > pressed,
+            "{before:?} after {pressed}"
+        );
+
+        act(window, cx, |window, cx| window.press("c", cx));
+        let whole = crops_on_screen(&browser, cx)[0];
+        let corner = point(whole.right() - px(1.), whole.bottom() - px(1.));
+        drag_between(corner, whole.center(), window, cx);
+
+        // Neither the slider that has the keyboard, nor what Tab goes on to, moves.
+        act(window, cx, |window, cx| window.press("right", cx));
+        for _ in 0..40 {
+            act(window, cx, |window, cx| {
+                window.press("tab", cx);
+                window.press("right", cx);
+                window.press("up", cx);
+            });
+        }
+
+        assert_eq!(adjustments(&browser, cx).grade, before.grade);
+        assert!(shows("edit-crop", window, cx), "still cropping");
+        assert_eq!(menu("Edit", cx)[0], "Undo Crop", "not a step yet");
+        // Tab goes on to the menu bar too: the keyboard goes back to the photo for Esc.
+        cx.update_window(window, |_, window, cx| {
+            let viewer = browser.read(cx).viewer.clone().expect("an open photo");
+            let handle = gpui_kit::Focusable::focus_handle(viewer.read(cx), cx);
+            handle.focus(window, cx);
+        })
+        .unwrap();
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert!(geometry(&browser, cx).is_identity());
+        assert_eq!(adjustments(&browser, cx).grade, before.grade);
+    }
+
+    #[gpui_kit::test]
+    fn a_save_or_copy_refused_while_a_job_runs_leaves_the_crop_as_it_is(cx: &mut TestAppContext) {
+        let (_dir, window, browser) = open_to_edit(cx);
+        let cropping = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+                viewer.read(cx).is_cropping()
+            })
+        };
+        pick_look("Mono", window, cx);
+        // The edit's Copy is a job, which runs only once the test lets it.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-c", cx))
+            .expect("press in the viewer");
+        cx.update_window(window, |_, window, cx| {
+            window.press("c", cx);
+            window.press("ctrl-]", cx);
+        })
+        .expect("press in the viewer");
+        let turned = geometry(&browser, cx);
+        assert!(cropping(cx));
+        assert!(!turned.is_identity());
+
+        // The browser refuses both while the job runs: the crop is still being chosen.
+        cx.update_window(window, |_, window, cx| {
+            window.press("ctrl-s", cx);
+            window.press("ctrl-c", cx);
+        })
+        .expect("press in the viewer");
+
+        assert!(cropping(cx));
+        assert_eq!(geometry(&browser, cx), turned);
+        settle(window, cx);
+        assert!(cropping(cx), "the job done, still cropping");
+        assert_eq!(geometry(&browser, cx), turned);
+    }
 }

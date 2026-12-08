@@ -328,20 +328,52 @@ impl EditPanel {
     pub fn set_photo_size(&mut self, size: Option<(u32, u32)>, cx: &mut Context<Self>) {
         if self.photo_size != size {
             self.photo_size = size;
+            // The crop tool opened before the photo's size was read starts now.
+            self.start_at_aspect(cx);
             cx.notify();
         }
     }
 
     /// Opens the crop tool, as Crop does: the photo shows whole, turned as the edit says, with the
-    /// crop over it, and the crop's settings show here. Says whether it opened.
+    /// crop over it, and the crop's settings show here. A photo not cropped yet starts cropped to
+    /// the aspect ratio kept. Says whether it opened.
     pub fn start_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // A curve being dragged is let go: what it changed is a step before the tool's.
         self.curve_drag = None;
         if !self.state.start_crop() {
             return false;
         }
+        self.start_at_aspect(cx);
         self.edited(window, cx);
         true
+    }
+
+    /// While the crop tool is open on a photo not cropped yet, crops it to the aspect ratio kept,
+    /// unless that's the photo's own: as large as it can be, in the middle, as a pick of it does.
+    /// Part of the tool's step, which Cancel takes back.
+    fn start_at_aspect(&mut self, cx: &mut Context<Self>) {
+        if !self.state.is_cropping() || !self.state.geometry().crop.is_whole() {
+            return;
+        }
+        let aspect = AppSettings::get(cx).crop_aspect;
+        if let Some(geometry) = self.shaped_to(aspect) {
+            self.set_geometry(geometry, cx);
+        }
+    }
+
+    /// The edit's geometry with its crop given `aspect`, as large, around the same middle, on
+    /// whole pixels: none for Free, or before the photo's size is read.
+    fn shaped_to(&self, aspect: Aspect) -> Option<Geometry> {
+        let framed = self.crop_rect()?;
+        let portrait = framed.rect.is_portrait();
+        let ratio = aspect.ratio(framed.frame, portrait)?;
+        let made = crop::with_ratio(&framed.rect, ratio, framed.frame_size());
+        let pixels = crop::snapped(&made, aspect.whole(framed.frame, portrait), framed.frame);
+        Some(crop::cropped_to(
+            &self.state.geometry(),
+            pixels,
+            framed.size,
+        ))
     }
 
     /// Closes the crop tool, keeping what was done in it as a step of the edit's history. Says
@@ -401,17 +433,9 @@ impl EditPanel {
     pub fn pick_aspect(&mut self, aspect: Aspect, cx: &mut Context<Self>) {
         AppSettings::update(cx, |settings| settings.crop_aspect = aspect);
         cx.notify();
-        let Some(framed) = self.crop_rect() else {
-            return;
-        };
-        let portrait = framed.rect.is_portrait();
-        let Some(ratio) = aspect.ratio(framed.frame, portrait) else {
-            return;
-        };
-        let made = crop::with_ratio(&framed.rect, ratio, framed.frame_size());
-        let pixels = crop::snapped(&made, aspect.whole(framed.frame, portrait), framed.frame);
-        let geometry = crop::cropped_to(&self.state.geometry(), pixels, framed.size);
-        self.set_geometry(geometry, cx);
+        if let Some(geometry) = self.shaped_to(aspect) {
+            self.set_geometry(geometry, cx);
+        }
     }
 
     /// Makes the crop taller than wide if it's wider, or the other way round, as Swap Crop
@@ -1267,7 +1291,9 @@ impl EditPanel {
         let text = SharedString::from(control.format(value));
         // A value moved from where it starts stands out.
         let moved = !control.is_hue() && value != control.default_value();
-        let enabled = self.can_move(control);
+        let movable = self.can_move(control);
+        // While the crop is chosen, the sliders wait, out of Tab's way too.
+        let enabled = movable && !self.state.is_cropping();
         let mut bar = Slider::new(slider)
             .disabled(!enabled)
             .accessibility_label(control.label());
@@ -1326,7 +1352,7 @@ impl EditPanel {
         row.id(("edit-slider", control.index()))
             .test_support()
             .aria_label(SharedString::from(format!("{} {text}", control.label())))
-            .when(!enabled, |row| row.opacity(0.5))
+            .when(!movable, |row| row.opacity(0.5))
             .capture_any_mouse_down(cx.listener(
                 move |panel, event: &MouseDownEvent, window, cx| {
                     panel.pressed(control, event, window, cx);

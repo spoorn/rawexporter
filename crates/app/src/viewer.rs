@@ -233,12 +233,33 @@ struct EditKey {
 }
 
 impl EditKey {
+    /// What the edit shows.
     fn of(showing: &Showing) -> Self {
         Self {
             colors: showing.graded.then_some(showing.colors),
             vignette: showing.graded && showing.vignette,
             geometry: showing.geometry,
         }
+    }
+
+    /// The photo's own colors in the frame the edit shows: what the original shows while the
+    /// photo is edited, so the zoom stays.
+    fn original(showing: &Showing) -> Self {
+        Self {
+            colors: None,
+            vignette: false,
+            geometry: showing.geometry,
+        }
+    }
+
+    /// Whether a picture made for it differs from the photo as it is.
+    fn changes(&self) -> bool {
+        self.colors.is_some() || !self.geometry.is_identity()
+    }
+
+    /// Whether it's graded, rather than the photo's own colors.
+    fn graded(&self) -> bool {
+        self.colors.is_some()
     }
 }
 
@@ -258,13 +279,15 @@ struct Edited {
 }
 
 /// Which picture an edited picture is of: the photo, the picture's image and longer side, what
-/// it shows and the edit's version.
+/// it shows and the edit's version, and whether it's what the edit shows, rather than the
+/// original in its frame.
 struct EditOf {
     photo: PathBuf,
     source: ImageId,
     source_side: u32,
     key: EditKey,
     version: u64,
+    of_edit: bool,
 }
 
 /// Where a photo is drawn while the crop is chosen, whole and turned, in the window, with the size
@@ -333,24 +356,41 @@ struct Editing {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Seen {
     version: u64,
-    /// The original shows in place of the edit.
+    /// The original shows in place of the edit, in the edit's frame.
     original: bool,
-    /// What the photo shows: the edit, or a look tried in its place, or the photo whole while
-    /// the crop is chosen.
+    /// What the edit shows: the edit, or a look tried in its place, or the photo whole while the
+    /// crop is chosen. While the original shows, still the edit's, which the frame is.
     showing: Showing,
     /// The crop tool is open.
     cropping: bool,
 }
 
 impl Seen {
-    /// Whether the photo shows otherwise than as it is, so its pictures are made anew.
+    /// Whether the photo shows otherwise than as it is: as the edit shows it, or while the
+    /// original shows, in a frame the edit turns or crops.
     fn changes(&self) -> bool {
-        self.showing.changes()
+        self.key().changes()
     }
 
-    /// What a picture made of the photo now shows.
+    /// What a picture made of the photo shows now: what the edit shows, or while the original
+    /// shows, the photo's own colors in the edit's frame.
     fn key(&self) -> EditKey {
+        if self.original {
+            EditKey::original(&self.showing)
+        } else {
+            self.edit_key()
+        }
+    }
+
+    /// What the edit shows, the original shown or not: its pictures are made and kept while the
+    /// original shows, to show again at once.
+    fn edit_key(&self) -> EditKey {
         EditKey::of(&self.showing)
+    }
+
+    /// Whether the edit changes the photo at all.
+    fn edits(&self) -> bool {
+        self.showing.changes()
     }
 }
 
@@ -1487,7 +1527,10 @@ impl Viewer {
     /// then to do as `then` says: of the photo open, or while the whole shot is edited, of each
     /// format shown that can be. A crop being chosen is applied first.
     fn save_edit(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_crop(true, window, cx);
+        // While a job runs, the browser refuses the save: the crop stays as it is.
+        if self.job.is_none() {
+            self.finish_crop(true, window, cx);
+        }
         let Some(editing) = &self.editing else {
             return;
         };
@@ -1547,7 +1590,10 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.finish_crop(true, window, cx);
+        // While a job runs, the browser refuses the copy: the crop stays as it is.
+        if self.job.is_none() {
+            self.finish_crop(true, window, cx);
+        }
         let Some(editing) = &self.editing else {
             return false;
         };
@@ -1720,9 +1766,9 @@ impl Viewer {
         editing
             .strip
             .update(cx, |strip, cx| strip.show_edit(look, colors, cx));
-        if !seen.changes() {
-            // The photo shows as it is. What was graded, or is being graded, goes, so it never
-            // stands in for the next edit.
+        if !seen.edits() {
+            // The edit changes nothing. What was made of it, or is being made, goes, so it never
+            // stands in for the next edit. The original shown keeps it.
             editing.edited.clear();
             editing.grading = None;
         }
@@ -1770,8 +1816,9 @@ impl Viewer {
     /// Makes what the photos shown need next while editing, unless a picture is being made: the
     /// fitted pictures as the edit shows the photos now, graded, turned and cropped, the photo
     /// open's first, then, once the edit keeps still, the pictures zoomed in past Fit, where those
-    /// are others. The looks' thumbnails are made of the photo open's fitted picture, as the edit
-    /// turns and crops it, but not while the crop is chosen.
+    /// are others. While the original shows in the edit's frame, its pictures come first, then
+    /// the edit's, to show again at once. The looks' thumbnails are made of the photo open's
+    /// fitted picture, as the edit turns and crops it, but not while the crop is chosen.
     fn update_grading(&mut self, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
@@ -1797,7 +1844,7 @@ impl Viewer {
                 thumbnails.set_source(open, fitted, full, geometry, cx);
             });
         }
-        if !seen.changes() {
+        if !seen.edits() {
             // Curves draw the histogram of the photo as it is.
             self.count_histogram(fitted, cx);
             return;
@@ -1805,25 +1852,32 @@ impl Viewer {
         if editing.grading.is_some() {
             return;
         }
-        let key = seen.key();
-        let made = |picture: &Picture| {
-            editing
-                .edited
+        // What the photo shows first; while the original shows, the edit's after it.
+        let edit_key = seen.edit_key();
+        let mut keys = vec![seen.key()];
+        if seen.original {
+            keys.push(edit_key);
+        }
+        let next = keys.into_iter().filter(EditKey::changes).find_map(|key| {
+            let made = |picture: &Picture| {
+                editing
+                    .edited
+                    .iter()
+                    .any(|edited| edited.source == picture.image.id && edited.key == key)
+            };
+            let fitted = photos
                 .iter()
-                .any(|edited| edited.source == picture.image.id && edited.key == key)
-        };
-        let fitted = photos
-            .iter()
-            .filter_map(|&photo| photo.fitted.as_ref().map(|picture| (photo, picture)));
-        let drawn = photos
-            .iter()
-            .filter(|_| editing.settled)
-            .filter_map(|&photo| self.current(photo).map(|(picture, _)| (photo, picture)));
-        let Some((photo, source)) = fitted
-            .chain(drawn)
-            .find(|(_, picture)| !made(picture))
-            .map(|(photo, picture)| (photo, picture.clone()))
-        else {
+                .filter_map(|&photo| photo.fitted.as_ref().map(|picture| (photo, picture)));
+            let drawn = photos
+                .iter()
+                .filter(|_| editing.settled)
+                .filter_map(|&photo| self.current(photo).map(|(picture, _)| (photo, picture)));
+            fitted
+                .chain(drawn)
+                .find(|(_, picture)| !made(picture))
+                .map(|(photo, picture)| (photo, picture.clone(), key))
+        });
+        let Some((photo, source, key)) = next else {
             return;
         };
         let path = photo.path.clone();
@@ -1863,6 +1917,7 @@ impl Viewer {
                     source_side,
                     key,
                     version,
+                    of_edit: key == edit_key,
                 };
                 viewer.made_edited(made, grading, picture, cx);
             });
@@ -1891,7 +1946,7 @@ impl Viewer {
                 };
                 editing.counting = None;
                 // An edit begun meanwhile has a histogram of its own.
-                if let Some(histogram) = histogram.filter(|_| !editing.seen.changes()) {
+                if let Some(histogram) = histogram.filter(|_| !editing.seen.edits()) {
                     editing.histogram_of = Some((id, None));
                     editing
                         .panel
@@ -1927,6 +1982,7 @@ impl Viewer {
             source_side,
             key,
             version,
+            of_edit,
         } = made;
         if let (Some(colors), Some((pipeline, table))) = (key.colors, grading)
             && editing
@@ -1940,19 +1996,23 @@ impl Viewer {
             let newer = editing
                 .histogram_of
                 .is_none_or(|(_, of)| of.is_none_or(|of| of <= version));
-            if Some(source) == open_fitted && newer {
+            // Curves draw the edit's, not the original's shown in its place.
+            if Some(source) == open_fitted && newer && of_edit {
                 editing.histogram_of = Some((source, Some(version)));
                 editing
                     .panel
                     .update(cx, |panel, cx| panel.set_histogram(histogram, cx));
             }
-            // Only the newest made of each picture is kept.
+            // Only the newest made of each picture is kept, graded, and in the edit's frame with
+            // the photo's own colors, for the original.
+            let kind = key.graded();
+            let alike = |edited: &Edited| edited.source == source && edited.key.graded() == kind;
             if !editing
                 .edited
                 .iter()
-                .any(|edited| edited.source == source && edited.version > version)
+                .any(|edited| alike(edited) && edited.version > version)
             {
-                editing.edited.retain(|edited| edited.source != source);
+                editing.edited.retain(|edited| !alike(edited));
                 editing.edited.push(Edited {
                     photo,
                     source,
@@ -2005,10 +2065,11 @@ impl Viewer {
         });
     }
 
-    /// The picture to draw of `photo` in place of its own, as the edit shows it: the sharpest of
-    /// those made for what the edit shows now, or else the newest made of the photo in the same
-    /// frame, which has its shape. `None` while the original shows, when the edit changes
-    /// nothing, or before one is made.
+    /// The picture to draw of `photo` in place of its own, as the edit shows it, or while the
+    /// original shows, with the photo's own colors in the edit's frame: the sharpest of those
+    /// made for what the photo shows now, or else the newest made of the photo in the same frame,
+    /// graded or not as now, which has its shape. `None` when the photo shows as it is, or
+    /// before one is made.
     fn edited_picture(&self, photo: &Photo) -> Option<&Picture> {
         let editing = self.editing.as_ref()?;
         let seen = editing.seen;
@@ -2044,7 +2105,12 @@ impl Viewer {
         if !now.is_empty() {
             return sharpest(now, drawn);
         }
-        let framed = || of_photo().filter(|edited| edited.key.geometry == key.geometry);
+        // Graded for the edit, or the original's colors, as now, in the same frame.
+        let framed = || {
+            of_photo().filter(|edited| {
+                edited.key.geometry == key.geometry && edited.key.graded() == key.graded()
+            })
+        };
         let newest = framed().map(|edited| edited.version).max()?;
         let newest = framed().filter(|edited| edited.version == newest).collect();
         sharpest(newest, drawn)
@@ -2278,7 +2344,12 @@ impl Viewer {
             modifiers.shift,
             modifiers.alt,
         );
-        let pixels = crop::snapped(&dragged, aspect.whole(frame, portrait), frame);
+        // A move keeps the crop as it is, whatever ratio is kept.
+        let whole_ratio = match drag.grip {
+            Grip::Inside => None,
+            _ => aspect.whole(frame, portrait),
+        };
+        let pixels = crop::snapped(&dragged, whole_ratio, frame);
         let Some(editing) = &mut self.editing else {
             return;
         };
@@ -3354,11 +3425,10 @@ impl Viewer {
             .map(|(at, of)| format!("{at} / {of}"))
             .unwrap_or_default();
         // While editing, the size of the frame the edit makes, which a crop dragged changes, of
-        // the photo turned; the photo's own while the original shows.
+        // the photo turned, the original shown in it too.
         let geometry = self
             .editing
             .as_ref()
-            .filter(|editing| !editing.seen.original)
             .map(|editing| editing.panel.read(cx).state().geometry())
             .unwrap_or_default();
         let dimensions = self

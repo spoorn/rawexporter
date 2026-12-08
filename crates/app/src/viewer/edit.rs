@@ -1089,7 +1089,8 @@ pub enum Tool {
     Crop,
 }
 
-/// What the photo shows while it's edited, for the viewer to make its pictures by.
+/// What the edit shows of the photo, for the viewer to make its pictures by. While the original
+/// shows in its place, the viewer shows the photo's own colors in the same frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Showing {
     /// Goes up whenever the colors shown change, the look tried in the edit's place among them,
@@ -1101,7 +1102,7 @@ pub struct Showing {
     /// The vignette shows: not while the crop is chosen, as it's measured from the crop.
     pub vignette: bool,
     /// How the photo is turned and cropped as it shows: whole and turned while the crop is
-    /// chosen, and as it is while the original shows.
+    /// chosen.
     pub geometry: Geometry,
 }
 
@@ -1128,6 +1129,11 @@ impl Shades {
             vignette: pipeline.adds_vignette(),
             grain: pipeline.adds_grain(),
         }
+    }
+
+    /// Whether they change the photo at all, as [`Adjustments::changes_colors`] says.
+    fn change_anything(self) -> bool {
+        self.colors || self.vignette || self.grain
     }
 }
 
@@ -1156,6 +1162,8 @@ pub struct EditState {
     preview: Option<Adjustments>,
     /// The tool open over the photo, if one is.
     tool: Option<Tool>,
+    /// The history as the crop tool found it, and the step it was at, which Cancel puts back.
+    opened_with: Option<(Vec<Step>, usize)>,
     /// Goes up at every change of what the photo shows, the edit or a preview, so a picture
     /// graded for an older one can be told from one graded for this one.
     version: u64,
@@ -1185,6 +1193,7 @@ impl Default for EditState {
             original: false,
             preview: None,
             tool: None,
+            opened_with: None,
             version: 0,
             colors_version: 0,
             colors_of: Adjustments::default(),
@@ -1233,13 +1242,21 @@ impl EditState {
     }
 
     /// The edit changed: a preview made of it goes, its version goes up, and whether it changes
-    /// the photo is worked out again.
+    /// the photo is worked out again: its colors only when they're others, as a drag of the crop
+    /// leaves them.
     fn changed(&mut self) {
         self.preview = None;
         self.version += 1;
-        self.changes = self.now.changes_anything();
-        self.colors_change = self.now.changes_colors();
+        // With no preview, the colors shown are the edit's.
         self.note_colors();
+        self.colors_change = self.shades.change_anything();
+        self.changes = self.colors_change || !self.now.geometry.is_identity();
+    }
+
+    /// Whether the colors wait, as they do while the crop is chosen: what's done meanwhile is the
+    /// crop tool's, a step of its own, which Cancel takes back whole.
+    fn colors_wait(&self) -> bool {
+        self.is_cropping()
     }
 
     /// The edit or the preview changed: if the colors the photo shows are others now, their
@@ -1257,7 +1274,7 @@ impl EditState {
     /// again with `None`. The edit and its history stay as they are, and any change to the edit
     /// ends the preview. Says whether what the photo shows changed.
     pub fn preview(&mut self, preview: Option<Adjustments>) -> bool {
-        let preview = preview.filter(|preview| *preview != self.now);
+        let preview = preview.filter(|preview| *preview != self.now && !self.colors_wait());
         if preview == self.preview {
             return false;
         }
@@ -1278,18 +1295,11 @@ impl EditState {
         self.preview.as_ref().unwrap_or(&self.now).edit()
     }
 
-    /// What the photo shows now, for the viewer: the original while it shows; while the crop is
-    /// chosen, the whole photo turned, without the vignette; and otherwise the preview or the
-    /// edit.
+    /// What the edit shows of the photo now, for the viewer: the preview or the edit, and while
+    /// the crop is chosen, the whole photo turned, without the vignette. While the original shows
+    /// in its place ([`EditState::shows_original`]), it's still what the edit shows, which the
+    /// viewer keeps the frame of.
     pub fn showing(&self) -> Showing {
-        if self.original {
-            return Showing {
-                colors: self.colors_version,
-                graded: false,
-                vignette: true,
-                geometry: Geometry::default(),
-            };
-        }
         let shown = self.preview.as_ref().unwrap_or(&self.now);
         let cropping = self.is_cropping();
         let Shades {
@@ -1316,12 +1326,14 @@ impl EditState {
 
     /// Opens the crop tool: the photo shows whole, turned as the edit says, with the crop over
     /// it, and what's done until the tool closes is one step of the history. A look tried, or the
-    /// original, no longer shows in the edit's place. Says whether it opened.
+    /// original, no longer shows in the edit's place, and the colors wait until it closes. Says
+    /// whether it opened.
     pub fn start_crop(&mut self) -> bool {
         if self.is_cropping() {
             return false;
         }
         self.commit();
+        self.opened_with = Some((self.history.clone(), self.at));
         self.tool = Some(Tool::Crop);
         self.original = false;
         self.preview = None;
@@ -1337,18 +1349,24 @@ impl EditState {
             return false;
         }
         self.tool = None;
+        self.opened_with = None;
         self.commit();
         self.version += 1;
         true
     }
 
-    /// Closes the crop tool, putting back what was done in it since the edit's last step. Says
+    /// Closes the crop tool, taking back everything done in it: the edit, and its history as the
+    /// tool found it, Redo as it was too, whatever Undo and Redo went through meanwhile. Says
     /// whether it was open.
     pub fn cancel_crop(&mut self) -> bool {
         if !self.is_cropping() {
             return false;
         }
         self.tool = None;
+        if let Some((history, at)) = self.opened_with.take() {
+            self.history = history;
+            self.at = at;
+        }
         let committed = &self.history[self.at].adjustments;
         if self.now == *committed {
             self.version += 1;
@@ -1410,6 +1428,9 @@ impl EditState {
     /// back to before it once it's committed. Says whether anything changed. Raised from 0, the
     /// gradient map's Amount gives it the colors it starts with, while it has none.
     pub fn set(&mut self, control: Control, value: f32) -> bool {
+        if self.colors_wait() {
+            return false;
+        }
         let (min, max) = control.range();
         let step = control.step();
         // On the slider's steps counted from zero, so a value is the same however it was come to.
@@ -1435,8 +1456,18 @@ impl EditState {
     }
 
     /// Makes the edit as it is now a step of its history, unless it's the step it's at already.
-    /// What was undone can't be redone after it. Says whether it took a step.
+    /// What was undone can't be redone after it. Says whether it took a step. While the crop is
+    /// chosen, it waits: what's done then is one step once the tool is applied.
     pub fn commit(&mut self) -> bool {
+        if self.colors_wait() {
+            return false;
+        }
+        self.take_step()
+    }
+
+    /// Makes the edit as it is now a step of its history, as [`EditState::commit`] does, while
+    /// the crop is chosen too.
+    fn take_step(&mut self) -> bool {
         let made_by = Changed::between(&self.history[self.at].adjustments, &self.now);
         self.push(made_by)
     }
@@ -1457,7 +1488,7 @@ impl EditState {
     /// Picks a look, or none, with Amount at 100%. The sliders stay. Picking the look picked
     /// already changes nothing. A step of its own.
     pub fn pick_look(&mut self, look: Option<Picked>) {
-        if look == self.now.look {
+        if look == self.now.look || self.colors_wait() {
             return;
         }
         self.commit();
@@ -1469,6 +1500,9 @@ impl EditState {
     /// Takes the colors of `adjustments` whole, as Previous does, the photo staying turned,
     /// mirrored and cropped as it is. A step of its own.
     pub fn apply(&mut self, adjustments: &Adjustments) {
+        if self.colors_wait() {
+            return;
+        }
         self.commit();
         let adjustments = Adjustments {
             geometry: self.now.geometry,
@@ -1484,6 +1518,9 @@ impl EditState {
     /// Back to the photo as it is: no look, and every setting where it changes nothing. A step of
     /// its own.
     pub fn reset(&mut self) {
+        if self.colors_wait() {
+            return;
+        }
         self.commit();
         if self.now != Adjustments::default() {
             self.now = Adjustments::default();
@@ -1495,7 +1532,7 @@ impl EditState {
     /// Puts the settings of `section` back where they start, the look and the other sections
     /// staying: a step of its own, `Undo Reset Light`. Says whether anything changed.
     pub fn reset_section(&mut self, section: PanelSection) -> bool {
-        if self.now.section_is_default(section) {
+        if self.now.section_is_default(section) || self.colors_wait() {
             return false;
         }
         self.commit();
@@ -1509,7 +1546,7 @@ impl EditState {
     /// The first pulls at 50, so it shows. A step of its own. Says whether it added one.
     pub fn add_palette_color(&mut self) -> bool {
         let palette = &self.now.grade.palette;
-        if palette.hues.len() >= PALETTE_COLORS {
+        if palette.hues.len() >= PALETTE_COLORS || self.colors_wait() {
             return false;
         }
         let hue = PALETTE_HUES
@@ -1534,7 +1571,7 @@ impl EditState {
 
     /// Takes the palette's color at `at` away. A step of its own. Says whether it did.
     pub fn remove_palette_color(&mut self, at: usize) -> bool {
-        if at >= self.now.grade.palette.hues.len() {
+        if at >= self.now.grade.palette.hues.len() || self.colors_wait() {
             return false;
         }
         self.commit();
@@ -1549,6 +1586,9 @@ impl EditState {
     /// edit changes at once; commit once the color is picked. Says whether anything changed,
     /// starting the gradient map too, as a color picked that's one it starts with does.
     pub fn set_gradient_color(&mut self, at: usize, color: [u8; 3]) -> bool {
+        if self.colors_wait() {
+            return false;
+        }
         let started = self.now.start_gradient();
         let gradient = &mut self.now.grade.gradient;
         if started && gradient.amount == 0.0 {
@@ -1572,7 +1612,7 @@ impl EditState {
     /// own. Says whether it added one.
     pub fn add_gradient_color(&mut self) -> bool {
         let mut colors = self.now.gradient_colors();
-        if colors.len() >= MAX_GRADIENT_COLORS {
+        if colors.len() >= MAX_GRADIENT_COLORS || self.colors_wait() {
             return false;
         }
         self.commit();
@@ -1590,7 +1630,7 @@ impl EditState {
     /// stay evenly spaced. A step of its own. Says whether it did.
     pub fn remove_gradient_color(&mut self, at: usize) -> bool {
         let mut colors = self.now.gradient_colors();
-        if colors.len() <= MIN_GRADIENT_COLORS || at >= colors.len() {
+        if colors.len() <= MIN_GRADIENT_COLORS || at >= colors.len() || self.colors_wait() {
             return false;
         }
         self.commit();
@@ -1613,7 +1653,7 @@ impl EditState {
     /// Has the gradient map keep the photo's light, taking only its colors' hue and saturation,
     /// or not. A step of its own.
     pub fn set_keep_light(&mut self, keep_light: bool) {
-        if self.now.grade.gradient.keep_light == keep_light {
+        if self.now.grade.gradient.keep_light == keep_light || self.colors_wait() {
             return;
         }
         self.commit();
@@ -1626,6 +1666,9 @@ impl EditState {
     /// the curve editor does: a straight line is kept as none. The edit changes at once; commit
     /// once the drag ends. Says whether anything changed.
     pub fn set_curve(&mut self, channel: Channel, points: Vec<[f32; 2]>) -> bool {
+        if self.colors_wait() {
+            return false;
+        }
         let points = if is_straight(&points) {
             Vec::new()
         } else {
@@ -1644,9 +1687,10 @@ impl EditState {
         self.at + 1 < self.history.len() && self.committed()
     }
 
-    /// Goes back a step. A change not yet committed is a step too. Says whether it went.
+    /// Goes back a step. A change not yet committed is a step too, what the crop tool did so far
+    /// among them. Says whether it went.
     pub fn undo(&mut self) -> bool {
-        self.commit();
+        self.take_step();
         if self.at == 0 {
             return false;
         }
@@ -2660,8 +2704,10 @@ mod tests {
         state.set(Control::VignetteAmount, -40.0);
         state.commit();
         state.set_geometry(left_half(Geometry::default()).rotated(true));
+        // The original shows in the edit's frame, which showing still gives.
         state.toggle_original();
-        assert!(!state.showing().changes(), "the original");
+        assert!(state.shows_original());
+        assert_eq!(state.showing().geometry, state.geometry());
         let colors = state.showing().colors;
 
         state.start_crop();
@@ -2690,6 +2736,58 @@ mod tests {
         let showing = state.showing();
         assert!(showing.vignette && showing.graded);
         assert_eq!(showing.geometry, state.geometry());
+    }
+
+    #[test]
+    fn while_the_crop_is_chosen_the_colors_wait() {
+        let mut state = EditState::default();
+        state.set(Control::Exposure, 0.5);
+        state.commit();
+        state.start_crop();
+        state.set_geometry(left_half(Geometry::default()));
+
+        // Nothing but the crop changes, nor does a slider let go make what the tool did a step.
+        assert!(!state.set(Control::Exposure, 1.0));
+        assert!(!state.commit());
+        state.pick_look(built_in("Mono"));
+        state.reset();
+        assert!(!state.reset_section(PanelSection::Light));
+        assert!(!state.add_palette_color());
+        assert!(!state.set_gradient_color(0, [10, 20, 30]));
+        assert!(!state.set_curve(Channel::Rgb, vec![[0.0, 20.0], [255.0, 255.0]]));
+        let tried = state.adjustments().with_look(built_in("Vivid"));
+        assert!(!state.preview(Some(tried)));
+        assert_eq!(state.value(Control::Exposure), 0.5);
+        assert_eq!(state.look(), None);
+        assert!(!state.geometry().is_identity());
+
+        // So Cancel still takes back all the tool did.
+        state.cancel_crop();
+        assert!(state.geometry().is_identity());
+        assert_eq!(state.undo_label(), Some("Undo Exposure"));
+        assert!(state.set(Control::Exposure, 1.0), "the colors move again");
+    }
+
+    #[test]
+    fn cancelling_the_crop_puts_the_history_back_as_the_tool_found_it() {
+        let mut state = EditState::default();
+        state.pick_look(built_in("Mono"));
+        state.undo();
+        assert_eq!(state.redo_label(), Some("Redo Look"));
+        state.start_crop();
+        state.set_geometry(left_half(Geometry::default()));
+        // Undo makes what the tool did a step and takes it back, which Redo would do again.
+        state.undo();
+        assert!(state.geometry().is_identity());
+        assert_eq!(state.redo_label(), Some("Redo Crop"));
+        state.set_geometry(left_half(Geometry::default()).rotated(true));
+
+        state.cancel_crop();
+
+        assert!(state.geometry().is_identity());
+        assert_eq!(state.redo_label(), Some("Redo Look"));
+        state.redo();
+        assert_eq!(state.look(), built_in("Mono").as_ref());
     }
 
     #[test]

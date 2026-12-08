@@ -53,14 +53,15 @@ pub fn edit_name_in(folder: &Path, path: &Path) -> Result<PathBuf> {
 /// and grain, measured from that frame, then over white where it's transparent, as a PNG can be,
 /// rounded to 8 bits once, at the end, as [`Pipeline::render`] makes it. It has the photo's
 /// standard EXIF, GPS included, with Orientation 1 and the JPEG's size, when that can be read;
-/// without, it has none. A JPEG or PNG's colour profile goes with it. Reads and grades the whole
-/// photo, a second or two for a full-size one, so call it off the UI thread.
+/// without, it has none; turned or cropped, without the subject's place, which is in the
+/// stored picture's pixels. A JPEG or PNG's colour profile goes with it. Reads and grades the
+/// whole photo, a second or two for a full-size one, so call it off the UI thread.
 pub fn edited_jpeg(path: &Path, edit: &Edit) -> Result<Vec<u8>> {
     let FullPicture { pixels, icc } = full_picture(path)?;
     let (width, height) = edit.geometry.frame(pixels.dimensions());
     let graded = Pipeline::new(edit).render(&pixels, &edit.geometry);
     drop(pixels);
-    let exif = exif_for(path, width, height);
+    let exif = exif_for(path, width, height, !edit.geometry.is_identity());
     jpeg::encode(
         &graded,
         (width, height),
@@ -72,11 +73,17 @@ pub fn edited_jpeg(path: &Path, edit: &Edit) -> Result<Vec<u8>> {
 }
 
 /// The standard EXIF of the photo at `path`, for a JPEG of its picture that's `width` by
-/// `height` and the right way up, or `None` when it has none that can be read.
-fn exif_for(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
+/// `height` and the right way up, and with `edited`, cropped, turned or mirrored too, or `None`
+/// when it has none that can be read.
+fn exif_for(path: &Path, width: u32, height: u32, edited: bool) -> Option<Vec<u8>> {
     let (format, mut reader) = open_image(path).ok()?;
     let raw = exif_data(format, &mut reader).ok()??;
-    Some(metadata::encode_upright_exif(raw, width, height).ok()?.tiff)
+    let encoded = if edited {
+        metadata::encode_edited_exif(raw, width, height)
+    } else {
+        metadata::encode_upright_exif(raw, width, height)
+    };
+    Some(encoded.ok()?.tiff)
 }
 
 /// Saves the photo at `path` as `edit` grades it, as [`edited_jpeg`] makes it, to a new file at
@@ -236,6 +243,49 @@ mod tests {
         assert_eq!(number(Tag::Orientation), Some(1));
         assert_eq!(number(Tag::PixelXDimension), Some(32));
         assert_eq!(number(Tag::PixelYDimension), Some(36));
+    }
+
+    #[test]
+    fn a_crop_leaves_out_the_subjects_place_in_the_photos_pixels() {
+        use exif::{Field, Value};
+
+        use crate::geometry::{Crop, Geometry, Turn};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phone.jpg");
+        let pixels = [120_u8, 80, 40].repeat(64 * 48);
+        let bytes = jpeg::encode(&pixels, (64, 48), Layout::Rgb, 90, None, None).unwrap();
+        let fields = [
+            Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![1]),
+            },
+            Field {
+                tag: Tag::SubjectArea,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![50, 10, 8, 6]),
+            },
+        ];
+        let exif = metadata::write_fields(&fields, true).unwrap();
+        fs::write(&path, jpeg::inject_exif(&bytes, &exif).unwrap()).unwrap();
+        let subject = |jpeg: &[u8]| {
+            Reader::new()
+                .read_from_container(&mut std::io::Cursor::new(jpeg))
+                .unwrap()
+                .get_field(Tag::SubjectArea, In::PRIMARY)
+                .is_some()
+        };
+
+        assert!(subject(&edited_jpeg(&path, &Edit::default()).unwrap()));
+        let cropped = Edit {
+            geometry: Geometry {
+                turn: Turn::default(),
+                crop: Crop::of_pixels([0, 0, 32, 48], (64, 48)),
+            },
+            ..Edit::default()
+        };
+        assert!(!subject(&edited_jpeg(&path, &cropped).unwrap()));
     }
 
     #[test]

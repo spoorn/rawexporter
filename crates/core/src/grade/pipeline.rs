@@ -518,6 +518,21 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_picture_renders_empty_in_any_frame() {
+        use crate::geometry::{Crop, Turn};
+
+        let none = Pipeline::new(&Edit::default());
+        let turned = Geometry {
+            turn: Turn::new(1, false),
+            crop: Crop::of_pixels([1, 1, 3, 3], (4, 4)),
+        };
+        for (width, height) in [(0, 0), (0, 7), (7, 0)] {
+            let empty = FullPixels::Rgba8(RgbaImage::new(width, height));
+            assert!(none.render(&empty, &turned).is_empty());
+        }
+    }
+
+    #[test]
     fn a_look_then_the_panel_go_one_after_the_other() {
         let look = &looks()[0].grade;
         let warmer = Grade {
