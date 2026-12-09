@@ -1818,6 +1818,19 @@ Update this section as code moves:
   while they aren't what the SVG draws, or while `setup` holds other
   pictures. It builds and tests in WSL, where it draws the same bytes as on
   Windows.
+- `tools/fill-compare` (package `fill-compare`): a developer tool that
+  compares the built-in fill with the MI-GAN and LaMa inpainting models, run
+  by ONNX Runtime through `ort`, on the holes the core's sample-photo test
+  fills and the masks in `samples/masks/` (`<photo>-<name>.png`, white where
+  the hole is, or `.json`, an `Area`), and runs each model in tract and rten,
+  the runtimes in Rust alone, against ONNX Runtime (step 10 of the plan
+  "Retouch tools in edit mode"). It has a workspace of its own, excluded from
+  the repository's, so the app and `cargo test --workspace` never build ONNX
+  Runtime, and its README says where the models come from: `models/` at the
+  root, which git ignores. Both models are given the square MI-GAN's pipeline
+  crops around a hole (`model_crop`), and a hole more than four times as long
+  as it's wide in pieces (`pieces`); LaMa's hole is wherever any pixel of
+  its 512 is, as it makes an object again from any edge of it left.
 - `installer/imangoe.iss`: the installer, an Inno Setup 7 script, which
   ISCC compiles from the release build, `target/release/imangoe.exe`, into
   `target/installer/imangoe-setup.exe`. It reads the exe's version

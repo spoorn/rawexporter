@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/core", "crates/app", "tools/icon"]
+# A developer tool of its own, so the app and `cargo test --workspace` never build ONNX Runtime.
+exclude = ["tools/fill-compare"]
 resolver = "3"
 
 [workspace.package]
