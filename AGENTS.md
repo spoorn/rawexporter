@@ -1830,7 +1830,11 @@ Update this section as code moves:
   root, which git ignores. Both models are given the square MI-GAN's pipeline
   crops around a hole (`model_crop`), and a hole more than four times as long
   as it's wide in pieces (`pieces`); LaMa's hole is wherever any pixel of
-  its 512 is, as it makes an object again from any edge of it left.
+  its 512 is, as it makes an object again from any edge of it left. Its
+  `trial` commands (`trial.rs`, step 11) run LaMa's fp16 file in rten as the
+  app will (`RtenLama`, `lama_with` and its `LamaOptions`): against the fp32
+  file, on any number of threads, with a square the photo's edges cut padded
+  by reflection, and the variants Fill again picks.
 - `installer/imangoe.iss`: the installer, an Inno Setup 7 script, which
   ISCC compiles from the release build, `target/release/imangoe.exe`, into
   `target/installer/imangoe-setup.exe`. It reads the exe's version

@@ -114,7 +114,9 @@ impl Models {
     /// Fills `hole` in `photo` with MI-GAN's pipeline, piece by piece.
     pub fn migan(&mut self, photo: &RgbImage, hole: &Mask) -> Result<(RgbImage, Took)> {
         let session = &mut self.migan;
-        by_pieces(photo, hole, |out, crop, left| {
+        let size = photo.dimensions();
+        let crop_of = |bounds: Rect| model_crop(bounds, size);
+        by_pieces(photo, hole, &crop_of, |out, crop, _piece, left| {
             let (width, height) = (crop.width as usize, crop.height as usize);
             let plane = width * height;
             let mut image = vec![0_u8; 3 * plane];
@@ -145,51 +147,205 @@ impl Models {
         })
     }
 
-    /// Fills `hole` in `photo` with LaMa, piece by piece: each square shrunk to [`SIDE`], the
-    /// hole there as far as it's in any of the square's pixels, and what LaMa fills enlarged
-    /// back and blended in as MI-GAN's pipeline blends.
+    /// Fills `hole` in `photo` with LaMa in ONNX Runtime, piece by piece, as [`lama_with`] does
+    /// with the options of step 10's comparison.
     pub fn lama(&mut self, photo: &RgbImage, hole: &Mask) -> Result<(RgbImage, Took)> {
         let session = &mut self.lama;
-        by_pieces(photo, hole, |out, crop, left| {
-            let region =
-                imageops::crop_imm(out, crop.left, crop.top, crop.width, crop.height).to_image();
-            let holes = GrayImage::from_fn(crop.width, crop.height, |x, y| {
-                Luma([if left(crop.left + x, crop.top + y) {
-                    255
-                } else {
-                    0
-                }])
-            });
-            let small = imageops::resize(&region, SIDE, SIDE, FilterType::Lanczos3);
-            let small_holes = imageops::resize(&holes, SIDE, SIDE, FilterType::Triangle);
-            let plane = (SIDE * SIDE) as usize;
-            let mut image = vec![0.0_f32; 3 * plane];
-            let mut mask = vec![0.0_f32; plane];
-            for (at, (pixel, hole)) in small.pixels().zip(small_holes.pixels()).enumerate() {
-                if hole.0[0] > 0 {
-                    mask[at] = 1.0;
-                } else {
-                    for (channel, &sample) in pixel.0.iter().enumerate() {
-                        image[channel * plane + at] = f32::from(sample) / 255.0;
-                    }
-                }
-            }
+        let mut run = |image: Vec<f32>, mask: Vec<f32>| -> Result<Vec<f32>> {
             let side = SIDE as usize;
             let image = Tensor::from_array(([1_usize, 3, side, side], image))?;
             let mask = Tensor::from_array(([1_usize, 1, side, side], mask))?;
-            let started = Instant::now();
             let outputs = session.run(ort::inputs!["image" => image, "mask" => mask])?;
-            let took = started.elapsed();
             let (_, result) = outputs[0].try_extract_tensor::<f32>()?;
-            // Its colors come out from 0 to 255.
-            let painted = RgbImage::from_fn(SIDE, SIDE, |x, y| {
-                let at = (y * SIDE + x) as usize;
-                Rgb([0, 1, 2]
-                    .map(|channel| result[channel * plane + at].round().clamp(0.0, 255.0) as u8))
-            });
-            let back = imageops::resize(&painted, crop.width, crop.height, FilterType::CatmullRom);
-            Ok((blended(&region, &back, &holes), took))
-        })
+            Ok(result.to_vec())
+        };
+        lama_with(&mut run, photo, hole, &LamaOptions::default())
+    }
+}
+
+/// How LaMa is given a hole: the square around it, as [`model_crop`] makes one with `margin`
+/// each side and then `scale` times as large; whether it's mirrored left to right for LaMa and
+/// back; and whether a square the photo's edges cut is padded to a square by reflection, rather
+/// than shrunk to 512 out of shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LamaOptions {
+    pub margin: u32,
+    pub scale: f32,
+    pub mirror: bool,
+    pub pad_edges: bool,
+}
+
+impl Default for LamaOptions {
+    /// As step 10 compared it: MI-GAN's square, as it is.
+    fn default() -> Self {
+        Self {
+            margin: PADDING,
+            scale: 1.0,
+            mirror: false,
+            pad_edges: false,
+        }
+    }
+}
+
+/// Fills `hole` in `photo` with LaMa, which `run` runs on its inputs, piece by piece: each square
+/// shrunk to [`SIDE`], the hole there as far as it's in any of the square's pixels, and what LaMa
+/// fills enlarged back and blended in as MI-GAN's pipeline blends.
+pub fn lama_with(
+    run: &mut dyn FnMut(Vec<f32>, Vec<f32>) -> Result<Vec<f32>>,
+    photo: &RgbImage,
+    hole: &Mask,
+    options: &LamaOptions,
+) -> Result<(RgbImage, Took)> {
+    let size = photo.dimensions();
+    let crop_of = |bounds: Rect| square_of(bounds, size, options.margin, options.scale);
+    by_pieces(photo, hole, &crop_of, |out, crop, piece, left| {
+        let region =
+            imageops::crop_imm(out, crop.left, crop.top, crop.width, crop.height).to_image();
+        let holes = GrayImage::from_fn(crop.width, crop.height, |x, y| {
+            Luma([if left(crop.left + x, crop.top + y) {
+                255
+            } else {
+                0
+            }])
+        });
+        // Where the photo's edges cut the square, the part cut is made up by reflection, the hole
+        // too, so the square keeps its shape: otherwise it's shrunk to the model's square out of
+        // shape.
+        let ((before_x, after_x), (before_y, after_y)) = if options.pad_edges {
+            let side = square_side(piece, options.margin, options.scale);
+            (
+                cut(piece.left, piece.width, crop.left, crop.width, side),
+                cut(piece.top, piece.height, crop.top, crop.height, side),
+            )
+        } else {
+            ((0, 0), (0, 0))
+        };
+        let (square, square_holes) = if before_x + after_x + before_y + after_y > 0 {
+            let width = before_x + crop.width + after_x;
+            let height = before_y + crop.height + after_y;
+            let at = |x: u32, y: u32| {
+                (
+                    reflected(i64::from(x) - i64::from(before_x), crop.width),
+                    reflected(i64::from(y) - i64::from(before_y), crop.height),
+                )
+            };
+            (
+                RgbImage::from_fn(width, height, |x, y| {
+                    let (x, y) = at(x, y);
+                    *region.get_pixel(x, y)
+                }),
+                GrayImage::from_fn(width, height, |x, y| {
+                    let (x, y) = at(x, y);
+                    *holes.get_pixel(x, y)
+                }),
+            )
+        } else {
+            (region.clone(), holes.clone())
+        };
+        let (square, square_holes) = if options.mirror {
+            (
+                imageops::flip_horizontal(&square),
+                imageops::flip_horizontal(&square_holes),
+            )
+        } else {
+            (square, square_holes)
+        };
+        let small = imageops::resize(&square, SIDE, SIDE, FilterType::Lanczos3);
+        let small_holes = imageops::resize(&square_holes, SIDE, SIDE, FilterType::Triangle);
+        let plane = (SIDE * SIDE) as usize;
+        let mut image = vec![0.0_f32; 3 * plane];
+        let mut mask = vec![0.0_f32; plane];
+        for (at, (pixel, hole)) in small.pixels().zip(small_holes.pixels()).enumerate() {
+            if hole.0[0] > 0 {
+                mask[at] = 1.0;
+            } else {
+                for (channel, &sample) in pixel.0.iter().enumerate() {
+                    image[channel * plane + at] = f32::from(sample) / 255.0;
+                }
+            }
+        }
+        let started = Instant::now();
+        let result = run(image, mask)?;
+        let took = started.elapsed();
+        // Its colors come out from 0 to 255.
+        let painted = RgbImage::from_fn(SIDE, SIDE, |x, y| {
+            let at = (y * SIDE + x) as usize;
+            Rgb([0, 1, 2].map(|channel| {
+                result
+                    .get(channel * plane + at)
+                    .map_or(0, |level| level.round().clamp(0.0, 255.0) as u8)
+            }))
+        });
+        let painted = if options.mirror {
+            imageops::flip_horizontal(&painted)
+        } else {
+            painted
+        };
+        let (width, height) = square.dimensions();
+        let back = imageops::resize(&painted, width, height, FilterType::CatmullRom);
+        let back =
+            imageops::crop_imm(&back, before_x, before_y, crop.width, crop.height).to_image();
+        Ok((blended(&region, &back, &holes), took))
+    })
+}
+
+/// LaMa in rten, loaded from a file, run on a thread pool of its own or rten's.
+pub struct RtenLama {
+    model: rten::Model,
+    image: rten::NodeId,
+    mask: rten::NodeId,
+    output: rten::NodeId,
+    pool: Option<std::sync::Arc<rten::ThreadPool>>,
+}
+
+impl RtenLama {
+    /// LaMa from `path`, its weights prepacked with `prepack`, and how long it took to load.
+    pub fn load(path: &Path, prepack: bool) -> Result<(Self, Duration)> {
+        let started = Instant::now();
+        let model = rten::ModelOptions::with_all_ops()
+            .prepack_weights(prepack)
+            .load_file(path)
+            .map_err(|error| anyhow!("{}: {error}", path.display()))?;
+        let took = started.elapsed();
+        let image = model.node_id("image")?;
+        let mask = model.node_id("mask")?;
+        let output = *model.output_ids().first().context("LaMa has no output")?;
+        let lama = Self {
+            model,
+            image,
+            mask,
+            output,
+            pool: None,
+        };
+        Ok((lama, took))
+    }
+
+    /// Runs it on `threads` threads from now on, or rten's own pool's with none.
+    pub fn on_threads(&mut self, threads: Option<usize>) {
+        self.pool =
+            threads.map(|threads| std::sync::Arc::new(rten::ThreadPool::with_num_threads(threads)));
+    }
+
+    /// What LaMa gives for `image` and `mask`, as [`lama_with`] gives them.
+    pub fn run(&self, image: Vec<f32>, mask: Vec<f32>) -> Result<Vec<f32>> {
+        use rten_tensor::prelude::*;
+        let side = SIDE as usize;
+        let image = rten_tensor::Tensor::from_data(&[1, 3, side, side], image);
+        let mask = rten_tensor::Tensor::from_data(&[1, 1, side, side], mask);
+        let options = rten::RunOptions::default().with_thread_pool(self.pool.clone());
+        let mut outputs = self
+            .model
+            .run(
+                vec![(self.image, image.into()), (self.mask, mask.into())],
+                &[self.output],
+                Some(options),
+            )
+            .map_err(|error| anyhow!("{error}"))?;
+        let output: rten_tensor::Tensor<f32> = outputs
+            .remove(0)
+            .try_into()
+            .map_err(|error| anyhow!("{error:?}"))?;
+        Ok(output.to_vec())
     }
 }
 
@@ -205,27 +361,33 @@ fn session(env: &Environment, path: &Path, threads: usize) -> Result<Session> {
 }
 
 /// Fills `hole` in a copy of `photo` piece by piece, each by `fill`, which is given the copy as
-/// it is, the square to fill, and whether a pixel of the photo is in the hole still, and gives
-/// that square filled and how long its model took. Of what it gives, the piece's pixels and those
-/// outside the hole are taken: the other pieces' are filled in turn.
+/// it is, the square to fill, as `crop_of` makes it around the piece, the piece's bounds, and
+/// whether a pixel of the photo is in the hole still, and gives that square filled and how long its model took. Of what
+/// it gives, the piece's pixels and those outside the hole are taken: the other pieces' are
+/// filled in turn.
 fn by_pieces(
     photo: &RgbImage,
     hole: &Mask,
-    mut fill: impl FnMut(&RgbImage, Rect, &dyn Fn(u32, u32) -> bool) -> Result<(RgbImage, Duration)>,
+    crop_of: &dyn Fn(Rect) -> Rect,
+    mut fill: impl FnMut(
+        &RgbImage,
+        Rect,
+        Rect,
+        &dyn Fn(u32, u32) -> bool,
+    ) -> Result<(RgbImage, Duration)>,
 ) -> Result<(RgbImage, Took)> {
     let started = Instant::now();
-    let size = photo.dimensions();
     let mut out = photo.clone();
     let mut left = hole.inside.clone();
     let mut model = Duration::ZERO;
     let pieces = pieces(hole);
     for piece in &pieces {
-        let crop = model_crop(piece.bounds, size);
+        let crop = crop_of(piece.bounds);
         let bounds = hole.bounds;
         let still = |x: u32, y: u32| {
             has(hole, x, y) && left[((y - bounds.top) * bounds.width + x - bounds.left) as usize]
         };
-        let (filled, took) = fill(&out, crop, &still)?;
+        let (filled, took) = fill(&out, crop, piece.bounds, &still)?;
         model += took;
         for y in 0..crop.height {
             for x in 0..crop.width {
@@ -324,17 +486,22 @@ fn bounds_of(hole: &Mask, piece: &Piece) -> Option<Rect> {
 /// as its longer side and [`PADDING`] each side, at least [`SIDE`], about its middle, moved
 /// inside the photo, and cut by its edges where it's smaller, as MI-GAN's pipeline crops.
 pub fn model_crop(bounds: Rect, size: (u32, u32)) -> Rect {
-    let side = (bounds.width.max(bounds.height) + 2 * PADDING).max(SIDE);
+    square_of(bounds, size, PADDING, 1.0)
+}
+
+/// The square around the part of a hole in `bounds`, in a photo `size`, as [`model_crop`] makes
+/// it, with `margin` each side in place of [`PADDING`], then `scale` times as large.
+pub fn square_of(bounds: Rect, size: (u32, u32), margin: u32, scale: f32) -> Rect {
+    let side = square_side(bounds, margin, scale);
+    // Centered on the piece, moved inside the photo, or all of an axis it's longer than.
     let span = |start: u32, length: u32, total: u32| {
-        let middle = start + length / 2;
-        let (mut from, mut to) = (
-            middle.saturating_sub(side / 2),
-            (middle + side / 2).min(total),
-        );
-        let excess = side.saturating_sub(to - from);
-        from = from.saturating_sub(excess);
-        to = (to + excess).min(total);
-        (from, to)
+        if side >= total {
+            return (0, total);
+        }
+        let from = (start + length / 2)
+            .saturating_sub(side / 2)
+            .min(total - side);
+        (from, from + side)
     };
     let (left, right) = span(bounds.left, bounds.width, size.0);
     let (top, bottom) = span(bounds.top, bounds.height, size.1);
@@ -344,6 +511,34 @@ pub fn model_crop(bounds: Rect, size: (u32, u32)) -> Rect {
         width: right - left,
         height: bottom - top,
     }
+}
+
+/// How long a side [`square_of`] gives the square around `bounds`, before the photo's edges cut
+/// it: the longer side of `bounds` with `margin` each side, `scale` times as large, at least
+/// [`SIDE`].
+pub fn square_side(bounds: Rect, margin: u32, scale: f32) -> u32 {
+    let side = ((bounds.width.max(bounds.height) + 2 * margin) as f32 * scale).round() as u32;
+    side.max(SIDE)
+}
+
+/// How much of a square `side` long, centered on a piece from `start` `length` long, the photo's
+/// edges cut before and after the part of it, from `from` `span` long, that's in the photo.
+fn cut(start: u32, length: u32, from: u32, span: u32, side: u32) -> (u32, u32) {
+    let Some(missing) = side.checked_sub(span).filter(|&missing| missing > 0) else {
+        return (0, 0);
+    };
+    let wanted = i64::from(start + length / 2) - i64::from(side / 2);
+    let before = (i64::from(from) - wanted).clamp(0, i64::from(missing)) as u32;
+    (before, missing - before)
+}
+
+/// The place `at` takes in a span `length` long, reflected at its ends as many times as it takes,
+/// the pixel at an end not taken twice.
+fn reflected(at: i64, length: u32) -> u32 {
+    let length = i64::from(length);
+    let period = 2 * length;
+    let at = at.rem_euclid(period);
+    (if at < length { at } else { period - at - 1 }) as u32
 }
 
 /// `filled` blended into `region` as MI-GAN's pipeline blends: through the part of the region

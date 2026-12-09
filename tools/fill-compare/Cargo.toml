@@ -14,6 +14,8 @@ publish = false
 anyhow = "1.0.100"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 imangoe-core = { path = "../../crates/core" }
+# How many threads rten's own pool has: one a physical core.
+num_cpus = "1.17.0"
 ort = "=2.0.0-rc.15"
 rten = "=0.28.0"
 rten-tensor = "=0.28.0"

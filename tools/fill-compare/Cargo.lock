@@ -319,6 +319,7 @@ dependencies = [
  "anyhow",
  "image",
  "imangoe-core",
+ "num_cpus",
  "ort",
  "rten",
  "rten-tensor",

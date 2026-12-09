@@ -4,7 +4,8 @@ Compares imangoe's content-aware fill with two inpainting models, MI-GAN and
 LaMa, on holes in the photos in `samples/`, and tries each model in the two
 runtimes written in Rust alone, tract and rten. It's step 10 of the plan for
 the retouch tools, a developer tool with a workspace of its own: the app and
-`cargo test --workspace` never build ONNX Runtime.
+`cargo test --workspace` never build ONNX Runtime. Its `trial` commands are
+step 11: LaMa run by rten as the app will run it.
 
 ## Models
 
@@ -14,6 +15,11 @@ They go in `models/` at the repository's root, which git ignores:
 |---|---|---|---|---|
 | `migan_pipeline_v2.onnx` | [andraniksargsyan/migan](https://huggingface.co/andraniksargsyan/migan) | 28.1 MB | `6f1f3530…8c40b` | MIT (code and weights) |
 | `lama_fp32.onnx` | [Carve/LaMa-ONNX](https://huggingface.co/Carve/LaMa-ONNX) | 208 MB | `1faef530…b68d6` | Apache-2.0, as LaMa itself |
+| `lama_fp16.onnx` | [ipsilondev/lama-onnx](https://huggingface.co/ipsilondev/lama-onnx), revision `59d0468` | 106 MB | `f45fe5e9…eb4b32` | Apache-2.0 |
+
+`lama_fp16.onnx` is `lama_fp32.onnx` with its weights stored as fp16, each
+widened back to fp32 by a `Cast` its arithmetic reads, so it's half the size
+and computes in fp32. rten widens them as it loads.
 
 `runtimes` also reads LaMa's example from its model card, `image.jpg`,
 `mask.png` and `output_onnx_fp32.png`, in `models/lama-example/`.
@@ -22,6 +28,7 @@ They go in `models/` at the repository's root, which git ignores:
 cd models
 curl -LO https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx
 curl -LO https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx
+curl -LO https://huggingface.co/ipsilondev/lama-onnx/resolve/59d0468fc499153dc92107dfa7ccd3d4d0ee3284/lama_fp16.onnx
 mkdir lama-example && cd lama-example
 for f in image.jpg mask.png output_onnx_fp32.png; do
   curl -LO https://huggingface.co/Carve/LaMa-ONNX/resolve/main/$f
@@ -53,6 +60,21 @@ $CARGO_TARGET_DIR/release/fill-compare runtimes
 - `overview PHOTO OUT.png` and `region PHOTO X Y WIDTH HEIGHT OUT.png` save
   the photo a quarter as large, or a part of it at 100%, with lines to read
   places off.
+- `trial [--out FOLDER]` runs LaMa in rten as the app will, writing
+  `trial.md` and `trial.html`: the fp16 file against the fp32 one, on LaMa's
+  example and on `DSC00273.ARW`'s holes; the same output again and on other
+  numbers of threads; a square the photo's edges cut, stretched to LaMa's or
+  padded by reflection; and three variants of each fill for Fill again,
+  mirrored, the square 1.5 times as large, and both.
+- `trial-edges [--out FOLDER]` fills the holes in the photo shrunk to a
+  tenth, 619 by 412, where every square is cut by its edges, stretched and
+  padded.
+- `trial-threads N...` times the fp16 file on LaMa's example on each number
+  of threads given, and says whether each gives the same bytes.
+- `trial-memory MODEL [--prepack]` loads a model in a process of its own,
+  runs it once and lets it go, saying the memory at each point from Linux's
+  `/proc/self/status`. Windows' figures differ: its heap gives large blocks
+  back as they're freed, where glibc's keeps them.
 
 ## Holes
 
@@ -70,7 +92,9 @@ of the way in, a large one, and a wire.
   hole grown a pixel and blurred.
 - **LaMa**: given the same square, shrunk to 512 here, the hole there
   wherever any of the square's pixels is in it; what it fills is enlarged
-  and blended in as MI-GAN's pipeline blends.
+  and blended in as MI-GAN's pipeline blends. `compare` and `runtimes` give
+  a square the photo's edges cut to LaMa out of shape; the trial's
+  `LamaOptions` pad it, mirror it, or widen it.
 
 A hole more than four times as long as it's wide, as the wire, is filled by
 both models in pieces about as long as it's wide, one after the other; pieces

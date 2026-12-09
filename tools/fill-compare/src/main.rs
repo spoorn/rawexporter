@@ -6,6 +6,7 @@ mod engines;
 mod holes;
 mod page;
 mod runtimes;
+mod trial;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,7 +34,17 @@ fill-compare draw-mask PHOTO NAME X,Y,RX,RY...
 fill-compare overview PHOTO OUT.png
     Saves the photo a quarter as large, with a line every 250 pixels, to find places in it.
 fill-compare region PHOTO X Y WIDTH HEIGHT OUT.png
-    Saves a part of the photo at 100%, with a line every 50 pixels.";
+    Saves a part of the photo at 100%, with a line every 50 pixels.
+fill-compare trial [--out FOLDER]
+    Runs LaMa in rten as the app will: fp16 against fp32, the same output every time and on any
+    number of threads, a square the photo's edges cut, and variants for Fill again.
+fill-compare trial-edges [--out FOLDER]
+    Fills the holes in the sample photo shrunk to a tenth, its squares cut by its edges, with
+    each square stretched to LaMa's and padded by reflection.
+fill-compare trial-threads N...
+    Times LaMa's fp16 file in rten on its example on each number of threads given.
+fill-compare trial-memory MODEL [--prepack]
+    Loads the model named in models/ in rten, runs it once and lets it go, saying the memory.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -44,6 +55,12 @@ fn main() -> Result<()> {
         Some((command, rest)) if command == "draw-mask" => draw(&repo, rest),
         Some((command, rest)) if command == "overview" => overview(&repo, rest),
         Some((command, rest)) if command == "region" => region(&repo, rest),
+        Some((command, rest)) if command == "trial" => trial::run(&repo, &out_folder(rest)?),
+        Some((command, rest)) if command == "trial-memory" => trial::memory(&repo, rest),
+        Some((command, rest)) if command == "trial-threads" => trial::threads(&repo, rest),
+        Some((command, rest)) if command == "trial-edges" => {
+            trial::edges(&repo, &out_folder(rest)?)
+        }
         _ => {
             eprintln!("{USAGE}");
             bail!("no command given");
