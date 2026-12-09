@@ -213,6 +213,16 @@ impl Shape {
 }
 
 impl Area {
+    /// The rectangle what's added to it lies in, on a photo `size`, upright, as parts of its
+    /// width and height, within it: its left, top, right and bottom, a stroke's as wide as its
+    /// brush. None when nothing added lies on the photo. What's taken away is left out: it can
+    /// only make the area smaller.
+    pub fn extent(&self, size: (u32, u32)) -> Option<[f32; 4]> {
+        let extent = shapes_extent(&self.shapes, size)?;
+        let [left, top, right, bottom] = extent.map(|at| at.clamp(0.0, 1.0));
+        (left < right && top < bottom).then_some([left, top, right, bottom])
+    }
+
     /// The inside of a lasso through `points`, parts of the photo's width and height, alone.
     pub fn lasso(points: impl IntoIterator<Item = [f32; 2]>) -> Self {
         Self {
@@ -259,6 +269,54 @@ impl Retouch {
         self.area.feather.to_bits().hash(hasher);
         feed_shapes(&self.area.shapes, hasher);
     }
+}
+
+/// The rectangle the shapes added of `shapes` lie in, on a photo `size`, upright, as parts of its
+/// width and height, unclamped: left, top, right and bottom; none when none is added.
+fn shapes_extent(shapes: &[(Op, Shape)], size: (u32, u32)) -> Option<[f32; 4]> {
+    let long = size.0.max(size.1).max(1) as f32;
+    let across = long / size.0.max(1) as f32;
+    let down = long / size.1.max(1) as f32;
+    let mut extent: Option<[f32; 4]> = None;
+    let mut take = |[left, top, right, bottom]: [f32; 4]| {
+        extent = Some(match extent {
+            None => [left, top, right, bottom],
+            Some(was) => [
+                was[0].min(left),
+                was[1].min(top),
+                was[2].max(right),
+                was[3].max(bottom),
+            ],
+        });
+    };
+    for (_, shape) in shapes.iter().filter(|(op, _)| *op == Op::Add) {
+        match shape {
+            Shape::Lasso(points) | Shape::Stroke { points, .. } => {
+                let reach = match shape {
+                    Shape::Stroke { radius, .. } => *radius,
+                    _ => 0.0,
+                };
+                for &[x, y] in points
+                    .iter()
+                    .filter(|[x, y]| x.is_finite() && y.is_finite())
+                {
+                    let (wide, high) = (reach * across, reach * down);
+                    take([x - wide, y - high, x + wide, y + high]);
+                }
+            }
+            Shape::Bitmap { .. } => {
+                if let Some(bounds) = shape.bitmap_bounds() {
+                    take(bounds);
+                }
+            }
+            Shape::Group(shapes) => {
+                if let Some(group) = shapes_extent(shapes, size) {
+                    take(group);
+                }
+            }
+        }
+    }
+    extent
 }
 
 /// Adds `shapes`, each added or taken away, to `hasher`: what they cover, a group's by its own.
@@ -567,6 +625,31 @@ pub(crate) mod tests {
             ]
             .into(),
         )
+    }
+
+    #[test]
+    fn an_areas_extent_is_what_it_adds_a_strokes_as_wide_as_its_brush() {
+        // A lasso, and a stroke 10% of the long side round on a photo twice as wide as high.
+        let mut area = square(0.2, 0.3, 0.4, 0.5);
+        area.shapes
+            .push((Op::Add, Area::stroke([[0.6, 0.5]], 0.1).shapes[0].1.clone()));
+        let [left, top, right, bottom] = area.extent((2000, 1000)).unwrap();
+        assert_eq!([left, top], [0.2, 0.3]);
+        assert!((right - 0.7).abs() < 1e-6, "{right}");
+        assert!((bottom - 0.7).abs() < 1e-6, "{bottom}");
+        // What's taken away leaves it as it is; a group counts what it adds.
+        area.shapes
+            .push((Op::Subtract, square(0.0, 0.0, 1.0, 1.0).shapes[0].1.clone()));
+        area.shapes.push((Op::Add, group()));
+        let [_, _, right, bottom] = area.extent((2000, 1000)).unwrap();
+        assert!((right - 0.9).abs() < 1e-6 && (bottom - 0.9).abs() < 1e-6);
+        // Within the photo, and none off it.
+        assert_eq!(
+            square(-0.5, 0.5, 0.5, 1.5).extent((100, 100)),
+            Some([0.0, 0.5, 0.5, 1.0])
+        );
+        assert_eq!(square(1.2, 0.2, 1.5, 0.4).extent((100, 100)), None);
+        assert_eq!(Area::default().extent((100, 100)), None);
     }
 
     #[test]

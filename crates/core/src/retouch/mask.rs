@@ -598,6 +598,46 @@ impl Coverage {
             .collect()
     }
 
+    /// A picture of it as an area marked shows, four samples a pixel, row by row, in the order of
+    /// the colors given: each pixel it covers at least half of `fill`, but along its edge, where a
+    /// pixel beside it, across or down, is covered less or lies outside its rectangle, `line`,
+    /// and just inside that `shade`, so the edge shows on light and dark alike. The rest is clear.
+    pub fn outlined(&self, fill: [u8; 4], line: [u8; 4], shade: [u8; 4]) -> Vec<u8> {
+        let (width, height) = (self.bounds.width as usize, self.bounds.height as usize);
+        let inside: Vec<bool> = self.alpha.iter().map(|&covered| covered >= 0.5).collect();
+        // The pixels beside the one at `at`, across and down: none for one outside the rectangle.
+        let sides = |at: usize| {
+            let (x, y) = (at % width, at / width);
+            [
+                (x > 0).then(|| at - 1),
+                (x + 1 < width).then(|| at + 1),
+                (y > 0).then(|| at - width),
+                (y + 1 < height).then(|| at + width),
+            ]
+        };
+        let edge: Vec<bool> = (0..inside.len())
+            .map(|at| {
+                inside[at]
+                    && sides(at)
+                        .into_iter()
+                        .any(|side| side.is_none_or(|side| !inside[side]))
+            })
+            .collect();
+        (0..inside.len())
+            .flat_map(|at| {
+                if !inside[at] {
+                    [0; 4]
+                } else if edge[at] {
+                    line
+                } else if sides(at).into_iter().flatten().any(|side| edge[side]) {
+                    shade
+                } else {
+                    fill
+                }
+            })
+            .collect()
+    }
+
     /// How much of a picture `size` it covers, from 0 to 1.
     pub fn share_of(&self, (width, height): (u32, u32)) -> f64 {
         let covered: f64 = self.alpha.iter().map(|&alpha| f64::from(alpha)).sum();
@@ -1057,6 +1097,69 @@ mod tests {
             feather: 0.0,
         };
         assert_eq!(nothing.mask(100, 100), None);
+    }
+
+    /// The pixel `(x, y)` of a picture `outlined` made of `coverage`: clear outside its
+    /// rectangle.
+    fn outlined_at(coverage: &Coverage, outlined: &[u8], x: u32, y: u32) -> [u8; 4] {
+        let bounds = coverage.bounds;
+        if !(bounds.left..bounds.right()).contains(&x)
+            || !(bounds.top..bounds.bottom()).contains(&y)
+        {
+            return [0; 4];
+        }
+        let at = ((y - bounds.top) * bounds.width + x - bounds.left) as usize * 4;
+        outlined[at..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn outlines_itself_with_a_line_and_a_shade_inside_it() {
+        // Covering 2 to 14 across and down of a picture 16 by 16: twelve pixels each way.
+        let coverage = square(0.125, 0.125, 0.875, 0.875).mask(16, 16).unwrap();
+        let (fill, line, shade) = ([1, 1, 1, 50], [2, 2, 2, 255], [3, 3, 3, 120]);
+
+        let outlined = coverage.outlined(fill, line, shade);
+
+        assert_eq!(outlined.len(), coverage.alpha.len() * 4);
+        let pixel = |x: u32, y: u32| outlined_at(&coverage, &outlined, x, y);
+        // The ring along its edge is the line, the next the shade, the rest filled, and what's
+        // around it clear.
+        for at in 2..14 {
+            for (x, y) in [(at, 2), (at, 13), (2, at), (13, at)] {
+                assert_eq!(pixel(x, y), line, "({x}, {y})");
+            }
+        }
+        for at in 3..13 {
+            for (x, y) in [(at, 3), (at, 12), (3, at), (12, at)] {
+                assert_eq!(pixel(x, y), shade, "({x}, {y})");
+            }
+        }
+        for (x, y) in [(4, 4), (11, 4), (7, 7), (11, 11)] {
+            assert_eq!(pixel(x, y), fill, "({x}, {y})");
+        }
+        for (x, y) in [(1, 1), (1, 7), (14, 7), (7, 14)] {
+            assert_eq!(pixel(x, y), [0; 4], "({x}, {y})");
+        }
+
+        // A pixel covered less than half is clear, and the edge goes round it too.
+        let ring = Area {
+            shapes: vec![
+                (Op::Add, square(0.0, 0.0, 1.0, 1.0).shapes[0].1.clone()),
+                (
+                    Op::Subtract,
+                    square(0.25, 0.25, 0.5, 0.5).shapes[0].1.clone(),
+                ),
+            ],
+            feather: 0.0,
+        };
+        let coverage = ring.mask(16, 16).unwrap();
+        let outlined = coverage.outlined(fill, line, shade);
+        let pixel = |x: u32, y: u32| outlined_at(&coverage, &outlined, x, y);
+        assert_eq!(pixel(4, 4), [0; 4]);
+        assert_eq!(pixel(3, 4), line, "beside the hole");
+        assert_eq!(pixel(2, 4), shade);
+        assert_eq!(pixel(1, 1), shade);
+        assert_eq!(pixel(2, 2), fill);
     }
 
     #[test]

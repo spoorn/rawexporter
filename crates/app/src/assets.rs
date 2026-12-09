@@ -16,6 +16,7 @@ icon_assets!(
         FileImage,
         FlipHorizontal2,
         FlipVertical2,
+        GripVertical,
         Image,
         ImageOff,
         Lasso,

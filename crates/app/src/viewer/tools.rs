@@ -8,9 +8,11 @@
 //! dragged, lines at its thirds. The crop tool's rules are in [`super::crop`].
 //!
 //! While a retouch tool is open, the photo shows as edited, with the selection over it: filled
-//! with the accent, its lassos outlined, the one being drawn too, and the retouch picked or
-//! hovered in the panel outlined in white. An area whose fill hasn't landed shimmers. What the
-//! wand picked has no lines: of the retouch marked, and of an area waiting, it shows in white.
+//! with the accent, its lassos outlined, the one being drawn too, and the retouch picked in the
+//! panel outlined in white. An area whose fill hasn't landed shimmers. What the wand picked has
+//! no lines: of the retouch picked, and of an area waiting, it shows in white. The area of the
+//! layer the pointer is on, in the panel or on its pin, is tinted white, its edge outlined, with
+//! or without a tool open.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -110,18 +112,22 @@ pub enum Drawn {
 }
 
 /// What the retouch tools draw over a photo shown, in the window.
+#[derive(Default)]
 pub struct RetouchOverlay {
     /// Where the photo's frame is drawn, within its cell: nothing is drawn outside it.
     pub clip: Bounds<Pixels>,
     /// Pictures of what the wand picked of the retouch marked and of the areas waiting for their
     /// fills, in white, which have no lines to draw, and where they're drawn.
     pub veils: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
+    /// A picture of the area of the layer the pointer is on, tinted with its edge outlined, and
+    /// where it's drawn.
+    pub tint: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     /// A picture of the selection, filled with the accent, and where it's drawn.
     pub fill: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     /// The shapes selected, and the one being drawn.
     pub outlines: Vec<Drawn>,
     pub drawing: Option<Drawn>,
-    /// The shapes of the retouch picked or hovered in the panel.
+    /// The shapes of the retouch picked in the panel.
     pub marked: Vec<Drawn>,
     /// The shapes added to the areas whose fills haven't landed, and how bright the shimmer
     /// over them is now.
@@ -132,9 +138,9 @@ pub struct RetouchOverlay {
 }
 
 /// Draws each of `overlays` in its frame: what the wand picked of the retouch marked and of the
-/// areas waiting, the areas waiting shimmering, the selection filled, the retouch marked in
-/// white, the lassos selected outlined in `accent`, the lasso or stroke being drawn, and the
-/// brush where the pointer is.
+/// areas waiting, the areas waiting shimmering, the area tinted, the selection filled, the
+/// retouch marked in white, the lassos selected outlined in `accent`, the lasso or stroke being
+/// drawn, and the brush where the pointer is.
 pub fn paint_retouch(overlays: Vec<RetouchOverlay>, accent: Hsla, window: &mut Window) {
     for overlay in overlays {
         let mask = ContentMask {
@@ -150,6 +156,9 @@ pub fn paint_retouch(overlays: Vec<RetouchOverlay>, accent: Hsla, window: &mut W
                     Drawn::Lasso(points) => fill_polygon(points, shimmer, window),
                     Drawn::Stroke(points, width) => paint_stroke(points, *width, shimmer, window),
                 }
+            }
+            if let Some((image, at)) = overlay.tint {
+                let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
             }
             if let Some((image, at)) = overlay.fill {
                 let _ = window.paint_image(at, at, Corners::default(), image, 0, false);

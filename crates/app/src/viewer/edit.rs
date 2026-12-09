@@ -1089,25 +1089,13 @@ enum Touched {
     /// A layer was given a name, or its own again.
     Renamed,
     /// A layer was moved, made before or after others.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reordering the layers uses it next")
-    )]
     Moved(RetouchName),
     /// A layer was made again, above itself.
     Duplicated(RetouchName),
     /// A layer was given another effect, keeping its area.
     ChangedTo(RetouchName),
     /// A selection was added to a layer's area, or taken from it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Add to and Take from use it next")
-    )]
     AddedTo(RetouchName),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Add to and Take from use it next")
-    )]
     TakenFrom(RetouchName),
     /// Every layer was deleted.
     ResetLayers,
@@ -2414,10 +2402,6 @@ impl EditState {
     /// Moves the layer of the retouch numbered `id` to `to` among the layers, counted from the
     /// first made, the others making way: it's made after those before it there. A step of its
     /// own, as `Undo Move Blur`. Says whether it moved.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reordering the layers uses it next")
-    )]
     pub fn move_layer(&mut self, id: u64, to: usize) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
@@ -2472,10 +2456,6 @@ impl EditState {
     /// `Op::Add`, or takes it away, as one shape, so what the selection takes away of itself is
     /// its own: a step of its own, as `Undo Add to Blur` or `Undo Take from Blur`. The layer's
     /// feather stays its own. Says whether it changed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Add to and Take from use it next")
-    )]
     pub fn reshape_layer(&mut self, id: u64, op: Op, selection: &Area) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;

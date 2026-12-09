@@ -225,6 +225,18 @@ impl Selection {
         true
     }
 
+    /// Makes `shapes`, each added or taken away in turn, as a layer's area has them, the selection,
+    /// in place of what was selected, and lets go of a lasso being drawn. Says whether anything is
+    /// selected then.
+    pub fn set(&mut self, shapes: Vec<(Op, Shape)>) -> bool {
+        self.drawing = None;
+        if self.shapes != shapes {
+            self.shapes = shapes;
+            self.version += 1;
+        }
+        !self.shapes.is_empty()
+    }
+
     /// Takes the stroke or lasso being drawn whole, as Heal does, the selection staying as it
     /// is: its shape, unless it's a lasso let go of, as [`Selection::close`] would.
     pub fn take(&mut self) -> Option<Shape> {

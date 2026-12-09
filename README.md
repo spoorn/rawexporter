@@ -188,21 +188,34 @@ selection says what to do with it:
   top of the edit's, to brighten a face or deepen a sky.
 
 The panel's Feather softens the edge of the next retouch. Each retouch is a
-layer, listed in the panel's Layers section, the newest on top, with a picture
-of its area in the photo. Its eye hides it, leaving the photo, and the JPEG,
-as if it weren't there, while keeping it to show again. Click a layer for its
-settings, under it: its effect's, its own Feather, Change to another effect
-that keeps its area, Duplicate and Delete. Its ⋯ button, or a right-click,
-renames it, duplicates it, changes it or deletes it, and the round arrow by
-Layers deletes them all. Rest the pointer on a layer to see its area on the
-photo. The top layer is made last: a Remove fills from what the layers under
-it made. Each retouch, and each change to one, is a step of the edit that
-Ctrl+Z takes back, as Undo Remove, Undo Hide Blur or Undo Blur Amount. Esc
-drops what's selected; pressed again, it closes the tool, then leaves edit
-mode. Unlike Crop, the rest of the panel, the looks and the zoom stay in use
-while a tool is open; hold Space and drag, or drag with the middle button, to
-move a zoomed photo. Crop, or another retouch tool, drops a selection not
-acted on.
+layer, listed in the panel's Layers section, the newest on top, with its
+number and a picture of its area in the photo. Its eye hides it, leaving the
+photo, and the JPEG, as if it weren't there, while keeping it to show again.
+Click a layer for its settings, under it: its effect's, its own Feather,
+Change to another effect that keeps its area, Duplicate and Delete. Its ⋯
+button, or a right-click, renames it, duplicates it, changes it, selects its
+area, moves it up or down, or deletes it, and the round arrow by Layers
+deletes them all. Drag a layer onto another to put it there. Rest the pointer
+on a layer to see its area tinted on the photo, with a tool open or not.
+
+While the Lasso, the Brush or the Wand is open, each layer has a pin on the
+photo, numbered as its row is, in the middle of its area: click a pin to pick
+its layer, and rest the pointer on it to see its area. Heal has none, so its
+clicks land on the spots next to those it took out. The layer picked has its pin in the accent and
+its area outlined. With a layer picked, the bar beside a selection also has
+Add to and Take from, with the layer's number: they add the selection to the
+layer's area, or take it away, so a Blur can be made to cover a little more,
+or a Remove a little less. Select Area, from a layer's menu, makes its area
+the selection, to retouch it again another way or to start from it.
+
+The top layer is made last: a Remove fills from what the layers under it made.
+Each retouch, and each change to one, is a step of the edit that Ctrl+Z takes
+back, as Undo Remove, Undo Hide Blur, Undo Blur Amount, Undo Add to Blur or
+Undo Move Blur. Esc drops what's selected; pressed again, it closes the tool,
+then leaves edit mode. Unlike Crop, the rest of the panel, the looks and the
+zoom stay in use while a tool is open; hold Space and drag, or drag with the
+middle button, to move a zoomed photo. Crop, or another retouch tool, drops a
+selection not acted on.
 
 Retouches are part of the edit. They show at any zoom and in any crop or
 turn: they're made before the crop and the turn, so changing those never makes

@@ -26,15 +26,17 @@
 //!
 //! While a retouch tool is open, its settings show under the header, for the next layer it
 //! makes. Under them, while there are any or a tool is open, the Layers section lists the edit's
-//! layers, the newest on top, each with an eye that hides it, a picture of its area, its name and
-//! a menu: Rename…, Duplicate, Change to and Delete. The layer picked shows its settings under
-//! its row.
+//! layers, the newest on top, each with a grip, an eye that hides it, its number, as its pin on
+//! the photo says, a picture of its area, its name and a menu: Rename…, Duplicate, Change to,
+//! Select Area, Move Up, Move Down and Delete. A row dragged onto another takes its place. The
+//! layer picked shows its settings under its row, and the pointer on a row tints its area on the
+//! photo.
 //!
 //! While the crop tool is open, the crop's settings show under the header: the aspect ratio it
 //! keeps, its orientation, the photo's turns and mirrors, its size in pixels, Full photo and
-//! Reset, Cancel and Done. The rest of the panel is dimmed and takes no input until the tool closes, so what's done
-//! in it stays one step of the history. The crop itself is dragged on the photo, which the
-//! viewer does through [`EditPanel::set_geometry`].
+//! Reset, Cancel and Done. The rest of the panel is dimmed and takes no input until the tool
+//! closes, so what's done in it stays one step of the history. The crop itself is dragged on the
+//! photo, which the viewer does through [`EditPanel::set_geometry`].
 
 use std::mem;
 use std::path::PathBuf;
@@ -130,8 +132,38 @@ pub enum PanelEvent {
     /// The edit was saved as one of My looks, which the looks strip shows then.
     LookSaved,
     /// The pointer went onto the retouch numbered so in the list, or off them all: the photo
-    /// outlines its area.
+    /// tints its area.
     HoverRetouch(Option<u64>),
+    /// Select Area was asked of the layer of the retouch numbered so: its area is the selection,
+    /// a retouch tool open for it.
+    SelectArea(u64),
+}
+
+/// A layer's row being dragged to another place among them: the number of its retouch, its place
+/// among the layers as the drag began, from 0, the first made, and what it's called, which
+/// follows the pointer.
+#[derive(Clone)]
+struct DraggedLayer {
+    id: u64,
+    at: usize,
+    label: SharedString,
+}
+
+impl Render for DraggedLayer {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.foreground)
+            .child(self.label.clone())
+    }
 }
 
 /// A slider of the retouch tools.
@@ -349,6 +381,8 @@ pub struct EditPanel {
     layer_thumbnails: Vec<LayerThumbnail>,
     /// What takes the photo's keys, as Ctrl+Z: the viewer's.
     photo_keys: FocusHandle,
+    /// The layer whose pin on the photo the pointer is on, whose row shows it.
+    pin_hovered: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -494,6 +528,7 @@ impl EditPanel {
             adjust_sliders,
             layer_thumbnails: Vec::new(),
             photo_keys,
+            pin_hovered: None,
             _subscriptions: subscriptions,
         }
     }
@@ -670,11 +705,104 @@ impl EditPanel {
     }
 
     /// Picks the layer of the retouch numbered `id` in the list, or with it picked, lets it go:
-    /// while it's picked, its settings show under its row, and the photo outlines it.
+    /// while it's picked, its settings show under its row, and while a retouch tool is open, the
+    /// photo outlines its area and has its pin in the accent.
     fn pick(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.keys_to_photo(window, cx);
         self.picked = (self.picked_retouch() != Some(id)).then_some(id);
         self.edited(window, cx);
+    }
+
+    /// Picks the layer of the retouch numbered `id`, as a press on its pin does, the Layers
+    /// section opened to show its settings.
+    pub fn select_layer(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.layer(id).is_none() {
+            return;
+        }
+        self.picked = Some(id);
+        self.open_layers(cx);
+        self.edited(window, cx);
+    }
+
+    /// The layer picked, the number of its retouch, and its place among the layers, counted
+    /// from 1, the first made, as its pin says.
+    pub fn picked_layer(&self) -> Option<(u64, usize)> {
+        let id = self.picked_retouch()?;
+        let at = self
+            .state
+            .layers()
+            .iter()
+            .position(|layer| layer.id() == id)?;
+        Some((id, at + 1))
+    }
+
+    /// The pointer went onto the pin of the layer of the retouch numbered so, or off them all:
+    /// its row shows it.
+    pub fn set_pin_hovered(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
+        if self.pin_hovered != id {
+            self.pin_hovered = id;
+            cx.notify();
+        }
+    }
+
+    /// Adds what `selection` covers to the area of the layer of the retouch numbered `id`, with
+    /// `Op::Add`, or takes it away, as one shape: a step of the edit's own, as `Undo Add to
+    /// Blur`. Says whether it changed.
+    pub fn reshape_layer(
+        &mut self,
+        id: u64,
+        op: Op,
+        selection: &Area,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.reshape_layer(id, op, selection) {
+            return false;
+        }
+        self.edited(window, cx);
+        true
+    }
+
+    /// Moves the layer of the retouch numbered `id` a place up the list, with `up`, made after
+    /// the one over it, or down: a step of the edit's own, as `Undo Move Blur`.
+    fn move_layer_by(&mut self, id: u64, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_photo(window, cx);
+        let Some(at) = self
+            .state
+            .layers()
+            .iter()
+            .position(|layer| layer.id() == id)
+        else {
+            return;
+        };
+        let to = if up { at + 1 } else { at.saturating_sub(1) };
+        if self.state.move_layer(id, to) {
+            self.edited(window, cx);
+        }
+    }
+
+    /// Moves the layer of the retouch numbered `id` to the place of the one numbered `onto`, as
+    /// its row dropped on that one's does, the others making way: a step of the edit's own.
+    fn move_layer_onto(&mut self, id: u64, onto: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_photo(window, cx);
+        let Some(to) = self
+            .state
+            .layers()
+            .iter()
+            .position(|layer| layer.id() == onto)
+        else {
+            return;
+        };
+        if self.state.move_layer(id, to) {
+            self.edited(window, cx);
+        }
+    }
+
+    /// Makes the area of the layer of the retouch numbered `id` the selection, as Select Area
+    /// does: the viewer opens a retouch tool for it.
+    fn select_area(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_photo(window, cx);
+        cx.emit(PanelEvent::SelectArea(id));
     }
 
     /// Opens the Layers section, as a retouch tool opening or a layer made does.
@@ -812,9 +940,9 @@ impl EditPanel {
         }
     }
 
-    /// The pointer went onto the retouch numbered `id`, or off it, the other with `None`: the
-    /// viewer outlines it while it's on it. Going from one to the next, the two come in either
-    /// order.
+    /// The pointer went onto the row of the retouch numbered `id`, or off it, the other with
+    /// `None`: the viewer tints its area while it's on it. Going from one to the next, the two
+    /// come in either order.
     fn hover_retouch(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
         if self.hovered != id {
             self.hovered = id;
@@ -1886,7 +2014,7 @@ impl EditPanel {
         let rows = layers.iter().enumerate().rev().flat_map(|(at, layer)| {
             let number = at + 1;
             let is_picked = picked == Some(layer.id());
-            let row = self.render_layer_row(layer, is_picked, cx);
+            let row = self.render_layer_row(layer, at, is_picked, cx);
             let card = is_picked.then(|| self.render_layer_card(layer, number, cx));
             std::iter::once(row).chain(card)
         });
@@ -1903,7 +2031,9 @@ impl EditPanel {
             })
             .children(rows)
             .when(layers.len() > 1, |list| {
-                list.child(note("The top layer is made last, over those under it."))
+                list.child(note(
+                    "The top layer is made last, over those under it. Drag one to move it.",
+                ))
             });
         Some(
             v_flex()
@@ -1918,12 +2048,21 @@ impl EditPanel {
         )
     }
 
-    /// A layer's row: its eye, a picture of its area, its name, muted while it's hidden, and its
-    /// menu, which a right-click opens too. A click picks it, or lets it go, and the photo
-    /// outlines it while the pointer is on it.
-    fn render_layer_row(&self, layer: &Layer, picked: bool, cx: &Context<Self>) -> AnyElement {
+    /// A layer's row: a grip, its eye, its number among the layers, `at` from 0, the first made,
+    /// as its pin on the photo says, a picture of its area, its name, muted while it's hidden, and
+    /// its menu, which a right-click opens too. A click picks it, or lets it go, and the photo
+    /// tints its area while the pointer is on it; the row is marked while the pointer is on its
+    /// pin. Dragged onto another row, it takes that one's place, the others making way.
+    fn render_layer_row(
+        &self,
+        layer: &Layer,
+        at: usize,
+        picked: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let id = layer.id();
+        let count = self.state.layers().len();
         let label = SharedString::from(layer.label());
         let aria = if layer.hidden {
             format!("{label} (hidden)")
@@ -1946,6 +2085,7 @@ impl EditPanel {
             }));
         let panel = cx.weak_entity();
         let kind = layer.retouch.kind.clone();
+        let place = Place { at, count };
         let more = Button::new(("layer-more", id))
             .icon(Lucide::Ellipsis)
             .ghost()
@@ -1953,8 +2093,38 @@ impl EditPanel {
             .tooltip("More")
             .dropdown_menu({
                 let (panel, kind) = (panel.clone(), kind.clone());
-                move |menu, window, cx| layer_menu(menu, &panel, id, &kind, window, cx)
+                move |menu, window, cx| layer_menu(menu, &panel, id, &kind, place, window, cx)
             });
+        let number = div()
+            .id(("layer-number", id))
+            .test_support()
+            .aria_label(SharedString::from((at + 1).to_string()))
+            .flex_none()
+            .size(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .text_xs()
+            .map(|number| {
+                if picked {
+                    number
+                        .border_color(theme.primary)
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                } else {
+                    number
+                        .border_color(theme.muted_foreground)
+                        .text_color(theme.muted_foreground)
+                }
+            })
+            .child((at + 1).to_string());
+        let dragged = DraggedLayer {
+            id,
+            at,
+            label: label.clone(),
+        };
         h_flex()
             .id(("layer-row", id))
             .test_support()
@@ -1966,6 +2136,9 @@ impl EditPanel {
             .cursor_pointer()
             .text_sm()
             .when(picked, |row| row.bg(theme.list_active))
+            .when(!picked && self.pin_hovered == Some(id), |row| {
+                row.bg(theme.list_hover)
+            })
             .when(!picked, |row| row.hover(|row| row.bg(theme.list_hover)))
             .on_hover(cx.listener(move |panel, hovered: &bool, _, cx| {
                 if *hovered {
@@ -1977,8 +2150,34 @@ impl EditPanel {
             .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
                 panel.pick(id, window, cx);
             }))
-            .context_menu(move |menu, window, cx| layer_menu(menu, &panel, id, &kind, window, cx))
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            // Where it would go: under this row, dragged down onto it, or over it, dragged up.
+            .drag_over::<DraggedLayer>(move |style, dragged, _, cx| {
+                let accent = cx.theme().primary;
+                if dragged.at > at {
+                    style.border_b_2().pb_0().border_color(accent)
+                } else if dragged.at < at {
+                    style.border_t_2().pt_0().border_color(accent)
+                } else {
+                    style
+                }
+            })
+            .on_drop(
+                cx.listener(move |panel, dragged: &DraggedLayer, window, cx| {
+                    panel.move_layer_onto(dragged.id, id, window, cx);
+                }),
+            )
+            .context_menu(move |menu, window, cx| {
+                layer_menu(menu, &panel, id, &kind, place, window, cx)
+            })
+            .child(
+                Icon::new(Lucide::GripVertical)
+                    .xsmall()
+                    .flex_none()
+                    .text_color(theme.muted_foreground),
+            )
             .child(eye)
+            .child(number)
             .child(self.render_layer_thumbnail(id))
             .child(
                 div()
@@ -3068,17 +3267,27 @@ impl Render for EditPanel {
     }
 }
 
-/// The menu of the layer of the retouch numbered `id`, whose effect is `kind`: Rename…,
-/// Duplicate, Change to another effect, and Delete.
+/// Where a layer is among them: `at` from 0, the first made, of `count`.
+#[derive(Clone, Copy)]
+struct Place {
+    at: usize,
+    count: usize,
+}
+
+/// The menu of the layer of the retouch numbered `id`, whose effect is `kind`, at `place` among
+/// them: Rename…, Duplicate, Change to another effect, Select Area, Move Up and Move Down, greyed
+/// out where it can't go further, and Delete.
 fn layer_menu(
     menu: PopupMenu,
     panel: &WeakEntity<EditPanel>,
     id: u64,
     kind: &Kind,
+    place: Place,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let (rename, duplicate, delete) = (panel.clone(), panel.clone(), panel.clone());
+    let (select, up, down) = (panel.clone(), panel.clone(), panel.clone());
     let (change, kind) = (panel.clone(), kind.clone());
     menu.item(
         PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
@@ -3093,6 +3302,26 @@ fn layer_menu(
     .submenu("Change to", window, cx, move |menu, _, _| {
         effects_menu(menu, &change, id, &kind)
     })
+    .item(
+        PopupMenuItem::new("Select Area").on_click(move |_, window, cx| {
+            let _ = select.update(cx, |panel, cx| panel.select_area(id, window, cx));
+        }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("Move Up")
+            .disabled(place.at + 1 >= place.count)
+            .on_click(move |_, window, cx| {
+                let _ = up.update(cx, |panel, cx| panel.move_layer_by(id, true, window, cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Move Down")
+            .disabled(place.at == 0)
+            .on_click(move |_, window, cx| {
+                let _ = down.update(cx, |panel, cx| panel.move_layer_by(id, false, window, cx));
+            }),
+    )
     .separator()
     .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
         let _ = delete.update(cx, |panel, cx| panel.remove_retouch(id, window, cx));

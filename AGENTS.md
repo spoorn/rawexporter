@@ -538,8 +538,10 @@ For the explorer, `core` also has:
   of shapes added and taken away in turn, taken as one: a selection with parts
   of its own taken away, added to an area or taken from it whole, which a flat
   list of shapes can't say (`Shape::leaves` gives the shapes it's made of that
-  aren't groups); and a `feather`, a σ as a part of the long side. Retouches go
-  to
+  aren't groups); and a `feather`, a σ as a part of the long side.
+  `Area::extent` is the rectangle the shapes added lie in on a photo, a
+  stroke's as wide as its brush, within the photo, which a layer's pin goes
+  in the middle of. Retouches go to
   JSON and back. `Area::mask` (`mask.rs`) draws an area at a size as a
   `Coverage`, how much of each pixel of a rectangle it covers: a lasso filled
   by the non-zero winding rule at four rows of samples to a pixel, each
@@ -556,8 +558,10 @@ For the explorer, `core` also has:
   (`combine`), then feathered by
   blurring the coverage; `Coverage::hole` is every pixel it covers at all,
   grown by an exact Euclidean distance, for a Remove, `painted` a picture of
-  it in one color, as a selection shows, `share_of` how much of a picture it
-  covers, and `at` how much of a pixel. `blur.rs` blurs by three
+  it in one color, as a selection shows, `outlined` one of what it covers by
+  half or more in one color, with a line along its edge and a shade inside
+  that, as the area of the layer the pointer is on shows, `share_of` how much
+  of a picture it covers, and `at` how much of a pixel. `blur.rs` blurs by three
   box blurs, running sums across then down, the widths as Kovesi chose them,
   the area grown by their reach read and mixed back by the coverage;
   `pixelate.rs` puts blocks on a grid from the photo's top left, a smaller
@@ -1040,7 +1044,8 @@ in `crates/app/src/viewer/`:
   away from it (`Making::painting`), and a click alone is a dot; Heal takes
   it whole, the selection left as it is (`take`). What the wand picks goes
   in as a lasso closed does (`put`): the selection, added to it with Shift,
-  or taken away from it with Alt.
+  or taken away from it with Alt. A layer's area goes in whole, in place of
+  the selection, as its Select Area does (`set`).
   `area` is what a retouch takes, with the tools' Feather. `upright_at`
   takes a point of the window to the upright photo, the frame drawn at a
   `Drawn` through `Geometry::upright_point`, and `drawn_at` the other way.
@@ -1052,8 +1057,10 @@ in `crates/app/src/viewer/`:
   its cell, each shape `Drawn` as a lasso or a stroke as wide as its brush:
   what the wand picked of the retouch marked and of the areas waiting, which
   has no lines, as pictures in white (`veils`), the areas
-  waiting for their fills shimmering, white, the selection's picture filled
-  with the accent, the retouch picked or hovered in the panel in white, the
+  waiting for their fills shimmering, white, the area of the layer the
+  pointer is on tinted, a picture of its own (`tint`), which shows with or
+  without a tool open, the selection's picture filled
+  with the accent, the retouch picked in the panel in white, the
   lassos selected and being drawn outlined in the accent, over a darker
   line, a stroke being drawn in the accent, round at its ends and corners
   (`paint_stroke`), and the brush's circle where the pointer is), and what
@@ -1116,8 +1123,11 @@ in `crates/app/src/viewer/`:
   resets them (`edit-layers-reset`, `reset_layers`). Each layer has a row,
   the newest on top (`render_layer_row`, `("layer-row", id)`, its
   `Layer::label`, with ` (hidden)` for assistive technology while it's
-  hidden): an eye that hides it or shows it (`("layer-eye", id)`,
-  `toggle_hidden`), a picture of its area in its box (`render_layer_thumbnail`,
+  hidden), marked while the pointer is on its pin on the photo
+  (`set_pin_hovered`): a grip, an eye that hides it or shows it
+  (`("layer-eye", id)`, `toggle_hidden`), its number among the layers, from
+  1, the first made, as its pin says (`("layer-number", id)`), in the accent
+  while it's picked, a picture of its area in its box (`render_layer_thumbnail`,
   `THUMBNAIL_BOX`, 42 by 28: `layer_thumbnail` draws the area unfeathered,
   white, over the photo's frame as the edit turns and crops it, at twice
   that, kept as a `LayerThumbnail` for its area, geometry and photo and let
@@ -1127,9 +1137,17 @@ in `crates/app/src/viewer/`:
   dialog's `Rules::Layer`, opened once the menu has closed, so it gives the
   keyboard back to the photo; its own name, what it does, lets it go by that
   again), Duplicate (`duplicate_layer`, the copy picked), Change to the
-  other effects (`effects_menu`, from `effects`, each as it starts) and
-  Delete. A click on a row picks it or lets it go (`pick`,
-  `picked_retouch`), and the layer picked shows its settings under its row
+  other effects (`effects_menu`, from `effects`, each as it starts), Select
+  Area (`select_area`, which the viewer does, `PanelEvent::SelectArea`), Move
+  Up and Move Down (`move_layer_by`, greyed out at the top and the bottom, by
+  the row's `Place`), and Delete. A row dragged (`DraggedLayer`, GPUI's
+  `on_drag`) onto another takes its place (`on_drop`, `move_layer_onto`), a
+  line over or under that row saying where it goes (`drag_over`); GPUI drops
+  the click of a press once its drag starts. A click on a row picks it or
+  lets it go (`pick`, `picked_retouch`); a press on its pin picks it
+  (`select_layer`), opening the section; `picked_layer` gives the one picked
+  with its number, for Add to and Take from, which reshape it
+  (`reshape_layer`). The layer picked shows its settings under its row
   (`render_layer_card`, `layer-card`, `Layer 2 · Blur`): Change to
   (`("layer-change", id)`), a Blur's Amount or a Pixelate's Size, or for a
   Remove, Fill again (`retouch-refill`), or for a local adjustment, Light &
@@ -1185,8 +1203,9 @@ in `crates/app/src/viewer/`:
   with the name dialog's `Rules::Look` (`save_as_look`). It tells the viewer
   through `PanelEvent`: `Edited` whenever the edit, its history or the
   preview changed, `Done`, `Copy`, `Save`, `WholeShot`, `Browse` (the look's
-  thumbnail or Browse), `LookSaved`, and `HoverRetouch` as the pointer goes
-  onto a retouch in the list or off them all, which the photo outlines.
+  thumbnail or Browse), `LookSaved`, `HoverRetouch` as the pointer goes
+  onto a retouch in the list or off them all, which the photo tints, and
+  `SelectArea`.
 - `look_thumbnails.rs`: `LookThumbnails`, the looks' thumbnails, a model the
   strip and the panel observe: made in the background of the photo edited's
   fitted picture, turned and cropped as the edit says, shrunk to 288 pixels
@@ -1385,8 +1404,30 @@ picks lie in, under it or over it, inside the pane (`render_action_bar`,
 changes nothing yet, picked so the panel shows its sliders), which make a
 retouch of the selection with the tools' Feather and drop it
 (`retouch_selection`, as Remove Selection, Blur Selection, Pixelate
-Selection and Adjust Selection do), and a button that drops it
-(`retouch-close`, `drop_selection`). A Remove of more than `LARGE_REMOVE`
+Selection and Adjust Selection do), with a layer picked
+(`EditPanel::picked_layer`), Add to and Take from (`retouch-add-to`,
+`retouch-take-from`, `reshape_selection`), by the layer's number, which add
+the selection to its area or take it away as one shape, a step of the edit
+(`Undo Add to Blur`), and drop it, the pointer on either tinting the layer's
+area (`bar_hovered`), and a button that drops it (`retouch-close`,
+`drop_selection`). The bar is placed by its size as it was last drawn, which
+a `canvas` inside it measures (`measured_bar`, `bar_size`, `BAR_SIZE` until
+then), so it stays inside the pane however many buttons it has. While the
+Lasso, the Brush or the Wand is open, each layer has a pin over each photo
+shown, though not with Heal, whose clicks would land on them over the spots
+healed
+(`render_pins`, a box of each photo's, `("viewer-pins", at)`, of pins
+`("layer-pin", id)`, `Layer 2 · Blur 40`): a circle `PIN_SIDE` wide with
+the layer's number, in the middle of the part of its area in the frame
+(`pin_places`, by `Area::extent`), moved along to the right while it would
+be over one before it, as a copy's would; in the accent for the layer
+picked, white for the one the pointer is on, faint for one hidden. A press
+on one picks its layer (`pin_pressed`), stopping there, so no selection
+begins, but with Space held, which pans; the pointer on one tints its area
+and marks its row (`pin_hovered`, which a lasso being drawn over it leaves
+as it is). A layer's Select Area makes its area the selection over the photo
+open (`select_area`, `Selection::set`), opening the Lasso if no retouch tool
+is. A Remove of more than `LARGE_REMOVE`
 (15%) of the photo is made, and a notification says it fills better in
 parts (`tell_large_remove`). Esc lets go of the lasso being drawn, drops
 the selection, or with none closes the tool (Drop Selection). A
@@ -1400,13 +1441,22 @@ canvas draws what the tool shows (`retouch_overlays`,
 the selection, its Feather, the accent or the turn changes,
 `update_selection_pictures`: its area's `Coverage::painted` at
 `SELECTION_SIDE` (1024) pixels, turned through `gather`), its lassos and the
-one being drawn, the retouch picked or hovered in the panel (`hovered`,
-from `PanelEvent::HoverRetouch`), and the areas whose fills haven't landed,
-shimmering as a timer steps it while any is (`update_shimmer`,
-`SHIMMER_STEP`); what the wand picked of the retouch marked and of the
-areas waiting is a picture of its own in white (`Veil`, `VEIL_COLOR`, made as
-`update_veils` finds it wanted, kept by photo, retouch and turn), as it has
-no lines to draw, and doesn't shimmer. `done_editing` leaves at once, or
+one being drawn, the retouch picked in the panel, and the areas whose fills
+haven't landed, shimmering as a timer steps it while any is
+(`update_shimmer`, `SHIMMER_STEP`); what the wand picked of the retouch
+picked and of the areas waiting is a picture of its own in white (`Veil`,
+`VEIL_COLOR`), as it has no lines to draw, and doesn't shimmer. The area of
+the layer the pointer is on, in the panel's list (`hovered`, from
+`PanelEvent::HoverRetouch`), on its pin or on Add to or Take from
+(`Editing::tinted`), is tinted, with or without a tool open, but not while
+the crop is chosen: a `Veil` of all of it, `tinted`, unfeathered, white at
+`TINT_FILL` with a line and a shade along its edge (`tint_picture`,
+`Coverage::outlined`, `TINT_LINE`, `TINT_SHADE`), which shows a group's
+parts taken away and what the wand picked as they are. Veils are made as
+`update_veils` finds them wanted, and kept by photo, retouch, its area's
+shapes and turn, so one of an area reshaped is made again. The row hovered
+stays as a tool closes; the pins and the bar go with it, and what the
+pointer was on of them (`edited`). `done_editing` leaves at once, or
 asks first (`unsaved::ask`), then does as a `Then` says: keep editing, stop
 editing, or
 close the photo. `SaveEdit` asks the browser for the save dialog, with the
@@ -3510,7 +3560,14 @@ entries stay until trimmed; say so, or clean up only what the check added.
   slider is clicked near its end (`("adjust-slider-bar", index)`), and core's
   `pipeline.rs` tests one inside and outside its area, its feather between,
   the screen's tables within a level of `render`, and with the photo turned
-  and cropped.
+  and cropped. The layers' tests make them through the action bar; on a photo
+  of 600 by 400, drawn 300 by 200, the pins, 20 wide, leave room for the
+  lassos that follow, which mustn't begin on one. `layer_pin` reads a pin's
+  words and where it's drawn, within the photo open's box of pins
+  (`("viewer-pins", 0)`), `tinted` the layer whose area is tinted,
+  `layer_ids` the layers in turn, and a row is dragged onto another with
+  `drag_to`. Core's `mask.rs` tests `Coverage::outlined`, and `retouch.rs`
+  `Area::extent`.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without
