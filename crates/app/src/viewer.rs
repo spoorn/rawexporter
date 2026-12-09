@@ -70,7 +70,7 @@ mod state;
 mod tools;
 mod unsaved;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -126,7 +126,9 @@ pub use edit::Adjustments;
 pub use edit::Tool;
 use edit::{BLUR_START, PIXELATE_START, Showing};
 #[cfg(test)]
-pub use edit::{Control, EditState, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
+pub use edit::{
+    Control, EditState, MixSetting, PanelSection, Picked, RetouchControl, TintSetting, ToneRange,
+};
 use edit_panel::{EditPanel, PanelEvent, Subject};
 #[cfg(test)]
 pub use edit_panel::{MAX_CURVE_SIDE, ROWS_FROM, open_sections};
@@ -348,13 +350,15 @@ struct EditKey {
     vignette: bool,
     /// The version of the retouches made of it, or none without any.
     retouches: Option<u64>,
-    /// With retouches, how many patches of fills had landed: one landed since has it made again.
+    /// With retouches, how many patches of fills had landed, and fills had ended with none:
+    /// either since has it made again.
     patches: u64,
     geometry: Geometry,
 }
 
 impl EditKey {
-    /// What the edit shows, once `patches` patches of its fills have landed.
+    /// What the edit shows, once `patches` patches of its fills have landed, or its fills have
+    /// ended with none.
     fn of(showing: &Showing, patches: u64) -> Self {
         Self {
             colors: showing.graded.then_some(showing.colors),
@@ -426,8 +430,8 @@ struct Retouched {
     /// The photo it's of, and the picture it was made of, by its image's id.
     photo: PathBuf,
     source: ImageId,
-    /// What the retouches made of it make of the photo ([`retouch::chain`]'s last), and how many
-    /// patches of fills had landed then.
+    /// What the retouches made of it make of the photo ([`retouch::made_by`]), and how many
+    /// patches of fills had landed then, and fills had ended with none.
     retouches: u64,
     patches: u64,
     picture: Picture,
@@ -470,8 +474,8 @@ struct Veil {
 /// couldn't be made, which isn't tried again for the same retouches but for a click.
 struct WandSource {
     photo: PathBuf,
-    /// What the retouches make of the photo ([`retouch::chain`]'s last), and how many patches of
-    /// fills had landed then.
+    /// What the retouches make of the photo ([`retouch::made_by`]), and how many patches of
+    /// fills had landed then, and fills had ended with none.
     retouches: u64,
     patches: u64,
     picture: Option<Arc<image::RgbaImage>>,
@@ -496,14 +500,16 @@ struct Wanding {
 }
 
 /// What a picture's retouches are made with, in the background: those that change pixels, what
-/// they make of the photo ([`retouch::chain`]'s last), the photo's full size and its file, the
-/// patches kept, and the picture made of the same picture with them before, if one is kept.
+/// they make of the photo ([`retouch::made_by`]), the photo's full size and its file, the patches
+/// kept, the patch each Remove whose own hasn't landed showed last ([`Editing::last_landed`]),
+/// and the picture made of the same picture with them before, if one is kept.
 struct Retouching {
     retouches: Vec<Retouch>,
     made_by: u64,
     full: (u32, u32),
     photo: PhotoKey,
     patches: Arc<Patches>,
+    landed: HashMap<u64, u64>,
     made: Option<Picture>,
 }
 
@@ -563,6 +569,10 @@ struct Editing {
     /// read, and those that filled, even once their patches have gone from the shared patches
     /// past their budget, which would otherwise fill them one after the other for ever.
     finished: Vec<(PathBuf, u64)>,
+    /// The patch each Remove of each photo shown showed last, by photo and the Remove's number,
+    /// as what made the photo then: it shows in place of the Remove's own until that lands, so a
+    /// Remove changed, or one under it that it reads, doesn't show what it took out meanwhile.
+    landed: HashMap<PathBuf, HashMap<u64, u64>>,
     /// Steps the shimmer over the areas waiting for their fills, while any is, and how far it's
     /// gone.
     shimmering: Option<Task<()>>,
@@ -638,6 +648,27 @@ impl Editing {
             .and_then(|(_, file)| file.clone())
     }
 
+    /// The patch each Remove of `retouches` of the photo at `path` showed last, by the Remove's
+    /// number, as what made the photo then, for [`retouch::apply_scaled`] to show until its own
+    /// lands; not for one whose own fill, `made` as [`retouch::chain`] gives it, has ended, as
+    /// with nothing to fill.
+    fn last_landed(&self, path: &Path, retouches: &[Retouch], made: &[u64]) -> HashMap<u64, u64> {
+        let Some(landed) = self.landed.get(path) else {
+            return HashMap::new();
+        };
+        let ended = |made: u64| {
+            self.finished
+                .iter()
+                .any(|(photo, filled)| photo == path && *filled == made)
+        };
+        retouches
+            .iter()
+            .zip(made)
+            .filter(|&(_, &made)| !ended(made))
+            .filter_map(|(retouch, _)| Some((retouch.id, *landed.get(&retouch.id)?)))
+            .collect()
+    }
+
     /// Drops what's selected, the lasso being drawn, and the wand's clicks waiting, with what one
     /// is picking. Says whether anything was selected or being drawn.
     fn drop_selection(&mut self) -> bool {
@@ -665,12 +696,14 @@ struct Seen {
     cropping: bool,
     /// The retouch tool open, if one is.
     retouching: Option<Tool>,
-    /// How many patches of fills have landed while editing.
+    /// How many patches of fills have landed while editing, and fills have ended with none, as
+    /// either changes what the photo shows.
     patches: u64,
 }
 
 impl Seen {
-    /// What the edit panel says of the edit in `state`, `patches` patches of its fills landed.
+    /// What the edit panel says of the edit in `state`, `patches` patches of its fills landed or
+    /// fills ended with none.
     fn of(state: &edit::EditState, patches: u64) -> Self {
         Self {
             version: state.version(),
@@ -1834,6 +1867,7 @@ impl Viewer {
             looking: None,
             fills: Vec::new(),
             finished: Vec::new(),
+            landed: HashMap::new(),
             shimmering: None,
             shimmer: 0,
             selection: Selection::default(),
@@ -2461,7 +2495,7 @@ impl Viewer {
                 return;
             };
             // Made of this picture before, by the same retouches and patches, they're kept.
-            let made_by = retouch::chain(&pixels).last().copied().unwrap_or_default();
+            let made_by = retouch::made_by(&pixels);
             let made = editing
                 .retouched
                 .iter()
@@ -2472,12 +2506,19 @@ impl Viewer {
                         && made.patches == key.patches
                 })
                 .map(|made| made.picture.clone());
+            // A Remove whose fill hasn't landed shows the one it had last.
+            let landed = if made.is_some() {
+                HashMap::new()
+            } else {
+                editing.last_landed(&path, &pixels, &retouch::chain(&pixels, full))
+            };
             Some(Retouching {
                 retouches: pixels,
                 made_by,
                 full,
                 photo: file,
                 patches,
+                landed,
                 made,
             })
         };
@@ -2506,9 +2547,10 @@ impl Viewer {
                     full,
                     photo,
                     patches,
+                    landed,
                     ..
                 } = retouching;
-                let made = pictures::retouched(&source, *full, retouches, patches, photo)?;
+                let made = pictures::retouched(&source, *full, retouches, patches, photo, landed)?;
                 Some((made, retouching.made_by))
             });
             let kept = retouching
@@ -2597,23 +2639,49 @@ impl Viewer {
         // A hidden layer has no fill, and those above it are filled without it.
         let retouches = state.retouches();
         let start = state.retouches_committed();
-        let made = retouch::chain(&retouches);
-        let shown: Vec<&Photo> = self
+        // What the retouches make of each photo shown, which goes by its size, once it's known.
+        let shown: Vec<(&Photo, (u32, u32), Vec<u64>)> = self
             .shown
             .iter()
             .filter(|photo| photo.error.is_none())
+            .filter_map(|photo| {
+                let full = photo.dimensions?;
+                Some((photo, full, retouch::chain(&retouches, full)))
+            })
             .collect();
         editing.fills.retain(|fill| {
-            shown.iter().any(|photo| photo.path == fill.photo)
-                && retouches
-                    .iter()
-                    .zip(&made)
-                    .any(|(retouch, &made)| fill.fills(&fill.photo, retouch.id, made))
+            shown.iter().any(|(photo, _, made)| {
+                photo.path == fill.photo
+                    && retouches
+                        .iter()
+                        .zip(made)
+                        .any(|(retouch, &made)| fill.fills(&fill.photo, retouch.id, made))
+            })
         });
+        // The patch each Remove shows now is the one it shows until its next lands.
+        for (photo, full, made) in &shown {
+            let Some(file) = editing.file_of(&photo.path) else {
+                continue;
+            };
+            for (retouch, &made) in retouches.iter().zip(made) {
+                let key = PatchKey {
+                    photo: file.clone(),
+                    made,
+                };
+                if matches!(retouch.kind, Kind::Remove { .. })
+                    && patches
+                        .shown(&key)
+                        .is_some_and(|patch| patch.photo == *full)
+                {
+                    let landed = editing.landed.entry(photo.path.clone()).or_default();
+                    landed.insert(retouch.id, made);
+                }
+            }
+        }
         if !start {
             return;
         }
-        for photo in shown {
+        for (photo, full, made) in shown {
             if editing.fills.iter().any(|fill| fill.photo == photo.path) {
                 continue;
             }
@@ -2644,6 +2712,7 @@ impl Viewer {
             let request = fills::Request {
                 path: photo.path.clone(),
                 photo: file,
+                full,
                 retouches: retouches.clone(),
                 at,
                 shown,
@@ -2708,7 +2777,8 @@ impl Viewer {
 
     /// The fill of the Remove numbered `retouch` of the photo at `path`, as `made` says it makes
     /// the photo, ended as `outcome` says: the next starts, and one that ran to its end isn't
-    /// asked for again.
+    /// asked for again. One that ended with no patch no longer shows the one its Remove had
+    /// last.
     fn fill_ended(
         &mut self,
         path: &Path,
@@ -2725,6 +2795,10 @@ impl Viewer {
             .retain(|fill| !fill.fills(path, retouch, made));
         if outcome != fills::Outcome::Cancelled {
             editing.finished.push((path.to_path_buf(), made));
+        }
+        if matches!(outcome, fills::Outcome::Nothing | fills::Outcome::Failed(_)) {
+            editing.seen.patches += 1;
+            cx.notify();
         }
         // A Remove that asked for LaMa, filled with the fill built in: said once.
         if let Some(why) = engines(cx).trouble()
@@ -3176,10 +3250,7 @@ impl Viewer {
             .into_iter()
             .filter(|retouch| retouch.changes_pixels())
             .collect();
-        let made_by = retouch::chain(&retouches)
-            .last()
-            .copied()
-            .unwrap_or_default();
+        let made_by = retouch::made_by(&retouches);
         let landed = editing.seen.patches;
         // Those of photos no longer shown go.
         editing
@@ -3200,12 +3271,22 @@ impl Viewer {
         if !retouches.is_empty() && file.is_none() {
             return;
         }
+        // A Remove whose fill hasn't landed shows the one it had last, as on the screen.
+        let last = match shown.iter().find(|photo| photo.path == path) {
+            Some(Photo {
+                dimensions: Some(full),
+                ..
+            }) if kept.is_none() => {
+                editing.last_landed(&path, &retouches, &retouch::chain(&retouches, *full))
+            }
+            _ => HashMap::new(),
+        };
         let click = editing.wand_clicks.pop_front();
         let work = cx.background_spawn(async move {
             let (picture, made) = match kept.flatten() {
                 Some(picture) => (Some(picture), None),
                 None => {
-                    let picture = wand_picture(&path, &retouches, &patches, file.as_ref())
+                    let picture = wand_picture(&path, &retouches, &patches, file.as_ref(), &last)
                         .ok()
                         .map(Arc::new);
                     let source = WandSource {
@@ -5957,12 +6038,14 @@ struct LargeRemove;
 
 /// The picture of the photo at `path` the wand picks from: the whole photo, upright, at most
 /// [`retouch::WAND_MOST`] long, with `retouches` made of it, a Remove's patch as `patches` keep it
-/// for `file`, the photo's file. Decodes the photo, so call it off the UI thread.
+/// for `file`, the photo's file, or until it lands, the one `landed` names. Decodes the photo, so
+/// call it off the UI thread.
 fn wand_picture(
     path: &Path,
     retouches: &[Retouch],
     patches: &Patches,
     file: Option<&PhotoKey>,
+    landed: &HashMap<u64, u64>,
 ) -> anyhow::Result<image::RgbaImage> {
     let made = imangoe_core::thumbnail::thumbnail(path, retouch::WAND_MOST)?;
     let mut picture = made.image;
@@ -5977,6 +6060,7 @@ fn wand_picture(
             retouches,
             patches,
             file,
+            landed,
         );
     }
     Ok(picture)

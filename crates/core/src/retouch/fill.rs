@@ -33,6 +33,7 @@ mod search;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) use self::lama::reads as lama_reads;
 pub use self::lama::{Inpaint, Lama, LamaModel, SIDE as LAMA_SIDE};
 use self::search::Match;
 pub use super::Rect;
@@ -174,6 +175,15 @@ impl Mask {
 pub fn window(mask: &Mask, size: (u32, u32)) -> Rect {
     let margin = ((mask.thickness() * MARGIN).ceil() as u32).max(LEAST_MARGIN);
     mask.bounds.grown(margin, size)
+}
+
+/// A rectangle of a picture `size` that holds the [`window`] of any hole within `bounds`, worked
+/// out without the hole: a hole is no thicker than its rectangle's shorter side and 2, as its
+/// thickness counts a pixel's steps to the nearest outside it.
+pub(super) fn window_reads(bounds: Rect, size: (u32, u32)) -> Rect {
+    let thickest = f64::from(bounds.width.min(bounds.height) + 2);
+    let margin = ((thickest * MARGIN).ceil() as u32).max(LEAST_MARGIN);
+    bounds.grown(margin, size)
 }
 
 /// A picture as a fill works on it: `channels` samples a pixel, red, green and blue, then alpha

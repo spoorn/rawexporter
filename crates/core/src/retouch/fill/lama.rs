@@ -162,7 +162,7 @@ impl Fill for Lama {
         pieces(&hole)
             .iter()
             .map(|piece| piece.square(variant, size).crop)
-            .reduce(union)
+            .reduce(Rect::union)
             .unwrap_or(hole.bounds)
     }
 
@@ -357,15 +357,28 @@ fn in_hole(hole: &Mask, x: u32, y: u32) -> bool {
         && hole.has((x - bounds.left) as usize, (y - bounds.top) as usize)
 }
 
-/// The rectangle both `a` and `b` lie in.
-fn union(a: Rect, b: Rect) -> Rect {
-    let (left, top) = (a.left.min(b.left), a.top.min(b.top));
-    let (right, bottom) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+/// A rectangle of a picture `size` that holds LaMa's [`Fill::window`] for `seed` of any hole
+/// within `bounds`, worked out without the hole: each piece's square is no longer than the one
+/// round all of `bounds`, and centered on a point within it, and moved inside the picture only as
+/// far as it has to go.
+pub(in crate::retouch) fn reads(bounds: Rect, size: (u32, u32), seed: u64) -> Rect {
+    let longer = bounds.width.max(bounds.height);
+    let side = (f64::from(longer + 2 * MARGIN) * Variant::of(seed).scale()).round() as u32;
+    let side = side.max(SIDE as u32);
+    let span = |start: u32, end: u32, total: u32| {
+        let from = start
+            .saturating_sub(side / 2 + 1)
+            .min(total.saturating_sub(side));
+        let to = end.saturating_add(side / 2 + 1).max(side).min(total);
+        (from, to)
+    };
+    let (left, right) = span(bounds.left, bounds.right(), size.0);
+    let (top, bottom) = span(bounds.top, bounds.bottom(), size.1);
     Rect {
         left,
         top,
-        width: right - left,
-        height: bottom - top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
     }
 }
 

@@ -14,7 +14,8 @@ use imangoe_core::retouch::{self, Engines, Kind, PatchKey, Patches, PhotoKey, Re
 use imangoe_core::thumbnail::full_picture;
 
 /// A fill under way, of the Remove numbered `retouch` of the photo at `photo`, as the retouches
-/// up to it make the photo (`made`, from [`retouch::chain`]). Dropped, it's cancelled.
+/// up to it that reach it make the photo (`made`, from [`retouch::chain`]). Dropped, it's
+/// cancelled.
 pub struct Fill {
     pub photo: PathBuf,
     pub retouch: u64,
@@ -98,11 +99,12 @@ pub fn shown_halvings(full: u32, shown: u32) -> u32 {
 }
 
 /// What to fill: the Remove at `at` of `retouches` of the photo at `path`, which `photo` says the
-/// file of, and the size the screen shows first, `shown` halvings from the full size, or 0 for the
-/// full size alone.
+/// file of and `full` the full size of, upright, and the size the screen shows first, `shown`
+/// halvings from the full size, or 0 for the full size alone.
 pub struct Request {
     pub path: PathBuf,
     pub photo: PhotoKey,
+    pub full: (u32, u32),
     pub retouches: Vec<Retouch>,
     pub at: usize,
     pub shown: u32,
@@ -125,13 +127,14 @@ pub fn fill(
     let Request {
         path,
         photo,
+        full,
         retouches,
         at,
         shown,
     } = request;
     let (at, shown) = (*at, *shown);
     let cancelled = || cancel.load(Ordering::Relaxed);
-    let made = retouch::chain(&retouches[..retouches.len().min(at + 1)]);
+    let made = retouch::chain(&retouches[..retouches.len().min(at + 1)], *full);
     let (Some(remove), Some(&made)) = (retouches.get(at), made.get(at)) else {
         return Outcome::Nothing;
     };
@@ -232,7 +235,7 @@ mod tests {
             ),
             retouch(4, Kind::Pixelate { size: 10.0 }),
         ];
-        let made = retouch::chain(&retouches);
+        let made = retouch::chain(&retouches, (600, 400));
 
         assert_eq!(next_to_fill(&retouches, &made, |_| true), Some(2));
         let filled = made[2];
@@ -277,6 +280,7 @@ mod tests {
         let mut request = Request {
             path,
             photo: photo.clone(),
+            full: (600, 400),
             retouches: vec![
                 retouch(1, Kind::Blur { amount: 10.0 }),
                 retouch(
@@ -307,7 +311,7 @@ mod tests {
         assert_eq!(landings, 2, "halved once on the way, then at the full size");
         let key = PatchKey {
             photo,
-            made: retouch::chain(&request.retouches)[1],
+            made: retouch::chain(&request.retouches, request.full)[1],
         };
         let patch = patches.full(&key).expect("the full size's patch");
         assert_eq!(patch.photo, (600, 400));
@@ -349,6 +353,7 @@ mod tests {
         let request = Request {
             path,
             photo: photo.clone(),
+            full: (600, 400),
             retouches: vec![retouch(1, remove)],
             at: 0,
             shown: 1,
@@ -371,7 +376,7 @@ mod tests {
         assert_eq!(landings, 1, "the full size alone");
         let key = PatchKey {
             photo,
-            made: retouch::chain(&request.retouches)[0],
+            made: retouch::chain(&request.retouches, request.full)[0],
         };
         assert_eq!(patches.full(&key).unwrap().halvings, 0);
         assert!(engines.is_loaded());
@@ -385,6 +390,7 @@ mod tests {
         let request = Request {
             path: path.clone(),
             photo: PhotoKey::of(&path).unwrap(),
+            full: (300, 200),
             retouches: vec![retouch(
                 1,
                 Kind::Remove {

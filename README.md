@@ -204,7 +204,10 @@ which Settings > Editing has too:
 
 A Remove's layer has its own Fill with: switching it fills it again, as a step
 Ctrl+Z takes back. With LaMa, Fill again goes through four ways of showing it
-the hole, then back to the first. LaMa's model comes with the setup; where
+the hole, then back to the first. While a Remove fills again, its last fill
+stays on screen under the shimmer. A change to a layer fills again only the
+Removes above it near enough to take from what it changed: one across the
+photo keeps its fill. LaMa's model comes with the setup; where
 it's missing, the menus say "LaMa (not installed)", and Remove fills with the
 built-in fill, which a notification says once.
 

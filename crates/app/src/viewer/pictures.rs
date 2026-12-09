@@ -6,6 +6,7 @@
 //! to make ahead for the photos next to them, and [`best`] which picture to draw.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::path::Path;
 use std::slice;
 use std::sync::{Arc, OnceLock};
@@ -217,14 +218,15 @@ pub fn graded(
 
 /// A copy of `source`, a picture of the whole photo, upright, `full` at the photo's full size,
 /// with `retouches` made of it as they'd be at the full size, scaled: a Remove's patch as
-/// `patches` keeps it for `photo`, the photo's file, or nothing until one's made. Its pixels are
-/// BGRA, as the source's are.
+/// `patches` keeps it for `photo`, the photo's file, or until one's made, the one it had last,
+/// as `landed` names it, or else nothing. Its pixels are BGRA, as the source's are.
 pub fn retouched(
     source: &Picture,
     full: (u32, u32),
     retouches: &[Retouch],
     patches: &Patches,
     photo: &PhotoKey,
+    landed: &HashMap<u64, u64>,
 ) -> Option<Picture> {
     let size = source.image.size(0);
     let width = u32::try_from(size.width.0).ok()?;
@@ -239,6 +241,7 @@ pub fn retouched(
         retouches,
         patches,
         photo,
+        landed,
     );
     let retouched = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, pixels)?;
     Some(Picture {

@@ -583,14 +583,25 @@ For the explorer, `core` also has:
   (`halvings`), and its alpha. `Patches` keeps them, shared between threads,
   up to `PATCHES_KEPT` (256 MB), those used longest ago going first, by a
   `PatchKey`: the photo (`PhotoKey`: path, length and modified time) and
-  `chain`'s number for what the retouches up to it make of it, never the
-  geometry; one on the way shows until the full size's is in. `apply` makes
+  `chain`'s number for what it makes of the photo, never the geometry; one on
+  the way shows until the full size's is in. `chain`, for a photo of a size,
+  hashes each retouch with the numbers of the retouches before it that reach
+  it: those whose rectangle of what they can change meets its rectangle of
+  what it reads (`reaches`, worked out from `Area::extent`, a few pixels for
+  an edge smoothed, as a bitmap's half pixel, `bitmap_reach`, the feather's
+  reach, `Area::feather_reach`, and for a Remove its hole widened and what
+  either fill reads round it, `fill::window_reads` and LaMa's `reads`, never
+  smaller than what's drawn and read, as a test checks), so a Remove's patch
+  stays when a retouch far from it changes; `made_by` is one number for all of
+  them, which a picture with them made is kept by. `apply` makes
   retouches in turn on a full picture, a Remove's patch kept or filled then
   (`removed`, the same either way), by the fill the `Engines` it's given give
   for its engine, and `apply_until_cancelled` the same,
   stopping once its Cancel is set, as a fill no longer wanted does;
   `apply_scaled` on a picture on screen,
-  `Patches::shown` scaled for a Remove, or nothing until one's made, a Blur
+  `Patches::shown` scaled for a Remove, or until one's made, the patch it had
+  last, which the map it's given names by the Remove's number, or else
+  nothing, a Blur
   and a Pixelate as they'd be at the full size, scaled. `removed` fills a
   Remove's hole, grown by `WIDENING`, from the part of the picture its fill
   takes (`Fill::window`), telling of each size on the way
@@ -925,7 +936,8 @@ in `crates/app/src/viewer/`:
   thumbnails are, and `framed` the part kept alone. `retouched` makes a copy
   of a picture of the whole photo, upright, with an edit's retouches made of
   it (`core::retouch::apply_scaled`), a Remove's patch as the shared
-  `Patches` keep it, which `edited` then turns, crops and grades, through a
+  `Patches` keep it, or until it lands, the one it showed last, which
+  `edited` then turns, crops and grades, through a
   `Grading`: an edit's pipeline, its table and its local adjustments'
   tables (`Grading::of`), each local's mixed in by its area's mask in the
   frame (`Pipeline::local_masks`, `Lut::apply_mixed`).
@@ -933,7 +945,8 @@ in `crates/app/src/viewer/`:
   built-in look with its table once a session, for the looks' thumbnails.
 - `fills.rs`: the fills of an edit's Removes, for the photos shown. A
   `Fill` is one under way, of a photo and a Remove by its id and what the
-  retouches up to it make of the photo (`retouch::chain`), with the task
+  retouches up to it that reach it make of the photo (`retouch::chain`, by
+  the photo's full size, which the `Request` carries), with the task
   making it and a Cancel set as it's dropped. `fill` does the work, in the
   background, as a `Request` asks: reads the photo's full picture, makes the
   retouches before the Remove (`retouch::apply_until_cancelled`), fills its
@@ -1027,7 +1040,7 @@ in `crates/app/src/viewer/`:
   from Blur`, `Undo Reset Layers`, or `Undo Retouch` (`RetouchName::pick`
   gives each effect's). `retouches_committed` says whether the layers are as
   the step the edit is at has them. A retouch is added as a layer on top
-  (`add_retouch`, with a number no retouch of the history has), deleted
+  (`add_retouch`, with a number no retouch of the edit has had), deleted
   (`remove_retouch`), filled again from another seed (`refill`), given
   another fill to fill with, keeping its seed (`set_fill_engine`), hidden or
   shown (`set_hidden`), named or given back its own (`rename_layer`), moved
@@ -1362,7 +1375,8 @@ made, before they're turned, cropped and graded (`Retouched`, so a change of
 the colors or the frame doesn't make the retouches again), what each shown
 photo's file is (`files`, `core::retouch::PhotoKey`, looked at in the
 background, `update_files`), the fills under way (`fills::Fill`), those that
-ran to their end (`finished`), and the crop being dragged (`CropDrag`). The
+ran to their end (`finished`), the patch each Remove of each photo showed
+last (`landed`), and the crop being dragged (`CropDrag`). The
 rail of tools
 is on the photo's left (`tools::rail`), and the photo and the strip
 are a column beside the panel, so the strip is as wide as the photo, and
@@ -1414,9 +1428,15 @@ the edit changes nothing, that picture is counted as it is
 With retouches that change pixels, a picture is made of the photo's picture
 with them made first (`pictures::retouched`), once the photo's size and file
 are known, and kept (`Retouched`) for the same retouches, by what they make
-of the photo (`retouch::chain`'s last), so a local adjustment's slider grades
+of the photo (`retouch::made_by`), so a local adjustment's slider grades
 again without making them again, and for the same patches; the original
-shows without them. The patches of Removes' fills are a global the viewer
+shows without them. A Remove whose patch isn't kept, as while it's filled
+again once it or a retouch it reaches has changed, shows the patch it
+showed last (`Editing::last_landed`, from `landed`, which `update_fills`
+notes of each Remove's patch shown), unless its fill has ended, as with
+nothing to fill, so a change doesn't show for a moment what the Removes took
+out. A Remove's number never comes back in an edit (`next_retouch_id`, past
+`last_retouch_id`), so its last patch is its own. The patches of Removes' fills are a global the viewer
 shares with Save as JPEG and Copy (`SharedPatches`, from `patches`), and so
 are the fills they're made with (`SharedEngines`, from `engines`), the
 system's, which the browser sets as it's made (`set_engines`); `has_lama`
@@ -1430,7 +1450,9 @@ photos no longer shown, as leaving edit mode drops them all. None starts
 while a retouch's slider is dragged (`retouches_committed`). A fill runs in
 the background (`fills::fill`), and tells of each patch as it lands through
 an `async-channel` channel: `fill_landed` counts it (`Seen`'s patches), so
-the pictures with retouches are made again, the patch shown in them. Once
+the pictures with retouches are made again, the patch shown in them, as one
+that ended with none does, as its Remove no longer shows the patch it had
+last. Once
 it's done (`fill_ended`), the next starts, and one that ran to its end isn't
 asked for again: with nothing to fill, or a photo that couldn't be read, or
 its patch gone from the shared patches past their budget, as two fills
@@ -1474,7 +1496,8 @@ Tolerance and Contiguous then: `update_wand` picks what the first picks in
 the background, one thing at a time (`Wanding`), from the photo's
 `WandSource`, a picture of it `WAND_MOST` long with the retouches that
 change pixels made (`wand_picture`: `thumbnail`, then `apply_scaled` with
-the shared patches), kept for each photo shown by what the retouches make
+the shared patches and the last landed, as the screen shows them), kept for
+each photo shown by what the retouches make
 of it and the patches landed, made then unless it's kept, and made ahead
 for the photo open while the Wand is open and nothing waits, once the
 retouches are let go of, so a click picks in tens of milliseconds; one that
@@ -3570,10 +3593,15 @@ entries stay until trimmed; say so, or clean up only what the check added.
   unedited has to look like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
 - Retouching: `retouch.rs` tests the JSON (a Remove that says no fill reads
-  as the fill built in), `chain` (each fill's patches kept apart), and
+  as the fill built in), `chain` (each fill's patches kept apart, a Remove's
+  number kept when a change lies wholly outside what it reads and changed
+  when one reaches it, through one in between too, and what `reaches` gives
+  holding what each kind of retouch changes and reads, on areas of every
+  kind and three sizes), and
   `apply` and `apply_scaled` with a Remove (a square taken out of grey leaves
   grey, the same bytes from a patch kept and filled again, by LaMa through a
-  fake model too, and on screen the patch on the way, then the full size's);
+  fake model too, and on screen the patch on the way, then the full size's,
+  and a Remove changed showing its last patch until its own lands);
   `engines.rs` LaMa's model loaded once and let go of, and without it the
   fill built in and why; `mask.rs` the coverage (a square's edges in
   part, a star's middle and a bow tie's loops, a shape taken away, a group
@@ -3727,7 +3755,13 @@ entries stay until trimmed; say so, or clean up only what the check added.
   drawn has any red left, and `is_the_grey` whether a color is the grey. A
   fill starts as its Remove is added and runs only once the test lets it,
   so a test adding one in an `update_window` of its own sees it under way
-  (`fills_under_way`), and can leave edit mode before it runs.
+  (`fills_under_way`), and can leave edit mode before it runs; the browser's
+  `change_edit` changes the edit so. A fill waits too while a retouch's
+  slider is held, as a change left uncommitted, `set_retouch`, plays, so a
+  test sees what the screen shows before the fill lands: on a photo 1600 by
+  300 with a square at each end (`grey_with_two_squares`), what either
+  Remove reads lies far from the other, so a change to one fills that one
+  again alone.
   `viewer/fills.rs` tests the fill itself on a PNG in a temp folder, a LaMa
   fill landing whole through a fake model, and which Remove comes first.
   The fills in the browser's tests are LaMa's through `TestLama`, which the

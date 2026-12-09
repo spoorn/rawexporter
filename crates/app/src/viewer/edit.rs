@@ -1547,6 +1547,9 @@ pub struct EditState {
     changes: bool,
     /// Whether the edit changes the photo's colors.
     colors_change: bool,
+    /// The highest number a retouch was given, so none is given twice, even once the step that
+    /// gave it has gone from the history: the viewer shows a Remove's last fill by its number.
+    last_retouch_id: u64,
 }
 
 impl Default for EditState {
@@ -1571,6 +1574,7 @@ impl Default for EditState {
             retouches_of: Vec::new(),
             changes: false,
             colors_change: false,
+            last_retouch_id: 0,
         }
     }
 }
@@ -2324,8 +2328,8 @@ fn adjusted_labels(control: Control) -> (&'static str, &'static str) {
 /// while the crop is chosen.
 impl EditState {
     /// Adds a layer of a retouch of `kind` over `area`, on top of those the edit has, as a step
-    /// of its own named for it, as `Undo Remove`, with a number no retouch of the edit's history
-    /// has. Gives its number.
+    /// of its own named for it, as `Undo Remove`, with a number no retouch of the edit has had.
+    /// Gives its number.
     pub fn add_retouch(&mut self, kind: Kind, area: Area) -> Option<u64> {
         if self.is_cropping() {
             return None;
@@ -2339,16 +2343,19 @@ impl EditState {
         Some(id)
     }
 
-    /// A number for a new retouch: higher than any retouch of the edit's history has.
-    fn next_retouch_id(&self) -> u64 {
-        self.history
+    /// A number for a new retouch: higher than any retouch of the edit has had.
+    fn next_retouch_id(&mut self) -> u64 {
+        let highest = self
+            .history
             .iter()
             .map(|step| &step.adjustments)
             .chain([&self.now])
             .flat_map(|adjustments| &adjustments.layers)
             .map(Layer::id)
             .max()
-            .map_or(1, |id| id + 1)
+            .unwrap_or(0);
+        self.last_retouch_id = self.last_retouch_id.max(highest) + 1;
+        self.last_retouch_id
     }
 
     /// Where the layer of the retouch numbered `id` is among the edit's, unless the crop is
@@ -3906,8 +3913,33 @@ mod tests {
     }
 
     #[test]
+    fn a_retouch_number_is_never_given_twice() {
+        let mut state = EditState::default();
+        let first = state
+            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+        let second = state
+            .add_retouch(blur(), square(0.5, 0.5, 0.6, 0.6))
+            .unwrap();
+        assert!(second > first);
+        // Undone, then gone from the history as a new step replaces Redo's.
+        state.undo();
+        state.set(Control::Exposure, 0.5);
+        state.commit();
+        assert_eq!(state.redo_label(), None);
+        let third = state
+            .add_retouch(blur(), square(0.5, 0.5, 0.6, 0.6))
+            .unwrap();
+        assert!(third > second, "{third} after {second}");
+        let copy = state.duplicate_layer(first).unwrap();
+        assert!(copy > third);
+    }
+
+    #[test]
     fn a_remove_over_a_layer_hidden_is_filled_without_it_and_shown_again_as_before() {
-        let chain = |state: &EditState| imangoe_core::retouch::chain(&state.edit().retouches);
+        // A photo of 600 by 400, where the blur reaches the Remove.
+        let size = (600, 400);
+        let chain = |state: &EditState| imangoe_core::retouch::chain(&state.edit().retouches, size);
         let mut state = EditState::default();
         let blur = state
             .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
@@ -3925,7 +3957,8 @@ mod tests {
 
         // Its patch is kept by what's made before it: hidden, the blur makes nothing.
         state.set_hidden(blur, true);
-        let alone = imangoe_core::retouch::chain(&[state.layer(remove).unwrap().retouch.clone()]);
+        let alone =
+            imangoe_core::retouch::chain(&[state.layer(remove).unwrap().retouch.clone()], size);
         assert_eq!(chain(&state), alone);
         assert_ne!(alone[0], with_blur[1]);
         // Shown again, it's the patch it had.

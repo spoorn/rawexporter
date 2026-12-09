@@ -2063,8 +2063,8 @@ mod tests {
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
     use crate::viewer::{
-        self, Adjustments, Aspect, Control, MAX_CURVE_SIDE, MixSetting, PanelSection, Picked,
-        ROWS_FROM, TintSetting, ToneRange, open_sections,
+        self, Adjustments, Aspect, Control, EditState, MAX_CURVE_SIDE, MixSetting, PanelSection,
+        Picked, ROWS_FROM, RetouchControl, TintSetting, ToneRange, open_sections,
     };
     use imangoe_core::geometry::Geometry;
     use imangoe_core::grade::Band;
@@ -10939,6 +10939,120 @@ mod tests {
         );
         assert!(!has_red(&drawn(&browser, cx)));
         assert_eq!(doubles.lama.asked(), 1);
+    }
+
+    /// Changes the edit as `change` says, through the edit panel, in an update of its own, so
+    /// nothing it starts in the background has run yet.
+    fn change_edit(
+        change: impl FnOnce(&mut EditState) -> bool,
+        browser: &Entity<Browser>,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            let viewer = browser.read(cx).viewer.clone().expect("an open photo");
+            viewer.update(cx, |viewer, cx| viewer.change_edit(change, window, cx));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_change_to_a_remove_fills_again_only_what_it_reaches_showing_the_last_fill_meanwhile(
+        cx: &mut TestAppContext,
+    ) {
+        // So wide that what either Remove's fill reads lies far from the other.
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_two_squares(&dir.path().join("a.png"), 1600, 300);
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("e", cx));
+        let square = |left: f32, right: f32| {
+            retouch::Area::lasso([[left, 0.3], [right, 0.3], [right, 0.7], [left, 0.7]])
+        };
+        let lama = remove_with(retouch::FillEngine::Lama);
+        let mut ids = Vec::new();
+        for area in [square(0.08, 0.32), square(0.68, 0.92)] {
+            let kind = lama.clone();
+            change_edit(
+                |state| {
+                    ids.extend(state.add_retouch(kind, area));
+                    true
+                },
+                &browser,
+                window,
+                cx,
+            );
+            settle(window, cx);
+        }
+        let (left, right) = (ids[0], ids[1]);
+        assert!(!has_red(&drawn(&browser, cx)), "both squares are gone");
+        assert_eq!(doubles.lama.asked(), 2);
+
+        // While the left one's Feather is dragged, nothing fills, and it shows the fill it had.
+        change_edit(
+            |state| state.set_retouch(left, RetouchControl::Feather, 40.0),
+            &browser,
+            window,
+            cx,
+        );
+        settle(window, cx);
+        assert!(cx.read(|cx| fills_under_way(&browser, cx)).is_empty());
+        let meanwhile = drawn(&browser, cx);
+        assert!(!has_red(&meanwhile), "nothing taken out shows meanwhile");
+        let (width, height) = size_of(&meanwhile);
+        let middle_of_left = pixel_at(&meanwhile, width as usize / 5, height as usize / 2);
+        assert!(is_the_grey(middle_of_left), "{middle_of_left:?}");
+
+        // Let go of, it fills again alone: the right one reads nothing it changes.
+        change_edit(|state| state.commit(), &browser, window, cx);
+        assert_eq!(
+            cx.read(|cx| fills_under_way(&browser, cx)),
+            [("a.png".to_owned(), left)]
+        );
+        settle(window, cx);
+        assert_eq!(doubles.lama.asked(), 3, "the right one's fill stays");
+        assert!(!has_red(&drawn(&browser, cx)));
+
+        // Given the fill built in, it fills again alone too, the right one's fill staying.
+        change_edit(
+            |state| state.set_fill_engine(left, retouch::FillEngine::BuiltIn),
+            &browser,
+            window,
+            cx,
+        );
+        assert_eq!(
+            cx.read(|cx| fills_under_way(&browser, cx)),
+            [("a.png".to_owned(), left)]
+        );
+        settle(window, cx);
+        assert_eq!(doubles.lama.asked(), 3);
+        assert!(!has_red(&drawn(&browser, cx)));
+        assert_eq!(
+            retouch_kind(1, &browser, cx),
+            remove_with(retouch::FillEngine::Lama),
+            "the right one's fill, {right}, is LaMa's still"
+        );
+
+        // Taken away whole, it covers nothing: it fills nothing, and its last fill goes.
+        let all_of_it = retouch::Area::lasso([[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]);
+        change_edit(
+            |state| state.reshape_layer(left, retouch::Op::Subtract, &all_of_it),
+            &browser,
+            window,
+            cx,
+        );
+        settle(window, cx);
+        assert!(cx.read(|cx| fills_under_way(&browser, cx)).is_empty());
+        let emptied = drawn(&browser, cx);
+        let (width, height) = size_of(&emptied);
+        let (across, down) = (width as usize, height as usize / 2);
+        assert!(
+            is_red(pixel_at(&emptied, across / 5, down)),
+            "the left square is back"
+        );
+        assert!(!is_red(pixel_at(&emptied, 4 * across / 5, down)));
     }
 
     #[gpui_kit::test]

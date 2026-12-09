@@ -28,17 +28,23 @@ pub struct Coverage {
 }
 
 impl Area {
+    /// How far, in pixels, the area's feather blurs its edge out on a picture `width` by `height`.
+    pub(super) fn feather_reach(&self, width: u32, height: u32) -> u32 {
+        let sigma = f64::from(self.feather.max(0.0)) * f64::from(width.max(height));
+        if sigma.is_finite() && sigma >= LEAST_FEATHER {
+            blur::reach(boxes(sigma)) as u32
+        } else {
+            0
+        }
+    }
+
     /// How much of each pixel of a picture of the whole photo, upright, `width` by `height`, the
     /// area covers, within the rectangle it lies in, or `None` when it covers none of it.
     pub fn mask(&self, width: u32, height: u32) -> Option<Coverage> {
         let size = (f64::from(width), f64::from(height));
         let sigma = f64::from(self.feather.max(0.0)) * size.0.max(size.1);
         let feathered = sigma.is_finite() && sigma >= LEAST_FEATHER;
-        let reach = if feathered {
-            blur::reach(boxes(sigma)) as u32
-        } else {
-            0
-        };
+        let reach = self.feather_reach(width, height);
         let long = size.0.max(size.1);
         let shapes: Vec<(Op, InPixels)> = self
             .shapes

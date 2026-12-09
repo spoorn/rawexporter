@@ -5,6 +5,7 @@
 //! folder at the repo root are only read by the `#[ignore]` test, run with
 //! `cargo test -p imangoe-core -- --ignored`.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -1173,6 +1174,7 @@ fn retouch_and_keep(path: &Path, picture: &FullPixels, prefix: &str) {
             &retouch,
             &patches,
             &photo,
+            &HashMap::new(),
         );
         let on_screen = started.elapsed();
         assert!(

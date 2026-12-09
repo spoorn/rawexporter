@@ -14,7 +14,8 @@
 //! [`Patches`], by the photo and what the retouches up to it make of it ([`chain`]): [`removed`]
 //! makes one, telling of the sizes it fills on the way, which the screen can show first. A Remove
 //! fills with the content-aware fill built in or with LaMa, an AI model, as its [`FillEngine`]
-//! says, which [`Engines`] gives.
+//! says, which [`Engines`] gives. A Remove's patch depends only on the retouches before it that
+//! reach the part of the photo its fill reads, so changing one far from it fills nothing again.
 
 mod blur;
 mod engines;
@@ -25,6 +26,7 @@ mod pixelate;
 mod pixels;
 mod wand;
 
+use std::collections::HashMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher};
 use std::path::{Path, PathBuf};
@@ -75,6 +77,27 @@ impl Rect {
 
     pub fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
+    }
+
+    /// The rectangle both it and `other` lie in.
+    pub fn union(self, other: Self) -> Self {
+        let (left, top) = (self.left.min(other.left), self.top.min(other.top));
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self {
+            left,
+            top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
+    /// Whether it and `other` have a pixel in common.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.left < other.right()
+            && other.left < self.right()
+            && self.top < other.bottom()
+            && other.top < self.bottom()
     }
 
     /// It grown by `by` pixels each way, within a picture `(width, height)`.
@@ -363,21 +386,110 @@ fn feed_shapes(shapes: &[(Op, Shape)], hasher: &mut impl Hasher) {
     }
 }
 
-/// For each of `retouches`, a number for what it and those before it make of a photo, in turn,
-/// which a Remove's patch is kept by: the same retouches in the same order give the same numbers,
-/// whatever their numbers among the edit's. A local adjustment makes nothing of the pixels, so
-/// it changes no number.
-pub fn chain(retouches: &[Retouch]) -> Vec<u64> {
-    let mut hasher = DefaultHasher::new();
-    retouches
-        .iter()
-        .map(|retouch| {
-            if retouch.changes_pixels() {
-                retouch.feed(&mut hasher);
+/// For each of `retouches`, a number for what it makes of a photo `size`, upright, from what the
+/// retouches before it that reach the part of the photo it reads make of it, which a Remove's
+/// patch is kept by: a retouch before it that changes only pixels it doesn't read, as one round
+/// another person across the photo, changes nothing of its number, so its patch stays. The same
+/// retouches in the same order give the same numbers, whatever their numbers among the edit's.
+/// A local adjustment makes nothing of the pixels, so it reaches none.
+pub fn chain(retouches: &[Retouch], size: (u32, u32)) -> Vec<u64> {
+    let mut made: Vec<(u64, Option<Rect>)> = Vec::with_capacity(retouches.len());
+    for retouch in retouches {
+        let mut hasher = DefaultHasher::new();
+        retouch.feed(&mut hasher);
+        let reach = if retouch.changes_pixels() {
+            reaches(retouch, size)
+        } else {
+            None
+        };
+        if let Some((_, reads)) = reach {
+            for (number, changes) in &made {
+                if changes.is_some_and(|changes| changes.overlaps(&reads)) {
+                    number.hash(&mut hasher);
+                }
             }
-            hasher.finish()
+        }
+        made.push((hasher.finish(), reach.map(|(changes, _)| changes)));
+    }
+    made.into_iter().map(|(number, _)| number).collect()
+}
+
+/// How far, in pixels of a photo `size`, a bitmap added among `shapes` is drawn past the
+/// rectangle of its pixels picked: half a pixel of its own, as its edge is smoothed.
+fn bitmap_reach(shapes: &[(Op, Shape)], size: (u32, u32)) -> u32 {
+    shapes
+        .iter()
+        .filter(|(op, _)| *op == Op::Add)
+        .map(|(_, shape)| match shape {
+            Shape::Bitmap { width, height, .. } => {
+                let across = f64::from(size.0) / f64::from((*width).max(1));
+                let down = f64::from(size.1) / f64::from((*height).max(1));
+                (across.max(down) / 2.0).ceil() as u32
+            }
+            Shape::Group(shapes) => bitmap_reach(shapes, size),
+            Shape::Lasso(_) | Shape::Stroke { .. } => 0,
         })
-        .collect()
+        .max()
+        .unwrap_or(0)
+}
+
+/// A number for what all of `retouches` together make of a photo, as a picture of it with them
+/// made is kept by: the same retouches in the same order give the same number. A local
+/// adjustment makes nothing of the pixels, so it changes nothing of it.
+pub fn made_by(retouches: &[Retouch]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for retouch in retouches.iter().filter(|retouch| retouch.changes_pixels()) {
+        retouch.feed(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The rectangles of a photo `size`, upright, that `retouch` can change, and that what it makes
+/// is read from, each holding at least that: its area's extent, a few pixels more for an edge
+/// smoothed, as far as its feather blurs it; for a Remove, its hole widened, and round it the part
+/// either fill takes its sources from, as one asking for LaMa without its model takes the fill
+/// built in's; for a Blur, as far as it blurs; for a Pixelate, a block more. Worked out from the
+/// shapes' points without drawing the area, so quick, and never smaller than what's drawn. None
+/// for one that lies on none of the photo.
+fn reaches(retouch: &Retouch, size: (u32, u32)) -> Option<(Rect, Rect)> {
+    let [left, top, right, bottom] = retouch.area.extent(size)?;
+    let edge = |part: f32, length: u32, up: bool| {
+        let at = f64::from(part) * f64::from(length);
+        let at = if up { at.ceil() } else { at.floor() };
+        at.clamp(0.0, f64::from(length)) as u32
+    };
+    let (left, top) = (edge(left, size.0, false), edge(top, size.1, false));
+    let (right, bottom) = (edge(right, size.0, true), edge(bottom, size.1, true));
+    let shapes = Rect {
+        left,
+        top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    };
+    let smoothed = 3 + bitmap_reach(&retouch.area.shapes, size);
+    let covered = shapes.grown(retouch.area.feather_reach(size.0, size.1) + smoothed, size);
+    let long = size.0.max(size.1);
+    match retouch.kind {
+        Kind::Remove { seed, engine } => {
+            let widening = (WIDENING * f64::from(long)).max(LEAST_WIDENING);
+            let hole = covered.grown(widening.ceil() as u32 + 1, size);
+            let built_in = fill::window_reads(hole, size);
+            let reads = match engine {
+                FillEngine::BuiltIn => built_in,
+                FillEngine::Lama => fill::lama_reads(hole, size, seed).union(built_in),
+            };
+            Some((hole, reads))
+        }
+        Kind::Blur { amount } => {
+            let reach = blur::reach(blur::boxes(blur_sigma(amount, long))) as u32;
+            Some((covered, covered.grown(reach, size)))
+        }
+        Kind::Pixelate { size: block } => {
+            let side = block_side(block, long);
+            Some((covered, covered.grown(side, size)))
+        }
+        Kind::Adjust(_) => None,
+    }
 }
 
 /// Which photo, as its file is now: its path, length and modified time, so a photo that's changed
@@ -446,7 +558,7 @@ pub fn apply_until_cancelled(
     let size = picture.dimensions();
     let long = size.0.max(size.1);
     let cancelled = || cancel.load(Ordering::Relaxed);
-    for (retouch, made) in retouches.iter().zip(chain(retouches)) {
+    for (retouch, made) in retouches.iter().zip(chain(retouches, size)) {
         if cancelled() {
             return false;
         }
@@ -502,7 +614,11 @@ pub fn apply_until_cancelled(
 /// Makes `retouches` of `pixels`, a picture `size` of the whole photo `photo`, upright, which is
 /// `full` at its full size, with its samples in `order`, for the screen, each in turn: a Remove's
 /// patch as `patches` keeps it, at the full size or on the way to it, scaled to this picture, or
-/// nothing until one's made; a Blur and a Pixelate as they'd be at the full size, scaled.
+/// until one's made, the patch it had last, as `landed` says by its number the `made` of each
+/// Remove's patch that landed last, so a Remove changed, or one under it, doesn't show what it
+/// took out meanwhile, or else nothing; a Blur and a Pixelate as they'd be at the full size,
+/// scaled.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_scaled(
     pixels: &mut [u8],
     size: (u32, u32),
@@ -511,6 +627,7 @@ pub fn apply_scaled(
     retouches: &[Retouch],
     patches: &Patches,
     photo: &PhotoKey,
+    landed: &HashMap<u64, u64>,
 ) {
     let long = full.0.max(full.1);
     let (across, down) = (
@@ -523,14 +640,18 @@ pub fn apply_scaled(
         height: size.1,
         order,
     };
-    for (retouch, made) in retouches.iter().zip(chain(retouches)) {
+    for (retouch, made) in retouches.iter().zip(chain(retouches, full)) {
         match retouch.kind {
             Kind::Remove { .. } => {
-                let key = PatchKey {
-                    photo: photo.clone(),
-                    made,
+                let shown = |made| {
+                    let key = PatchKey {
+                        photo: photo.clone(),
+                        made,
+                    };
+                    patches.shown(&key).filter(|patch| patch.photo == full)
                 };
-                if let Some(patch) = patches.shown(&key).filter(|patch| patch.photo == full) {
+                let last = || landed.get(&retouch.id).and_then(|&made| shown(made));
+                if let Some(patch) = shown(made).or_else(last) {
                     pixels::put(&mut target, full, &patch);
                 }
             }
@@ -691,6 +812,12 @@ pub(crate) mod tests {
         assert_eq!(square(0.0, 0.0, 1.0, 1.0).shapes[0].1.bitmap_bounds(), None);
     }
 
+    /// [`chain`]'s numbers for `retouches` on a photo 100 pixels square, where every retouch
+    /// reaches every other.
+    fn numbers(retouches: &[Retouch]) -> Vec<u64> {
+        chain(retouches, (100, 100))
+    }
+
     /// A key for a photo at `name` that isn't on disk.
     pub(crate) fn photo(name: &str) -> PhotoKey {
         PhotoKey {
@@ -806,17 +933,17 @@ pub(crate) mod tests {
             kind: Kind::Blur { amount: 30.0 },
             area: square(0.4, 0.4, 0.6, 0.6),
         };
-        let first = chain(&[blur.clone(), remove(1)]);
+        let first = numbers(&[blur.clone(), remove(1)]);
         // The same retouches, under other numbers, make the same.
         let renumbered = Retouch {
             id: 9,
             ..blur.clone()
         };
-        assert_eq!(chain(&[renumbered, remove(1)]), first);
+        assert_eq!(numbers(&[renumbered, remove(1)]), first);
         // Another seed, or another retouch before it, makes another.
-        assert_ne!(chain(&[blur.clone(), remove(2)])[1], first[1]);
-        assert_ne!(chain(&[remove(1)])[0], first[1]);
-        assert_ne!(chain(&[remove(1), blur])[0], first[1]);
+        assert_ne!(numbers(&[blur.clone(), remove(2)])[1], first[1]);
+        assert_ne!(numbers(&[remove(1)])[0], first[1]);
+        assert_ne!(numbers(&[remove(1), blur])[0], first[1]);
         // A stroke's width tells it apart too, and a stroke from a lasso through its points.
         let stroke = |radius| Retouch {
             id: 1,
@@ -830,8 +957,8 @@ pub(crate) mod tests {
             area: Area::lasso([[0.1, 0.1], [0.2, 0.2], [0.1, 0.2]]),
             ..stroke(0.01)
         };
-        assert_ne!(chain(&[stroke(0.01)]), chain(&[stroke(0.02)]));
-        assert_ne!(chain(&[stroke(0.01)]), chain(&[lasso]));
+        assert_ne!(numbers(&[stroke(0.01)]), numbers(&[stroke(0.02)]));
+        assert_ne!(numbers(&[stroke(0.01)]), numbers(&[lasso]));
         // A bitmap by its pixels.
         let picked = |runs: &[[u32; 3]]| Retouch {
             area: Area {
@@ -840,10 +967,10 @@ pub(crate) mod tests {
             },
             ..stroke(0.01)
         };
-        let one = chain(&[picked(&[[3, 10, 20]])]);
-        assert_eq!(chain(&[picked(&[[3, 10, 20]])]), one);
-        assert_ne!(chain(&[picked(&[[3, 10, 21]])]), one);
-        assert_ne!(chain(&[picked(&[[3, 10, 20], [4, 10, 20]])]), one);
+        let one = numbers(&[picked(&[[3, 10, 20]])]);
+        assert_eq!(numbers(&[picked(&[[3, 10, 20]])]), one);
+        assert_ne!(numbers(&[picked(&[[3, 10, 21]])]), one);
+        assert_ne!(numbers(&[picked(&[[3, 10, 20], [4, 10, 20]])]), one);
         // A group from the same shapes laid flat, as they cover otherwise.
         let shaped = |shapes: Vec<(Op, Shape)>| Retouch {
             area: Area {
@@ -855,9 +982,9 @@ pub(crate) mod tests {
         let Shape::Group(inner) = group() else {
             unreachable!()
         };
-        let grouped = chain(&[shaped(vec![(Op::Subtract, group())])]);
-        assert_eq!(chain(&[shaped(vec![(Op::Subtract, group())])]), grouped);
-        assert_ne!(chain(&[shaped(inner.to_vec())]), grouped);
+        let grouped = numbers(&[shaped(vec![(Op::Subtract, group())])]);
+        assert_eq!(numbers(&[shaped(vec![(Op::Subtract, group())])]), grouped);
+        assert_ne!(numbers(&[shaped(inner.to_vec())]), grouped);
         // A local adjustment makes nothing of the pixels: a Remove after it makes the same.
         let adjust = Retouch {
             id: 3,
@@ -868,10 +995,183 @@ pub(crate) mod tests {
             area: square(0.0, 0.0, 1.0, 1.0),
         };
         assert_eq!(
-            chain(&[adjust.clone(), remove(1)])[1],
-            chain(&[remove(1)])[0]
+            numbers(&[adjust.clone(), remove(1)])[1],
+            numbers(&[remove(1)])[0]
         );
         assert!(!adjust.changes_pixels() && remove(1).changes_pixels());
+    }
+
+    #[test]
+    fn a_remove_keeps_its_number_when_a_change_lies_wholly_elsewhere() {
+        // A 6000 by 4000 photo: a Remove in its top left corner reads up to about 1350 across.
+        let size = (6000, 4000);
+        let remove = |seed, engine| Retouch {
+            id: 1,
+            kind: Kind::Remove { seed, engine },
+            area: square(0.1, 0.1, 0.15, 0.15),
+        };
+        let blur = |area| Retouch {
+            id: 2,
+            kind: Kind::Blur { amount: 40.0 },
+            area,
+        };
+        let far = blur(square(0.8, 0.8, 0.9, 0.9));
+        let near = blur(square(0.18, 0.1, 0.25, 0.15));
+        let alone = chain(&[remove(1, FillEngine::Lama)], size)[0];
+
+        assert_eq!(
+            chain(&[far.clone(), remove(1, FillEngine::Lama)], size)[1],
+            alone
+        );
+        assert_ne!(chain(&[near, remove(1, FillEngine::Lama)], size)[1], alone);
+        // Another Remove far below it, filled another way, as switched to the fill built in.
+        let other = |engine| Retouch {
+            id: 3,
+            ..remove(1, engine)
+        };
+        let moved = |retouch: Retouch| Retouch {
+            area: square(0.7, 0.6, 0.8, 0.7),
+            ..retouch
+        };
+        let below = |engine| chain(&[moved(other(engine)), remove(1, FillEngine::Lama)], size)[1];
+        assert_eq!(below(FillEngine::BuiltIn), below(FillEngine::Lama));
+        // Through one in between that reaches both, a change far off reaches it.
+        let between = blur(square(0.2, 0.1, 0.52, 0.15));
+        let farther = |amount| Retouch {
+            id: 4,
+            kind: Kind::Blur { amount },
+            area: square(0.5, 0.1, 0.55, 0.15),
+        };
+        let through = |amount| {
+            chain(
+                &[
+                    farther(amount),
+                    between.clone(),
+                    remove(1, FillEngine::Lama),
+                ],
+                size,
+            )[2]
+        };
+        assert_ne!(through(20.0), through(60.0));
+        assert_eq!(
+            chain(&[farther(20.0), remove(1, FillEngine::Lama)], size)[1],
+            alone,
+            "not reached without it"
+        );
+        // The whole stack's number takes in every one.
+        assert_ne!(
+            made_by(&[far, remove(1, FillEngine::Lama)]),
+            made_by(&[remove(1, FillEngine::Lama)])
+        );
+    }
+
+    /// A model that fills nothing, for LaMa's window, which runs none.
+    struct Unused;
+
+    impl fill::Inpaint for Unused {
+        fn inpaint(&self, _: Vec<f32>, _: Vec<f32>) -> Result<Vec<f32>> {
+            anyhow::bail!("not run")
+        }
+    }
+
+    #[test]
+    fn what_a_retouch_reaches_holds_what_it_changes_and_reads() {
+        let inside = |outer: Rect, inner: Rect, what: &str| {
+            assert!(
+                outer.left <= inner.left
+                    && outer.top <= inner.top
+                    && inner.right() <= outer.right()
+                    && inner.bottom() <= outer.bottom(),
+                "{what}: {inner:?} isn't within {outer:?}"
+            );
+        };
+        let lama = fill::Lama::new(Arc::new(Unused));
+        let mut feathered = square(0.2, 0.3, 0.35, 0.6);
+        feathered.feather = 0.004;
+        let areas = [
+            square(0.2, 0.3, 0.35, 0.6),
+            feathered,
+            Area::stroke([[0.4, 0.4], [0.6, 0.45], [0.62, 0.7]], 0.01),
+            Area {
+                shapes: vec![(Op::Add, bitmap(&[[3, 10, 20], [4, 12, 18]]))],
+                feather: 0.001,
+            },
+            Area {
+                shapes: vec![(Op::Add, group())],
+                feather: 0.0,
+            },
+            square(0.0, 0.9, 0.1, 1.0),
+            square(-0.1, -0.1, 0.12, 0.08),
+            square(0.3, 0.2, 0.9, 0.95),
+            Area::stroke([[0.05, 0.5], [0.95, 0.52]], 0.004),
+        ];
+        let kinds = [
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::Lama,
+            },
+            Kind::Remove {
+                seed: 4,
+                engine: FillEngine::Lama,
+            },
+            Kind::Blur { amount: 100.0 },
+            Kind::Pixelate { size: 100.0 },
+        ];
+        for size in [(300, 200), (1200, 800), (6192, 4128)] {
+            let long = size.0.max(size.1);
+            for area in &areas {
+                let Some(coverage) = area.mask(size.0, size.1) else {
+                    continue;
+                };
+                for kind in &kinds {
+                    let retouch = Retouch {
+                        id: 1,
+                        kind: kind.clone(),
+                        area: area.clone(),
+                    };
+                    let (changes, reads) = reaches(&retouch, size).expect("it lies on the photo");
+                    match kind {
+                        Kind::Remove { seed, engine } => {
+                            let widening = (WIDENING * f64::from(long)).max(LEAST_WIDENING);
+                            let hole = coverage.hole(widening, size).unwrap();
+                            inside(changes, hole.bounds, "the hole");
+                            inside(
+                                reads,
+                                fill::window(&hole, size),
+                                "the fill built in's window",
+                            );
+                            if *engine == FillEngine::Lama {
+                                inside(reads, lama.window(&hole, size, *seed), "LaMa's window");
+                            }
+                        }
+                        Kind::Blur { amount } => {
+                            inside(changes, coverage.bounds, "a blur's area");
+                            let sigma = blur_sigma(*amount, long);
+                            let reach = blur::reach(blur::boxes(sigma)) as u32;
+                            inside(
+                                reads,
+                                coverage.bounds.grown(reach, size),
+                                "what a blur reads",
+                            );
+                        }
+                        Kind::Pixelate { size: block } => {
+                            inside(changes, coverage.bounds, "a pixelate's area");
+                            let side = block_side(*block, long);
+                            inside(
+                                reads,
+                                coverage.bounds.grown(side, size),
+                                "a pixelate's blocks",
+                            );
+                        }
+                        Kind::Adjust(_) => {}
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -898,8 +1198,8 @@ pub(crate) mod tests {
             area: square(0.1, 0.1, 0.2, 0.2),
         };
         assert_ne!(
-            chain(&[remove(FillEngine::BuiltIn)]),
-            chain(&[remove(FillEngine::Lama)])
+            numbers(&[remove(FillEngine::BuiltIn)]),
+            numbers(&[remove(FillEngine::Lama)])
         );
     }
 
@@ -958,7 +1258,7 @@ pub(crate) mod tests {
         assert!(made.pixels().all(|pixel| pixel.0 == [128, 128, 128, 255]));
         assert!(engines.is_loaded());
         let kept = |engine| {
-            let made = chain(&[remove(engine)])[0];
+            let made = chain(&[remove(engine)], (100, 80))[0];
             let key = PatchKey {
                 photo: key.clone(),
                 made,
@@ -1023,7 +1323,7 @@ pub(crate) mod tests {
         let kept = patches
             .full(&PatchKey {
                 photo: key,
-                made: chain(std::slice::from_ref(&remove))[0],
+                made: chain(std::slice::from_ref(&remove), (100, 80))[0],
             })
             .unwrap();
         assert_eq!(kept.halvings, 0);
@@ -1094,7 +1394,7 @@ pub(crate) mod tests {
             area: square(0.44, 0.42, 0.56, 0.58),
         };
         let key = photo("grey.png");
-        let made = chain(std::slice::from_ref(&remove))[0];
+        let made = chain(std::slice::from_ref(&remove), (400, 300))[0];
         let patches = Patches::default();
         // On screen at a quarter of the size, red where it's not yet filled.
         let FullPixels::Rgba8(full) = &original else {
@@ -1111,6 +1411,7 @@ pub(crate) mod tests {
                 std::slice::from_ref(&remove),
                 patches,
                 &key,
+                &HashMap::new(),
             );
             RgbaImage::from_raw(100, 75, pixels).unwrap()
         };
@@ -1151,5 +1452,70 @@ pub(crate) mod tests {
             let [r, g, b, _] = picture.get_pixel(50, 37).0;
             assert!(r.abs_diff(128) <= 2 && g.abs_diff(128) <= 2 && b.abs_diff(128) <= 2);
         }
+    }
+
+    #[test]
+    fn a_remove_changed_shows_its_last_patch_on_screen_until_its_own_lands() {
+        let original = grey_with_red(400, 300, (180, 130, 220, 170));
+        let remove = |seed| Retouch {
+            id: 7,
+            kind: Kind::Remove {
+                seed,
+                engine: FillEngine::BuiltIn,
+            },
+            area: square(0.44, 0.42, 0.56, 0.58),
+        };
+        let key = photo("grey.png");
+        let patches = Patches::default();
+        let made = chain(&[remove(5)], (400, 300))[0];
+        let patch = removed(
+            &original,
+            &remove(5).area,
+            5,
+            &PatchMatch::default(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        patches.keep(
+            PatchKey {
+                photo: key.clone(),
+                made,
+            },
+            patch,
+        );
+        let FullPixels::Rgba8(full) = &original else {
+            unreachable!()
+        };
+        let quarter = image::imageops::thumbnail(full, 100, 75);
+        let shown = |retouch: Retouch, landed: &HashMap<u64, u64>| {
+            let mut pixels = quarter.as_raw().clone();
+            apply_scaled(
+                &mut pixels,
+                (100, 75),
+                ChannelOrder::Rgba,
+                (400, 300),
+                &[retouch],
+                &patches,
+                &key,
+                landed,
+            );
+            RgbaImage::from_raw(100, 75, pixels)
+                .unwrap()
+                .get_pixel(50, 37)
+                .0
+        };
+        let is_grey = |[r, g, b, _]: [u8; 4]| {
+            r.abs_diff(128) <= 2 && g.abs_diff(128) <= 2 && b.abs_diff(128) <= 2
+        };
+
+        // Filled again from another seed, it has no patch of its own yet: without its last, the
+        // red it took out shows.
+        assert_eq!(shown(remove(6), &HashMap::new()), [220, 30, 30, 255]);
+        let landed = HashMap::from([(7, made)]);
+        assert!(is_grey(shown(remove(6), &landed)));
+        // Another Remove's last patch isn't its.
+        let other = HashMap::from([(8, made)]);
+        assert_eq!(shown(remove(6), &other), [220, 30, 30, 255]);
     }
 }
