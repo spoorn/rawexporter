@@ -1673,7 +1673,9 @@ impl Viewer {
         let edit = previous.as_ref().map(Adjustments::edit);
         let thumbnails = cx.new(|_| LookThumbnails::new(edit));
         let strip = cx.new(|cx| LooksStrip::new(thumbnails.clone(), previous.is_some(), cx));
-        let panel = cx.new(|cx| EditPanel::new(previous, thumbnails.clone(), busy, window, cx));
+        let keys = self.focus_handle.clone();
+        let panel =
+            cx.new(|cx| EditPanel::new(previous, thumbnails.clone(), busy, keys, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&panel, window, Self::on_panel_event),
             cx.subscribe_in(&strip, window, Self::on_strip_event),

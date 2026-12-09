@@ -1091,33 +1091,25 @@ enum Touched {
     /// A layer was moved, made before or after others.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
+        expect(dead_code, reason = "reordering the layers uses it next")
     )]
     Moved(RetouchName),
     /// A layer was made again, above itself.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     Duplicated(RetouchName),
     /// A layer was given another effect, keeping its area.
     ChangedTo(RetouchName),
     /// A selection was added to a layer's area, or taken from it.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
+        expect(dead_code, reason = "Add to and Take from use it next")
     )]
     AddedTo(RetouchName),
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
+        expect(dead_code, reason = "Add to and Take from use it next")
     )]
     TakenFrom(RetouchName),
     /// Every layer was deleted.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     ResetLayers,
     /// Anything else.
     Other,
@@ -2395,10 +2387,6 @@ impl EditState {
 
     /// Hides the layer of the retouch numbered `id`, with `hidden`, so it changes nothing of the
     /// photo, or shows it again: a step of its own, as `Undo Hide Blur`. Says whether it changed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     pub fn set_hidden(&mut self, id: u64, hidden: bool) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
@@ -2415,10 +2403,6 @@ impl EditState {
     /// Names the layer of the retouch numbered `id` `name`, its spaces at either end left out,
     /// or with no name, lets it go by what it does again: a step of its own, `Undo Rename
     /// Layer`. Says whether it changed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     pub fn rename_layer(&mut self, id: u64, name: &str) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
@@ -2432,7 +2416,7 @@ impl EditState {
     /// own, as `Undo Move Blur`. Says whether it moved.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
+        expect(dead_code, reason = "reordering the layers uses it next")
     )]
     pub fn move_layer(&mut self, id: u64, to: usize) -> bool {
         let Some(at) = self.layer_at(id) else {
@@ -2454,10 +2438,6 @@ impl EditState {
     /// Makes the layer of the retouch numbered `id` again, just above it, with a number of its
     /// own, a name it was given followed by ` copy`: a step of its own, as `Undo Duplicate
     /// Blur`. Gives the copy's number.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     pub fn duplicate_layer(&mut self, id: u64) -> Option<u64> {
         let at = self.layer_at(id)?;
         self.commit();
@@ -2475,10 +2455,6 @@ impl EditState {
     /// Gives the layer of the retouch numbered `id` the effect `kind` in place of its own,
     /// keeping its area and its name: a step of its own, as `Undo Change to Pixelate`. Says
     /// whether it changed, which one of the same effect doesn't.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     pub fn change_kind(&mut self, id: u64, kind: Kind) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
@@ -2498,7 +2474,7 @@ impl EditState {
     /// feather stays its own. Says whether it changed.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
+        expect(dead_code, reason = "Add to and Take from use it next")
     )]
     pub fn reshape_layer(&mut self, id: u64, op: Op, selection: &Area) -> bool {
         let Some(at) = self.layer_at(id) else {
@@ -2522,10 +2498,6 @@ impl EditState {
 
     /// Deletes every layer, as a step of its own, `Undo Reset Layers`. Says whether there were
     /// any.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the Layers section uses it next")
-    )]
     pub fn reset_layers(&mut self) -> bool {
         if self.is_cropping() || self.now.layers.is_empty() {
             return false;

@@ -50,6 +50,8 @@ pub enum Rules {
     File,
     /// A look's: any but another look's.
     Look,
+    /// A layer's: any, another layer's too.
+    Layer,
 }
 
 /// Another file offered along with the one named, as the other format of a shot is.
@@ -136,11 +138,15 @@ impl NameDialog {
         if typed.is_empty() {
             return Some("Type a name".to_owned());
         }
-        if self.request.rules == Rules::Look {
-            return self
-                .taken
-                .has(&typed)
-                .then(|| format!("There's a look called {typed} already"));
+        match self.request.rules {
+            Rules::Look => {
+                return self
+                    .taken
+                    .has(&typed)
+                    .then(|| format!("There's a look called {typed} already"));
+            }
+            Rules::Layer => return None,
+            Rules::File => {}
         }
         names_problem(&self.new_names(&typed), &self.taken)
     }

@@ -187,16 +187,22 @@ selection says what to do with it:
 - Adjust gives it Light & Color of its own, from Exposure to Saturation, on
   top of the edit's, to brighten a face or deepen a sky.
 
-The panel's Feather softens the edge of the next retouch. The retouches are
-listed in the panel in the order they were made: click one to change its
-settings and its own Feather, rest the pointer on it to see its area on the
-photo, and use its trash button to delete it. Each retouch, and each change
-to one, is a step of the edit that Ctrl+Z takes back, as Undo Remove or Undo
-Blur Amount. Esc drops what's selected; pressed again, it closes the tool,
-then leaves edit mode. Unlike Crop, the rest of the panel, the looks and the
-zoom stay in use while a tool is open; hold Space and drag, or drag with the
-middle button, to move a zoomed photo. Crop, or another retouch tool, drops a
-selection not acted on.
+The panel's Feather softens the edge of the next retouch. Each retouch is a
+layer, listed in the panel's Layers section, the newest on top, with a picture
+of its area in the photo. Its eye hides it, leaving the photo, and the JPEG,
+as if it weren't there, while keeping it to show again. Click a layer for its
+settings, under it: its effect's, its own Feather, Change to another effect
+that keeps its area, Duplicate and Delete. Its ⋯ button, or a right-click,
+renames it, duplicates it, changes it or deletes it, and the round arrow by
+Layers deletes them all. Rest the pointer on a layer to see its area on the
+photo. The top layer is made last: a Remove fills from what the layers under
+it made. Each retouch, and each change to one, is a step of the edit that
+Ctrl+Z takes back, as Undo Remove, Undo Hide Blur or Undo Blur Amount. Esc
+drops what's selected; pressed again, it closes the tool, then leaves edit
+mode. Unlike Crop, the rest of the panel, the looks and the zoom stay in use
+while a tool is open; hold Space and drag, or drag with the middle button, to
+move a zoomed photo. Crop, or another retouch tool, drops a selection not
+acted on.
 
 Retouches are part of the edit. They show at any zoom and in any crop or
 turn: they're made before the crop and the turn, so changing those never makes

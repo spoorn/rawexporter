@@ -1100,25 +1100,50 @@ in `crates/app/src/viewer/`:
   (`start_at_aspect`, part of the tool's step). The viewer gives the panel
   the photo's upright size (`set_photo_size`) and drags the crop through
   `set_geometry`. While a retouch tool is open (`start_tool`,
-  `close_tool`), its settings and the retouches lead what scrolls
-  (`render_retouch`, `edit-retouch`), the rest staying in use: the tool's
-  name and what it does, the brush's Size for the Brush and Heal
-  (`brush_radius`, `RetouchSlider::Brush`, `("retouch-slider", 3)`,
-  `resize_brush` for `[` and `]`), the Wand's Tolerance and Contiguous, which
-  the viewer reads as it clicks (`wand`, `RetouchSlider::Tolerance`,
-  `("retouch-slider", 4)`, and a `Checkbox`, `wand-contiguous`), the tools'
-  Feather (`tool_feather`, of the next selection retouched), then a row for
-  each retouch (`("retouch-row", id)`, its `retouch_label`), with a button
-  that deletes it (`("retouch-delete", id)`), which a click picks
-  (`picked_retouch`), showing its settings (`retouch-settings`): a Blur's
-  Amount or a Pixelate's Size, and its Feather, or for a Remove, Fill again
-  (`retouch-refill`), or for a local adjustment, Light & Color's sliders
-  (`adjust-settings`, `("adjust-slider", index)` and
+  `close_tool`), its settings lead what scrolls (`render_retouch`,
+  `edit-retouch`), the rest staying in use: the tool's name and what it
+  does, the brush's Size for the Brush and Heal (`brush_radius`,
+  `RetouchSlider::Brush`, `("retouch-slider", 3)`, `resize_brush` for `[`
+  and `]`), the Wand's Tolerance and Contiguous, which the viewer reads as
+  it clicks (`wand`, `RetouchSlider::Tolerance`, `("retouch-slider", 4)`,
+  and a `Checkbox`, `wand-contiguous`), and the tools' Feather (`tool_feather`,
+  for the next layer). Under them, while the edit has layers or a retouch
+  tool is open, is the Layers section (`render_layers`, `edit-layers`): its
+  header (`edit-layers-header`) opens and closes it, kept for the session
+  in `Layout::layers` and opened as a tool opens or a layer is made
+  (`open_layers`), says how many there are and are hidden while it's closed
+  (`edit-layers-summary`, `layers_summary`, as `3 layers · 1 hidden`), and
+  resets them (`edit-layers-reset`, `reset_layers`). Each layer has a row,
+  the newest on top (`render_layer_row`, `("layer-row", id)`, its
+  `Layer::label`, with ` (hidden)` for assistive technology while it's
+  hidden): an eye that hides it or shows it (`("layer-eye", id)`,
+  `toggle_hidden`), a picture of its area in its box (`render_layer_thumbnail`,
+  `THUMBNAIL_BOX`, 42 by 28: `layer_thumbnail` draws the area unfeathered,
+  white, over the photo's frame as the edit turns and crops it, at twice
+  that, kept as a `LayerThumbnail` for its area, geometry and photo and let
+  go of from the GPU once those change, `update_layer_thumbnails`), its
+  name, muted while it's hidden, and a menu (`("layer-more", id)`, a right
+  click on the row too, `layer_menu`): Rename… (`ask_layer_name`, the name
+  dialog's `Rules::Layer`, opened once the menu has closed, so it gives the
+  keyboard back to the photo; its own name, what it does, lets it go by that
+  again), Duplicate (`duplicate_layer`, the copy picked), Change to the
+  other effects (`effects_menu`, from `effects`, each as it starts) and
+  Delete. A click on a row picks it or lets it go (`pick`,
+  `picked_retouch`), and the layer picked shows its settings under its row
+  (`render_layer_card`, `layer-card`, `Layer 2 · Blur`): Change to
+  (`("layer-change", id)`), a Blur's Amount or a Pixelate's Size, or for a
+  Remove, Fill again (`retouch-refill`), or for a local adjustment, Light &
+  Color's sliders (`adjust-settings`, `("adjust-slider", index)` and
   `("adjust-slider-bar", index)` by the `Control`'s index, `adjust_slid`,
-  drawn as the others are, `slider_row`). Their sliders are a
-  `RetouchSlider` each (`("retouch-slider", index)`), moving the edit at
-  once and committing it once let go (`retouch_slid`). A retouch the viewer
-  adds is picked (`add_retouch`). Each section's header is an element of the
+  drawn as the others are, `slider_row`), its Feather, Duplicate
+  (`("layer-duplicate", id)`) and Delete (`("layer-delete", id)`). Their
+  sliders are a `RetouchSlider` each (`("retouch-slider", index)`), moving
+  the edit at once and committing it once let go (`retouch_slid`). The
+  layers' buttons and menus give the keyboard back to the photo
+  (`keys_to_photo`, to `photo_keys`, the viewer's), as a button pressed takes
+  it and may be gone once it's done, which would leave the photo's keys, as
+  Ctrl+Z, with nothing. A retouch the viewer adds is picked (`add_retouch`).
+  Each section's header is an element of the
   panel's (`render_section_title`, `("edit-section", index)`): its title with
   a dot
   while it changes the photo, closed, its summary (`render_summary`,
@@ -1506,6 +1531,7 @@ Around the explorer and the viewer, in `crates/app/src/`:
   follows the name in its own, as the shot's other formats, and says as the
   name is typed why it can't be used, for any of them (`names_problem`: a
   name Windows doesn't take, or one the folder has, by any case). With
+  `Rules::Layer`, for a layer's Rename…, any name goes; with
   `Rules::Look`, for Save as Look… and a look's Rename…, any name goes but
   another look's, by any case. The names taken are a `Taken`, a set of them
   in lower case, made once, so each frame looks the name up rather than
@@ -2758,13 +2784,23 @@ mean rewriting `crates/app`.
   of its own, starting where they change nothing, after the edit's grades,
   mixed in by its area. Esc lets go of a lasso being drawn, else drops the
   selection and the wand's clicks waiting, else closes the tool, then leaves
-  edit mode. The panel lists the retouches in the order made, as `Remove`,
-  `Blur 40`, `Pixelate 20` or `Adjust`, each with a button that deletes it
-  (`Undo Delete Blur`); the one the pointer is on and the one picked show
-  their areas over the photo in white. Picked, a retouch shows its settings:
+  edit mode. Each retouch is a layer, which the panel's Layers section lists
+  while there are any or a tool is open, the newest on top, as `Remove`,
+  `Blur 40`, `Pixelate 20`, `Adjust` or a name given it, each with an eye
+  that hides it from the photo, its fills and the JPEG, keeping it in the
+  edit (`Undo Hide Blur`), a picture of its area, white, in the photo's frame
+  as the edit shows it, and a menu, from its button or a right-click:
+  Rename…, any name, Duplicate, the copy just above it, Change to another
+  effect, keeping its area and name, as it starts, and Delete. The one the
+  pointer is on and the one picked show their areas over the photo in
+  white while a tool is open. A click picks one, or lets it go, and the one
+  picked shows its settings under its row, as `Layer 2 · Blur`: Change to,
   a Blur's Amount, a Pixelate's Size, a Remove's Fill again, from another
-  seed, or an adjustment's Light & Color, and its own Feather, each a step
-  once let go, as `Undo Blur Amount` or `Undo Adjust Exposure`.
+  seed, or an adjustment's Light & Color, its own Feather, each a step once
+  let go, as `Undo Blur Amount` or `Undo Adjust Exposure`, Duplicate and
+  Delete. Closed, the section's header says how many there are, as `3
+  layers · 1 hidden`; its round arrow deletes them all (`Undo Reset
+  Layers`).
 - Retouches are part of the edit, made on the whole photo, upright, before
   it's turned, cropped and graded: they show at any zoom, while the crop is
   chosen too, and in any crop and turn, which never makes them again, and in
