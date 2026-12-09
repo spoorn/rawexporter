@@ -19,8 +19,10 @@ Scope for now:
   RAW development (demosaicing).
 - Edits are color grading, turning a quarter at a time, mirroring and
   cropping, and retouching: removing part of the photo, filled from around
-  it, blurring or pixelating it, or giving it Light & Color of its own, in the
-  viewer's edit mode, saved as new JPEGs; the photo never changes. Not yet:
+  it by LaMa, an AI model run on the CPU, or a content-aware fill of the
+  app's own, blurring or pixelating it, or giving it Light & Color of its
+  own, in the viewer's edit mode, saved as new JPEGs; the photo never
+  changes. Not yet:
   straightening by any angle, selecting the subject or sky by a model, keeping
   an edit with its photo, or a catalog database.
 
@@ -100,8 +102,10 @@ takes it back. Rotate and Flip work outside the tool too, and the JPEG saved
 is turned and cropped as the photo shows. The rail and the Tools menu have
 the retouch tools too: the Lasso (Q), the Brush (B) and the Wand (W) select
 part of the photo, which a bar beside the selection removes, filled from
-around it by a content-aware fill of the app's own, blurs, pixelates or gives
-Light & Color of its own, and Heal (J) takes out a spot or a stroke at once.
+around it, blurs, pixelates or gives Light & Color of its own, and Heal (J)
+takes out a spot or a stroke at once. A Remove fills with LaMa, an AI model
+the setup carries, run in the app by rten, or with a content-aware fill of
+the app's own, as each tool's Fill with says, LaMa but for Heal at first.
 Each retouch is a step of the edit, listed in the panel with its settings,
 and shows at any zoom, in any crop, and in the JPEG saved.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
@@ -508,17 +512,21 @@ For the explorer, `core` also has:
   subject's place once turned or cropped, the ICC profile of a
   JPEG or PNG and its modified time; `edited_jpeg` makes it from
   `full_picture`, its retouches made first (`retouch::apply`, a Remove's
-  patch from the `Patches` it's given, or filled then), through `render`,
+  patch from the `Patches` it's given, or filled then by the fill the
+  `Engines` it's given give for it), through `render`,
   turned and cropped as the edit's geometry says, so what a PNG has
   transparent goes over white, as a JPEG has no transparency and the colors
   under it aren't to show. `save_jpeg` and `clipboard::edited_jpeg_for` take
-  the `Patches` too, the app's shared ones. The engine is a
+  the `Patches` and the `Engines` too, the app's shared ones. The engine is a
   port of the JavaScript prototype the looks were tuned with, kept outside the
   repo in `~/.opencode/plan/color-grading-prototype/`.
 - `crates/core/src/retouch.rs` and `retouch/`: retouching, which edit mode's
   retouch tools make (the plan "Retouch tools in edit mode" in the project's
   knowledge). A `Retouch` is a change to part of the photo, made before its
-  colors are graded: a `Kind` (`Remove { seed }`, filled from around it;
+  colors are graded: a `Kind` (`Remove { seed, engine }`, filled from
+  around it by the `FillEngine` it says, `BuiltIn` or `Lama`, stored as
+  `built_in` and `lama`, `BuiltIn` for one written without, hashed into its
+  patch's key by `chain`, so each fill's patches are kept apart;
   `Blur { amount }`, 0 to 100, its σ up to 2% of the photo's long side,
   `blur_sigma`; `Pixelate { size }`, blocks from 0.5% to 5% of the long side,
   `block_side`; or `Adjust`, a local adjustment, a boxed `Grade` whose Light
@@ -578,13 +586,23 @@ For the explorer, `core` also has:
   `chain`'s number for what the retouches up to it make of it, never the
   geometry; one on the way shows until the full size's is in. `apply` makes
   retouches in turn on a full picture, a Remove's patch kept or filled then
-  (`removed`, the same either way), and `apply_until_cancelled` the same,
+  (`removed`, the same either way), by the fill the `Engines` it's given give
+  for its engine, and `apply_until_cancelled` the same,
   stopping once its Cancel is set, as a fill no longer wanted does;
   `apply_scaled` on a picture on screen,
   `Patches::shown` scaled for a Remove, or nothing until one's made, a Blur
   and a Pixelate as they'd be at the full size, scaled. `removed` fills a
-  Remove's hole, grown by `WIDENING`, telling of each size on the way
-  (`OnTheWay`, its `patch` made on asking). `wand` (`wand.rs`) is the magic
+  Remove's hole, grown by `WIDENING`, from the part of the picture its fill
+  takes (`Fill::window`), telling of each size on the way
+  (`OnTheWay`, its `patch` made on asking). `Engines` (`engines.rs`) are the
+  fills Removes are made with, which the screen, Save and Copy share: the
+  fill built in, and LaMa from its model's file (`with_lama_file`) or a model
+  given (`with_lama`, as tests' fakes), loaded with the first fill that asks
+  for it (`fill`, which gives a `Filler` for an engine) and let go of with
+  `release`, about 220 MB. Without the model, or with one that won't load, a
+  Remove asking for LaMa fills with the fill built in, and `trouble` says
+  why; `has_lama` says whether there's a model to load, without loading it.
+  `wand` (`wand.rs`) is the magic
   wand: of a picture of the whole photo, upright, at most `WAND_MOST` (2048)
   pixels long, the pixels whose colors are within a Tolerance, 0 to 100, of
   the one clicked, by their distance in OKLab with their opacity (0.5 apart
@@ -599,9 +617,10 @@ For the explorer, `core` also has:
   part of a `FullPixels` as an `Image` of `f32` samples, 0 to 255 with a
   16-bit picture's fractions, alpha too where the window isn't opaque, and
   `put` the filled hole back at the picture's precision. The `Fill` trait is
-  how a fill is asked for, with a seed, a Cancel and a callback told of each
-  size (`Level`: `halvings`, `size`, and `picture`, made on asking), so an AI
-  model could fill instead. The fill built in, `PatchMatch` (Wexler,
+  how a fill is asked for: the part of a picture it takes from (`window`, the
+  fill built in's by default), and the fill, with a seed, a Cancel and a
+  callback told of each size (`Level`: `halvings`, `size`, and `picture`,
+  made on asking). The fill built in, `PatchMatch` (Wexler,
   Shechtman and Irani 2007, with Barnes and others' PatchMatch 2009), copies
   7×7 patches from the window into the hole: it halves the window until the
   hole reaches at most 7 pixels in from its edge (`START_REACH`) or its
@@ -645,6 +664,35 @@ For the explorer, `core` also has:
   (`Random`, `mix`), and sweeps run in bands of 16 rows of targets
   (`BAND_ROWS`), each reading the rows beside it as they were before the
   sweep.
+  LaMa, `retouch/fill/lama.rs` (Suvorov and others 2022), the other fill:
+  `Lama` fills through the model it's given (`Inpaint`: a picture `SIDE`,
+  512, pixels square, its planes from 0 to 1 and black in the hole, and the
+  hole, to the picture filled, from 0 to 255), in the square MI-GAN's
+  pipeline crops, its `window`: the hole's longer side and `MARGIN` (128)
+  each side, at least 512, centered on it and moved inside the picture, or
+  where the picture is shorter, padded by reflection on the side its edges
+  cut (`span`, `reflected`). The square is shrunk to 512, each pixel the
+  mean of the pixels it covers outside the hole, as much as it covers them,
+  and in the hole wherever any of the hole's pixels is (`Square::shrunk`), so
+  nothing of what's taken out bleeds into what LaMa sees. What LaMa gives is
+  enlarged back by Catmull-Rom's cubic (`Cubic`, `sampled`) and blended in
+  through the hole's outer ring (`kept`: what's outside the hole grown a
+  pixel into it and blurred by a Gaussian of σ 1, measured from the whole
+  hole, so pieces meet with nothing of what was taken out). A hole more than
+  `LONG` (4) times as long as it's wide is filled in pieces (`pieces`) at
+  least `PIECE_LEAST` (256) long and at most `MOST_PIECES` (12), each seeing
+  those before it. The seed picks one of four ways in turn from 1, a new
+  Remove's (`Variant`): the square as it is, mirrored, `WIDER` (1.5 times),
+  and both, so Fill again goes through them. A picture with alpha round the
+  hole, and a hole the model fails on, take `PatchMatch`, the failure kept
+  (`Lama::trouble`); Cancel is looked at between pieces. `LamaModel`
+  (`lama/model.rs`) is the model in rten: an ONNX file read with the 28
+  operators LaMa's graph has alone (`op_registry!`), run on rten's own
+  thread pool, a thread for each physical core, each of whose threads asks
+  Windows not to throttle it once a model is loaded (`lama/windows.rs`,
+  `SetThreadInformation` with `ThreadPowerThrottling`, through
+  `rayon::broadcast`). A fill is the same bytes on any number of threads and
+  every time.
 
 The explorer itself is `crates/app/src/browser.rs`, the `Browser` view that
 ties the parts together and lists folders off the UI thread, sorted there in
@@ -889,9 +937,11 @@ in `crates/app/src/viewer/`:
   making it and a Cancel set as it's dropped. `fill` does the work, in the
   background, as a `Request` asks: reads the photo's full picture, makes the
   retouches before the Remove (`retouch::apply_until_cancelled`), fills its
-  hole (`retouch::removed`), and keeps its patch in the shared `Patches`, and
+  hole (`retouch::removed`) with the fill the shared `Engines` give for its
+  engine, and keeps its patch in the shared `Patches`, and
   on the way the size the screen shows first (`shown_halvings`: the coarsest
-  as sharp as the fitted picture), telling of each as it lands; its
+  as sharp as the fitted picture), if the fill fills one on the way, as the
+  fill built in does and LaMa doesn't, telling of each as it lands; its
   `Outcome` says how it ended. `next_to_fill` picks the newest Remove a
   photo needs filled. A `Fill` is `shown` once a patch of it has landed,
   so its area no longer shimmers.
@@ -971,14 +1021,15 @@ in `crates/app/src/viewer/`:
   there, its patch kept by what the layers shown before it make; `layers`
   and `layer` give them all. `Touched` names a step that changed them
   (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo Blur
-  Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, `Undo Hide
-  Blur`, `Undo Show Blur`, `Undo Rename Layer`, `Undo Move Blur`, `Undo
+  Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, `Undo Fill
+  with LaMa`, `Undo Fill with Built-in`, `Undo Hide Blur`, `Undo Show Blur`, `Undo Rename Layer`, `Undo Move Blur`, `Undo
   Duplicate Blur`, `Undo Change to Pixelate`, `Undo Add to Blur`, `Undo Take
   from Blur`, `Undo Reset Layers`, or `Undo Retouch` (`RetouchName::pick`
   gives each effect's). `retouches_committed` says whether the layers are as
   the step the edit is at has them. A retouch is added as a layer on top
   (`add_retouch`, with a number no retouch of the history has), deleted
-  (`remove_retouch`), filled again from another seed (`refill`), hidden or
+  (`remove_retouch`), filled again from another seed (`refill`), given
+  another fill to fill with, keeping its seed (`set_fill_engine`), hidden or
   shown (`set_hidden`), named or given back its own (`rename_layer`), moved
   among the layers (`move_layer`), made again just above itself with a
   number of its own and `copy` after a name it was given (`duplicate_layer`),
@@ -1131,8 +1182,14 @@ in `crates/app/src/viewer/`:
   `RetouchSlider::Brush`, `("retouch-slider", 3)`, `resize_brush` for `[`
   and `]`), the Wand's Tolerance and Contiguous, which the viewer reads as
   it clicks (`wand`, `RetouchSlider::Tolerance`, `("retouch-slider", 4)`,
-  and a `Checkbox`, `wand-contiguous`), and the tools' Feather (`tool_feather`,
-  for the next layer). Under them, while the edit has layers or a retouch
+  and a `Checkbox`, `wand-contiguous`), what its Remove fills with, as the
+  settings' `fill_with` keep it (`render_tool_fill`, `retouch-fill` saying
+  `Fill with LaMa`, its dropdown `retouch-fill-with`, `pick_tool_fill`),
+  and the tools' Feather (`tool_feather`, for the next layer). A Fill with
+  is a row of `fill_row`: "Fill with", then a button naming the fill, as
+  `FillWith::label` says, "LaMa (not installed)" where the shared engines have
+  no model (`viewer::has_lama`), whose menu offers each, the one it has
+  checked. Under them, while the edit has layers or a retouch
   tool is open, is the Layers section (`render_layers`, `edit-layers`): its
   header (`edit-layers-header`) opens and closes it, kept for the session
   in `Layout::layers` and opened as a tool opens or a layer is made
@@ -1155,7 +1212,9 @@ in `crates/app/src/viewer/`:
   dialog's `Rules::Layer`, opened once the menu has closed, so it gives the
   keyboard back to the photo; its own name, what it does, lets it go by that
   again), Duplicate (`duplicate_layer`, the copy picked), Change to the
-  other effects (`effects_menu`, from `effects`, each as it starts), Select
+  other effects (`effects_menu`, from `effects`, each as it starts, a
+  Remove filling as the retouch tool open's Fill with says, or with LaMa,
+  `change_kind`), Select
   Area (`select_area`, which the viewer does, `PanelEvent::SelectArea`), Move
   Up and Move Down (`move_layer_by`, greyed out at the top and the bottom, by
   the row's `Place`), and Delete. A row dragged (`DraggedLayer`, GPUI's
@@ -1168,7 +1227,10 @@ in `crates/app/src/viewer/`:
   (`reshape_layer`). The layer picked shows its settings under its row
   (`render_layer_card`, `layer-card`, `Layer 2 · Blur`): Change to
   (`("layer-change", id)`), a Blur's Amount or a Pixelate's Size, or for a
-  Remove, Fill again (`retouch-refill`), or for a local adjustment, Light &
+  Remove, its Fill with (`("layer-fill", id)`, its dropdown `("layer-fill-with",
+  id)`, `set_fill_engine`, which fills it again as a step of the edit) and
+  Fill again (`retouch-refill`), wrapping under it where the card has no
+  room, or for a local adjustment, Light &
   Color's sliders (`adjust-settings`, `("adjust-slider", index)` and
   `("adjust-slider-bar", index)` by the `Control`'s index, `adjust_slid`,
   drawn as the others are, `slider_row`), its Feather, Duplicate
@@ -1355,7 +1417,11 @@ are known, and kept (`Retouched`) for the same retouches, by what they make
 of the photo (`retouch::chain`'s last), so a local adjustment's slider grades
 again without making them again, and for the same patches; the original
 shows without them. The patches of Removes' fills are a global the viewer
-shares with Save as JPEG and Copy (`SharedPatches`, from `patches`).
+shares with Save as JPEG and Copy (`SharedPatches`, from `patches`), and so
+are the fills they're made with (`SharedEngines`, from `engines`), the
+system's, which the browser sets as it's made (`set_engines`); `has_lama`
+says whether LaMa has its model, for the menus. Edit mode's end lets go of
+LaMa's model (`drop_editing`, `Engines::release`).
 `update_fills`, run with `update_grading`, starts a fill (`start_fill`) for
 each photo shown that has none under way, of its newest Remove whose patch
 isn't kept, and drops those no longer wanted: their Removes gone, or making
@@ -1368,7 +1434,11 @@ the pictures with retouches are made again, the patch shown in them. Once
 it's done (`fill_ended`), the next starts, and one that ran to its end isn't
 asked for again: with nothing to fill, or a photo that couldn't be read, or
 its patch gone from the shared patches past their budget, as two fills
-evicting each other in turn would otherwise go on for ever.
+evicting each other in turn would otherwise go on for ever. Where the shared
+engines say a Remove that asked for LaMa was filled with the fill built in
+(`Engines::trouble`), the viewer has the browser say so, once while the app
+is open (`ViewerEvent::FilledWithBuiltIn`, `ToldFilledWithBuiltIn`), which
+it does through `tell`: "Removed with the built-in fill", and why.
 Crop (`crop_command`, from C, the rail, the Tools menu or the right-click
 menu) opens the edit panel if it isn't, then the crop tool; with it open, it
 applies the crop (`finish_crop`), which leaving, saving, copying and
@@ -1445,7 +1515,11 @@ begins, but with Space held, which pans; the pointer on one tints its area
 and marks its row (`pin_hovered`, which a lasso being drawn over it leaves
 as it is). A layer's Select Area makes its area the selection over the photo
 open (`select_area`, `Selection::set`), opening the Lasso if no retouch tool
-is. A Remove of more than `LARGE_REMOVE`
+is. A new Remove takes its fill from the settings as it's made
+(`new_remove`, by the retouch tool open): Heal's, Remove Selection's, and
+the action bar's Remove button's, which doesn't take one as the bar is
+drawn, as a change of the setting doesn't draw the viewer again. A Remove of
+more than `LARGE_REMOVE`
 (15%) of the photo is made, and a notification says it fills better in
 parts (`tell_large_remove`). Esc lets go of the lasso being drawn, drops
 the selection, or with none closes the tool (Drop Selection). A
@@ -1552,13 +1626,21 @@ Around the explorer and the viewer, in `crates/app/src/`:
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
   `Clipboard` for files and pictures, which hands out the `Jpegs` Copy as
   JPEG makes and the JPEG of an edit (`edited_jpeg`, with the shared patches
-  of Removes' fills, which the test's records in `edited` and names without
-  making), a `Shell` for Explorer's windows and
+  and engines of Removes' fills, which the test's records in `edited` and
+  names without making), a `Shell` for Explorer's windows and
   the apps that open files,
-  `Drag`, which drags files out of the window, and `Taskbar`, which pins the
-  app to the taskbar. The app's call core; tests have `TestClipboard`,
-  `TestShell`, `TestDrag` and `TestTaskbar`, which remember what they were
-  asked and touch nothing. `TestTaskbar` says what a test sets
+  `Drag`, which drags files out of the window, `Taskbar`, which pins the
+  app to the taskbar, and the `Engines` Removes fill with: the app's take
+  LaMa's model from `lama_model`, `models\lama_fp16.onnx` beside the
+  executable, as the installer puts it, or for a build run from the
+  repository's `target` folder, `just dev`'s and `just release`'s too, the
+  repository's `models`, which the executable keeps the path of
+  (`CARGO_MANIFEST_DIR`). The app's call core; tests have `TestClipboard`,
+  `TestShell`, `TestDrag`, `TestTaskbar` and `TestLama`, which remember what
+  they were asked and touch nothing. `TestLama` is a model that fills its
+  hole with the mean color of the rest of its picture, so a Remove from one
+  color leaves that color, and counts how often it's asked (`asked`);
+  `engines` gives the `Engines` of it a test's system has. `TestTaskbar` says what a test sets
   (`set_pinning`), that the app can't ask at first, counts the requests and
   answers each as a test says (`answer`), yes at first, which pins the app.
   `TestClipboard` holds files as the system's
@@ -1692,7 +1774,11 @@ Around the explorer and the viewer, in `crates/app/src/`:
   Windows switches between light and dark, and as the theme or dark theme
   changes; the accent doesn't touch it.
 - `settings.rs`: the settings (theme, dark theme, One Dark Pro's accent,
-  hidden files, start folder) and how
+  hidden files, start folder, and what each retouch tool's Remove fills with,
+  `fill_with`, a `FillWith` of the Lasso's, the Brush's, the Wand's and
+  Heal's, LaMa but for Heal at first, each read on its own so one a later
+  version adds starts over alone, `FillWith::of` by tool, LaMa for none, and
+  `FillWith::label` naming one as the menus do) and how
   the browser was left (last folder, view, sort order, thumbnail size and
   shape, tree width, whether the viewer showed formats side by side, whether
   it stepped by shot, `step_by_shot`, the edit
@@ -1729,7 +1815,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   version doesn't know or values it can't read among them, so an older
   version open beside a newer one drops nothing; a key the file lacks takes
   the window's. My looks go by their ids (`looks_merged`), Move by Format's
-  folders by format (`moves_merged`), and `last_look_id` is the larger. A
+  folders by format (`moves_merged`), what each tool fills with by tool, and
+  `last_look_id` is the larger. A
   write writes nothing where the lock can't be taken, as another window could
   write meanwhile, or the file is there but can't be read (`read_saved`), as
   what the others wrote would be lost; one that isn't there yet, or is
@@ -1751,7 +1838,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   isn't One Dark Pro, the row is greyed out (`SettingItem::disabled`, which
   the field reads from `RenderOptions::is_disabled`), the swatches take no
   clicks and the picker is a copy of its field (`field_copy`), as
-  `ColorSelect` can't be turned off.
+  `ColorSelect` can't be turned off. Its Editing page, a page of its own,
+  has a group, "Remove fills with", of a dropdown for each retouch tool, the
+  same settings as the tools' Fill with rows, LaMa saying it isn't installed
+  where it has no model.
 - `delete.rs`: `Bin`, where deleted photos go, and where Undo puts them back
   from (`restore`): `SystemBin`, core's, in the app, and in tests `TestBin`,
   a temp folder, each file in a folder of its own there, so no test touches
@@ -1792,8 +1882,10 @@ Update this section as code moves:
 
 - `crates/core` (package `imangoe-core`): everything that isn't UI. Format
   detection, decoding, embedded previews, metadata, thumbnail cache, file
-  operations, Windows' drag and drop, color grading, conversions. No GUI
-  dependencies, so it builds and tests in WSL.
+  operations, Windows' drag and drop, color grading, retouching with LaMa run
+  by rten, conversions. No GUI dependencies, so it builds and tests in WSL.
+- `models/`: LaMa's model, `lama_fp16.onnx`, as `just models` downloads it,
+  and the models `tools/fill-compare` compares, which git ignores.
 - `crates/app` (package `imangoe`): the desktop app. Views, UI state,
   actions and keybindings. All decoding and file I/O goes through `core`.
   Its `build.rs` puts the icon, `resources/imangoe.ico`, and the name
@@ -1819,27 +1911,30 @@ Update this section as code moves:
   pictures. It builds and tests in WSL, where it draws the same bytes as on
   Windows.
 - `tools/fill-compare` (package `fill-compare`): a developer tool that
-  compares the built-in fill with the MI-GAN and LaMa inpainting models, run
-  by ONNX Runtime through `ort`, on the holes the core's sample-photo test
-  fills and the masks in `samples/masks/` (`<photo>-<name>.png`, white where
-  the hole is, or `.json`, an `Area`), and runs each model in tract and rten,
-  the runtimes in Rust alone, against ONNX Runtime (step 10 of the plan
-  "Retouch tools in edit mode"). It has a workspace of its own, excluded from
-  the repository's, so the app and `cargo test --workspace` never build ONNX
-  Runtime, and its README says where the models come from: `models/` at the
-  root, which git ignores. Both models are given the square MI-GAN's pipeline
-  crops around a hole (`model_crop`), and a hole more than four times as long
-  as it's wide in pieces (`pieces`); LaMa's hole is wherever any pixel of
-  its 512 is, as it makes an object again from any edge of it left. Its
-  `trial` commands (`trial.rs`, step 11) run LaMa's fp16 file in rten as the
-  app will (`RtenLama`, `lama_with` and its `LamaOptions`): against the fp32
-  file, on any number of threads, with a square the photo's edges cut padded
-  by reflection, and the variants Fill again picks.
+  compares the app's two fills, the built-in one and LaMa as core runs it
+  (`retouch::fill::Lama` over `LamaModel`, timed by `TimedLama`), with the
+  MI-GAN inpainting model, run by ONNX Runtime through `ort`, on the holes
+  the core's sample-photo test fills and the masks in `samples/masks/`
+  (`<photo>-<name>.png`, white where the hole is, or `.json`, an `Area`), and
+  runs each model in tract and rten, the runtimes in Rust alone, against ONNX
+  Runtime (step 10 of the plan "Retouch tools in edit mode"). It has a
+  workspace of its own, excluded from the repository's, so the app and `cargo
+  test --workspace` never build ONNX Runtime, and its README says where the
+  models come from: `models/` at the root, which git ignores. MI-GAN is given
+  the square its pipeline crops around a hole (`model_crop`), and a hole more
+  than four times as long as it's wide in pieces (`pieces`). Its `trial`
+  commands (`trial.rs`, step 11) run its own copy of LaMa's square, which
+  core's took after (`RtenLama`, `lama_with` and its `LamaOptions`): the fp16
+  file against the fp32 one, on any number of threads, with a square the
+  photo's edges cut padded by reflection, and the variants Fill again picks.
 - `installer/imangoe.iss`: the installer, an Inno Setup 7 script, which
   ISCC compiles from the release build, `target/release/imangoe.exe`, into
   `target/installer/imangoe-setup.exe`. It reads the exe's version
   (`GetStringFileInfo`), with the commit after a `+` when ISCC is given
-  `/DAppBuild=`, and stops if the exe isn't there. It installs for the user
+  `/DAppBuild=`, and stops if the exe isn't there, or LaMa's model isn't in
+  `models` (`LamaModel`), which it installs, compressed, as the weights
+  shrink by 13%, with its licence, `installer/lama-license.txt`, into
+  `{app}\models`, where the app looks for it. It installs for the user
   alone (`PrivilegesRequired=lowest`), into `%LOCALAPPDATA%\Programs\imangoe`,
   with no prompt for an administrator. Its `AppId` never changes, so an
   install over an earlier one updates it, asking for the folder the first
@@ -1898,7 +1993,8 @@ Update this section as code moves:
   mark in the ANSI code page. It finds `ISCC.exe` through `ISCC`, the PATH,
   Inno Setup's key under Installed apps, for the user or everyone, or Program
   Files, and passes the commit (`-Build`) as `--define=AppBuild=`, a commit's
-  hex hash alone, with `-dirty` or not, or it stops. With
+  hex hash alone, with `-dirty` or not, or it stops. It stops too where
+  LaMa's model isn't in `models` as `models.ps1 -Check` finds it. With
   `-Open`, it stops first if the installed imangoe is open, found by its exe's
   path under the setup's key (`InstallLocation`), so `just dev` and `just
   release` don't count; makes the setup uncompressed (`--no-compression`);
@@ -1909,6 +2005,17 @@ Update this section as code moves:
   failed recipe. It sets no `$ErrorActionPreference = 'Stop'`: run with its output
   redirected, as from WSL, 5.1 takes each line a program writes to stderr for
   an error.
+- `installer/models.ps1`: `just models`, in Windows PowerShell 5.1 and ASCII
+  as `local-deploy.ps1` is. It downloads LaMa's model, `lama_fp16.onnx`
+  (106 MB), from ipsilondev/lama-onnx on Hugging Face at a revision of its
+  own, to a `.part` file beside it, checks its SHA-256, and only then moves
+  it into `models` at the repository's root, which git ignores; one there
+  already, with that SHA-256, is kept. With `-Check` it downloads nothing
+  and says what's wrong with the one there, as `local-deploy.ps1` runs it.
+- `installer/lama-license.txt`: LaMa's licence, as its repository has it
+  (Apache-2.0, Copyright 2021 Samsung Research, which has no NOTICE file),
+  under a header naming where the file shipped comes from: LaMa's big-lama,
+  Carve's ONNX export and ipsilondev's fp16 weights at their revision.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -2840,7 +2947,10 @@ mean rewriting `crates/app`.
   the brush's Size for the Brush and Heal (1 to 100 from 20, a radius by its
   square up to 10% of the photo's long side, `[` and `]` a step of 15%), the
   Wand's Tolerance (0 to 100 from 20, colors up to 0.5 apart in OKLab at 100)
-  and Contiguous (ticked), and Feather (0 to 100 from 10, a σ up to 1% of the
+  and Contiguous (ticked), Fill with, what the tool's Remove fills with, LaMa
+  for the Lasso, the Brush and the Wand and the built-in fill for Heal at
+  first, kept in the settings tool by tool and on the Settings dialog's
+  Editing page too, and Feather (0 to 100 from 10, a σ up to 1% of the
   long side), for the next retouch. Over the photo the pointer is a
   crosshair. A press with the Lasso draws round what to select, a click or a
   lasso less than 4 pixels either way selecting nothing; the Brush paints, its
@@ -2860,8 +2970,15 @@ mean rewriting `crates/app`.
   Pixelate, Adjust and ✕, which make a retouch of it with the Feather, a step
   of the edit's own, as `Undo Remove`, picked in the panel's list, or drop
   it. Remove fills it from the pixels around it, widened a little to take its
-  soft edge, with the content-aware fill: the area shimmers until a fill as
-  sharp as Fit draws lands, then the full size's takes its place; a Remove of
+  soft edge, by the tool's Fill with. LaMa, an AI model run by rten on the
+  CPU, makes out what's behind what's taken out, in about 1.2 s on Windows
+  for each square of up to 512 pixels it fills, softer on a large hole, as
+  it's enlarged from 512: the area shimmers until its fill lands whole. The
+  content-aware fill built in copies from around it, keeping the grain: the
+  area shimmers until a fill as sharp as Fit draws lands, then the full
+  size's takes its place. Without LaMa's model, every menu says "LaMa (not
+  installed)", Removes fill with the built-in fill, and a notification says
+  so, with why, once while the app is open. A Remove of
   more than 15% of the photo is made, and a notification says it fills
   better in parts. Blur's Amount, from 40, reaches a σ up to 2% of the long
   side; Pixelate's Size, from 20, makes blocks from 0.5% to 5% of it, on a
@@ -2880,8 +2997,11 @@ mean rewriting `crates/app`.
   pointer is on and the one picked show their areas over the photo in
   white while a tool is open. A click picks one, or lets it go, and the one
   picked shows its settings under its row, as `Layer 2 · Blur`: Change to,
-  a Blur's Amount, a Pixelate's Size, a Remove's Fill again, from another
-  seed, or an adjustment's Light & Color, its own Feather, each a step once
+  a Remove taking the tool open's Fill with or LaMa, a Blur's Amount, a
+  Pixelate's Size, a Remove's Fill with, which fills it again as a step of
+  its own, `Undo Fill with Built-in`, and Fill again, from another seed, for
+  LaMa the next of its four ways of being given the hole, or an adjustment's
+  Light & Color, its own Feather, each a step once
   let go, as `Undo Blur Amount` or `Undo Adjust Exposure`, Duplicate and
   Delete. Closed, the section's header says how many there are, as `3
   layers · 1 hidden`; its round arrow deletes them all (`Undo Reset
@@ -2894,7 +3014,9 @@ mean rewriting `crates/app`.
   filled from its own pixels with the same seed. Show Original hides them,
   and Reset Edit clears them; Previous and Save as Look… leave them out, and
   a look picked or tried keeps them. Leaving edit mode, or deleting a Remove,
-  stops its fill. The looks' thumbnails don't show them.
+  stops its fill, a LaMa fill between the squares it fills, and leaving edit
+  mode lets go of LaMa's model, about 220 MB, which the next LaMa fill loads
+  again in 0.15 s. The looks' thumbnails don't show them.
 - The formats of a shot in edit mode: Edit Photo edits one photo alone, the
   one open, or from a cell's right-click menu, side by side, the one in that
   cell, which becomes the photo open and is selected in the folder; the
@@ -3102,11 +3224,14 @@ mean rewriting `crates/app`.
   of its long side, so an area is the same part of the photo at any size, in
   any crop, and of every format of a shot. A Remove's patch is made once and
   kept in `Patches` (256 MB), by the photo's file and what the retouches up to
-  it make of it, never by the geometry. The fill comes out the same, byte for
-  byte, on any number of threads and every time (its random numbers from its
-  seed, its sweeps in bands of rows of a fixed height), so a patch let go of
-  is made again the same, and a save makes a patch the screen hasn't yet as
-  the screen would have. On screen, retouches are made on a picture of the
+  it make of it, its fill among it, never by the geometry. Each fill comes out
+  the same, byte for byte, on any number of threads and every time (the fill
+  built in's random numbers from its seed, its sweeps in bands of rows of a
+  fixed height; LaMa, rten and the square's sums as fixed), so a patch let go
+  of is made again the same, and a save makes a patch the screen hasn't yet
+  as the screen would have. LaMa works on the picture at the photo's
+  precision, a HIF's 16 bits too, in `f32`, and its patch goes back at that
+  precision. On screen, retouches are made on a picture of the
   whole photo at its size (`apply_scaled`), a Blur and a Pixelate as at the
   full size, scaled, so the screen shows what's saved.
 - Thumbnails: prefer embedded previews to full decodes. Load visible cells
@@ -3278,8 +3403,9 @@ These are original photos. Every action follows these rules:
   and drop, kept in platform modules such as `core/src/browse/windows.rs`,
   `core/src/delete/windows.rs`, `core/src/fileops/windows.rs`,
   `core/src/clipboard/windows.rs`, `core/src/shell/windows.rs`,
-  `core/src/dragdrop/windows.rs`, `core/src/title_bar/windows.rs` and
-  `core/src/taskbar/windows.rs`, each with a `// SAFETY:` comment.
+  `core/src/dragdrop/windows.rs`, `core/src/title_bar/windows.rs`,
+  `core/src/taskbar/windows.rs` and `core/src/retouch/fill/lama/windows.rs`,
+  each with a `// SAFETY:` comment.
 
 ## Build and test
 
@@ -3332,7 +3458,9 @@ it into the executable instead (`.cargo/config.toml`, `+crt-static`), so the
 installed app needs nothing but Windows, and its exe imports no
 `VCRUNTIME140.dll` or `api-ms-win-crt-*` DLL. Debug builds and tests optimize the code that makes pictures
 (`[profile.dev.package]` in the root `Cargo.toml`): `hpvcd`, `jpeg-decoder`,
-`jpeg-encoder`, `image` and `imangoe-core`. Core is among them because
+`jpeg-encoder`, `image`, `imangoe-core` and rten's crates, which run LaMa: a
+debug build runs it in 2.9 s, as against 2.1 s in release, in WSL. Core is
+among them because
 `image`'s resizing and encoding are generic, built in the crate that calls
 them, and it converts the pixels itself. Unoptimized, a 24 MP photo's fit or Copy as JPEG took 1 to
 7 s, and optimized 0.1 to 1.2 s; core takes a few seconds more to build
@@ -3347,15 +3475,23 @@ SDK's `fxc.exe`, which is found automatically (`GPUI_FXC_PATH` overrides it).
 The app's build script compiles its icon and name with the SDK's `rc.exe`,
 which `winresource` finds through the registry (`RC_PATH` overrides it).
 From clean, the app's debug build takes about 2 minutes and its release build
-about 6 (the release profile uses full LTO).
+about 6 to 10 (the release profile uses full LTO).
+
+LaMa's model, which a Remove can fill with, isn't in the repository: `just
+models` downloads it into `models/`, which git ignores, checking its SHA-256
+(`installer/models.ps1`), from a Windows terminal or WSL. Builds run from
+`target` take it from there, and the setup carries it. Without it, Removes
+fill with the built-in fill, and tests don't need it: they give the app a
+fake model (`TestLama`).
 
 The installer takes Inno Setup 7, which `winget install --id
 JRSoftware.InnoSetup.7 --exact` installs for the user, in
 `%LOCALAPPDATA%\Programs\Inno Setup 7`. Its compiler, `ISCC.exe`, makes
 `target\installer\imangoe-setup.exe` from `installer\imangoe.iss` once the
-release build is there: `ISCC installer\imangoe.iss`, about 7 seconds for a
-setup of 10 MB, or with `-nc`, uncompressed, about 3 seconds for one of 42 MB,
-and `/DAppBuild=...` for the commit. `just installer` builds the release build
+release build and LaMa's model are there: `ISCC installer\imangoe.iss`, about
+21 seconds for a setup of 104 MB, most of it the model, or with `-nc`,
+uncompressed, about 4 seconds for one of 153 MB, and `/DAppBuild=...` for the
+commit. `just installer` builds the release build
 in `target`, whatever `CARGO_TARGET_DIR` says (`--target-dir target`), as the
 setup takes it from there, and makes the compressed setup through
 `installer/local-deploy.ps1`, with the commit: `git rev-parse --short HEAD`,
@@ -3433,10 +3569,13 @@ entries stay until trimmed; say so, or clean up only what the check added.
   coarse, and Save as JPEG; a JPEG saved
   unedited has to look like the photo. Without
   `--release` it times debug builds, as `just dev` runs.
-- Retouching: `retouch.rs` tests the JSON, `chain`, and `apply` and
-  `apply_scaled` with a Remove (a square taken out of grey leaves grey, the
-  same bytes from a patch kept and filled again, and on screen the patch on
-  the way, then the full size's); `mask.rs` the coverage (a square's edges in
+- Retouching: `retouch.rs` tests the JSON (a Remove that says no fill reads
+  as the fill built in), `chain` (each fill's patches kept apart), and
+  `apply` and `apply_scaled` with a Remove (a square taken out of grey leaves
+  grey, the same bytes from a patch kept and filled again, by LaMa through a
+  fake model too, and on screen the patch on the way, then the full size's);
+  `engines.rs` LaMa's model loaded once and let go of, and without it the
+  fill built in and why; `mask.rs` the coverage (a square's edges in
   part, a star's middle and a bow tie's loops, a shape taken away, a group
   added or taken away whole with what it takes away of itself, a feather
   even both ways, a hole widened round); `blur.rs` the boxes, a flat color
@@ -3478,6 +3617,19 @@ entries stay until trimmed; say so, or clean up only what the check added.
   size (up to 45 ms) and 2560 long (up to 8 ms), and keeps the picture with
   what each picked tinted red in a folder it prints: `--test real_photos
   picks_parts -- --ignored --nocapture`.
+- LaMa: `retouch/fill/lama.rs` tests its square through fake models, which
+  remember what they're given or fill with where each pixel is (`Painting`,
+  `Places`, `Failing`): the square's size and place, the picture shrunk
+  leaving out what's in the hole and the hole wherever any of it is, a square
+  the picture's edges cut made up by reflection and its fill put back where
+  it was given from, mirrored, the seeds' ways in turn, a long hole in pieces
+  each seeing those before and meeting with nothing of what was taken out,
+  alpha and a failing model taking the fill built in, and Cancel. The ignored
+  `lama_fills_its_example_as_its_card_does` runs the real model,
+  `models/lama_fp16.onnx`, on LaMa's example in `models/lama-example/`: 40 dB
+  or more from the card's fill (42.5), the same bytes twice, and how long it
+  loads and runs (0.15 s and 1.3 s on Windows in release): `cargo test -p
+  imangoe-core --release --lib lama -- --ignored --nocapture`.
 - Color grading: `tests/fixtures/grade-reference.txt` holds what each
   built-in look makes of 150 colors, at 100% and 150%, as the JavaScript
   prototype made them; the engine has to match within half a level, which is
@@ -3576,8 +3728,17 @@ entries stay until trimmed; say so, or clean up only what the check added.
   fill starts as its Remove is added and runs only once the test lets it,
   so a test adding one in an `update_window` of its own sees it under way
   (`fills_under_way`), and can leave edit mode before it runs.
-  `viewer/fills.rs` tests the fill itself on a PNG in a temp folder, and
-  which Remove comes first. The Lasso is drawn with mouse events
+  `viewer/fills.rs` tests the fill itself on a PNG in a temp folder, a LaMa
+  fill landing whole through a fake model, and which Remove comes first.
+  The fills in the browser's tests are LaMa's through `TestLama`, which the
+  test's system gives (`Doubles::lama`, counting its fills), or the fill
+  built in, as `add_remove` asks for; a system given
+  `Engines::with_lama_file` of a file that isn't there plays LaMa not
+  installed. A tool's Fill with is read from `retouch-fill`, and a layer's
+  from `("layer-fill", id)`, their menus through `popup` and `choose`;
+  `retouch_kind` gives a retouch's kind, and `remove_with` a Remove's with a
+  fill. A notification cleared (`clear_notifications`) goes once the clock
+  has moved past its fade. The Lasso is drawn with mouse events
   (`draw_lasso`, pressed, moved and let go with keys held, through points
   `round` gives round a part of the photo as `photo_on_screen` says it's
   drawn); `has_selection` says whether anything's selected, and

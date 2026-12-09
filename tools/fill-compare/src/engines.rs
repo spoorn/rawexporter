@@ -1,6 +1,9 @@
-//! The engines: the content-aware fill built into imangoe, and the MI-GAN and LaMa models run by
-//! ONNX Runtime, each filling a hole in a copy of the photo, 8 bits a sample.
+//! The engines: the content-aware fill built into imangoe, LaMa as the app runs it, its model
+//! `lama_fp16.onnx` in rten through core's `retouch::fill::Lama`, and the MI-GAN model run by ONNX
+//! Runtime, each filling a hole in a copy of the photo, 8 bits a sample.
 //!
+//! The rest of this says how MI-GAN is given a hole, and how this module's own copy of LaMa's
+//! square, [`lama_with`], gives it LaMa for the trial of step 11, which core's engine took after:
 //! The models work at 512 by 512. Each is given the same square around the hole, as MI-GAN's
 //! pipeline crops: as wide as the hole's longer side and 128 pixels each side of it, at least
 //! 512, moved inside the photo. MI-GAN's pipeline shrinks it to 512 itself, fills, enlarges what
@@ -13,12 +16,15 @@
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use image::imageops::{self, FilterType};
 use image::{GrayImage, Luma, Rgb, RgbImage};
-use imangoe_core::retouch::fill::{self, Fill, Mask, PatchMatch, Rect, Region};
+use imangoe_core::retouch::fill::{
+    self, Fill, Inpaint, Lama, LamaModel, Mask, PatchMatch, Rect, Region,
+};
 use imangoe_core::thumbnail::FullPixels;
 use ort::environment::Environment;
 use ort::session::Session;
@@ -84,10 +90,46 @@ pub fn built_in(picture: &FullPixels, hole: &Mask) -> Result<(RgbImage, Took)> {
     Ok((rgb_of(&after), took))
 }
 
-/// The models, loaded.
+/// The seed LaMa fills from, as a new Remove's is: its square as it is.
+const LAMA_SEED: u64 = 1;
+
+/// The models, loaded: MI-GAN's pipeline in ONNX Runtime, and LaMa as the app runs it.
 pub struct Models {
     migan: Session,
-    lama: Session,
+    lama: Arc<TimedLama>,
+}
+
+/// LaMa's model as the app loads it, timing each of its runs.
+pub struct TimedLama {
+    model: LamaModel,
+    /// How long its runs took, and how many there were, since they were last taken.
+    runs: Mutex<(Duration, usize)>,
+}
+
+impl TimedLama {
+    /// How long its runs took since this was last asked, and how many there were.
+    fn take(&self) -> (Duration, usize) {
+        std::mem::take(
+            &mut *self
+                .runs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        )
+    }
+}
+
+impl Inpaint for TimedLama {
+    fn inpaint(&self, image: Vec<f32>, hole: Vec<f32>) -> Result<Vec<f32>> {
+        let started = Instant::now();
+        let filled = self.model.inpaint(image, hole);
+        let mut runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        runs.0 += started.elapsed();
+        runs.1 += 1;
+        filled
+    }
 }
 
 /// How long each model took to load.
@@ -97,13 +139,18 @@ pub struct Loaded {
 }
 
 impl Models {
-    /// Loads MI-GAN's pipeline and LaMa from `folder`, each to run on `threads` threads.
+    /// Loads MI-GAN's pipeline from `folder`, to run on `threads` threads, and LaMa's model from
+    /// it, `lama_fp16.onnx`, as the app does, which runs on a thread for each physical core.
     pub fn load(env: &Environment, folder: &Path, threads: usize) -> Result<(Self, Loaded)> {
         let started = Instant::now();
         let migan = session(env, &folder.join("migan_pipeline_v2.onnx"), threads)?;
         let migan_took = started.elapsed();
         let started = Instant::now();
-        let lama = session(env, &folder.join("lama_fp32.onnx"), threads)?;
+        let model = LamaModel::load(&folder.join("lama_fp16.onnx"))?;
+        let lama = Arc::new(TimedLama {
+            model,
+            runs: Mutex::default(),
+        });
         let loaded = Loaded {
             migan: migan_took,
             lama: started.elapsed(),
@@ -147,19 +194,32 @@ impl Models {
         })
     }
 
-    /// Fills `hole` in `photo` with LaMa in ONNX Runtime, piece by piece, as [`lama_with`] does
-    /// with the options of step 10's comparison.
-    pub fn lama(&mut self, photo: &RgbImage, hole: &Mask) -> Result<(RgbImage, Took)> {
-        let session = &mut self.lama;
-        let mut run = |image: Vec<f32>, mask: Vec<f32>| -> Result<Vec<f32>> {
-            let side = SIDE as usize;
-            let image = Tensor::from_array(([1_usize, 3, side, side], image))?;
-            let mask = Tensor::from_array(([1_usize, 1, side, side], mask))?;
-            let outputs = session.run(ort::inputs!["image" => image, "mask" => mask])?;
-            let (_, result) = outputs[0].try_extract_tensor::<f32>()?;
-            Ok(result.to_vec())
+    /// Fills `hole` in `picture` with LaMa as a Remove of it does in the app, from seed 1, at the
+    /// picture's precision: the photo with the hole filled, 8 bits a sample. Fails where LaMa
+    /// couldn't fill it, rather than taking the fill built in in its place as the app does.
+    pub fn lama(&mut self, picture: &FullPixels, hole: &Mask) -> Result<(RgbImage, Took)> {
+        let mut after = picture.clone();
+        let started = Instant::now();
+        self.lama.take();
+        let lama = Lama::new(self.lama.clone());
+        let size = picture.dimensions();
+        let window = lama.window(hole, size, LAMA_SEED);
+        let region = Region::of(picture, window, hole);
+        let filled = lama
+            .fill(&region, LAMA_SEED, &AtomicBool::new(false), &mut |_| {})
+            .context("the fill stopped")?;
+        if let Some(trouble) = lama.trouble() {
+            bail!("LaMa couldn't fill it: {trouble}");
+        }
+        fill::put(&mut after, window, &region, &filled);
+        let total = started.elapsed();
+        let (model, pieces) = self.lama.take();
+        let took = Took {
+            total,
+            model,
+            pieces,
         };
-        lama_with(&mut run, photo, hole, &LamaOptions::default())
+        Ok((rgb_of(&after), took))
     }
 }
 

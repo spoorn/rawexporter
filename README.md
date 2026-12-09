@@ -176,16 +176,37 @@ Shift adds to what's selected and Alt takes away from it, with the Lasso and
 the Wand; the Brush always adds, and takes away with Alt. A bar beside the
 selection says what to do with it:
 
-- Remove takes out what's there and fills it from the pixels around it, with a
-  content-aware fill built into the app. It shimmers while it's filled: a
-  rough fill shows in a moment, then the full one, in a second or a few for a
-  large area. Fill again, in the panel, fills it another way. Removing more
-  than about 15% of the photo works, slowly, and comes out better in parts.
-  Enter removes what's selected too.
+- Remove takes out what's there and fills it from the photo around it, by the
+  tool's Fill with (below). It shimmers until the fill is in. Fill again, in
+  the panel, fills it another way. Removing more than about 15% of the photo
+  works, slowly, and comes out better in parts. Enter removes what's selected
+  too.
 - Blur blurs it, by its Amount.
 - Pixelate makes it blocks of one color, by their Size.
 - Adjust gives it Light & Color of its own, from Exposure to Saturation, on
   top of the edit's, to brighten a face or deepen a sky.
+
+Each tool's settings in the panel say what its Remove fills with, Fill with,
+which Settings > Editing has too:
+
+- LaMa, an AI model that runs on your PC, with nothing sent anywhere. It makes
+  out what's behind what's taken out, such as a railing, steps or a wall
+  carried on behind a person, in a second or two for each part it fills. A
+  large area comes out softer than the photo around it, as LaMa fills at 512
+  pixels and the fill is enlarged. The Lasso, the Brush and the Wand fill with
+  it to begin with.
+- Built-in, a content-aware fill built into the app. It copies from around the
+  hole what's most like its edge, keeping the photo's grain: best for
+  textures, patterns and dust. A rough fill shows in a moment, then the full
+  one, in a second or a few for a large area. Heal fills with it to begin
+  with, as it takes a spot out at once, where LaMa takes a second or two
+  whatever its size.
+
+A Remove's layer has its own Fill with: switching it fills it again, as a step
+Ctrl+Z takes back. With LaMa, Fill again goes through four ways of showing it
+the hole, then back to the first. LaMa's model comes with the setup; where
+it's missing, the menus say "LaMa (not installed)", and Remove fills with the
+built-in fill, which a notification says once.
 
 The panel's Feather softens the edge of the next retouch. Each retouch is a
 layer, listed in the panel's Layers section, the newest on top, with its
@@ -210,8 +231,8 @@ the selection, to retouch it again another way or to start from it.
 
 The top layer is made last: a Remove fills from what the layers under it made.
 Each retouch, and each change to one, is a step of the edit that Ctrl+Z takes
-back, as Undo Remove, Undo Hide Blur, Undo Blur Amount, Undo Add to Blur or
-Undo Move Blur. Esc drops what's selected; pressed again, it closes the tool,
+back, as Undo Remove, Undo Hide Blur, Undo Blur Amount, Undo Add to Blur,
+Undo Fill with Built-in or Undo Move Blur. Esc drops what's selected; pressed again, it closes the tool,
 then leaves edit mode. Unlike Crop, the rest of the panel, the looks and the
 zoom stay in use while a tool is open; hold Space and drag, or drag with the
 middle button, to move a zoomed photo. Crop, or another retouch tool, drops a
@@ -436,6 +457,11 @@ For an optimized build, run `cargo build -p imangoe --release`. The
 executable is `target\release\imangoe.exe`. Debug builds optimize the code
 that decodes and makes pictures too, so photos show nearly as quickly there.
 
+Remove's LaMa needs its model, 106 MB, which isn't in the repository. `just
+models` downloads it into `models`, checking it's the right file; builds run
+from `target` find it there, and the setup takes it from there. Without it,
+Remove fills with the built-in fill.
+
 With [just](https://just.systems) installed, `just dev` builds and runs the
 debug build and `just release` the optimized one, from a Windows terminal or
 from WSL. Either way the app is built and opens on Windows: from WSL, the
@@ -467,9 +493,11 @@ of them, and the dark theme: One Dark Pro, after Atom's One Dark, or Black.
 One Dark Pro's accent, the color of what's selected and of buttons and
 sliders, is One Dark's blue to begin with: pick another of 16, or any color
 in the color picker beside them. On Windows 11 the title bar takes the theme's
-colors too.
+colors too. Its Editing page picks what each retouch tool's Remove fills
+with.
 
-Settings are kept in `%APPDATA%\imangoe\settings.json`, along with how the
+Settings, what each retouch tool fills with among them, are kept in
+`%APPDATA%\imangoe\settings.json`, along with how the
 browser was left: the view, the sort order, the thumbnail size and shape and
 the folder tree's width, so it opens the same way next time, whether the
 viewer shows formats side by side or steps by shot, the edit panel's width
@@ -495,9 +523,11 @@ Install Inno Setup once:
 winget install --id JRSoftware.InnoSetup.7 --exact
 ```
 
-Then build the app and install it, from a Windows terminal or WSL:
+Then download LaMa's model, once, and build the app and install it, from a
+Windows terminal or WSL:
 
 ```bash
+just models
 just local-deploy
 ```
 
@@ -512,8 +542,9 @@ Opened by hand while imangoe is open, the setup offers to close it. Installed
 apps, in Windows' Settings, shows the version with the commit it was built
 from, as `0.1.0+fd72137`, ending in `-dirty` when the build had changes not
 committed yet. `just installer` makes the setup without opening it,
-compressed to about 10 MB, as `target\installer\imangoe-setup.exe`, to install
-on another PC.
+compressed to about 104 MB, most of it LaMa's model, as
+`target\installer\imangoe-setup.exe`, to install on another PC. Both stop
+before making the setup without the model, saying to run `just models`.
 
 The setup's options:
 
@@ -544,9 +575,14 @@ Each time the app is opened, from Start, Explorer or the Run box, it opens a
 window of its own, beside any already open. Their settings combine: each
 window saves only what was changed in it, as said above.
 
-To uninstall, use Settings > Apps > Installed apps. That removes the app, its
-shortcuts, what it added to Explorer, its thumbnails and the JPEGs Copy as
-JPEG left to paste; other apps' file types stay as they were. Your settings
+LaMa's model is installed beside the app, in `models`, with its licence:
+LaMa, by Samsung Research, is under the Apache License 2.0, as are the ONNX
+export and the fp16 weights the app ships (`installer\lama-license.txt` says
+where each comes from).
+
+To uninstall, use Settings > Apps > Installed apps. That removes the app, LaMa's
+model, its shortcuts, what it added to Explorer, its thumbnails and the JPEGs
+Copy as JPEG left to paste; other apps' file types stay as they were. Your settings
 and looks, in `%APPDATA%\imangoe`, stay for an install to come: delete that
 folder to remove them too.
 
@@ -558,8 +594,12 @@ folder to remove them too.
 - `crates/app` (`imangoe`): the desktop app, built on GPUI Kit.
 - `tools/icon` (`imangoe-icon`): draws the app's icon from its SVG into the
   ICO the executable takes and the pictures the installer shows.
-- `installer`: the setup's Inno Setup script, and the PowerShell script
-  `just local-deploy` and `just installer` make the setup with.
+- `installer`: the setup's Inno Setup script, the PowerShell scripts `just
+  local-deploy` and `just installer` make the setup with and `just models`
+  downloads LaMa's model with, and LaMa's licence.
+- `models`: LaMa's model, as `just models` downloads it, which git ignores.
+- `tools/fill-compare`: a developer tool that compares the built-in fill with
+  LaMa, as the app runs it, and with MI-GAN, on photos of your own.
 
 ## The former command-line tool
 

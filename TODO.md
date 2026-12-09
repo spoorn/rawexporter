@@ -265,14 +265,23 @@ What the retouch tools left out (their plan, "Retouch tools in edit mode", is
 in the project's knowledge), in `core::retouch`, `viewer/selection.rs`,
 `viewer/tools.rs` and `viewer.rs`:
 
-- Reshaping an area once it's made: a retouch's area can't be added to, taken
-  from or drawn again, only deleted and made anew.
-- Changing the order of the retouches, which are made in the order they were
-  added, and hiding one for a moment without deleting it.
-- Choosing where a Remove's fill takes from: it takes from a window round its
-  hole, 1.5 times the hole's thickness and at least 128 pixels
-  (`fill::window`). Photoshop's content-aware fill lets the user paint where
-  it may take from, or may not.
+- Choosing where a Remove's fill takes from: the fill built in takes from a
+  window round its hole, 1.5 times the hole's thickness and at least 128
+  pixels (`fill::window`), and LaMa from its square, the hole's longer side
+  and 128 pixels each side (`fill/lama.rs`). Photoshop's content-aware fill
+  lets the user paint where it may take from, or may not.
+- LaMa on the GPU, if its second or two a fill feels slow: rten runs it on
+  the CPU alone. ONNX Runtime with DirectML would run it on any GPU Windows
+  has, but is a native library to ship beside the app; step 10 of the retouch
+  plan measured ONNX Runtime on the CPU no faster than rten.
+- On a large hole, LaMa's fill is softer than the photo round it, as it fills
+  at 512 pixels and the fill is enlarged: the built-in fill's texture, or
+  grain like the photo's, laid over it would match the rest.
+- Stopping a LaMa fill under way: leaving edit mode, or deleting its Remove,
+  stops it between pieces, as rten can't stop a run, so a second or two more.
+- A Copy Retouch Areas command, putting the edit's areas on the clipboard as
+  JSON, for `tools/fill-compare`'s masks (`samples/masks/<photo>-<name>.json`,
+  an `Area`), so the holes compared are the ones drawn in the app.
 - A polygon lasso, its sides straight from click to click.
 - Retouches in the looks strip's thumbnails, which are made of the photo as
   edited, without them.
@@ -305,10 +314,11 @@ What's known:
   `retouch::Shape::Bitmap`, what the wand picks, holds any mask of a picture
   of the photo as runs of its pixels: a model's mask can go into a selection,
   and a retouch, as it is.
-- The retouch plan's step 10 tries two models for Remove, MI-GAN and LaMa,
-  through ONNX Runtime (`ort`) and through pure-Rust runtimes, tract and rten:
-  what it finds about running a model in the app, and shipping one, holds for
-  a model that selects too.
+- Remove fills with LaMa, run by rten in the app (`retouch::fill::lama`), its
+  model in the setup: loaded with the first fill that asks for it, with its
+  operators alone, let go of as edit mode ends. That holds for a model that
+  selects too, as does what step 10 of the retouch plan found of ONNX Runtime,
+  tract and rten.
 
 Ways to do it:
 

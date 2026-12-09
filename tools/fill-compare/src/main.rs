@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use image::imageops::{self, FilterType};
 use image::{Rgb, RgbImage};
 use imangoe_core::retouch::fill::{Mask, Rect};
-use imangoe_core::thumbnail::full_picture;
+use imangoe_core::thumbnail::{FullPixels, full_picture};
 
 use crate::engines::{Models, Took, built_in, rgb_of};
 use crate::holes::{draw_mask, holes_of, stem_of};
@@ -150,7 +150,7 @@ fn compare(repo: &Path, args: &[String]) -> Result<()> {
             }
             let (built, built_took) = built_in(&picture, &hole.mask)?;
             let (migan, migan_took) = models.migan(&rgb, &hole.mask)?;
-            let (lama, lama_took) = models.lama(&rgb, &hole.mask)?;
+            let (lama, lama_took) = models.lama(&picture, &hole.mask)?;
             let crop = crop_around(hole.mask.bounds, size);
             let detail = detail_of(&hole.mask, crop);
             let before = tinted(&rgb, &hole.mask, crop);
@@ -211,9 +211,10 @@ fn model_part(took: &Took) -> String {
 }
 
 /// Runs each model once on a small square with a small hole, so the first hole's times don't
-/// count ONNX Runtime getting ready.
+/// count ONNX Runtime and rten getting ready.
 fn warm_up(models: &mut Models) -> Result<()> {
     let photo = RgbImage::from_pixel(640, 640, Rgb([120, 130, 140]));
+    let picture = FullPixels::Rgba8(image::DynamicImage::ImageRgb8(photo.clone()).to_rgba8());
     let side = 32;
     let hole = Mask {
         bounds: Rect {
@@ -225,7 +226,7 @@ fn warm_up(models: &mut Models) -> Result<()> {
         inside: vec![true; (side * side) as usize],
     };
     models.migan(&photo, &hole)?;
-    models.lama(&photo, &hole)?;
+    models.lama(&picture, &hole)?;
     Ok(())
 }
 

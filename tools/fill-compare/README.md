@@ -1,11 +1,12 @@
 # fill-compare
 
-Compares imangoe's content-aware fill with two inpainting models, MI-GAN and
-LaMa, on holes in the photos in `samples/`, and tries each model in the two
-runtimes written in Rust alone, tract and rten. It's step 10 of the plan for
-the retouch tools, a developer tool with a workspace of its own: the app and
-`cargo test --workspace` never build ONNX Runtime. Its `trial` commands are
-step 11: LaMa run by rten as the app will run it.
+Compares imangoe's two fills, the content-aware fill built in and LaMa, as the
+app runs them, with MI-GAN, another inpainting model, on holes in the photos
+in `samples/`, and tries each model in the two runtimes written in Rust alone,
+tract and rten. It was step 10 of the plan for the retouch tools, and its
+`trial` commands step 11, which chose LaMa in rten for the app: a developer
+tool with a workspace of its own, so the app and `cargo test --workspace`
+never build ONNX Runtime.
 
 ## Models
 
@@ -19,7 +20,9 @@ They go in `models/` at the repository's root, which git ignores:
 
 `lama_fp16.onnx` is `lama_fp32.onnx` with its weights stored as fp16, each
 widened back to fp32 by a `Cast` its arithmetic reads, so it's half the size
-and computes in fp32. rten widens them as it loads.
+and computes in fp32. rten widens them as it loads. It's the one the app ships,
+which `just models` downloads, checking its SHA-256; `compare` needs it, and
+the others only `runtimes` and the trial.
 
 `runtimes` also reads LaMa's example from its model card, `image.jpg`,
 `mask.png` and `output_onnx_fp32.png`, in `models/lama-example/`.
@@ -49,9 +52,9 @@ $CARGO_TARGET_DIR/release/fill-compare runtimes
 ```
 
 - `compare [PHOTO]... [--hole NAME]... [--out FOLDER]` fills each hole with
-  the three engines, on every core, and keeps 100% crops of each in a temp
-  folder, or `FOLDER`, with `times.md` and `page.html`, a page of them that
-  switches between the holes and the engines at the same place.
+  the three engines, and keeps 100% crops of each in a temp folder, or
+  `FOLDER`, with `times.md` and `page.html`, a page of them that switches
+  between the holes and the engines at the same place.
 - `runtimes [--out FOLDER]` runs each model on LaMa's example in ONNX Runtime,
   tract and rten, and writes how each went in `runtimes.md`: whether it loads
   and runs, how far its output is from ONNX Runtime's, and its times.
@@ -85,20 +88,27 @@ of the way in, a large one, and a wire.
 
 ## How each engine fills
 
-- **Built-in**: as a Remove does, at the photo's full size, from seed 2026.
-- **MI-GAN**: its own ONNX pipeline, which crops a square around the hole,
-  as wide as the hole's longer side and 128 pixels each side, at least 512,
-  shrinks it to 512, fills it, enlarges it back and blends it in through the
-  hole grown a pixel and blurred.
-- **LaMa**: given the same square, shrunk to 512 here, the hole there
-  wherever any of the square's pixels is in it; what it fills is enlarged
-  and blended in as MI-GAN's pipeline blends. `compare` and `runtimes` give
-  a square the photo's edges cut to LaMa out of shape; the trial's
-  `LamaOptions` pad it, mirror it, or widen it.
+- **Built-in**: as a Remove does, at the photo's full size, on every core,
+  from seed 2026.
+- **LaMa**: as a Remove does in the app, from seed 1: core's
+  `retouch::fill::Lama`, with `lama_fp16.onnx` in rten on a thread for each
+  physical core. Its module says how it's given the hole; where LaMa fails,
+  `compare` stops rather than taking the fill built in as the app does.
+- **MI-GAN**: its own ONNX pipeline in ONNX Runtime, on every core, which
+  crops a square around the hole, as wide as the hole's longer side and 128
+  pixels each side, at least 512, shrinks it to 512, fills it, enlarges it
+  back and blends it in through the hole grown a pixel and blurred. A hole
+  more than four times as long as it's wide, as the wire, is filled in pieces
+  about as long as it's wide, one after the other; pieces of a shorter hole
+  met with a seam where each was filled apart.
 
-A hole more than four times as long as it's wide, as the wire, is filled by
-both models in pieces about as long as it's wide, one after the other; pieces
-of a shorter hole met with a seam where each was filled apart.
+The trial runs this tool's own copy of LaMa's square (`lama_with` in
+`engines.rs`), which core's took after, with options core doesn't have: its
+`LamaOptions` give LaMa a square the photo's edges cut out of shape or padded,
+mirrored, or widened. Core's differs in what it was changed to after: it
+shrinks the square leaving out the hole's pixels, keeps the photo's own colors
+only in the hole's outer ring, so pieces meet without what was taken out, and
+fills in no more than 12 pieces of at least 256 pixels.
 
 LaMa has to be given all of the object: run on its own example with the hole
 only where the card's soft mask is over half, it leaves the person's soft
