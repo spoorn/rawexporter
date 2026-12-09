@@ -103,7 +103,7 @@ use imangoe_core::format::ImageFormat;
 use imangoe_core::geometry::{Geometry, Turn, gather};
 use imangoe_core::grade::{ChannelOrder, Edit, Histogram};
 use imangoe_core::retouch::{
-    self, Area, Engines, FillEngine, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape,
+    self, Area, Engines, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape,
 };
 
 use crate::browser::{Job, job_status, notice};
@@ -123,7 +123,8 @@ use crate::settings::AppSettings;
 pub use crop::Aspect;
 use crop::Grip;
 pub use edit::Adjustments;
-use edit::{BLUR_START, PIXELATE_START, Showing, Tool};
+pub use edit::Tool;
+use edit::{BLUR_START, PIXELATE_START, Showing};
 #[cfg(test)]
 pub use edit::{Control, EditState, MixSetting, PanelSection, Picked, TintSetting, ToneRange};
 use edit_panel::{EditPanel, PanelEvent, Subject};
@@ -205,6 +206,9 @@ pub enum ViewerEvent {
     },
     /// The user pressed Cancel on the job the status bar shows.
     CancelJob,
+    /// A Remove that asked for LaMa was filled with the fill built in, for this reason, as LaMa's
+    /// model isn't there: said once while the app is open.
+    FilledWithBuiltIn(String),
     /// The user asked to undo the last change a file command made, or to redo it.
     Undo,
     Redo,
@@ -298,7 +302,7 @@ pub fn patches(cx: &mut App) -> Arc<Patches> {
 }
 
 /// The fills Removes are made with, which the screen, Save as JPEG and Copy share, so LaMa's model
-/// is loaded once for all of them.
+/// is loaded once for all of them: the system's, as the browser sets them.
 #[derive(Default)]
 struct SharedEngines(Arc<Engines>);
 
@@ -307,6 +311,31 @@ impl Global for SharedEngines {}
 /// The fills Removes are made with, shared: see [`SharedEngines`].
 pub fn engines(cx: &mut App) -> Arc<Engines> {
     cx.default_global::<SharedEngines>().0.clone()
+}
+
+/// Makes `engines` the fills Removes are made with.
+pub fn set_engines(engines: Arc<Engines>, cx: &mut App) {
+    cx.set_global(SharedEngines(engines));
+}
+
+/// Whether LaMa's model is there to fill with, for what the menus say of it.
+pub fn has_lama(cx: &App) -> bool {
+    cx.try_global::<SharedEngines>()
+        .is_some_and(|engines| engines.0.has_lama())
+}
+
+/// Whether the app has said a Remove that asked for LaMa was filled with the fill built in.
+#[derive(Default)]
+struct ToldFilledWithBuiltIn(bool);
+
+impl Global for ToldFilledWithBuiltIn {}
+
+/// A new Remove, made with the retouch tool `tool`, filling as its Fill with says.
+fn new_remove(tool: Option<Tool>, cx: &App) -> Kind {
+    Kind::Remove {
+        seed: 1,
+        engine: AppSettings::get(cx).fill_with.of(tool),
+    }
 }
 
 /// What a picture of a photo is made to show of the edit: its colors, its vignette, its retouches,
@@ -1972,11 +2001,13 @@ impl Viewer {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// Ends edit mode, as [`Viewer::end_editing`] does, leaving the keyboard where it is.
+    /// Ends edit mode, as [`Viewer::end_editing`] does, leaving the keyboard where it is. LaMa's
+    /// model is let go of, until a fill asks for it again.
     fn drop_editing(&mut self, cx: &mut Context<Self>) {
         let Some(editing) = self.editing.take() else {
             return;
         };
+        engines(cx).release();
         self.hold_edited_photo();
         let images = editing
             .thumbnails
@@ -2695,6 +2726,13 @@ impl Viewer {
         if outcome != fills::Outcome::Cancelled {
             editing.finished.push((path.to_path_buf(), made));
         }
+        // A Remove that asked for LaMa, filled with the fill built in: said once.
+        if let Some(why) = engines(cx).trouble()
+            && !cx.default_global::<ToldFilledWithBuiltIn>().0
+        {
+            cx.set_global(ToldFilledWithBuiltIn(true));
+            cx.emit(ViewerEvent::FilledWithBuiltIn(why));
+        }
         self.update_grading(cx);
     }
 
@@ -3316,17 +3354,10 @@ impl Viewer {
                 shapes: vec![(Op::Add, shape)],
                 feather,
             };
-            editing.panel.update(cx, |panel, cx| {
-                panel.add_retouch(
-                    Kind::Remove {
-                        seed: 1,
-                        engine: FillEngine::BuiltIn,
-                    },
-                    area,
-                    window,
-                    cx,
-                )
-            });
+            let heal = new_remove(Some(Tool::Heal), cx);
+            editing
+                .panel
+                .update(cx, |panel, cx| panel.add_retouch(heal, area, window, cx));
         }
         if changed {
             cx.notify();
@@ -4495,16 +4526,16 @@ impl Viewer {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(measure)
             .child(
-                act(
-                    "retouch-remove",
-                    "Remove",
-                    "Remove Selection",
-                    Kind::Remove {
-                        seed: 1,
-                        engine: FillEngine::BuiltIn,
-                    },
-                )
-                .primary(),
+                // Filling as the tool's Fill with says once it's clicked.
+                Button::new("retouch-remove")
+                    .label("Remove")
+                    .small()
+                    .primary()
+                    .tooltip(commands::tooltip("Remove Selection"))
+                    .on_click(cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                        let remove = new_remove(viewer.retouch_tool(), cx);
+                        viewer.retouch_selection(remove, window, cx);
+                    })),
             )
             .child(
                 act(
@@ -5542,14 +5573,8 @@ impl Render for Viewer {
                 );
             }))
             .on_action(cx.listener(|viewer, _: &RemoveSelection, window, cx| {
-                viewer.retouch_selection(
-                    Kind::Remove {
-                        seed: 1,
-                        engine: FillEngine::BuiltIn,
-                    },
-                    window,
-                    cx,
-                );
+                let remove = new_remove(viewer.retouch_tool(), cx);
+                viewer.retouch_selection(remove, window, cx);
             }))
             .on_action(cx.listener(|viewer, _: &BlurSelection, window, cx| {
                 let kind = Kind::Blur { amount: BLUR_START };

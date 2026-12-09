@@ -1,9 +1,9 @@
-//! The user's settings: the theme, the dark theme and its accent, whether hidden files show, and
-//! the folder to start in, plus how the browser was last left: the folder, the view, the sort
-//! order, the thumbnail size and shape and the folder tree's width, whether the viewer showed
-//! photos side by side, how wide the edit panel was and whether the looks showed under the photo,
-//! the aspect ratio the crop tool last kept, and where Move by Format last moved each format; and
-//! the looks the user saved, My looks. They
+//! The user's settings: the theme, the dark theme and its accent, whether hidden files show, the
+//! folder to start in, and what each retouch tool's Remove fills with, plus how the browser was
+//! last left: the folder, the view, the sort order, the thumbnail size and shape and the folder
+//! tree's width, whether the viewer showed photos side by side, how wide the edit panel was and
+//! whether the looks showed under the photo, the aspect ratio the crop tool last kept, and where
+//! Move by Format last moved each format; and the looks the user saved, My looks. They
 //! live in `%APPDATA%\imangoe\settings.json` and are saved whenever they change, or for an accent
 //! dragged in the color picker, once the picker closes.
 //!
@@ -24,12 +24,13 @@ use gpui_kit::{App, Global, Window};
 use imangoe_core::browse::{SortDirection, SortKey, SortOrder};
 use imangoe_core::fileops::OnConflict;
 use imangoe_core::grade::Grade;
+use imangoe_core::retouch::FillEngine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::browser::{ThumbnailShape, ViewMode};
 use crate::themes;
-use crate::viewer::Aspect;
+use crate::viewer::{Aspect, Tool};
 
 /// The thumbnail size the grid starts with, in logical pixels, and the range it may have.
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 160;
@@ -253,6 +254,94 @@ pub struct MoveSettings {
     pub on_conflict: SavedConflict,
 }
 
+/// What Remove fills with for each retouch tool, as it was last picked: LaMa, the AI model, for
+/// the Lasso, the Brush and the Wand, which select what's taken out, and the fill built in for
+/// Heal, which takes a spot out at once, where LaMa takes a second or more whatever its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FillWith {
+    pub lasso: FillEngine,
+    pub brush: FillEngine,
+    pub wand: FillEngine,
+    pub heal: FillEngine,
+}
+
+impl Default for FillWith {
+    fn default() -> Self {
+        Self {
+            lasso: FillEngine::Lama,
+            brush: FillEngine::Lama,
+            wand: FillEngine::Lama,
+            heal: FillEngine::BuiltIn,
+        }
+    }
+}
+
+impl FillWith {
+    /// Each choice as stored, with its label.
+    pub const OPTIONS: [(FillEngine, &'static str, &'static str); 2] = [
+        (FillEngine::Lama, "lama", "LaMa"),
+        (FillEngine::BuiltIn, "built_in", "Built-in"),
+    ];
+
+    /// What `engine` is called where it's offered, LaMa saying so where its model isn't installed.
+    pub fn label(engine: FillEngine, has_lama: bool) -> &'static str {
+        if engine == FillEngine::Lama && !has_lama {
+            return "LaMa (not installed)";
+        }
+        Self::OPTIONS
+            .iter()
+            .find(|(option, _, _)| *option == engine)
+            .map_or("", |(_, _, label)| label)
+    }
+
+    /// What a Remove made with `tool` fills with; with none, as a layer changed to a Remove with
+    /// no retouch tool open, LaMa.
+    pub fn of(&self, tool: Option<Tool>) -> FillEngine {
+        match tool {
+            Some(Tool::Lasso) => self.lasso,
+            Some(Tool::Brush) => self.brush,
+            Some(Tool::Wand) => self.wand,
+            Some(Tool::Heal) => self.heal,
+            Some(Tool::Crop) | None => FillEngine::Lama,
+        }
+    }
+
+    /// Makes `tool`'s Removes fill with `engine`. The crop tool makes none.
+    pub fn set(&mut self, tool: Tool, engine: FillEngine) {
+        match tool {
+            Tool::Lasso => self.lasso = engine,
+            Tool::Brush => self.brush = engine,
+            Tool::Wand => self.wand = engine,
+            Tool::Heal => self.heal = engine,
+            Tool::Crop => {}
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FillWith {
+    /// Each tool's as the file has it, or its default where it has none or one this version
+    /// can't read, as a fill a later version added: that tool's starts over rather than all.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let mut fill_with = Self::default();
+        let tools = [
+            ("lasso", &mut fill_with.lasso),
+            ("brush", &mut fill_with.brush),
+            ("wand", &mut fill_with.wand),
+            ("heal", &mut fill_with.heal),
+        ];
+        for (tool, engine) in tools {
+            if let Some(read) = value
+                .get(tool)
+                .and_then(|kept| FillEngine::deserialize(kept).ok())
+            {
+                *engine = read;
+            }
+        }
+        Ok(fill_with)
+    }
+}
+
 /// A look the user saved: the grades of the edit it was saved from, which it applies in turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedLook {
@@ -346,6 +435,8 @@ pub struct Settings {
     pub save_jpeg_folder: String,
     /// The aspect ratio the crop tool keeps, as it was last picked.
     pub crop_aspect: Aspect,
+    /// What each retouch tool's Remove fills with.
+    pub fill_with: FillWith,
     pub move_by_format: MoveSettings,
     /// The looks the user saved, My looks, in the order they were saved.
     #[serde(deserialize_with = "looks_that_read")]
@@ -375,6 +466,7 @@ impl Default for Settings {
             looks_strip: true,
             save_jpeg_folder: String::new(),
             crop_aspect: Aspect::default(),
+            fill_with: FillWith::default(),
             move_by_format: MoveSettings::default(),
             my_looks: Vec::new(),
             last_look_id: 0,
@@ -441,13 +533,15 @@ pub fn settings_file() -> Option<PathBuf> {
 }
 
 /// The keys of the settings file that are merged by rules of their own: My looks by their ids,
-/// the id the last look was given as the larger, and Move by Format's folders by format. Every
-/// other key is a setting, which takes a window's value where the window changed it.
+/// the id the last look was given as the larger, Move by Format's folders by format, and what each
+/// tool fills with by tool. Every other key is a setting, which takes a window's value where the
+/// window changed it.
 const MY_LOOKS: &str = "my_looks";
 const LOOK_ID: &str = "id";
 const LAST_LOOK_ID: &str = "last_look_id";
 const MOVE_BY_FORMAT: &str = "move_by_format";
 const DESTINATIONS: &str = "destinations";
+const FILL_WITH: &str = "fill_with";
 
 /// The settings file, which every window of the app open shares: each writes what it changed
 /// since it last read or wrote the file, over what the file holds, which the others may have
@@ -570,8 +664,8 @@ fn write_settings(path: &Path, text: &str) -> Result<()> {
 /// or written them as `base`, while the file holds `saved`, as other windows may have written it
 /// since: each setting the window changed takes its value, and every other keeps the file's,
 /// settings this version doesn't know or can't read among them, or where the file has none, takes
-/// the window's. My looks go by their ids, Move by Format's folders by format, and the id the last
-/// look was given is the larger.
+/// the window's. My looks go by their ids, Move by Format's folders by format, what each tool fills
+/// with by tool, and the id the last look was given is the larger.
 fn merged(
     mut saved: Map<String, Value>,
     base: &Settings,
@@ -591,10 +685,16 @@ fn merged(
         base.remove(MOVE_BY_FORMAT),
         mine.remove(MOVE_BY_FORMAT),
     );
+    let fill_with = keys_merged(
+        object(saved.remove(FILL_WITH)),
+        &object(base.remove(FILL_WITH)),
+        object(mine.remove(FILL_WITH)),
+    );
     let mut written = keys_merged(saved, &base, mine);
     written.insert(MY_LOOKS.to_owned(), looks);
     written.insert(LAST_LOOK_ID.to_owned(), Value::from(last_look_id));
     written.insert(MOVE_BY_FORMAT.to_owned(), moves);
+    written.insert(FILL_WITH.to_owned(), Value::Object(fill_with));
     Ok(written)
 }
 
@@ -854,6 +954,12 @@ mod tests {
             looks_strip: false,
             save_jpeg_folder: "Edits".to_owned(),
             crop_aspect: Aspect::ThreeByTwo,
+            fill_with: FillWith {
+                lasso: FillEngine::BuiltIn,
+                brush: FillEngine::Lama,
+                wand: FillEngine::BuiltIn,
+                heal: FillEngine::Lama,
+            },
             move_by_format: MoveSettings {
                 destinations: BTreeMap::from([
                     ("arw".to_owned(), "RAW".to_owned()),
@@ -1105,7 +1211,7 @@ mod tests {
     fn the_keys_merged_by_rules_of_their_own_are_the_settings() {
         let saved = keys(&customized());
 
-        for key in [MY_LOOKS, LAST_LOOK_ID, MOVE_BY_FORMAT] {
+        for key in [MY_LOOKS, LAST_LOOK_ID, MOVE_BY_FORMAT, FILL_WITH] {
             assert!(saved.contains_key(key), "{key}");
         }
         assert!(saved[MOVE_BY_FORMAT].get(DESTINATIONS).is_some());
@@ -1196,6 +1302,7 @@ mod tests {
                 "looks_strip": "folded",
                 "crop_aspect": "65:24",
                 "move_by_format": { "on_conflict": "ask" },
+                "fill_with": { "lasso": "migan", "heal": "lama" },
                 "tree_width": 320,
                 "my_looks": [{ "id": 2, "name": "Teal", "grades": [] }]
             }"#,
@@ -1211,6 +1318,10 @@ mod tests {
         assert!(settings.looks_strip);
         assert_eq!(settings.crop_aspect, Aspect::Free);
         assert_eq!(settings.move_by_format, MoveSettings::default());
+        // A tool's fill too, alone.
+        assert_eq!(settings.fill_with.lasso, FillEngine::Lama);
+        assert_eq!(settings.fill_with.heal, FillEngine::Lama);
+        assert_eq!(settings.fill_with.brush, FillEngine::Lama);
         // The others stay as the file has them.
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert!(settings.show_hidden);
@@ -1360,6 +1471,54 @@ mod tests {
     }
 
     #[test]
+    fn stores_what_each_tool_fills_with_lama_but_for_heal_at_first() {
+        let fill_with = FillWith::default();
+        let tools = [Tool::Lasso, Tool::Brush, Tool::Wand, Tool::Heal].map(Some);
+        assert_eq!(
+            tools.map(|tool| fill_with.of(tool)),
+            [
+                FillEngine::Lama,
+                FillEngine::Lama,
+                FillEngine::Lama,
+                FillEngine::BuiltIn
+            ]
+        );
+        // Without a tool, as for a layer changed to a Remove, LaMa.
+        assert_eq!(fill_with.of(None), FillEngine::Lama);
+        assert_eq!(fill_with.of(Some(Tool::Crop)), FillEngine::Lama);
+        let mut changed = fill_with;
+        changed.set(Tool::Wand, FillEngine::BuiltIn);
+        changed.set(Tool::Crop, FillEngine::BuiltIn);
+        assert_eq!(changed.of(Some(Tool::Wand)), FillEngine::BuiltIn);
+        assert_eq!(changed.of(Some(Tool::Lasso)), FillEngine::Lama);
+
+        let text = serde_json::to_string(&customized()).unwrap();
+        assert!(
+            text.contains(
+                r#""fill_with":{"lasso":"built_in","brush":"lama","wand":"built_in","heal":"lama"}"#
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_each_tool_fills_with_goes_by_tool() {
+        let fill_with = |change: fn(&mut FillWith)| {
+            let mut settings = Settings::default();
+            change(&mut settings.fill_with);
+            settings
+        };
+        // Another window made the Lasso fill with the fill built in; this one, Heal with LaMa.
+        let saved = fill_with(|fill_with| fill_with.lasso = FillEngine::BuiltIn);
+        let mine = fill_with(|fill_with| fill_with.heal = FillEngine::Lama);
+
+        let merged = merge(&saved, &Settings::default(), &mine);
+
+        assert_eq!(merged.fill_with.lasso, FillEngine::BuiltIn);
+        assert_eq!(merged.fill_with.heal, FillEngine::Lama);
+    }
+
+    #[test]
     fn keeps_sizes_from_the_file_in_range() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
@@ -1455,6 +1614,9 @@ mod tests {
         }
         assert_eq!(stored(Accent::BLUE), "#4d78cc");
         for (choice, key, _) in StartFolder::OPTIONS {
+            assert_eq!(stored(choice), key);
+        }
+        for (choice, key, _) in FillWith::OPTIONS {
             assert_eq!(stored(choice), key);
         }
     }

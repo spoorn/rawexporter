@@ -1,7 +1,8 @@
 //! What the app asks of Windows besides its window: the Recycle Bin, the clipboard's files, with
 //! a picture of one, Explorer's own windows, the apps that open files, dragging files out of the
-//! window, and pinning the app to the taskbar. The app's are the system's. Tests have their own,
-//! which touch nothing outside the test and remember what they were asked.
+//! window, and pinning the app to the taskbar; and the fills Removes are made with, LaMa's model
+//! among them. The app's are the system's. Tests have their own, which touch nothing outside the
+//! test and remember what they were asked.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -184,10 +185,12 @@ pub struct System {
     pub shell: Arc<dyn Shell>,
     pub drag: Arc<dyn Drag>,
     pub taskbar: Arc<dyn Taskbar>,
+    /// The fills Removes are made with: the fill built in, and LaMa from its model.
+    pub engines: Arc<Engines>,
 }
 
 impl System {
-    /// The system's own.
+    /// The system's own, with LaMa's model where [`lama_model`] says.
     pub fn real() -> Self {
         Self {
             bin: Arc::new(SystemBin),
@@ -195,8 +198,38 @@ impl System {
             shell: Arc::new(SystemShell),
             drag: Arc::new(SystemDrag),
             taskbar: Arc::new(SystemTaskbar),
+            engines: Arc::new(Engines::with_lama_file(lama_model())),
         }
     }
+}
+
+/// The folder LaMa's model is in, and its file there.
+const MODELS: &str = "models";
+const LAMA_MODEL: &str = "lama_fp16.onnx";
+
+/// Where LaMa's model is: `models\lama_fp16.onnx` beside the executable, as the installer puts it;
+/// or for a build run from the repository's `target` folder, as `just dev` and `just release`
+/// run, the repository's `models`, where `just models` puts it. Where neither has it, beside the
+/// executable, which says where it isn't.
+pub fn lama_model() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let beside = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|folder| folder.join(MODELS).join(LAMA_MODEL));
+    if let Some(beside) = beside.as_ref().filter(|path| path.is_file()) {
+        return beside.clone();
+    }
+    // `crates/app`'s folder, two up from which is the repository.
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent);
+    if let (Some(repository), Some(exe)) = (repository, &exe)
+        && exe.starts_with(repository.join("target"))
+    {
+        return repository.join(MODELS).join(LAMA_MODEL);
+    }
+    beside.unwrap_or_else(|| Path::new(MODELS).join(LAMA_MODEL))
 }
 
 #[cfg(test)]
@@ -205,6 +238,7 @@ pub mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use imangoe_core::dragdrop::DragEnd;
+    use imangoe_core::retouch::fill::Inpaint;
 
     use super::*;
 
@@ -524,6 +558,55 @@ pub mod tests {
             Ok(Box::pin(std::future::ready(
                 answer.map_err(anyhow::Error::msg),
             )))
+        }
+    }
+
+    /// LaMa for tests: a model that fills its hole with the mean color of the rest of the
+    /// picture it's given, counting how often it's asked, so a Remove of a square from one color
+    /// leaves that color, as LaMa's would.
+    #[derive(Default)]
+    pub struct TestLama {
+        asked: AtomicU32,
+    }
+
+    impl TestLama {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        /// The fills a test's browser makes Removes with: the fill built in, and LaMa as this.
+        pub fn engines(self: &Arc<Self>) -> Arc<Engines> {
+            Arc::new(Engines::with_lama(self.clone()))
+        }
+
+        /// How many holes it was asked to fill.
+        pub fn asked(&self) -> u32 {
+            self.asked.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Inpaint for TestLama {
+        fn inpaint(&self, image: Vec<f32>, hole: Vec<f32>) -> Result<Vec<f32>> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            let plane = hole.len();
+            let known: Vec<usize> = (0..plane).filter(|&at| hole[at] < 0.5).collect();
+            let mean = |channel: usize| {
+                let sum: f64 = known
+                    .iter()
+                    .map(|&at| f64::from(image[channel * plane + at]))
+                    .sum();
+                (sum / known.len().max(1) as f64 * 255.0) as f32
+            };
+            let means = [mean(0), mean(1), mean(2)];
+            Ok((0..image.len())
+                .map(|at| {
+                    if hole[at % plane] > 0.5 {
+                        means[at / plane]
+                    } else {
+                        image[at] * 255.0
+                    }
+                })
+                .collect())
         }
     }
 }

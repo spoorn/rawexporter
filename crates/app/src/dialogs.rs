@@ -14,8 +14,11 @@ use gpui_kit::{
 };
 
 use crate::commands::{SELECTION_HINTS, commands};
-use crate::settings::{Accent, AppSettings, DarkTheme, StartFolder, ThemeChoice, from_key, key_of};
+use crate::settings::{
+    Accent, AppSettings, DarkTheme, FillWith, StartFolder, ThemeChoice, from_key, key_of,
+};
 use crate::themes;
+use crate::viewer::{self, Tool};
 
 /// Opens the Settings dialog. Changes apply and are saved as they're made, but for an accent
 /// dragged in the color picker, saved once the picker closes. Gives the picker, for tests.
@@ -112,16 +115,79 @@ fn settings_view(picker: &Entity<ColorPickerState>, cx: &App) -> SettingsView {
     )
     .description("The folder the app opens when it starts.");
 
-    SettingsView::new("settings").sidebar_width(px(160.)).page(
-        SettingPage::new("General").groups([
-            SettingGroup::new()
-                .title("Appearance")
-                .items([theme, dark_theme, accent]),
-            SettingGroup::new()
-                .title("Browsing")
-                .items([show_hidden, start_in]),
-        ]),
-    )
+    // What each retouch tool's Remove fills with, as the edit panel picks it too.
+    let has_lama = viewer::has_lama(cx);
+    let fill_with = |tool: Tool, title: &'static str, description: &'static str| {
+        let options = FillWith::OPTIONS
+            .iter()
+            .map(|&(engine, key, _)| {
+                let label = FillWith::label(engine, has_lama);
+                (SharedString::from(key), SharedString::from(label))
+            })
+            .collect();
+        SettingItem::new(
+            title,
+            SettingField::dropdown(
+                options,
+                move |cx| {
+                    let engine = AppSettings::get(cx).fill_with.of(Some(tool));
+                    key_of(&FillWith::OPTIONS, engine).into()
+                },
+                move |key, cx| {
+                    if let Some(engine) = from_key(&FillWith::OPTIONS, &key) {
+                        AppSettings::update(cx, |settings| settings.fill_with.set(tool, engine));
+                    }
+                },
+            ),
+        )
+        .description(description)
+    };
+    let fills = [
+        fill_with(
+            Tool::Lasso,
+            "Lasso",
+            "What Remove fills what a lasso selects with.",
+        ),
+        fill_with(
+            Tool::Brush,
+            "Brush",
+            "What Remove fills what the Brush paints over with.",
+        ),
+        fill_with(
+            Tool::Wand,
+            "Wand",
+            "What Remove fills what the Wand picks with.",
+        ),
+        fill_with(
+            Tool::Heal,
+            "Heal",
+            "What Heal fills a spot with. The built-in fill takes it out at once.",
+        ),
+    ];
+
+    SettingsView::new("settings")
+        .sidebar_width(px(160.))
+        .page(
+            SettingPage::new("General").groups([
+                SettingGroup::new()
+                    .title("Appearance")
+                    .items([theme, dark_theme, accent]),
+                SettingGroup::new()
+                    .title("Browsing")
+                    .items([show_hidden, start_in]),
+            ]),
+        )
+        .page(
+            SettingPage::new("Editing").group(
+                SettingGroup::new()
+                    .title("Remove fills with")
+                    .description(
+                        "LaMa, an AI model, makes out what's behind what's taken out, in a second \
+                         or two. The built-in fill copies from what's around it.",
+                    )
+                    .items(fills),
+            ),
+        )
 }
 
 /// The Accent row's color picker, for any color. A color dragged in its sliders the app takes on

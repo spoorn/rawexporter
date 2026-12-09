@@ -271,6 +271,8 @@ impl Browser {
     ) -> Self {
         settings::apply_theme(Some(window), cx);
         let settings = AppSettings::get(cx).clone();
+        // The screen, Save and Copy fill Removes with the system's.
+        crate::viewer::set_engines(system.engines.clone(), cx);
 
         // The folder shows the way it did when the app was last closed.
         let state = cx.new(|_| {
@@ -692,6 +694,13 @@ impl Browser {
                 self.copy_edit(photo.clone(), edit.as_ref().clone(), window, cx);
             }
             ViewerEvent::CancelJob => self.cancel_job(cx),
+            ViewerEvent::FilledWithBuiltIn(why) => file_commands::tell(
+                NotificationType::Warning,
+                "Removed with the built-in fill".to_owned(),
+                Some(why.clone()),
+                window,
+                cx,
+            ),
             ViewerEvent::Undo => self.undo(window, cx),
             ViewerEvent::Redo => self.redo(window, cx),
             ViewerEvent::Close => self.close_viewer(window, cx),
@@ -2047,7 +2056,9 @@ mod tests {
         Accent, AppSettings, DarkTheme, SavedConflict, SavedSort, SortBy, ThemeChoice,
     };
     use crate::system::System;
-    use crate::system::tests::{Dragged, Shown, TestClipboard, TestDrag, TestShell, TestTaskbar};
+    use crate::system::tests::{
+        Dragged, Shown, TestClipboard, TestDrag, TestLama, TestShell, TestTaskbar,
+    };
     use crate::themes;
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
@@ -2111,6 +2122,7 @@ mod tests {
             shell: TestShell::new(),
             drag: TestDrag::new(),
             taskbar: TestTaskbar::new(),
+            engines: TestLama::new().engines(),
         };
         open_window_on(start, cache, system, window_size, cx)
     }
@@ -5409,6 +5421,7 @@ mod tests {
             shell: TestShell::new(),
             drag: TestDrag::new(),
             taskbar: TestTaskbar::new(),
+            engines: TestLama::new().engines(),
         };
         open_launched(launch, None, system, size(px(1000.), px(700.)), cx)
     }
@@ -5627,6 +5640,7 @@ mod tests {
         shell: Arc<TestShell>,
         drag: Arc<TestDrag>,
         taskbar: Arc<TestTaskbar>,
+        lama: Arc<TestLama>,
     }
 
     /// Opens a browser on `start` as [`open`] does, with a Recycle Bin, clipboard, Explorer and
@@ -5651,6 +5665,7 @@ mod tests {
             shell: TestShell::new(),
             drag: TestDrag::new(),
             taskbar: TestTaskbar::new(),
+            lama: TestLama::new(),
         };
         let system = System {
             bin: doubles.bin.clone(),
@@ -5658,6 +5673,7 @@ mod tests {
             shell: doubles.shell.clone(),
             drag: doubles.drag.clone(),
             taskbar: doubles.taskbar.clone(),
+            engines: doubles.lama.engines(),
         };
         (doubles, system)
     }
@@ -6475,6 +6491,7 @@ mod tests {
             shell: TestShell::new(),
             drag: TestDrag::new(),
             taskbar: TestTaskbar::new(),
+            engines: TestLama::new().engines(),
         };
         cx.update(|cx| AppSettings::update(cx, |settings| settings.side_by_side = true));
         let (window, _) = open_window_on(dir.path(), None, system, size(px(1000.), px(700.)), cx);
@@ -10774,6 +10791,258 @@ mod tests {
             retouch::Shape::Stroke { points, .. } if points.len() == 1
         ));
         assert_eq!(menu("Edit", cx)[0], "Undo Remove");
+    }
+
+    /// The kind of the retouch at `at` among the edit's, in turn.
+    fn retouch_kind(at: usize, browser: &Entity<Browser>, cx: &TestAppContext) -> retouch::Kind {
+        adjustments(browser, cx).retouches()[at].kind.clone()
+    }
+
+    /// A Remove from seed 1 filling with `engine`.
+    fn remove_with(engine: retouch::FillEngine) -> retouch::Kind {
+        retouch::Kind::Remove { seed: 1, engine }
+    }
+
+    #[gpui_kit::test]
+    fn the_lasso_removes_with_lama_and_heal_with_the_fill_built_in_at_first(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+
+        // The Lasso's settings say what its Remove fills with.
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert_eq!(says("retouch-fill", window, cx), "Fill with LaMa");
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.32, 0.68), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+        settle(window, cx);
+
+        let filled = drawn(&browser, cx);
+        assert!(!has_red(&filled), "the square is gone");
+        assert!(is_the_grey(middle(&filled)), "{:?}", middle(&filled));
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::Lama)
+        );
+        assert_eq!(doubles.lama.asked(), 1);
+        // Its layer's card says so too.
+        assert_eq!(says(("layer-fill", 1_u64), window, cx), "Fill with LaMa");
+
+        // Heal's is the fill built in.
+        act(window, cx, |window, cx| window.press("j", cx));
+        assert_eq!(says("retouch-fill", window, cx), "Fill with Built-in");
+        let corner = point(photo.left() + px(30.), photo.top() + px(30.));
+        click_at(corner, 1, window, cx);
+        settle(window, cx);
+        assert_eq!(
+            retouch_kind(1, &browser, cx),
+            remove_with(retouch::FillEngine::BuiltIn)
+        );
+        assert_eq!(doubles.lama.asked(), 1, "LaMa filled the lasso's alone");
+
+        // LaMa's model goes as edit mode ends.
+        assert!(cx.update(|cx| viewer::engines(cx).is_loaded()));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| window.press("escape", cx));
+        act(window, cx, |window, cx| window.click("unsaved-discard", cx));
+        assert!(!editing(&browser, cx));
+        assert!(!cx.update(|cx| viewer::engines(cx).is_loaded()));
+    }
+
+    #[gpui_kit::test]
+    fn a_tools_fill_with_menu_picks_its_fill_from_then_on_and_the_settings_keep_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+
+        act(window, cx, |window, cx| {
+            window.click("retouch-fill-with", cx)
+        });
+        assert_eq!(popup(window, cx), ["LaMa", "Built-in"]);
+        choose("Built-in", window, cx);
+
+        assert_eq!(says("retouch-fill", window, cx), "Fill with Built-in");
+        let kept = cx.read(|cx| AppSettings::get(cx).fill_with);
+        assert_eq!(kept.lasso, retouch::FillEngine::BuiltIn);
+        // The others keep their own.
+        assert_eq!(kept.wand, retouch::FillEngine::Lama);
+        act(window, cx, |window, cx| window.press("w", cx));
+        assert_eq!(says("retouch-fill", window, cx), "Fill with LaMa");
+
+        // The Lasso's Remove fills with the fill built in now.
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.32, 0.68), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        settle(window, cx);
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::BuiltIn)
+        );
+        assert!(!has_red(&drawn(&browser, cx)));
+        assert_eq!(doubles.lama.asked(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_remove_given_the_other_fill_is_filled_again_as_a_step_of_its_own(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.32, 0.68), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+        settle(window, cx);
+        assert_eq!(doubles.lama.asked(), 1);
+
+        act(window, cx, |window, cx| {
+            window.click(("layer-fill-with", 1_u64), cx)
+        });
+        assert_eq!(popup(window, cx), ["LaMa", "Built-in"]);
+        choose("Built-in", window, cx);
+        settle(window, cx);
+
+        assert_eq!(
+            says(("layer-fill", 1_u64), window, cx),
+            "Fill with Built-in"
+        );
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::BuiltIn)
+        );
+        assert_eq!(menu("Edit", cx)[0], "Undo Fill with Built-in");
+        assert!(!has_red(&drawn(&browser, cx)));
+        // The tool keeps its own.
+        let kept = cx.read(|cx| AppSettings::get(cx).fill_with);
+        assert_eq!(kept.lasso, retouch::FillEngine::Lama);
+
+        // Undone, LaMa's fill, kept, shows again: LaMa isn't asked again.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        settle(window, cx);
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::Lama)
+        );
+        assert!(!has_red(&drawn(&browser, cx)));
+        assert_eq!(doubles.lama.asked(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_layer_changed_to_a_remove_fills_as_the_tool_open_says_or_with_lama(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        cx.update(|cx| {
+            AppSettings::update(cx, |settings| {
+                settings.fill_with.brush = retouch::FillEngine::BuiltIn;
+            });
+        });
+        act(window, cx, |window, cx| window.press("b", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.4, 0.6), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-blur", cx));
+
+        // With the Brush open, as it fills.
+        act(window, cx, |window, cx| {
+            window.click(("layer-change", 1_u64), cx)
+        });
+        choose("Remove", window, cx);
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::BuiltIn)
+        );
+
+        // With no tool open, with LaMa. Closing the tool let go of the layer: a click picks it.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        act(window, cx, |window, cx| window.press("b", cx));
+        act(window, cx, |window, cx| {
+            window.click(("layer-row", 1_u64), cx)
+        });
+        act(window, cx, |window, cx| {
+            window.click(("layer-change", 1_u64), cx)
+        });
+        choose("Remove", window, cx);
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::Lama)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn without_lamas_model_its_menus_say_so_and_its_removes_take_the_fill_built_in(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        init(cx);
+        let (_, mut system) = doubled();
+        let missing = dir.path().join("models").join("lama_fp16.onnx");
+        system.engines = Arc::new(retouch::Engines::with_lama_file(missing));
+        let window_size = size(px(1000.), px(700.));
+        let (window, browser) = open_window_on(dir.path(), None, system, window_size, cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+
+        assert_eq!(
+            says("retouch-fill", window, cx),
+            "Fill with LaMa (not installed)"
+        );
+        act(window, cx, |window, cx| {
+            window.click("retouch-fill-with", cx)
+        });
+        assert_eq!(popup(window, cx), ["LaMa (not installed)", "Built-in"]);
+        choose("LaMa (not installed)", window, cx);
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.32, 0.68), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+        settle(window, cx);
+
+        // Filled with the fill built in all the same, which a notification says.
+        assert!(!has_red(&drawn(&browser, cx)), "the square is gone");
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            remove_with(retouch::FillEngine::Lama)
+        );
+        let notice = says("file-notice", window, cx);
+        assert!(
+            notice.starts_with("Removed with the built-in fill: LaMa's model isn't installed"),
+            "{notice}"
+        );
+
+        // Once: another Remove says nothing more. Cleared, the notification goes as it fades.
+        act(window, cx, |window, cx| window.clear_notifications(cx));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        settle(window, cx);
+        assert!(!shows("file-notice", window, cx));
+        draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+        settle(window, cx);
+        assert_eq!(adjustments(&browser, cx).retouches().len(), 2);
+        let shown = cx
+            .update_window(window, |_, window, cx| window.notifications(cx).len())
+            .unwrap();
+        assert_eq!(shown, 0);
     }
 
     /// The shapes the retouch tools have selected, each added or taken away, in turn.

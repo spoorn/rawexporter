@@ -60,11 +60,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Axis, BorderStyle, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase,
-    Div, Empty, Entity, EventEmitter, FocusHandle, FontWeight, Global, HitboxBehavior, Hsla,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels,
-    Point, RenderImage, Rgba, SharedString, Subscription, TestSupportExt as _, WeakEntity, Window,
-    canvas, div, fill, hsla, img, linear_color_stop, linear_gradient, point, px, quad, relative,
-    size,
+    Div, ElementId, Empty, Entity, EventEmitter, FocusHandle, FontWeight, Global, HitboxBehavior,
+    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder,
+    Pixels, Point, RenderImage, Rgba, SharedString, Subscription, TestSupportExt as _, WeakEntity,
+    Window, canvas, div, fill, hsla, img, linear_color_stop, linear_gradient, point, px, quad,
+    relative, size,
 };
 use image::{Frame, ImageBuffer};
 use imangoe_core::geometry::{Geometry, gather};
@@ -85,7 +85,7 @@ use super::my_looks;
 use super::tools::RAIL_WIDTH;
 use crate::commands;
 use crate::name_dialog::{self, Request, Rules};
-use crate::settings::{AppSettings, DEFAULT_EDIT_PANEL_WIDTH, EDIT_PANEL_WIDTHS};
+use crate::settings::{AppSettings, DEFAULT_EDIT_PANEL_WIDTH, EDIT_PANEL_WIDTHS, FillWith};
 
 /// From this width of the panel up, in logical pixels, a slider is on one line with its name and
 /// value; narrower, they're above it.
@@ -252,14 +252,14 @@ struct LayerThumbnail {
 }
 
 /// The effects a layer can have, each as it starts, with its name, in the order the menus offer
-/// them.
+/// them. A Remove given to a layer fills as the retouch tool open says, or with LaMa.
 fn effects() -> [(&'static str, Kind); 4] {
     [
         (
             "Remove",
             Kind::Remove {
                 seed: 1,
-                engine: FillEngine::BuiltIn,
+                engine: FillEngine::Lama,
             },
         ),
         ("Blur", Kind::Blur { amount: BLUR_START }),
@@ -702,6 +702,34 @@ impl EditPanel {
         window.focus(&self.photo_keys, cx);
     }
 
+    /// Makes Removes made with `tool` fill with `engine` from now on, as the settings keep it.
+    fn pick_tool_fill(
+        &mut self,
+        tool: Tool,
+        engine: FillEngine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        AppSettings::update(cx, |settings| settings.fill_with.set(tool, engine));
+        self.keys_to_photo(window, cx);
+        cx.notify();
+    }
+
+    /// Makes the Remove numbered `id` fill with `engine`, which fills it again: a step of the
+    /// edit's own.
+    fn set_fill_engine(
+        &mut self,
+        id: u64,
+        engine: FillEngine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keys_to_photo(window, cx);
+        if self.state.set_fill_engine(id, engine) {
+            self.edited(window, cx);
+        }
+    }
+
     /// Fills the Remove numbered `id` again, from another seed, a step of the edit's own.
     fn refill(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.keys_to_photo(window, cx);
@@ -885,9 +913,16 @@ impl EditPanel {
     }
 
     /// Gives the layer of the retouch numbered `id` the effect `kind`, keeping its area: a step
-    /// of the edit's own.
+    /// of the edit's own. A Remove fills as the retouch tool open says, or with LaMa.
     fn change_kind(&mut self, id: u64, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.keys_to_photo(window, cx);
+        let kind = match kind {
+            Kind::Remove { seed, .. } => Kind::Remove {
+                seed,
+                engine: AppSettings::get(cx).fill_with.of(self.state.retouch_tool()),
+            },
+            kind => kind,
+        };
         if self.state.change_kind(id, kind) {
             self.edited(window, cx);
         }
@@ -1889,8 +1924,8 @@ impl EditPanel {
     }
 
     /// The retouch tool's settings, while one is open, at the top of what scrolls: its name and
-    /// what it does, the brush's Size or the Wand's Tolerance and Contiguous, and the Feather of
-    /// the next layer it makes.
+    /// what it does, the brush's Size or the Wand's Tolerance and Contiguous, what its Remove
+    /// fills with, as the settings keep it, and the Feather of the next layer it makes.
     fn render_retouch(&self, tool: Tool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let hint = match tool {
@@ -1939,6 +1974,7 @@ impl EditPanel {
                 block.child(self.render_retouch_slider(RetouchSlider::Brush, cx))
             })
             .children(wand)
+            .child(self.render_tool_fill(tool, cx))
             .child(
                 div()
                     .text_xs()
@@ -1946,6 +1982,30 @@ impl EditPanel {
                     .child("For the next layer"),
             )
             .child(self.render_retouch_slider(RetouchSlider::Feather, cx))
+    }
+
+    /// What `tool`'s Remove fills with, as the settings keep it, which its menu changes.
+    fn render_tool_fill(&self, tool: Tool, cx: &Context<Self>) -> impl IntoElement {
+        let engine = AppSettings::get(cx).fill_with.of(Some(tool));
+        let panel = cx.weak_entity();
+        let pick: Pick = Rc::new(move |engine, window, cx| {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.pick_tool_fill(tool, engine, window, cx);
+            });
+        });
+        let tooltip = if tool == Tool::Heal {
+            "What a spot healed is filled with"
+        } else {
+            "What Remove fills the selection with"
+        };
+        fill_row(
+            "retouch-fill",
+            "retouch-fill-with",
+            engine,
+            tooltip,
+            pick,
+            cx,
+        )
     }
 
     /// The Layers section, while the edit has layers or a retouch tool is open: its header,
@@ -2261,18 +2321,40 @@ impl EditPanel {
                         .map(|control| self.render_adjust_slider(control, cx)),
                 )
                 .into_any_element(),
-            Kind::Remove { .. } => h_flex()
-                .child(
-                    Button::new("retouch-refill")
-                        .label("Fill again")
-                        .outline()
-                        .xsmall()
-                        .tooltip("Fill it from around it another way")
-                        .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
-                            panel.refill(id, window, cx);
-                        })),
-                )
-                .into_any_element(),
+            Kind::Remove { engine, .. } => {
+                let panel = cx.weak_entity();
+                let pick: Pick = Rc::new(move |engine, window, cx| {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.set_fill_engine(id, engine, window, cx);
+                    });
+                });
+                let tooltip = "What it's filled with: another fills it again";
+                // Fill again goes under it where the card has no room beside it, as for LaMa
+                // not installed in a narrow panel.
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_1()
+                    .child(fill_row(
+                        ("layer-fill", id),
+                        ("layer-fill-with", id),
+                        engine,
+                        tooltip,
+                        pick,
+                        cx,
+                    ))
+                    .child(
+                        Button::new("retouch-refill")
+                            .label("Fill again")
+                            .outline()
+                            .xsmall()
+                            .tooltip("Fill it from around it another way")
+                            .on_click(cx.listener(move |panel, _: &ClickEvent, window, cx| {
+                                panel.refill(id, window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            }
         };
         let duplicate = Button::new(("layer-duplicate", id))
             .label("Duplicate")
@@ -3332,6 +3414,55 @@ fn layer_menu(
     .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
         let _ = delete.update(cx, |panel, cx| panel.remove_retouch(id, window, cx));
     }))
+}
+
+/// What's done with a fill picked from a Fill with menu.
+type Pick = Rc<dyn Fn(FillEngine, &mut Window, &mut App)>;
+
+/// What Remove fills with, as a row: "Fill with", then a button naming the fill `engine`, LaMa
+/// saying so where its model isn't installed, whose menu offers each fill, `engine` checked, and
+/// gives the one picked to `pick`. `id` is the row's, which says what it fills with, and `button`
+/// the button's.
+fn fill_row(
+    id: impl Into<ElementId>,
+    button: impl Into<ElementId>,
+    engine: FillEngine,
+    tooltip: &'static str,
+    pick: Pick,
+    cx: &App,
+) -> impl IntoElement {
+    let has_lama = super::has_lama(cx);
+    let label = FillWith::label(engine, has_lama);
+    h_flex()
+        .id(id)
+        .test_support()
+        .aria_label(SharedString::from(format!("Fill with {label}")))
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Fill with"),
+        )
+        .child(
+            Button::new(button)
+                .label(format!("{label} ▾"))
+                .outline()
+                .xsmall()
+                .tooltip(tooltip)
+                .dropdown_menu(move |menu, _, _| {
+                    FillWith::OPTIONS
+                        .into_iter()
+                        .fold(menu, |menu, (each, _, _)| {
+                            let pick = pick.clone();
+                            menu.item(
+                                PopupMenuItem::new(FillWith::label(each, has_lama))
+                                    .checked(each == engine)
+                                    .on_click(move |_, window, cx| pick(each, window, cx)),
+                            )
+                        })
+                }),
+        )
 }
 
 /// The effects a layer can be given, the one it has, `kind`, checked: one picked gives it to

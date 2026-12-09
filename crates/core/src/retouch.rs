@@ -889,6 +889,7 @@ pub(crate) mod tests {
             engine: FillEngine::Lama,
         };
         let json = serde_json::to_string(&lama).unwrap();
+        assert!(json.contains(r#""engine":"lama""#), "{json}");
         assert_eq!(serde_json::from_str::<Kind>(&json).unwrap(), lama);
         // Each fill's patches are kept apart.
         let remove = |engine| Retouch {

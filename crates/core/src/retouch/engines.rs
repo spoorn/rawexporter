@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use super::fill::{Fill, Image, Inpaint, Lama, LamaModel, Level, Mask, PatchMatch, Rect, Region};
 
-/// Which fill a Remove fills with.
+/// Which fill a Remove fills with, kept as `built_in` or `lama`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FillEngine {
     /// The content-aware fill built in, [`PatchMatch`]: what a Remove that says none fills with,
     /// as those did before there was a choice.

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use imangoe_core::geometry::{Crop, Geometry};
 use imangoe_core::grade::{Band, Edit, Grade, Grain, Pipeline, Stop, Tint, Vignette, looks};
-use imangoe_core::retouch::{Area, Kind, Op, Retouch, Shape};
+use imangoe_core::retouch::{Area, FillEngine, Kind, Op, Retouch, Shape};
 
 /// The most colors a palette has.
 pub const PALETTE_COLORS: usize = 3;
@@ -1081,6 +1081,8 @@ enum Touched {
     Feather,
     /// A Remove was filled again, from another seed.
     FillAgain,
+    /// A Remove was given another fill to fill with.
+    FillWith(FillEngine),
     /// A setting of a local adjustment's Light & Color moved.
     Adjusted(Control),
     /// A layer was hidden, or shown again.
@@ -1152,8 +1154,22 @@ impl Touched {
             (Kind::Pixelate { size: was }, Kind::Pixelate { size: is }) if was != is => {
                 touched.push(Self::PixelateSize);
             }
-            (Kind::Remove { seed: was, .. }, Kind::Remove { seed: is, .. }) if was != is => {
-                touched.push(Self::FillAgain);
+            (
+                Kind::Remove {
+                    seed: was_seed,
+                    engine: was,
+                },
+                Kind::Remove {
+                    seed: is_seed,
+                    engine: is,
+                },
+            ) => {
+                if was != is {
+                    touched.push(Self::FillWith(*is));
+                }
+                if was_seed != is_seed {
+                    touched.push(Self::FillAgain);
+                }
             }
             (Kind::Adjust(was), Kind::Adjust(is)) => {
                 let moved = Control::LIGHT
@@ -1195,6 +1211,10 @@ impl Touched {
             Self::PixelateSize => ("Undo Pixelate Size", "Redo Pixelate Size"),
             Self::Feather => ("Undo Feather", "Redo Feather"),
             Self::FillAgain => ("Undo Fill Again", "Redo Fill Again"),
+            Self::FillWith(FillEngine::Lama) => ("Undo Fill with LaMa", "Redo Fill with LaMa"),
+            Self::FillWith(FillEngine::BuiltIn) => {
+                ("Undo Fill with Built-in", "Redo Fill with Built-in")
+            }
             Self::Hidden(name) => name.pick([
                 ("Undo Hide Remove", "Redo Hide Remove"),
                 ("Undo Hide Blur", "Redo Hide Blur"),
@@ -2577,6 +2597,20 @@ impl EditState {
         light_and_color(grade, control)
     }
 
+    /// Makes the Remove numbered `id` fill with `engine`, which fills it again, as a step of its
+    /// own, as `Undo Fill with LaMa`. Says whether it did: one that fills with it already
+    /// doesn't.
+    pub fn set_fill_engine(&mut self, id: u64, engine: FillEngine) -> bool {
+        let Some(at) = self.layer_at(id) else {
+            return false;
+        };
+        self.change_layer(at, Touched::FillWith(engine), |layer| {
+            if let Kind::Remove { engine: had, .. } = &mut layer.retouch.kind {
+                *had = engine;
+            }
+        })
+    }
+
     /// Fills the Remove numbered `id` again, from another seed, as a step of its own,
     /// `Undo Fill Again`. Says whether it did.
     pub fn refill(&mut self, id: u64) -> bool {
@@ -3778,6 +3812,35 @@ mod tests {
             state.retouch_value(blur, RetouchControl::Amount),
             Some(40.0)
         );
+    }
+
+    #[test]
+    fn a_remove_given_another_fill_is_a_step_of_its_own() {
+        let mut state = EditState::default();
+        let remove = |engine| Kind::Remove { seed: 3, engine };
+        let id = state
+            .add_retouch(remove(FillEngine::Lama), square(0.5, 0.5, 0.6, 0.6))
+            .unwrap();
+        let blur = state
+            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+
+        assert!(state.set_fill_engine(id, FillEngine::BuiltIn));
+        assert_eq!(state.undo_label(), Some("Undo Fill with Built-in"));
+        let kind = |state: &EditState| state.layer(id).unwrap().retouch.kind.clone();
+        assert_eq!(kind(&state), remove(FillEngine::BuiltIn), "its seed kept");
+        assert!(!state.set_fill_engine(id, FillEngine::BuiltIn), "it has it");
+        assert!(
+            !state.set_fill_engine(blur, FillEngine::Lama),
+            "nothing to fill"
+        );
+        assert!(state.set_fill_engine(id, FillEngine::Lama));
+        assert_eq!(state.undo_label(), Some("Undo Fill with LaMa"));
+
+        state.undo();
+        state.undo();
+        assert_eq!(kind(&state), remove(FillEngine::Lama));
+        assert_eq!(state.redo_label(), Some("Redo Fill with Built-in"));
     }
 
     #[test]
