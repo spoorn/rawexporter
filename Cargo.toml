@@ -33,11 +33,20 @@ jpeg-decoder = { version = "0.3.2", default-features = false }
 jpeg-encoder = { version = "=0.6.1", features = ["simd"] }
 # The window's handle, for Windows' drag and drop. GPUI builds the same version.
 raw-window-handle = "0.6.2"
+# rten's thread pool, whose threads ask Windows not to throttle them while LaMa fills. rten and
+# GPUI build the same version.
+rayon = "1.12.0"
 imangoe-core = { path = "crates/core" }
 # Draws the app's icon from its SVG, in `tools/icon`, without text, which the icon has none of.
 # The version GPUI builds, so the two share it: keep them the same when GPUI Kit is upgraded, and
 # run `just icon` after, as the icon's test compares the ICO with what this draws.
 resvg = { version = "0.46.0", default-features = false }
+# Runs LaMa, the AI model a Remove can fill with, in Rust alone: no native library and no script,
+# so the app stays one executable beside the model's file. `onnx_format` alone, as the model is an
+# ONNX file and uses none of Microsoft's own operators. Pinned: an upgrade can change every fill,
+# so upgrade it in a change of its own and run the ignored test of LaMa's example.
+rten = { version = "=0.28.0", default-features = false, features = ["onnx_format"] }
+rten-tensor = "=0.28.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
@@ -54,7 +63,8 @@ winresource = { version = "0.1.34", default-features = false }
 # the HEVC and JPEG decoders, the JPEG encoder, `image`, which resizes, and core, which converts
 # the pixels and runs `image`'s generic code, as that's built where it's called. Unoptimized, a
 # 24 MP photo's fit or Copy as JPEG took 1 to 7 s, and optimized 0.1 to 1.2 s, for a few seconds
-# more to build core. The app's own code stays unoptimized.
+# more to build core. rten's crates run LaMa's arithmetic, a fill's, as the decoders run theirs.
+# The app's own code stays unoptimized.
 [profile.dev.package.hpvcd]
 opt-level = 3
 
@@ -68,6 +78,33 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.imangoe-core]
+opt-level = 3
+
+[profile.dev.package.rten]
+opt-level = 3
+
+[profile.dev.package.rten-base]
+opt-level = 3
+
+[profile.dev.package.rten-gemm]
+opt-level = 3
+
+[profile.dev.package.rten-onnx]
+opt-level = 3
+
+[profile.dev.package.rten-parallel]
+opt-level = 3
+
+[profile.dev.package.rten-shape-inference]
+opt-level = 3
+
+[profile.dev.package.rten-simd]
+opt-level = 3
+
+[profile.dev.package.rten-tensor]
+opt-level = 3
+
+[profile.dev.package.rten-vecmath]
 opt-level = 3
 
 [profile.release]

@@ -34,7 +34,7 @@ use crate::fileops::{self, Written};
 use crate::format::{ImageFormat, open_image};
 use crate::grade::{self, Edit};
 use crate::jpeg::{self, Layout};
-use crate::retouch::Patches;
+use crate::retouch::{Engines, Patches};
 use crate::thumbnail::thumbnail;
 use crate::{heif, metadata};
 
@@ -377,7 +377,8 @@ fn heifs_in(folder: &Path) -> HashMap<String, PathBuf> {
 }
 
 /// Copy as JPEG's file of the photo at `path` as `edit` grades it, to share: its full picture, the
-/// right way up, retouched, a Remove's patch as `patches` keeps it or filled now, then graded, at
+/// right way up, retouched, a Remove's patch as `patches` keeps it or filled now by the fill
+/// `engines` gives for it, then graded, at
 /// quality 95, with the photo's standard EXIF, GPS included, Orientation 1 and the JPEG's size,
 /// when it can be read. It goes in `folder`, made if it's missing, as `DSC00273 edit.jpg`,
 /// numbered while that's taken, through a temp file renamed into place, with the photo's modified
@@ -389,6 +390,7 @@ pub fn edited_jpeg_for(
     edit: &Edit,
     folder: &Path,
     patches: Option<&Patches>,
+    engines: &Engines,
 ) -> Result<PathBuf> {
     let made = (|| -> Result<PathBuf> {
         fs::create_dir_all(folder)
@@ -397,7 +399,7 @@ pub fn edited_jpeg_for(
             // What can't be removed now goes another time.
             let _ = keep_newest(folder, JPEGS_KEPT - 1);
         }
-        let jpeg = grade::edited_jpeg(path, edit, patches)?;
+        let jpeg = grade::edited_jpeg(path, edit, patches, engines)?;
         let output = grade::edit_name_in(folder, path)?;
         let modified = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
@@ -1448,8 +1450,9 @@ mod tests {
             .unwrap();
         let edit = Edit::look(mono.grade.clone());
 
-        let jpeg = edited_jpeg_for(&arw, &edit, &folder, None).unwrap();
-        let again = edited_jpeg_for(&arw, &edit, &folder, None).unwrap();
+        let engines = Engines::default();
+        let jpeg = edited_jpeg_for(&arw, &edit, &folder, None, &engines).unwrap();
+        let again = edited_jpeg_for(&arw, &edit, &folder, None, &engines).unwrap();
 
         assert_eq!(jpeg, folder.join("DSC00273 edit.jpg"));
         assert_eq!(

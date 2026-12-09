@@ -69,7 +69,7 @@ use gpui_kit::{
 use image::{Frame, ImageBuffer};
 use imangoe_core::geometry::{Geometry, gather};
 use imangoe_core::grade::{Band, Curve, Histogram};
-use imangoe_core::retouch::{Area, Kind, Op, Shape};
+use imangoe_core::retouch::{Area, FillEngine, Kind, Op, Shape};
 
 use super::crop::{self, Aspect};
 use super::curves;
@@ -255,7 +255,13 @@ struct LayerThumbnail {
 /// them.
 fn effects() -> [(&'static str, Kind); 4] {
     [
-        ("Remove", Kind::Remove { seed: 1 }),
+        (
+            "Remove",
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
+        ),
         ("Blur", Kind::Blur { amount: BLUR_START }),
         (
             "Pixelate",

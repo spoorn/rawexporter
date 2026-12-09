@@ -26,7 +26,8 @@ use imangoe_core::grade::{
 use imangoe_core::info::{DateTaken, ImageInfo, image_info};
 use imangoe_core::retouch::fill::{self, Fill, Mask, PatchMatch, Rect, Region};
 use imangoe_core::retouch::{
-    Area, Kind, Op, Patches, PhotoKey, Retouch, WAND_MOST, apply, apply_scaled, wand,
+    Area, Engines, FillEngine, Kind, Op, Patches, PhotoKey, Retouch, WAND_MOST, apply,
+    apply_scaled, wand,
 };
 use imangoe_core::thumbnail::{
     FullPixels, Thumbnail, ThumbnailCache, ThumbnailRequest, full_picture, preview, thumbnail,
@@ -488,7 +489,7 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
 
     let output = edit_name_in(dir, path).unwrap();
     timed(path, "Save as JPEG with Blockbuster", || {
-        save_jpeg(path, &edit, &output, None)
+        save_jpeg(path, &edit, &output, None, &Engines::default())
     });
     eprintln!("  {} bytes", fs::metadata(&output).unwrap().len());
     assert_eq!(image::image_dimensions(&output).unwrap(), (width, height));
@@ -501,7 +502,7 @@ fn timed_grading(path: &Path, full: &Thumbnail, dir: &Path) {
     assert_eq!(orientation, Some(1), "{}", output.display());
 
     let unedited = edit_name_in(dir, path).unwrap();
-    save_jpeg(path, &Edit::default(), &unedited, None).unwrap();
+    save_jpeg(path, &Edit::default(), &unedited, None, &Engines::default()).unwrap();
     let photo = thumbnail(path, 256).unwrap();
     let db = psnr(
         &photo,
@@ -1125,6 +1126,7 @@ fn retouch_and_keep(path: &Path, picture: &FullPixels, prefix: &str) {
     let size = picture.dimensions();
     let photo = PhotoKey::of(path).unwrap();
     let patches = Patches::default();
+    let engines = Engines::default();
     let long = size.0.max(size.1);
     let whole = Rect {
         left: 0,
@@ -1147,7 +1149,10 @@ fn retouch_and_keep(path: &Path, picture: &FullPixels, prefix: &str) {
         ),
         (
             "remove",
-            Kind::Remove { seed: FILL_SEED },
+            Kind::Remove {
+                seed: FILL_SEED,
+                engine: FillEngine::BuiltIn,
+            },
             ellipse_lasso(size, (0.5, 0.5), (0.05, 0.07)),
         ),
     ];
@@ -1156,7 +1161,7 @@ fn retouch_and_keep(path: &Path, picture: &FullPixels, prefix: &str) {
         let retouch = [Retouch { id: 1, kind, area }];
         let mut full = picture.clone();
         let started = Instant::now();
-        apply(&mut full, &retouch, Some(&patches), &photo);
+        apply(&mut full, &retouch, Some(&patches), &engines, &photo);
         let at_full = started.elapsed();
         let mut pixels = screen.as_raw().clone();
         let started = Instant::now();

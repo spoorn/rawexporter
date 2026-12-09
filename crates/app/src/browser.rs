@@ -10172,7 +10172,10 @@ mod tests {
     ) {
         let viewer = browser.read(cx).viewer.clone().expect("an open photo");
         viewer.update(cx, |viewer, cx| {
-            let kind = retouch::Kind::Remove { seed: 1 };
+            let kind = retouch::Kind::Remove {
+                seed: 1,
+                engine: retouch::FillEngine::BuiltIn,
+            };
             viewer.change_edit(|state| state.add_retouch(kind, area).is_some(), window, cx);
         });
     }
@@ -10759,7 +10762,13 @@ mod tests {
         assert!(!has_selection(&browser, cx), "Heal selects nothing");
         let retouches = adjustments(&browser, cx).retouches();
         assert_eq!(retouches.len(), 1);
-        assert_eq!(retouches[0].kind, retouch::Kind::Remove { seed: 1 });
+        assert_eq!(
+            retouches[0].kind,
+            retouch::Kind::Remove {
+                seed: 1,
+                engine: retouch::FillEngine::BuiltIn
+            }
+        );
         assert!(matches!(
             &retouches[0].area.shapes[0].1,
             retouch::Shape::Stroke { points, .. } if points.len() == 1

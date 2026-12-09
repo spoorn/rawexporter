@@ -1152,7 +1152,7 @@ impl Touched {
             (Kind::Pixelate { size: was }, Kind::Pixelate { size: is }) if was != is => {
                 touched.push(Self::PixelateSize);
             }
-            (Kind::Remove { seed: was }, Kind::Remove { seed: is }) if was != is => {
+            (Kind::Remove { seed: was, .. }, Kind::Remove { seed: is, .. }) if was != is => {
                 touched.push(Self::FillAgain);
             }
             (Kind::Adjust(was), Kind::Adjust(is)) => {
@@ -2587,7 +2587,7 @@ impl EditState {
             return false;
         }
         self.change_layer(at, Touched::FillAgain, |layer| {
-            if let Kind::Remove { seed } = &mut layer.retouch.kind {
+            if let Kind::Remove { seed, .. } = &mut layer.retouch.kind {
                 *seed = seed.wrapping_add(1);
             }
         })
@@ -2598,6 +2598,7 @@ impl EditState {
 mod tests {
     use imangoe_core::geometry::{Crop, Turn};
     use imangoe_core::grade::GROUPS;
+    use imangoe_core::retouch::FillEngine;
 
     use super::*;
 
@@ -3685,7 +3686,13 @@ mod tests {
     fn each_retouch_added_or_deleted_is_a_step_named_for_it() {
         let mut state = EditState::default();
 
-        let remove = state.add_retouch(Kind::Remove { seed: 1 }, square(0.1, 0.1, 0.2, 0.2));
+        let remove = state.add_retouch(
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
+            square(0.1, 0.1, 0.2, 0.2),
+        );
         let blur = state.add_retouch(blur(), square(0.5, 0.5, 0.7, 0.7));
 
         let (remove, blur) = (remove.unwrap(), blur.unwrap());
@@ -3718,7 +3725,13 @@ mod tests {
             .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
             .unwrap();
         let remove = state
-            .add_retouch(Kind::Remove { seed: 1 }, square(0.5, 0.5, 0.6, 0.6))
+            .add_retouch(
+                Kind::Remove {
+                    seed: 1,
+                    engine: FillEngine::BuiltIn,
+                },
+                square(0.5, 0.5, 0.6, 0.6),
+            )
             .unwrap();
 
         assert!(state.set_retouch(blur, RetouchControl::Amount, 60.4));
@@ -3743,10 +3756,22 @@ mod tests {
 
         assert!(state.refill(remove));
         assert_eq!(state.undo_label(), Some("Undo Fill Again"));
-        assert_eq!(state.retouches()[1].kind, Kind::Remove { seed: 2 });
+        assert_eq!(
+            state.retouches()[1].kind,
+            Kind::Remove {
+                seed: 2,
+                engine: FillEngine::BuiltIn,
+            }
+        );
         assert!(!state.refill(blur), "a blur has nothing to fill");
         state.undo();
-        assert_eq!(state.retouches()[1].kind, Kind::Remove { seed: 1 });
+        assert_eq!(
+            state.retouches()[1].kind,
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            }
+        );
         state.undo();
         state.undo();
         assert_eq!(
@@ -3825,7 +3850,13 @@ mod tests {
             .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
             .unwrap();
         let remove = state
-            .add_retouch(Kind::Remove { seed: 1 }, square(0.2, 0.2, 0.3, 0.3))
+            .add_retouch(
+                Kind::Remove {
+                    seed: 1,
+                    engine: FillEngine::BuiltIn,
+                },
+                square(0.2, 0.2, 0.3, 0.3),
+            )
             .unwrap();
         let with_blur = chain(&state);
 
@@ -3852,7 +3883,13 @@ mod tests {
             .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
             .unwrap();
         let remove = state
-            .add_retouch(Kind::Remove { seed: 1 }, square(0.5, 0.5, 0.6, 0.6))
+            .add_retouch(
+                Kind::Remove {
+                    seed: 1,
+                    engine: FillEngine::BuiltIn,
+                },
+                square(0.5, 0.5, 0.6, 0.6),
+            )
             .unwrap();
 
         // Named, it goes by its name; with none, by what it does again.
@@ -3903,7 +3940,13 @@ mod tests {
         assert!(!state.rename_layer(blur, "Other"));
         assert!(!state.move_layer(blur, 0));
         assert_eq!(state.duplicate_layer(blur), None);
-        assert!(!state.change_kind(blur, Kind::Remove { seed: 1 }));
+        assert!(!state.change_kind(
+            blur,
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            }
+        ));
         state.cancel_crop();
     }
 
@@ -3946,7 +3989,13 @@ mod tests {
     fn reset_layers_deletes_them_all_as_one_step() {
         let mut state = EditState::default();
         state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
-        state.add_retouch(Kind::Remove { seed: 1 }, square(0.5, 0.5, 0.6, 0.6));
+        state.add_retouch(
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
+            square(0.5, 0.5, 0.6, 0.6),
+        );
         state.set(Control::Exposure, 0.5);
         state.commit();
 
@@ -4077,7 +4126,13 @@ mod tests {
     #[test]
     fn a_retouch_is_listed_with_its_setting() {
         let mut state = EditState::default();
-        state.add_retouch(Kind::Remove { seed: 1 }, square(0.1, 0.1, 0.2, 0.2));
+        state.add_retouch(
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
+            square(0.1, 0.1, 0.2, 0.2),
+        );
         state.add_retouch(blur(), square(0.1, 0.1, 0.2, 0.2));
         state.add_retouch(Kind::Pixelate { size: 20.0 }, square(0.1, 0.1, 0.2, 0.2));
         state.add_retouch(Kind::Adjust(Box::default()), square(0.1, 0.1, 0.2, 0.2));

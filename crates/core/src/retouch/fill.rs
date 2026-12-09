@@ -23,13 +23,17 @@
 //! It comes out the same, byte for byte, on any number of threads: its random numbers come from
 //! the seed it's given, and its work is shared out in bands of rows the picture's size fixes, each
 //! reading what the bands beside it found the round before.
+//!
+//! [`Lama`] fills with an AI model instead, which makes out what's behind what's taken out.
 
 mod blend;
+mod lama;
 mod search;
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub use self::lama::{Inpaint, Lama, LamaModel, SIDE as LAMA_SIDE};
 use self::search::Match;
 pub use super::Rect;
 use crate::parallel;
@@ -373,6 +377,12 @@ pub fn put(picture: &mut FullPixels, window: Rect, region: &Region, filled: &Ima
 
 /// A way of filling a hole.
 pub trait Fill {
+    /// The part of a picture `size` a fill of `mask`'s hole from `seed` takes its sources from,
+    /// which [`Region::of`] makes the region it's given of: the fill built in takes [`window`]'s.
+    fn window(&self, mask: &Mask, size: (u32, u32), _seed: u64) -> Rect {
+        window(mask, size)
+    }
+
     /// `region`'s picture with its hole filled from the rest of it, the same every time for the
     /// same `seed`. `level` is told of each size the hole has been filled at, from the smallest,
     /// and can ask for the picture at that size, as a screen shows the fill sooner. `None` once

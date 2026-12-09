@@ -536,12 +536,14 @@ impl Browser {
         let mut job = Job::new(JobKind::MakingJpegs, 1);
         job.start_on(name_of(&photo));
         let clipboard = self.system.clipboard.clone();
-        let patches = viewer::patches(cx);
+        let (patches, engines) = (viewer::patches(cx), viewer::engines(cx));
         let task = cx.spawn_in(window, async move |browser, cx| {
             let made = {
                 let (clipboard, photo) = (clipboard.clone(), photo.clone());
-                cx.background_spawn(async move { clipboard.edited_jpeg(&photo, &edit, &patches) })
-                    .await
+                cx.background_spawn(async move {
+                    clipboard.edited_jpeg(&photo, &edit, &patches, &engines)
+                })
+                .await
             };
             let cancelled = browser.update(cx, |browser, cx| {
                 browser.job_did_one(cx);
@@ -676,8 +678,8 @@ impl Browser {
         job.start_on(name_of(first));
         let edit = save.edit();
         // A Remove's fill made for the screen is saved as it is, and one still to be made is
-        // made here.
-        let patches = viewer::patches(cx);
+        // made here, with the fills the screen's are made with.
+        let (patches, engines) = (viewer::patches(cx), viewer::engines(cx));
         let (save, folder) = (save.clone(), chosen.folder.clone());
         let task = cx.spawn_in(window, async move |browser, cx| {
             let making = {
@@ -696,10 +698,10 @@ impl Browser {
                             break;
                         }
                         let (photo, output, edit) = (photo.clone(), output.clone(), edit.clone());
-                        let patches = patches.clone();
+                        let (patches, engines) = (patches.clone(), engines.clone());
                         let made = cx
                             .background_spawn(async move {
-                                grade::save_jpeg(&photo, &edit, &output, Some(&patches))?;
+                                grade::save_jpeg(&photo, &edit, &output, Some(&patches), &engines)?;
                                 Ok::<_, anyhow::Error>((undo::made_file(&output), output))
                             })
                             .await;

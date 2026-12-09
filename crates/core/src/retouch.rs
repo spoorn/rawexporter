@@ -12,9 +12,12 @@
 //! full picture, for a JPEG, and [`apply_scaled`] on a picture of it on screen. A Remove's fill
 //! takes a second or more at the full size, so it's made once, as a [`Patch`], and kept in
 //! [`Patches`], by the photo and what the retouches up to it make of it ([`chain`]): [`removed`]
-//! makes one, telling of the sizes it fills on the way, which the screen can show first.
+//! makes one, telling of the sizes it fills on the way, which the screen can show first. A Remove
+//! fills with the content-aware fill built in or with LaMa, an AI model, as its [`FillEngine`]
+//! says, which [`Engines`] gives.
 
 mod blur;
+mod engines;
 pub mod fill;
 mod mask;
 mod patches;
@@ -32,7 +35,8 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-use self::fill::{Fill, PatchMatch};
+pub use self::engines::{Engines, FillEngine, Filler};
+use self::fill::Fill;
 pub use self::mask::Coverage;
 pub use self::patches::{PATCHES_KEPT, Patch, PatchKey, Patches};
 use self::pixels::Target;
@@ -100,9 +104,14 @@ pub struct Retouch {
 /// What a retouch does to its area.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
-    /// What's there taken out and filled from the pixels around it, the same every time for
-    /// `seed`, and differently for another.
-    Remove { seed: u64 },
+    /// What's there taken out and filled from the pixels around it, by `engine`, the same every
+    /// time for `seed`, and differently for another. Without an engine, as written before there
+    /// was a choice, the fill built in.
+    Remove {
+        seed: u64,
+        #[serde(default)]
+        engine: FillEngine,
+    },
     /// Blurred: `amount`, 0 to 100, reaching as far as 2% of the photo's long side.
     Blur { amount: f32 },
     /// Made blocks of one color each, on a grid from the photo's top left: `size`, 0 to 100, makes
@@ -251,9 +260,10 @@ impl Retouch {
     /// Adds what it makes of a photo to `hasher`: its kind and area, not its number.
     fn feed(&self, hasher: &mut impl Hasher) {
         match &self.kind {
-            Kind::Remove { seed } => {
+            Kind::Remove { seed, engine } => {
                 0_u8.hash(hasher);
                 seed.hash(hasher);
+                engine.hash(hasher);
             }
             Kind::Blur { amount } => {
                 1_u8.hash(hasher);
@@ -408,15 +418,18 @@ pub fn block_side(size: f32, long: u32) -> u32 {
 
 /// Makes `retouches` of `picture`, the full picture of `photo`, upright, in turn, each on what
 /// the ones before it made: a Remove's patch as `patches` keeps it, or else filled now, as it
-/// would have been, and kept there; a Blur and a Pixelate as their areas say at the full size. A
-/// Remove filled here takes a second or more, so call it off the UI thread.
+/// would have been, by the fill `engines` gives for it, and kept there; a Blur and a Pixelate as
+/// their areas say at the full size. A Remove filled here takes a second or more, so call it off
+/// the UI thread.
 pub fn apply(
     picture: &mut FullPixels,
     retouches: &[Retouch],
     patches: Option<&Patches>,
+    engines: &Engines,
     photo: &PhotoKey,
 ) {
-    apply_until_cancelled(picture, retouches, patches, photo, &AtomicBool::new(false));
+    let cancel = AtomicBool::new(false);
+    apply_until_cancelled(picture, retouches, patches, engines, photo, &cancel);
 }
 
 /// Makes `retouches` of `picture` as [`apply`] does, stopping once `cancel` is set, as a fill no
@@ -426,6 +439,7 @@ pub fn apply_until_cancelled(
     picture: &mut FullPixels,
     retouches: &[Retouch],
     patches: Option<&Patches>,
+    engines: &Engines,
     photo: &PhotoKey,
     cancel: &AtomicBool,
 ) -> bool {
@@ -437,7 +451,7 @@ pub fn apply_until_cancelled(
             return false;
         }
         match retouch.kind {
-            Kind::Remove { seed } => {
+            Kind::Remove { seed, engine } => {
                 let key = PatchKey {
                     photo: photo.clone(),
                     made,
@@ -448,7 +462,7 @@ pub fn apply_until_cancelled(
                 let patch = match kept {
                     Some(patch) => patch,
                     None => {
-                        let fill = PatchMatch::default();
+                        let fill = engines.fill(engine);
                         let made =
                             removed(picture, &retouch.area, seed, &fill, cancel, &mut |_| {});
                         let Some(patch) = made else {
@@ -538,7 +552,7 @@ pub fn apply_scaled(
 
 /// What a Remove of `area` fills in `picture`, the full picture of a photo, upright, as `fill`
 /// fills it from `seed`: the hole the area leaves, grown by `WIDENING` to take the soft edge of
-/// what's in it, filled from around it. `on_way` is told of each size the hole is filled at on the
+/// what's in it, filled from the part of the picture around it the fill takes. `on_way` is told of each size the hole is filled at on the
 /// way to the full size, and can ask for its patch, to show first. `None` once `cancel` is set, or
 /// when the area covers none of the picture. Fills the hole at the full size, so call it off the
 /// UI thread.
@@ -554,7 +568,7 @@ pub fn removed(
     let long = f64::from(size.0.max(size.1));
     let widening = (WIDENING * long).max(LEAST_WIDENING);
     let hole = area.mask(size.0, size.1)?.hole(widening, size)?;
-    let window = fill::window(&hole, size);
+    let window = fill.window(&hole, size, seed);
     let region = fill::Region::of(picture, window, &hole);
     let filled = fill.fill(&region, seed, cancel, &mut |level| {
         on_way(&OnTheWay {
@@ -598,6 +612,7 @@ impl OnTheWay<'_> {
 pub(crate) mod tests {
     use image::{Rgba, RgbaImage};
 
+    use super::fill::PatchMatch;
     use super::*;
 
     /// A square lasso from `(left, top)` to `(right, bottom)`, parts of the photo's width and
@@ -706,7 +721,10 @@ pub(crate) mod tests {
         let retouches = [
             Retouch {
                 id: 3,
-                kind: Kind::Remove { seed: 77 },
+                kind: Kind::Remove {
+                    seed: 77,
+                    engine: FillEngine::BuiltIn,
+                },
                 area: Area {
                     shapes: vec![
                         (
@@ -733,7 +751,10 @@ pub(crate) mod tests {
             },
             Retouch {
                 id: 6,
-                kind: Kind::Remove { seed: 2 },
+                kind: Kind::Remove {
+                    seed: 2,
+                    engine: FillEngine::BuiltIn,
+                },
                 area: Area::stroke([[0.4, 0.4], [0.45, 0.42]], 0.003),
             },
             Retouch {
@@ -774,7 +795,10 @@ pub(crate) mod tests {
     fn the_chain_tells_retouches_apart_by_what_they_make() {
         let remove = |seed| Retouch {
             id: 1,
-            kind: Kind::Remove { seed },
+            kind: Kind::Remove {
+                seed,
+                engine: FillEngine::BuiltIn,
+            },
             area: square(0.1, 0.1, 0.2, 0.2),
         };
         let blur = Retouch {
@@ -796,7 +820,10 @@ pub(crate) mod tests {
         // A stroke's width tells it apart too, and a stroke from a lasso through its points.
         let stroke = |radius| Retouch {
             id: 1,
-            kind: Kind::Remove { seed: 1 },
+            kind: Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
             area: Area::stroke([[0.1, 0.1], [0.2, 0.2], [0.1, 0.2]], radius),
         };
         let lasso = Retouch {
@@ -848,22 +875,120 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_remove_says_which_fill_it_takes_the_fill_built_in_if_it_says_none() {
+        let read: Kind = serde_json::from_str(r#"{"Remove":{"seed":4}}"#).unwrap();
+        assert_eq!(
+            read,
+            Kind::Remove {
+                seed: 4,
+                engine: FillEngine::BuiltIn
+            }
+        );
+        let lama = Kind::Remove {
+            seed: 4,
+            engine: FillEngine::Lama,
+        };
+        let json = serde_json::to_string(&lama).unwrap();
+        assert_eq!(serde_json::from_str::<Kind>(&json).unwrap(), lama);
+        // Each fill's patches are kept apart.
+        let remove = |engine| Retouch {
+            id: 1,
+            kind: Kind::Remove { seed: 4, engine },
+            area: square(0.1, 0.1, 0.2, 0.2),
+        };
+        assert_ne!(
+            chain(&[remove(FillEngine::BuiltIn)]),
+            chain(&[remove(FillEngine::Lama)])
+        );
+    }
+
+    /// A model that fills its hole with the mean color of the rest of its picture.
+    struct Mean;
+
+    impl fill::Inpaint for Mean {
+        fn inpaint(&self, image: Vec<f32>, hole: Vec<f32>) -> Result<Vec<f32>> {
+            let plane = hole.len();
+            let known: Vec<usize> = (0..plane).filter(|&at| hole[at] < 0.5).collect();
+            let means: Vec<f32> = (0..3)
+                .map(|channel| {
+                    let sum: f64 = known
+                        .iter()
+                        .map(|&at| f64::from(image[channel * plane + at]))
+                        .sum();
+                    (sum / known.len().max(1) as f64 * 255.0) as f32
+                })
+                .collect();
+            Ok((0..3 * plane)
+                .map(|at| {
+                    if hole[at % plane] > 0.5 {
+                        means[at / plane]
+                    } else {
+                        image[at] * 255.0
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_remove_by_lama_fills_with_its_model_and_keeps_its_patch_apart() {
+        let original = grey_with_red(100, 80, (40, 30, 60, 50));
+        let remove = |engine| Retouch {
+            id: 1,
+            kind: Kind::Remove { seed: 1, engine },
+            area: square(0.38, 0.35, 0.62, 0.65),
+        };
+        let patches = Patches::default();
+        let key = photo("grey.png");
+        let engines = Engines::with_lama(Arc::new(Mean));
+
+        let mut picture = original;
+        apply(
+            &mut picture,
+            &[remove(FillEngine::Lama)],
+            Some(&patches),
+            &engines,
+            &key,
+        );
+
+        let FullPixels::Rgba8(made) = &picture else {
+            unreachable!()
+        };
+        assert!(made.pixels().all(|pixel| pixel.0 == [128, 128, 128, 255]));
+        assert!(engines.is_loaded());
+        let kept = |engine| {
+            let made = chain(&[remove(engine)])[0];
+            let key = PatchKey {
+                photo: key.clone(),
+                made,
+            };
+            patches.full(&key).is_some()
+        };
+        assert!(kept(FillEngine::Lama) && !kept(FillEngine::BuiltIn));
+    }
+
+    #[test]
     fn removing_a_square_from_grey_leaves_grey_the_same_each_time() {
         let red = (40, 30, 60, 50);
         let original = grey_with_red(100, 80, red);
         let remove = Retouch {
             id: 1,
-            kind: Kind::Remove { seed: 5 },
+            kind: Kind::Remove {
+                seed: 5,
+                engine: FillEngine::BuiltIn,
+            },
             area: square(0.38, 0.35, 0.62, 0.65),
         };
         let patches = Patches::default();
         let key = photo("grey.png");
 
+        let engines = Engines::default();
         let mut picture = original.clone();
         apply(
             &mut picture,
             std::slice::from_ref(&remove),
             Some(&patches),
+            &engines,
             &key,
         );
 
@@ -877,10 +1002,17 @@ pub(crate) mod tests {
             &mut again,
             std::slice::from_ref(&remove),
             Some(&patches),
+            &engines,
             &key,
         );
         let mut anew = original;
-        apply(&mut anew, std::slice::from_ref(&remove), None, &key);
+        apply(
+            &mut anew,
+            std::slice::from_ref(&remove),
+            None,
+            &engines,
+            &key,
+        );
         let bytes = |picture: &FullPixels| match picture {
             FullPixels::Rgba8(image) => image.as_raw().clone(),
             _ => unreachable!(),
@@ -907,7 +1039,10 @@ pub(crate) mod tests {
             },
             Retouch {
                 id: 2,
-                kind: Kind::Remove { seed: 5 },
+                kind: Kind::Remove {
+                    seed: 5,
+                    engine: FillEngine::BuiltIn,
+                },
                 area: square(0.38, 0.35, 0.62, 0.65),
             },
         ];
@@ -915,8 +1050,16 @@ pub(crate) mod tests {
         let key = photo("grey.png");
         let cancel = AtomicBool::new(true);
 
+        let engines = Engines::default();
         let mut picture = original.clone();
-        let made = apply_until_cancelled(&mut picture, &retouches, Some(&patches), &key, &cancel);
+        let made = apply_until_cancelled(
+            &mut picture,
+            &retouches,
+            Some(&patches),
+            &engines,
+            &key,
+            &cancel,
+        );
 
         assert!(!made);
         let bytes = |picture: &FullPixels| match picture {
@@ -931,6 +1074,7 @@ pub(crate) mod tests {
             &mut picture,
             &retouches,
             Some(&patches),
+            &engines,
             &key,
             &cancel
         ));
@@ -942,7 +1086,10 @@ pub(crate) mod tests {
         let original = grey_with_red(400, 300, (180, 130, 220, 170));
         let remove = Retouch {
             id: 1,
-            kind: Kind::Remove { seed: 5 },
+            kind: Kind::Remove {
+                seed: 5,
+                engine: FillEngine::BuiltIn,
+            },
             area: square(0.44, 0.42, 0.56, 0.58),
         };
         let key = photo("grey.png");

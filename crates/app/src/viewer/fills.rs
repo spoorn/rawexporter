@@ -10,8 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::Task;
-use imangoe_core::retouch::fill::PatchMatch;
-use imangoe_core::retouch::{self, Kind, PatchKey, Patches, PhotoKey, Retouch};
+use imangoe_core::retouch::{self, Engines, Kind, PatchKey, Patches, PhotoKey, Retouch};
 use imangoe_core::thumbnail::full_picture;
 
 /// A fill under way, of the Remove numbered `retouch` of the photo at `photo`, as the retouches
@@ -111,13 +110,15 @@ pub struct Request {
 
 /// Fills what `request` asks for as a JPEG saved of the edit has it filled: reads the photo's full
 /// picture, makes the retouches before the Remove, their Removes' patches as `patches` keeps them
-/// or filled now, then fills its hole, keeping its patch in `patches`. On the way, the size the
-/// screen shows first is kept too, if it's filled. `landed` is told of each patch kept. Stops
-/// once `cancel` is set. Reads and fills the whole photo, a second or more, so call it off the UI
+/// or filled now, then fills its hole with the fill `engines` gives for it, keeping its patch in
+/// `patches`. On the way, the size the screen shows first is kept too, if the fill fills one, as
+/// the fill built in does and LaMa doesn't. `landed` is told of each patch kept. Stops once
+/// `cancel` is set. Reads and fills the whole photo, a second or more, so call it off the UI
 /// thread.
 pub fn fill(
     request: &Request,
     patches: &Patches,
+    engines: &Engines,
     cancel: &AtomicBool,
     landed: &mut dyn FnMut(),
 ) -> Outcome {
@@ -134,7 +135,7 @@ pub fn fill(
     let (Some(remove), Some(&made)) = (retouches.get(at), made.get(at)) else {
         return Outcome::Nothing;
     };
-    let Kind::Remove { seed } = remove.kind else {
+    let Kind::Remove { seed, engine } = remove.kind else {
         return Outcome::Nothing;
     };
     let key = PatchKey {
@@ -154,7 +155,8 @@ pub fn fill(
         Err(error) => return Outcome::Failed(format!("{error:#}")),
     };
     let before = &retouches[..at];
-    if !retouch::apply_until_cancelled(&mut picture, before, Some(patches), photo, cancel) {
+    if !retouch::apply_until_cancelled(&mut picture, before, Some(patches), engines, photo, cancel)
+    {
         return Outcome::Cancelled;
     }
     if patches.full(&key).is_some() {
@@ -166,7 +168,7 @@ pub fn fill(
         &picture,
         &remove.area,
         seed,
-        &PatchMatch::default(),
+        &engines.fill(engine),
         cancel,
         &mut |on_way| {
             let halvings = on_way.halvings();
@@ -193,7 +195,8 @@ mod tests {
     use std::fs;
 
     use image::{Rgba, RgbaImage};
-    use imangoe_core::retouch::Area;
+    use imangoe_core::retouch::fill::Inpaint;
+    use imangoe_core::retouch::{Area, FillEngine};
 
     use super::*;
 
@@ -212,9 +215,21 @@ mod tests {
     #[test]
     fn the_newest_remove_without_its_fill_comes_first() {
         let retouches = [
-            retouch(1, Kind::Remove { seed: 1 }),
+            retouch(
+                1,
+                Kind::Remove {
+                    seed: 1,
+                    engine: FillEngine::BuiltIn,
+                },
+            ),
             retouch(2, Kind::Blur { amount: 50.0 }),
-            retouch(3, Kind::Remove { seed: 3 }),
+            retouch(
+                3,
+                Kind::Remove {
+                    seed: 3,
+                    engine: FillEngine::BuiltIn,
+                },
+            ),
             retouch(4, Kind::Pixelate { size: 10.0 }),
         ];
         let made = retouch::chain(&retouches);
@@ -264,7 +279,13 @@ mod tests {
             photo: photo.clone(),
             retouches: vec![
                 retouch(1, Kind::Blur { amount: 10.0 }),
-                retouch(2, Kind::Remove { seed: 4 }),
+                retouch(
+                    2,
+                    Kind::Remove {
+                        seed: 4,
+                        engine: FillEngine::BuiltIn,
+                    },
+                ),
             ],
             at: 1,
             shown: 1,
@@ -272,9 +293,15 @@ mod tests {
         let patches = Patches::default();
         let mut landings = 0;
 
-        let outcome = fill(&request, &patches, &AtomicBool::new(false), &mut || {
-            landings += 1;
-        });
+        let outcome = fill(
+            &request,
+            &patches,
+            &Engines::default(),
+            &AtomicBool::new(false),
+            &mut || {
+                landings += 1;
+            },
+        );
 
         assert_eq!(outcome, Outcome::Filled);
         assert_eq!(landings, 2, "halved once on the way, then at the full size");
@@ -287,11 +314,67 @@ mod tests {
         // Asked again, it's there already.
         let mut again = 0;
         request.shown = 0;
-        let outcome = fill(&request, &patches, &AtomicBool::new(false), &mut || {
-            again += 1;
-        });
+        let outcome = fill(
+            &request,
+            &patches,
+            &Engines::default(),
+            &AtomicBool::new(false),
+            &mut || {
+                again += 1;
+            },
+        );
         assert_eq!(outcome, Outcome::Filled);
         assert_eq!(again, 1);
+    }
+
+    /// A model that gives back what it's given, the hole black.
+    struct Black;
+
+    impl Inpaint for Black {
+        fn inpaint(&self, image: Vec<f32>, _: Vec<f32>) -> anyhow::Result<Vec<f32>> {
+            Ok(image.into_iter().map(|level| level * 255.0).collect())
+        }
+    }
+
+    #[test]
+    fn a_remove_by_lama_lands_whole_with_no_size_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        grey_with_red(&path, 600, 400);
+        let photo = PhotoKey::of(&path).unwrap();
+        let remove = Kind::Remove {
+            seed: 1,
+            engine: FillEngine::Lama,
+        };
+        let request = Request {
+            path,
+            photo: photo.clone(),
+            retouches: vec![retouch(1, remove)],
+            at: 0,
+            shown: 1,
+        };
+        let patches = Patches::default();
+        let engines = Engines::with_lama(Arc::new(Black));
+        let mut landings = 0;
+
+        let outcome = fill(
+            &request,
+            &patches,
+            &engines,
+            &AtomicBool::new(false),
+            &mut || {
+                landings += 1;
+            },
+        );
+
+        assert_eq!(outcome, Outcome::Filled);
+        assert_eq!(landings, 1, "the full size alone");
+        let key = PatchKey {
+            photo,
+            made: retouch::chain(&request.retouches)[0],
+        };
+        assert_eq!(patches.full(&key).unwrap().halvings, 0);
+        assert!(engines.is_loaded());
     }
 
     #[test]
@@ -302,22 +385,40 @@ mod tests {
         let request = Request {
             path: path.clone(),
             photo: PhotoKey::of(&path).unwrap(),
-            retouches: vec![retouch(1, Kind::Remove { seed: 1 })],
+            retouches: vec![retouch(
+                1,
+                Kind::Remove {
+                    seed: 1,
+                    engine: FillEngine::BuiltIn,
+                },
+            )],
             at: 0,
             shown: 0,
         };
         let patches = Patches::default();
         let mut landings = 0;
 
-        let cancelled = fill(&request, &patches, &AtomicBool::new(true), &mut || {
-            landings += 1;
-        });
+        let cancelled = fill(
+            &request,
+            &patches,
+            &Engines::default(),
+            &AtomicBool::new(true),
+            &mut || {
+                landings += 1;
+            },
+        );
         assert_eq!(cancelled, Outcome::Cancelled);
 
         fs::remove_file(&path).unwrap();
-        let gone = fill(&request, &patches, &AtomicBool::new(false), &mut || {
-            landings += 1;
-        });
+        let gone = fill(
+            &request,
+            &patches,
+            &Engines::default(),
+            &AtomicBool::new(false),
+            &mut || {
+                landings += 1;
+            },
+        );
         assert!(matches!(gone, Outcome::Failed(_)), "{gone:?}");
         assert_eq!(landings, 0);
         assert_eq!(patches.bytes(), 0);

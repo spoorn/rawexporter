@@ -102,7 +102,9 @@ use imangoe_core::browse::Entry;
 use imangoe_core::format::ImageFormat;
 use imangoe_core::geometry::{Geometry, Turn, gather};
 use imangoe_core::grade::{ChannelOrder, Edit, Histogram};
-use imangoe_core::retouch::{self, Area, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape};
+use imangoe_core::retouch::{
+    self, Area, Engines, FillEngine, Kind, Op, PatchKey, Patches, PhotoKey, Retouch, Shape,
+};
 
 use crate::browser::{Job, job_status, notice};
 use crate::commands::{
@@ -293,6 +295,18 @@ impl Global for SharedPatches {}
 /// The patches the fills of Removes made, shared: see [`SharedPatches`].
 pub fn patches(cx: &mut App) -> Arc<Patches> {
     cx.default_global::<SharedPatches>().0.clone()
+}
+
+/// The fills Removes are made with, which the screen, Save as JPEG and Copy share, so LaMa's model
+/// is loaded once for all of them.
+#[derive(Default)]
+struct SharedEngines(Arc<Engines>);
+
+impl Global for SharedEngines {}
+
+/// The fills Removes are made with, shared: see [`SharedEngines`].
+pub fn engines(cx: &mut App) -> Arc<Engines> {
+    cx.default_global::<SharedEngines>().0.clone()
 }
 
 /// What a picture of a photo is made to show of the edit: its colors, its vignette, its retouches,
@@ -2544,6 +2558,7 @@ impl Viewer {
     /// filled at every move.
     fn update_fills(&mut self, cx: &mut Context<Self>) {
         let patches = patches(cx);
+        let engines = engines(cx);
         let Some(editing) = &mut self.editing else {
             return;
         };
@@ -2603,7 +2618,7 @@ impl Viewer {
                 shown,
             };
             let (retouch, made) = (retouches[at].id, made[at]);
-            let fill = start_fill(request, retouch, made, patches.clone(), cx);
+            let fill = start_fill(request, retouch, made, patches.clone(), engines.clone(), cx);
             editing.fills.push(fill);
         }
     }
@@ -3302,7 +3317,15 @@ impl Viewer {
                 feather,
             };
             editing.panel.update(cx, |panel, cx| {
-                panel.add_retouch(Kind::Remove { seed: 1 }, area, window, cx)
+                panel.add_retouch(
+                    Kind::Remove {
+                        seed: 1,
+                        engine: FillEngine::BuiltIn,
+                    },
+                    area,
+                    window,
+                    cx,
+                )
             });
         }
         if changed {
@@ -4476,7 +4499,10 @@ impl Viewer {
                     "retouch-remove",
                     "Remove",
                     "Remove Selection",
-                    Kind::Remove { seed: 1 },
+                    Kind::Remove {
+                        seed: 1,
+                        engine: FillEngine::BuiltIn,
+                    },
                 )
                 .primary(),
             )
@@ -5516,7 +5542,14 @@ impl Render for Viewer {
                 );
             }))
             .on_action(cx.listener(|viewer, _: &RemoveSelection, window, cx| {
-                viewer.retouch_selection(Kind::Remove { seed: 1 }, window, cx);
+                viewer.retouch_selection(
+                    Kind::Remove {
+                        seed: 1,
+                        engine: FillEngine::BuiltIn,
+                    },
+                    window,
+                    cx,
+                );
             }))
             .on_action(cx.listener(|viewer, _: &BlurSelection, window, cx| {
                 let kind = Kind::Blur { amount: BLUR_START };
@@ -5925,13 +5958,14 @@ fn wand_picture(
 }
 
 /// Starts filling what `request` asks for, the Remove numbered `retouch`, `made` as
-/// [`retouch::chain`] says it makes the photo, in the background, its patches kept in `patches`:
-/// the viewer is told as each lands, and how it ended.
+/// [`retouch::chain`] says it makes the photo, in the background, with the fill `engines` gives
+/// for it, its patches kept in `patches`: the viewer is told as each lands, and how it ended.
 fn start_fill(
     request: fills::Request,
     retouch: u64,
     made: u64,
     patches: Arc<Patches>,
+    engines: Arc<Engines>,
     cx: &mut Context<Viewer>,
 ) -> Fill {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -5940,7 +5974,7 @@ fn start_fill(
     let work = {
         let cancel = cancel.clone();
         cx.background_spawn(async move {
-            fills::fill(&request, &patches, &cancel, &mut || {
+            fills::fill(&request, &patches, &engines, &cancel, &mut || {
                 let _ = landed.try_send(());
             })
         })

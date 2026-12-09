@@ -17,6 +17,9 @@ image = { workspace = true, features = ["jpeg", "png"] }
 jpeg-decoder.workspace = true
 # The JPEGs the app makes to share or save, which `image`'s encoder would round more coarsely.
 jpeg-encoder.workspace = true
+# LaMa, the AI model a Remove can fill with, and its tensors.
+rten.workspace = true
+rten-tensor.workspace = true
 # A grade, as the looks the user saves are kept in the app's settings, and a retouch, whose
 # lasso's points are shared through the edit's history (`rc`).
 serde = { workspace = true, features = ["rc"] }
@@ -46,6 +49,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# rten's thread pool: each of its threads asks Windows not to throttle it while LaMa fills.
+rayon.workspace = true
 # `#[implement]`, behind the Recycle Bin's progress sink, expands to paths in it.
 windows-core.workspace = true
 windows-sys = { workspace = true, features = [
@@ -61,6 +66,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_SystemServices",
+    # A thread LaMa fills on asks not to be throttled.
+    "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_UI_WindowsAndMessaging",
 ] }
