@@ -616,10 +616,28 @@ For the explorer, `core` also has:
   (`texture_of`, Newson and others 2017: how much the lightness changes from
   pixel to pixel at the full size, times `TEXTURE`), so a busy part isn't
   filled from a smooth one a blurred start is more like; the full size
-  compares colors alone. The picture a size gives (`finish`) takes each pixel
-  of the hole from the best patch over it, which keeps the grain, then evens
-  out the light where it meets the rest (`fill/blend.rs`): the difference
-  between the picture and what the patches say around the hole's edge,
+  compares colors alone. The picture a size gives (`finish`) copies each pixel
+  of the hole from where the best patch over it copies it from, which keeps
+  the grain (`best_offsets`, how far from it that is). Where neighbors copy
+  from different places there's a cut, which the coarse sizes leave as
+  steps, as large as their pixels: each pixel at one may take the place of
+  a pixel beside it, carried on to it, where the cuts it's on then cost
+  less by Kwatra and others' (2003) cost of a seam, how unlike the two
+  places are at both pixels beside it (`recut`): half the pixels at a time,
+  as on a chessboard, each half's changes found from what the other left,
+  so the same on any number of threads, until none moves or `RECUTS` (24)
+  times, a pixel outside the hole as the picture has it, and a place with
+  nothing there taken as `UNSEEN`. A pixel moving alone can't move a
+  straight cut, which would cost more on either side of it, but it eats
+  into a step from its corners, so steps become slopes along where the
+  places are alike. Then where a pixel within `FEATHER_REACH` (3) is copied
+  from another place, it's blended with what that place has there, by a
+  Gaussian of σ `FEATHER` (1.5) (`said_by`), as its own place's level plus
+  the mean of the differences, so places alike, or one place, give it
+  exactly. On the sample photos the cuts cost a quarter to nearly a half
+  less, and the fill takes about a tenth longer. Last it evens out the light
+  where it meets the rest (`fill/blend.rs`): the difference
+  between the picture and what the fill says around the hole's edge,
   differences over 16 levels taken as something not carried on and damped by
   their square (`LIGHT`), spread across the hole by Laplace's equation, solved
   by multigrid on the rows where the hole is. The fill is the same, byte for
@@ -3415,8 +3433,11 @@ entries stay until trimmed; say so, or clean up only what the check added.
 - The content-aware fill: `retouch/fill.rs` tests it on synthetic pictures
   (a flat color comes out exactly, stripes carry on, a gradient has no seam,
   a hole at the edge fills, the same bytes on 1 and 16 threads and every
-  time, Cancel stops it, the sizes come from the smallest), and
-  `fill/blend.rs` the blend and its multigrid. The ignored
+  time, Cancel stops it, the sizes come from the smallest), and on a stage
+  made with the places each pixel copies from given (`stage_of`), that two
+  places meeting blend there and are copied exactly further off, and that a
+  step where they meet moves to where they're alike; `fill/blend.rs` tests
+  the blend and its multigrid. The ignored
   `fills_holes_in_the_sample_photos` in `real_photos.rs` fills holes in each
   photo in `samples/`: an ellipse in the middle, one about 1% of the photo a
   third of the way in, a large one 20% of the long side across, a wire across

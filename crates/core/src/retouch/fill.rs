@@ -14,8 +14,11 @@
 //! it say it is, those most like their sources counting most, as do those nearer the hole's edge.
 //! The matches found at one size start the next, twice as large, and the smaller sizes compare
 //! how busy the full size is there too (`texture_of`). The picture a size gives has each pixel of
-//! the hole as the best patch over it says, which keeps the picture's grain where a mean would
-//! blur it, with the light evened out where it meets the rest (`blend`).
+//! the hole copied from where the best patch over it copies it from, which keeps the picture's
+//! grain where a mean would blur it. Where the places it's copied from meet, the cut is moved to
+//! where they're most alike (`recut`), and they're blended over a pixel or two (`said_by`), so
+//! the fill has no steps inside it; then the light is evened out where it meets the rest
+//! (`blend`).
 //!
 //! It comes out the same, byte for byte, on any number of threads: its random numbers come from
 //! the seed it's given, and its work is shared out in bands of rows the picture's size fixes, each
@@ -24,6 +27,7 @@
 mod blend;
 mod search;
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use self::search::Match;
@@ -401,7 +405,8 @@ impl Level<'_> {
     }
 
     /// The picture at this size with the hole filled as the fill gives it at the full size: each
-    /// pixel of the hole as the best patch over it says, the light evened out at its edge.
+    /// pixel of the hole copied as the best patch over it says, the places it's copied from
+    /// meeting where they're most alike, blended there, the light evened out at its edge.
     pub fn picture(&self) -> Image {
         finish(self.stage, self.threads)
     }
@@ -1337,9 +1342,10 @@ fn vote(stage: &mut Stage, threads: usize) -> f64 {
     }
 }
 
-/// The stage's picture with the hole as the fill gives it: each pixel of it as the best patch
-/// over it says, as [`scores`] has them, then with the light evened out where it meets the rest.
-/// Its colors alone, without the texture.
+/// The stage's picture with the hole as the fill gives it: each pixel of it copied from where the
+/// best patch over it, as [`scores`] has them, copies it from ([`best_offsets`]), the places
+/// meeting where they're most alike ([`recut`]) and blended there ([`said_by`]), then with the
+/// light evened out where it meets the rest. Its colors alone, without the texture.
 fn finish(stage: &Stage, threads: usize) -> Image {
     let (width, height, channels, colors) =
         (stage.width, stage.height, stage.channels, stage.colors);
@@ -1347,7 +1353,9 @@ fn finish(stage: &Stage, threads: usize) -> Image {
     if stage.has_sources() {
         let scores = scores(stage);
         let covered = stage.targets.grown(RADIUS, width, height);
-        let said = best_said(stage, &scores, covered, threads);
+        let mut offsets = best_offsets(stage, &scores, covered, threads);
+        recut(stage, &mut offsets, covered, threads);
+        let said = said_by(stage, &offsets, covered, threads);
         let span = stage.hole_span;
         for y in span.top..span.bottom {
             for x in span.left..span.right {
@@ -1440,31 +1448,276 @@ fn texture_of(stage: &Stage, y: usize, columns: &mut Vec<[f32; 4]>) -> Vec<[f32;
         .collect()
 }
 
-/// What the best patch over each pixel of `covered` within a patch's reach of the hole says it
-/// is, as `scores` puts them, row by row, or NaN where none is over it, or it's further.
-fn best_said(stage: &Stage, scores: &[f32], covered: Span, threads: usize) -> Vec<f32> {
+/// No offset: a pixel no patch is over.
+const NO_OFFSET: [i32; 2] = [i32::MIN; 2];
+
+/// Where each pixel of `covered` within a patch's reach of the hole is copied from, row by row, as
+/// how far from it that is, across and down: the place the best patch over it, as `scores` puts
+/// them, has where it has that pixel, or [`NO_OFFSET`] where none is over it, or it's further.
+fn best_offsets(stage: &Stage, scores: &[f32], covered: Span, threads: usize) -> Vec<[i32; 2]> {
+    let row = covered.width();
+    let mut offsets = vec![NO_OFFSET; covered.area()];
+    if row == 0 {
+        return offsets;
+    }
+    let near = stage.near;
+    let width = stage.width;
+    let threads = parallel::threads(covered.area(), PER_THREAD, threads);
+    parallel::in_parallel(&mut offsets, row, threads, |first, rows| {
+        for (y, out) in (covered.top + first..).zip(rows.chunks_exact_mut(row)) {
+            for (x, offset) in (covered.left..).zip(out.iter_mut()) {
+                if !near.contains(x, y) || stage.counts[near.index(x, y)] == 0 {
+                    continue;
+                }
+                let mut best: Option<(f32, usize)> = None;
+                over(stage, x, y, |target, from| {
+                    if best.is_none_or(|(score, _)| scores[target] > score) {
+                        best = Some((scores[target], from));
+                    }
+                });
+                if let Some((_, from)) = best {
+                    let (from_x, from_y) = (from % width, from / width);
+                    *offset = [from_x as i32 - x as i32, from_y as i32 - y as i32];
+                }
+            }
+        }
+    });
+    offsets
+}
+
+/// The pixel of `stage` at `(x, y)`, by its place, if it's in the stage and outside the hole.
+fn known_at(stage: &Stage, x: i32, y: i32) -> Option<usize> {
+    if x < 0 || y < 0 || x as usize >= stage.width || y as usize >= stage.height {
+        return None;
+    }
+    let at = y as usize * stage.width + x as usize;
+    (!stage.hole[at]).then_some(at)
+}
+
+/// How many times at most the pixels where the places a fill copies from meet are each
+/// reconsidered.
+const RECUTS: usize = 24;
+/// How unlike two places are taken to be at a pixel where either has nothing, in levels summed
+/// over the colors: as unlike as places 16 levels apart in each of three.
+const UNSEEN: f32 = 48.0;
+
+/// Moves where the places the hole's pixels are copied from meet to where they're most alike, as
+/// Kwatra and others' (2003) cost of a seam has it: how unlike the two places are at both pixels
+/// beside it, summed over the colors. Each pixel of the hole beside a pixel copied from another
+/// place takes that place, carried on to it, instead of its own where the seams it's on then cost
+/// less, half of them at a time as on a chessboard, each half as the other left them, so a pixel
+/// is never reconsidered with one beside it, until none does or [`RECUTS`] times. The pixels
+/// beside the hole are as the picture has them. `offsets` are where each pixel of `covered` is
+/// copied from, as [`best_offsets`] gives them.
+fn recut(stage: &Stage, offsets: &mut [[i32; 2]], covered: Span, threads: usize) {
+    let width = stage.width;
+    let (channels, colors) = (stage.channels, stage.colors);
+    let row = covered.width();
+    if row == 0 {
+        return;
+    }
+    // How unlike the places `a` and `b` are from `(x, y)` on.
+    let unlike = |x: i32, y: i32, a: [i32; 2], b: [i32; 2]| -> f32 {
+        match (
+            known_at(stage, x + a[0], y + a[1]),
+            known_at(stage, x + b[0], y + b[1]),
+        ) {
+            (Some(a), Some(b)) => stage.samples[a * channels..][..colors]
+                .iter()
+                .zip(&stage.samples[b * channels..][..colors])
+                .map(|(a, b)| (a - b).abs())
+                .sum(),
+            _ => UNSEEN,
+        }
+    };
+    // Where each row of `covered` has pixels of the hole, from its left.
+    let hole_in_row: Vec<Range<usize>> = (covered.top..covered.bottom)
+        .map(|y| {
+            let row = &stage.hole[y * width + covered.left..y * width + covered.right];
+            match (
+                row.iter().position(|&inside| inside),
+                row.iter().rposition(|&inside| inside),
+            ) {
+                (Some(first), Some(last)) => first..last + 1,
+                _ => 0..0,
+            }
+        })
+        .collect();
+    let threads = parallel::threads(stage.hole_span.area(), PER_THREAD, threads);
+    // What the pixels of each row take instead, by their places in `covered`.
+    let mut changes: Vec<Vec<(usize, [i32; 2])>> = vec![Vec::new(); covered.height()];
+    for _ in 0..RECUTS {
+        let mut moved = false;
+        for color in 0..2 {
+            let now = &*offsets;
+            parallel::in_parallel(&mut changes, 1, threads, |first, rows| {
+                for (row_at, changes) in (first..).zip(rows.iter_mut()) {
+                    changes.clear();
+                    let y = covered.top + row_at;
+                    for x in hole_in_row[row_at].clone().map(|x| covered.left + x) {
+                        let at = covered.index(x, y);
+                        let own = now[at];
+                        if (x + y) % 2 != color || own == NO_OFFSET || !stage.hole[y * width + x] {
+                            continue;
+                        }
+                        if let Some(better) = better_cut(stage, now, covered, (x, y), &unlike) {
+                            changes.push((at, better));
+                        }
+                    }
+                }
+            });
+            for &(at, offset) in changes.iter().flatten() {
+                offsets[at] = offset;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
+/// The place the pixel `(x, y)` of the hole would better be copied from, of those the pixels
+/// beside it are copied from, as [`recut`] says, carried on to it; none where its own is best.
+/// `unlike` is how unlike two places are from a pixel on.
+fn better_cut(
+    stage: &Stage,
+    offsets: &[[i32; 2]],
+    covered: Span,
+    (x, y): (usize, usize),
+    unlike: &impl Fn(i32, i32, [i32; 2], [i32; 2]) -> f32,
+) -> Option<[i32; 2]> {
+    let own = offsets[covered.index(x, y)];
+    // The pixels beside it, with how far from them the places they're copied from are: a pixel
+    // outside the hole is as the picture has it.
+    let mut beside = [([0_i32; 2], NO_OFFSET); 4];
+    let mut count = 0;
+    let mut alike = true;
+    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let (near_x, near_y) = (x as i32 + dx, y as i32 + dy);
+        let (Ok(near_x), Ok(near_y)) = (usize::try_from(near_x), usize::try_from(near_y)) else {
+            continue;
+        };
+        if !covered.contains(near_x, near_y) {
+            continue;
+        }
+        let other = if stage.hole[near_y * stage.width + near_x] {
+            offsets[covered.index(near_x, near_y)]
+        } else {
+            [0, 0]
+        };
+        if other == NO_OFFSET {
+            continue;
+        }
+        alike &= other == own;
+        beside[count] = ([near_x as i32, near_y as i32], other);
+        count += 1;
+    }
+    if alike {
+        return None;
+    }
+    let beside = &beside[..count];
+    let (x, y) = (x as i32, y as i32);
+    let cost = |offset: [i32; 2]| -> f32 {
+        beside
+            .iter()
+            .filter(|&&(_, other)| other != offset)
+            .map(|&([near_x, near_y], other)| {
+                unlike(x, y, offset, other) + unlike(near_x, near_y, offset, other)
+            })
+            .sum()
+    };
+    let mut best = (cost(own), own);
+    for &(_, other) in beside {
+        // A pixel outside the hole is copied from itself, which the hole can't be.
+        if other == own || other == [0, 0] || known_at(stage, x + other[0], y + other[1]).is_none()
+        {
+            continue;
+        }
+        let cost = cost(other);
+        if cost < best.0 {
+            best = (cost, other);
+        }
+    }
+    (best.1 != own).then_some(best.1)
+}
+
+/// How far, in pixels, the places a fill copies from are blended where they meet: the σ of the
+/// Gaussian each pixel takes in the places the pixels around it are copied from by, and how far
+/// it reaches.
+const FEATHER: f32 = 1.5;
+const FEATHER_REACH: usize = 3;
+
+/// What the fill says each pixel of `covered` within a patch's reach of the hole is, row by row,
+/// or NaN where nothing does: as the place `offsets` says it's copied from has it, and where a
+/// pixel within [`FEATHER_REACH`] is copied from another place, blended with what that place
+/// has there, by a Gaussian of how far that pixel is, so the places meet without a step. A pixel
+/// all of whose neighbors are copied from the same place as it, or from places alike there, is
+/// that place's pixel exactly, its grain as it was.
+fn said_by(stage: &Stage, offsets: &[[i32; 2]], covered: Span, threads: usize) -> Vec<f32> {
     let channels = stage.channels;
     let row = covered.width() * channels;
     let mut said = vec![f32::NAN; covered.height() * row];
     if row == 0 {
         return said;
     }
-    let near = stage.near;
+    let reach = FEATHER_REACH as i32;
+    let weights: Vec<([i32; 2], f32)> = (-reach..=reach)
+        .flat_map(|dy| (-reach..=reach).map(move |dx| [dx, dy]))
+        .map(|[dx, dy]| {
+            let distance = (dx * dx + dy * dy) as f32;
+            ([dx, dy], (-distance / (2.0 * FEATHER * FEATHER)).exp())
+        })
+        .collect();
     let threads = parallel::threads(covered.area(), PER_THREAD, threads);
     parallel::in_parallel(&mut said, row, threads, |first, rows| {
+        let mut sum = [0.0_f32; MOST_SAMPLES];
         for (y, out) in (covered.top + first..).zip(rows.chunks_exact_mut(row)) {
             for (x, pixel) in (covered.left..).zip(out.chunks_exact_mut(channels)) {
-                if !near.contains(x, y) || stage.counts[near.index(x, y)] == 0 {
+                let own = offsets[covered.index(x, y)];
+                let (x, y) = (x as i32, y as i32);
+                let Some(own_at) = (own != NO_OFFSET)
+                    .then(|| known_at(stage, x + own[0], y + own[1]))
+                    .flatten()
+                else {
                     continue;
-                }
-                let mut best: Option<(f32, usize)> = None;
-                over(stage, x, y, |target, source| {
-                    if best.is_none_or(|(score, _)| scores[target] > score) {
-                        best = Some((scores[target], source));
+                };
+                let own_samples = &stage.samples[own_at * channels..][..channels];
+                let mut alike = true;
+                let mut total = 0.0;
+                sum.fill(0.0);
+                for &([dx, dy], weight) in &weights {
+                    let (near_x, near_y) = (x + dx, y + dy);
+                    if near_x < covered.left as i32
+                        || near_y < covered.top as i32
+                        || near_x >= covered.right as i32
+                        || near_y >= covered.bottom as i32
+                    {
+                        continue;
                     }
-                });
-                if let Some((_, source)) = best {
-                    pixel.copy_from_slice(&stage.samples[source * channels..][..channels]);
+                    let other = offsets[covered.index(near_x as usize, near_y as usize)];
+                    if other == NO_OFFSET {
+                        continue;
+                    }
+                    alike &= other == own;
+                    // What the place that pixel is copied from has where this one is.
+                    let Some(from) = known_at(stage, x + other[0], y + other[1]) else {
+                        continue;
+                    };
+                    // As much more or less than what its own place has, so that places alike
+                    // give it exactly.
+                    let sample = &stage.samples[from * channels..][..channels];
+                    for ((sum, sample), own) in sum.iter_mut().zip(sample).zip(own_samples) {
+                        *sum += weight * (sample - own);
+                    }
+                    total += weight;
+                }
+                if alike {
+                    pixel.copy_from_slice(own_samples);
+                } else {
+                    for ((out, sum), own) in pixel.iter_mut().zip(&sum).zip(own_samples) {
+                        *out = own + sum / total;
+                    }
                 }
             }
         }
@@ -1629,6 +1882,104 @@ mod tests {
         let paint = |_, y: usize| [stripe(y), 128.0, stripe(y)];
         let striped = region(80, 60, paint, hole);
         assert!(is_near(&filled(&striped, 4), paint, 1.0));
+    }
+
+    /// A stage `width` by `height` of three colors, each pixel a grey `paint` says, with the
+    /// hole `hole` says, and its pixels within a patch's reach of the hole, each copied from
+    /// nowhere yet.
+    fn stage_of(
+        width: usize,
+        height: usize,
+        paint: impl Fn(usize, usize) -> f32,
+        hole: impl Fn(usize, usize) -> bool,
+    ) -> (Stage, Span, Vec<[i32; 2]>) {
+        let samples = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| [paint(x, y); 3])
+            .collect();
+        let hole = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .map(|(x, y)| hole(x, y))
+            .collect();
+        let stage = Stage::new(width, height, 3, samples, hole);
+        let covered = stage.targets.grown(RADIUS, width, height);
+        let offsets = vec![NO_OFFSET; covered.area()];
+        (stage, covered, offsets)
+    }
+
+    #[test]
+    fn where_two_places_meet_they_blend_and_elsewhere_are_copied_exactly() {
+        // A hole down the middle, its left half copied from a grey of 50 on the left, its right
+        // half from one of 150 on the right.
+        let paint = |x: usize, _| if x < 20 { 50.0 } else { 150.0 };
+        let (stage, covered, mut offsets) = stage_of(40, 20, paint, |x, _| (15..25).contains(&x));
+        for y in 0..20 {
+            for x in 15..25 {
+                offsets[covered.index(x, y)] = if x < 20 { [-12, 0] } else { [12, 0] };
+            }
+        }
+
+        let said = said_by(&stage, &offsets, covered, 1);
+
+        let level = |x: usize| said[covered.index(x, 10) * 3];
+        // Beyond the blend's reach of where they meet, each is its place exactly.
+        assert_eq!(level(16), 50.0);
+        assert_eq!(level(23), 150.0);
+        // Nearer, it goes from one to the other evenly, half way between them where they meet.
+        let levels: Vec<f32> = (16..=23).map(level).collect();
+        assert!(
+            levels.windows(2).all(|pair| pair[0] < pair[1]),
+            "{levels:?}"
+        );
+        assert!((level(19) + level(20) - 200.0).abs() < 1e-3, "{levels:?}");
+        assert!(level(19) > 50.0 && level(19) < 100.0, "{levels:?}");
+
+        // Places alike where they meet give each pixel exactly.
+        let (stage, covered, _) = stage_of(40, 20, |_, _| 80.0, |x, _| (15..25).contains(&x));
+        let said = said_by(&stage, &offsets, covered, 1);
+        for x in 15..25 {
+            assert_eq!(said[covered.index(x, 10) * 3], 80.0);
+        }
+    }
+
+    #[test]
+    fn a_cut_moves_to_where_the_places_on_either_side_are_most_alike() {
+        // A hole down the middle, from 20 to 40 across, copied from a flat grey on the left or
+        // from a grey on the right lighter the further from its 51st column: copied, the two
+        // are alike only at the hole's 31st.
+        let paint = |x: usize, _| match x {
+            0..20 => 100.0,
+            40.. => 100.0 + 8.0 * (x as f32 - 51.0).abs(),
+            _ => 0.0,
+        };
+        let (stage, covered, mut offsets) = stage_of(60, 12, paint, |x, _| (20..40).contains(&x));
+        let (left, right) = ([-20, 0], [20, 0]);
+        // Where they meet starts as a step: at the 25th column in the top half, the 38th below.
+        for y in 0..12 {
+            let meet = if y < 6 { 25 } else { 38 };
+            for x in 20..40 {
+                offsets[covered.index(x, y)] = if x < meet { left } else { right };
+            }
+        }
+
+        let start = offsets.clone();
+        recut(&stage, &mut offsets, covered, 4);
+
+        for y in 0..12 {
+            let row: Vec<[i32; 2]> = (20..40).map(|x| offsets[covered.index(x, y)]).collect();
+            let meet = 20 + row.iter().position(|&offset| offset == right).unwrap();
+            assert!((30..=32).contains(&meet), "row {y} meets at {meet}");
+            assert!(
+                row[meet - 20..].iter().all(|&offset| offset == right),
+                "row {y}"
+            );
+        }
+        // The same on one thread; and with nothing left to move, nothing moves.
+        let mut alone = start;
+        recut(&stage, &mut alone, covered, 1);
+        assert_eq!(alone, offsets);
+        recut(&stage, &mut alone, covered, 4);
+        assert_eq!(alone, offsets);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Evening out the light where a fill meets the rest of the picture, as a Poisson blend does
-//! (Pérez, Gangnet and Blake, 2003). Around the hole, the picture and what the best patches over
-//! it say it is differ by how much lighter or darker the places the fill was copied from are.
+//! (Pérez, Gangnet and Blake, 2003). Around the hole, the picture and what the fill says it is
+//! differ by how much lighter or darker the places the fill was copied from are.
 //! That difference, smoothed along the hole's edge, is spread across the hole as smoothly as it
 //! can be, as Laplace's equation says, and added to the fill, which then meets the rest without a
 //! step, its grain as it was.
@@ -38,8 +38,8 @@ const DAMPING: f32 = 0.8;
 const LIGHT: f32 = 16.0;
 
 /// Evens out the light where the hole's pixels in `samples`, the stage's picture filled as
-/// `said` says, meet the rest: `said` is what the best patch over each pixel of `covered` says it
-/// is, row by row, or NaN where none is over it. Only the colors are evened out.
+/// `said` says, meet the rest: `said` is what the fill says each pixel of `covered` is, row by
+/// row, or NaN where no patch is over it. Only the colors are evened out.
 pub(super) fn even(
     stage: &Stage,
     samples: &mut [f32],
@@ -115,8 +115,8 @@ fn beside(x: usize, y: usize, width: usize, height: usize) -> impl Iterator<Item
 
 /// How much lighter or darker the picture is than the fill says around `pixel`, beside the hole:
 /// the mean, over the pixels within a patch's reach of it that are outside the hole and have a
-/// patch over them, of what the picture has less what the best patch over it says, less where
-/// it's more than [`LIGHT`].
+/// patch over them, of what the picture has less what the fill says, less where it's more than
+/// [`LIGHT`].
 fn difference_around(
     stage: &Stage,
     samples: &[f32],
