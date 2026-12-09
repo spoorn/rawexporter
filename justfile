@@ -23,10 +23,16 @@ release:
 icon:
     {{cargo}} run -p imangoe-icon
 
-# Both take Inno Setup 7, and the setup is made by installer/local-deploy.ps1. The build goes
-# in target, whatever CARGO_TARGET_DIR says, as the setup takes it from there. The version
-# ends with the commit's short hash, which is hex alone, unlike a tag's name, which could hold
-# what the shell runs, and -dirty with changes not committed.
+# Download LaMa's model, which a Remove can fill with, into models/ and check it: builds run
+# from target/ find it there, and the setup takes it from there. One there already is kept.
+models:
+    {{powershell}} -NoProfile -ExecutionPolicy Bypass -File installer/models.ps1
+
+# Both take Inno Setup 7, and LaMa's model in models/, from just models: the setup is made by
+# installer/local-deploy.ps1. The build goes in target, whatever CARGO_TARGET_DIR says, as the
+# setup takes it from there. The version ends with the commit's short hash, which is hex alone,
+# unlike a tag's name, which could hold what the shell runs, and -dirty with changes not
+# committed.
 #
 # Install this build: build the optimized build, make its setup and open it, unless imangoe is open.
 local-deploy:

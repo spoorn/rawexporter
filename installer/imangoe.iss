@@ -2,13 +2,17 @@
 ; makes it and opens it. It installs for the user alone, in their Programs folder, without asking
 ; for an administrator, and installs over an earlier install as an update, keeping its choices.
 ;
-; The release build has to be there: cargo build -p imangoe --release. ISCC may be given the
-; commit it was built from, as `git describe` says it, with /DAppBuild=..., which the version
-; Installed apps shows ends with.
+; The release build has to be there: cargo build -p imangoe --release, and LaMa's model, which a
+; Remove can fill with: just models. ISCC may be given the commit it was built from, as `git
+; describe` says it, with /DAppBuild=..., which the version Installed apps shows ends with.
 
 #define AppExe AddBackslash(SourcePath) + "..\target\release\imangoe.exe"
 #if !FileExists(AppExe)
   #error The release build isn't there: cargo build -p imangoe --release
+#endif
+#define LamaModel AddBackslash(SourcePath) + "..\models\lama_fp16.onnx"
+#if !FileExists(LamaModel)
+  #error LaMa's model isn't in models: just models
 #endif
 ; The version as Windows reads it, four numbers, and as Cargo has it, as 0.1.0.
 #define AppNumbers GetVersionNumbersString(AppExe)
@@ -75,6 +79,10 @@ Name: "browsewith"; Description: "Add Browse with imangoe to folders and drives"
 ; Replaced whatever its version: every build of 0.1.0 is 0.1.0.0, which Setup would otherwise skip
 ; as the one there.
 Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+; LaMa's model, 106 MB, in models beside the app, where it looks for it (lama_model in
+; crates/app/src/system.rs), and its licence beside it. Uninstalling removes them with the app.
+Source: "{#LamaModel}"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "lama-license.txt"; DestDir: "{app}\models"; Flags: ignoreversion
 
 [InstallDelete]
 ; The desktop shortcut an earlier install made, unticked now. One of that name the user made, as

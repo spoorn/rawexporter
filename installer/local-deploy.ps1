@@ -1,5 +1,6 @@
 # Makes imangoe's setup from the release build, target\release\imangoe.exe, which has to be there:
-# the justfile builds it first. With -Open, as `just local-deploy` runs it, the setup is made
+# the justfile builds it first. LaMa's model has to be in models\, as `just models` downloads it,
+# for the setup to carry. With -Open, as `just local-deploy` runs it, the setup is made
 # uncompressed, in seconds, and opened, to install the app over the install there, or for the first
 # time; the script waits for it to close and says how it went. Without, as `just installer` runs
 # it, the setup is compressed, to give to someone, and isn't opened.
@@ -103,6 +104,12 @@ function Get-Installed {
 
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     Stop-With "The release build isn't there: cargo build -p imangoe --release"
+}
+# The setup carries LaMa's model, which models.ps1 checks, saying why where it isn't as it should
+# be.
+& (Join-Path $PSScriptRoot 'models.ps1') -Check
+if ($LASTEXITCODE -ne 0) {
+    exit 1
 }
 # A commit's hash alone goes into the version, and to ISCC's preprocessor.
 if ($Build -and $Build -cnotmatch '^[0-9a-f]{4,40}(-dirty)?$') {
