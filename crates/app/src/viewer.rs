@@ -7,7 +7,10 @@
 //! the HIF the camera wrote with an ARW, each in a cell of the pane with its name in a corner.
 //! They zoom and pan together, and stepping goes from name to name. Step by Shot steps from name
 //! to name too, with the photo shown alone. Either way, a step opens the next name's photo in the
-//! format open, or its first photo when it has none in that format.
+//! format open, or its first photo when it has none in that format. The toolbar has the three
+//! ways of stepping as one control, the one on in the accent. Stepping by shot alone, it names
+//! the format shown, with a menu of the shot's photos to show in its place, as Up and Down do, at
+//! the same zoom, and the photo's name is in the pane's corner.
 //!
 //! Delete asks the browser to delete the photos shown, or a cell's button the one in it; stepping
 //! by shot, every photo of the name. Once they're gone, the next photo shows, or the previous one
@@ -80,8 +83,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::button::{
+    Button, ButtonCustomVariant, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _,
+};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -91,7 +96,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
-    Entity, EntityId, EventEmitter, FocusHandle, Focusable, FontWeight, Global, Hitbox, Hsla,
+    Div, Entity, EntityId, EventEmitter, FocusHandle, Focusable, FontWeight, Global, Hitbox, Hsla,
     ImageId, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     NavigationDirection, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
     SharedString, Subscription, Task, TestSupportExt as _, Window, black, canvas, div, point, px,
@@ -112,11 +117,11 @@ use crate::commands::{
     ClosePhoto, ContextItem, ContextMenu, CopyAsJpeg, CopyFiles, CopyPath, CopyTo, CropPhoto,
     DeletePhoto, DoneEditing, DropSelection, EditPhoto, EditWholeShot, FileAction, FirstPhoto,
     FitToWindow, FlipHorizontal, FlipVertical, FullPhoto, LargerBrush, LastPhoto, MoveTo,
-    NextPhoto, PixelateSelection, PreviousPhoto, Redo, RemoveSelection, Rename, ResetCrop,
-    ResetEdit, RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook, ShowInExplorer, ShowLooks,
-    ShowOriginal, ShowPhotoDetails, ShowProperties, SmallerBrush, SwapCropOrientation,
-    ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, UseBrush, UseHeal, UseLasso,
-    UseWand, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT,
+    NextFormat, NextPhoto, PixelateSelection, PreviousFormat, PreviousPhoto, Redo, RemoveSelection,
+    Rename, ResetCrop, ResetEdit, RotateLeft, RotateRight, SaveAsJpeg, SaveAsLook, ShowInExplorer,
+    ShowLooks, ShowOriginal, ShowPhotoDetails, ShowProperties, SmallerBrush, StepByPhoto,
+    SwapCropOrientation, ToggleFullScreen, ToggleSideBySide, ToggleStepByShot, Undo, UseBrush,
+    UseHeal, UseLasso, UseWand, VIEWER_CONTEXT, VIEWER_CROPPING_CONTEXT, VIEWER_EDITING_CONTEXT,
     VIEWER_RETOUCHING_CONTEXT, ZoomIn, ZoomOut,
 };
 use crate::settings::AppSettings;
@@ -140,8 +145,8 @@ use pictures::{First, Grading, Have, Picture, Wanted};
 pub use selection::Making;
 use selection::{Drawn, Pen, Selection};
 pub(crate) use state::LINES_PER_NOTCH;
-use state::{Cell, ImageBounds, PictureSize, Zoom};
-pub use state::{Step, ViewerState};
+use state::{Cell, ImageBounds, PictureSize, Zoom, extension_of};
+pub use state::{KeptFormat, Step, Stepping, ViewerState};
 use tools::{CROP_MARGIN, CropOverlay, DRAW_AFTER, HANDLE_REACH, LEAST_CROP, RetouchOverlay};
 use unsaved::Answer;
 
@@ -189,6 +194,34 @@ const LARGE_REMOVE: f64 = 0.15;
 /// the pane's edges.
 const BAR_SIZE: (f64, f64) = (360., 38.);
 const BAR_GAP: f64 = 8.;
+/// The ways the viewer steps, in the toolbar's order, each with its button's id, icon and label,
+/// and its command.
+const STEPPINGS: [(Stepping, &str, Lucide, &str, &str); 3] = [
+    (
+        Stepping::Photo,
+        "viewer-step-by-photo",
+        Lucide::Image,
+        "Photo",
+        "Step by Photo",
+    ),
+    (
+        Stepping::Shot,
+        "viewer-step-by-shot",
+        Lucide::Layers,
+        "Shot",
+        "Step by Shot",
+    ),
+    (
+        Stepping::SideBySide,
+        "viewer-side-by-side",
+        Lucide::Columns2,
+        "Side by side",
+        "Formats Side by Side",
+    ),
+];
+/// A window narrower than this, in logical pixels, shows the ways of stepping as icons alone, so
+/// the toolbar fits a window 640 wide.
+const NARROW_TOOLBAR: f32 = 860.;
 
 /// What the viewer tells the browser.
 #[derive(Debug, Clone, PartialEq)]
@@ -781,6 +814,8 @@ struct Stale {
     pictures: Vec<PlacedPicture>,
     /// The names in the cells' corners, side by side.
     names: Vec<(Cell, SharedString)>,
+    /// The name in the pane's corner, stepping by shot alone.
+    tag: Option<SharedString>,
 }
 
 /// A photo shown, or one next to those shown with what's been made of it ahead of a step there or
@@ -927,8 +962,11 @@ pub struct Viewer {
     /// Waits for stepping to stop, after it passed photos by before they showed. Nothing is
     /// loaded meanwhile.
     step_settle: Option<Task<()>>,
-    /// When the last step was.
+    /// When the last step was, or the last format switched to.
     last_step: Option<Instant>,
+    /// After a format switched to zoomed in, what's on screen stays until the photo has a
+    /// picture as sharp as the zoom needs, not one made ahead to fit: the switch is to compare.
+    wait_for_sharp: bool,
     /// Which way stepping went last, Previous or Next: that neighbor's picture is made first.
     heading: Step,
     /// Where the pane is in the window, and the display's scale, as last drawn.
@@ -981,6 +1019,7 @@ impl Viewer {
             zoom_settled: true,
             step_settle: None,
             last_step: None,
+            wait_for_sharp: false,
             heading: Step::Next,
             pane: None,
             preview_cap: preview_cap.max(1),
@@ -1062,14 +1101,15 @@ impl Viewer {
         self.state.is_side_by_side()
     }
 
-    /// Whether stepping goes from one name to the next: with Step by Shot, or side by side.
-    pub fn steps_by_shot(&self) -> bool {
-        self.state.steps_by_shot()
+    /// Whether Step by Shot is on: the photo alone steps from one name to the next, and so it
+    /// does once side by side is off.
+    pub fn is_by_shot(&self) -> bool {
+        self.state.is_by_shot()
     }
 
     /// The format a step to a name opens, where the name has a photo in it.
-    pub fn kept_format(&self) -> Option<ImageFormat> {
-        self.state.kept_format()
+    pub fn kept_format(&self) -> Option<KeptFormat> {
+        self.state.kept_format().cloned()
     }
 
     /// Whether the photos shown are still in the folder, for the file commands. Those that change
@@ -1321,6 +1361,7 @@ impl Viewer {
         // screen stays there until it has a picture, as through a step.
         if replaced && !self.state.is_side_by_side() && !self.shown.iter().all(Photo::settled) {
             self.stale = on_screen;
+            self.wait_for_sharp = false;
         }
         // The photos next to it may be others now, as after sorting.
         self.keep_neighbors();
@@ -1396,6 +1437,50 @@ impl Viewer {
         if !self.state.step(step) {
             return;
         }
+        self.heading = match step {
+            Step::Previous | Step::First => Step::Previous,
+            Step::Next | Step::Last => Step::Next,
+        };
+        self.moved_on(on_screen, false, cx);
+    }
+
+    /// Shows `path`, another format of the shot open, in place of the photo open, stepping by
+    /// shot alone, as the format menu and Up and Down do: at the same zoom, with the same part of
+    /// the shot in view, and later steps open its format; the browser selects it, as after a
+    /// step. What's on screen stays until it has a picture, zoomed in one as sharp as the zoom
+    /// needs, as a switch there is to compare them. The photo left is kept, to switch back to.
+    fn open_format(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
+        let zoomed = !self.is_fitted();
+        let on_screen = self.on_screen();
+        if self.state.open_format(path) {
+            self.moved_on(on_screen, zoomed, cx);
+        }
+    }
+
+    /// Shows the next format of the shot, or the one before, going round, as Next Format and
+    /// Previous Format do, stepping by shot alone. Otherwise, and while editing, the key goes on,
+    /// as to the slider that has the keyboard.
+    fn switch_format(&mut self, forward: bool, cx: &mut Context<Self>) {
+        match self.state.other_format(forward).map(Path::to_path_buf) {
+            Some(path) if self.editing.is_none() => self.open_format(&path, cx),
+            _ => cx.propagate(),
+        }
+    }
+
+    /// Shows the format picked from the format menu, leaving the keyboard with the viewer.
+    fn format_from_menu(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_format(path, cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Shows the photos the state shows after a step or a format switched to, with
+    /// `on_screen` kept there until they have pictures, or with `wait_for_sharp`, pictures as
+    /// sharp as the zoom needs. They take what was made of them ahead, and the photos left are
+    /// kept as neighbors, for a step back.
+    fn moved_on(&mut self, on_screen: Option<Stale>, wait_for_sharp: bool, cx: &mut Context<Self>) {
         // A step soon after the last passes photos by, as a held key does: what's passed isn't
         // decoded, only the photos stepping stops on.
         let now = cx.background_executor().now();
@@ -1403,16 +1488,13 @@ impl Viewer {
             .last_step
             .is_some_and(|last| now.saturating_duration_since(last) < STEP_SETTLE_DELAY);
         self.last_step = Some(now);
-        self.heading = match step {
-            Step::Previous | Step::First => Step::Previous,
-            Step::Next | Step::Last => Step::Next,
-        };
 
         let left: Vec<Photo> = mem::take(&mut self.shown)
             .into_iter()
             .map(Photo::set_aside)
             .collect();
         self.stale = on_screen;
+        self.wait_for_sharp = wait_for_sharp;
         self.resize_settle = None;
         self.zoom_settle = None;
         self.zoom_settled = true;
@@ -1465,13 +1547,27 @@ impl Viewer {
     }
 
     /// Once every photo shown has a picture or says why it can't, the last photos' pictures go,
-    /// and so does "Loading…".
+    /// and so does "Loading…". After a format switched to zoomed in, they wait for a picture as
+    /// sharp as the zoom needs.
     fn check_arrived(&mut self) {
-        if self.shown.iter().all(Photo::settled) {
+        let arrived = self.shown.iter().all(|photo| {
+            photo.settled() && (!self.wait_for_sharp || photo.error.is_some() || self.sharp(photo))
+        });
+        if arrived {
             self.stale = None;
+            self.wait_for_sharp = false;
             self.loading_notice = None;
             self.show_loading = false;
         }
+    }
+
+    /// Whether a photo shown has a picture as sharp as the zoom needs: nothing else to make, or
+    /// only a copy of its full picture shrunk to the zoom.
+    fn sharp(&self, photo: &Photo) -> bool {
+        matches!(
+            pictures::wanted(&self.state, &photo.path, photo.have()),
+            None | Some(Wanted::Scaled(_))
+        )
     }
 
     /// After photos joined those shown: "Loading…" shows in their cells if they take a while.
@@ -1491,12 +1587,25 @@ impl Viewer {
             _ => Step::Previous,
         };
         let mut paths = Vec::new();
-        for step in [self.heading, back] {
+        for (at, step) in [self.heading, back].into_iter().enumerate() {
             let shot = self.state.destination_shot(step);
             let photos = shot.len();
             paths.extend(shot.into_iter().map(|path| (path.to_path_buf(), photos)));
+            // Stepping by shot alone, after what's ahead, the shot's other formats, which a
+            // switch shows in the photo's place, alone.
+            if at == 0 {
+                let others = self.state.other_formats().into_iter();
+                paths.extend(others.map(|path| (path.to_path_buf(), 1)));
+            }
         }
         paths
+    }
+
+    /// Lets go of what was made ahead of the photos next to those shown, for a test of what shows
+    /// before it's made.
+    #[cfg(test)]
+    pub fn forget_made_ahead(&mut self) {
+        self.neighbors.clear();
     }
 
     /// Lets go of what was made for photos no longer next to those shown.
@@ -1523,56 +1632,72 @@ impl Viewer {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// Shows the photo with the others of its name, or alone, as Formats Side by Side does. It
-    /// stays at the same zoom, and photos opened later are shown the same way.
-    fn toggle_side_by_side(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() {
+    /// Steps as `stepping` says, as the toolbar's control does: photo by photo, by shot with the
+    /// photo alone, or side by side. The photo stays open at the same zoom, and photos opened
+    /// later step the same way. Editing doesn't step, and shows the photo alone or the whole
+    /// shot as the edit is.
+    fn set_stepping(&mut self, stepping: Stepping, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.state.stepping() == stepping {
             return;
         }
-        let on = !self.state.is_side_by_side();
-        AppSettings::update(cx, |settings| settings.side_by_side = on);
-        self.show_side_by_side(on, cx);
+        self.state.set_stepping(stepping);
+        let (side_by_side, by_shot) = (self.state.is_side_by_side(), self.state.is_by_shot());
+        AppSettings::update(cx, |settings| {
+            settings.side_by_side = side_by_side;
+            settings.step_by_shot = by_shot;
+        });
+        self.shown_changed(cx);
     }
 
-    /// Shows the photo with the others of its name, with `on`, or alone, at the same zoom.
+    /// Steps as `stepping` says, from the toolbar, leaving the keyboard with the viewer.
+    fn set_stepping_from_toolbar(
+        &mut self,
+        stepping: Stepping,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_stepping(stepping, cx);
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Formats Side by Side: shows the photo with the others of its name, or alone again,
+    /// stepping as it did before, by shot or photo by photo.
+    fn toggle_side_by_side(&mut self, cx: &mut Context<Self>) {
+        let stepping = match self.state.stepping() {
+            Stepping::SideBySide if self.state.is_by_shot() => Stepping::Shot,
+            Stepping::SideBySide => Stepping::Photo,
+            Stepping::Photo | Stepping::Shot => Stepping::SideBySide,
+        };
+        self.set_stepping(stepping, cx);
+    }
+
+    /// Step by Shot: steps from one name to the next with the photo shown alone, side by side
+    /// off, or from stepping so, photo by photo again.
+    fn toggle_step_by_shot(&mut self, cx: &mut Context<Self>) {
+        let stepping = match self.state.stepping() {
+            Stepping::Shot => Stepping::Photo,
+            Stepping::Photo | Stepping::SideBySide => Stepping::Shot,
+        };
+        self.set_stepping(stepping, cx);
+    }
+
+    /// Shows the photo with the others of its name, with `on`, or alone, at the same zoom, for
+    /// editing the whole shot or the photo alone; the setting stays as it is.
     fn show_side_by_side(&mut self, on: bool, cx: &mut Context<Self>) {
         self.state.set_side_by_side(on);
+        self.shown_changed(cx);
+    }
+
+    /// After the photos shown changed, side by side turned on or off: each keeps what it has,
+    /// the photos next to them are others now, from name to name or from photo to photo, and as
+    /// the cells are another size, what they no longer need goes and what they need is made.
+    fn shown_changed(&mut self, cx: &mut Context<Self>) {
         self.sync_shown();
-        // The photos next to it are others now, from name to name or from photo to photo.
         self.keep_neighbors();
-        // Its cell is another size: what it no longer needs goes, and what it needs is made.
         self.prune();
         self.await_pictures(cx);
         self.update_loading(cx);
         cx.notify();
-    }
-
-    /// Toggles side by side from the toolbar, leaving the keyboard with the viewer.
-    fn toggle_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_side_by_side(cx);
-        window.focus(&self.focus_handle, cx);
-    }
-
-    /// Steps from one name to the next with the photo shown alone, or photo by photo again, as
-    /// Step by Shot does. The photo stays as it is, and photos opened later step the same way.
-    /// Side by side always steps by shot, and editing doesn't step.
-    fn toggle_step_by_shot(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() || self.state.is_side_by_side() {
-            return;
-        }
-        let on = !self.state.is_by_shot();
-        AppSettings::update(cx, |settings| settings.step_by_shot = on);
-        self.state.set_by_shot(on);
-        // The photos next to it are others now, from name to name or from photo to photo.
-        self.keep_neighbors();
-        self.update_loading(cx);
-        cx.notify();
-    }
-
-    /// Toggles Step by Shot from the toolbar, leaving the keyboard with the viewer.
-    fn toggle_step_by_shot_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_step_by_shot(cx);
-        window.focus(&self.focus_handle, cx);
     }
 
     /// Opens the edit panel on the photo open alone, or closes it as Done Editing does, as the
@@ -3894,6 +4019,7 @@ impl Viewer {
             let _ = viewer.update(cx, |viewer, cx| {
                 viewer.show_loading = true;
                 viewer.stale = None;
+                viewer.wait_for_sharp = false;
                 cx.notify();
             });
         }));
@@ -3986,6 +4112,7 @@ impl Viewer {
         (!pictures.is_empty()).then(|| Stale {
             pictures,
             names: self.names(),
+            tag: self.shot_tag(),
         })
     }
 
@@ -5009,12 +5136,24 @@ impl Viewer {
             .collect()
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The toolbar: closing, stepping, Delete and Edit, how the viewer steps, and stepping by
+    /// shot alone, the format shown; then the zoom and Full Screen. With `narrow`, the ways of
+    /// stepping show their icons alone.
+    fn render_toolbar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let zoom = SharedString::from(self.state.scale().map(zoom_label).unwrap_or_default());
         let editing = self.editing.is_some();
         // The crop is chosen at Fit.
         let cropping = self.is_cropping();
+        // Stepping by shot, the buttons that step say so.
+        let by_shot = self.state.steps_by_shot();
+        let stepping = |command: &'static str, by_shot_name: &str| {
+            if by_shot {
+                commands::tooltip_as(command, by_shot_name)
+            } else {
+                commands::tooltip(command)
+            }
+        };
         h_flex()
             .flex_none()
             .justify_between()
@@ -5035,24 +5174,30 @@ impl Viewer {
                             viewer.done_editing(Then::Close, window, cx);
                         }),
                     ))
-                    .child(tool_button(
-                        "viewer-previous",
-                        IconName::ChevronLeft,
-                        "Previous Photo",
-                        self.can_step(Step::Previous),
-                        cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                            viewer.go_from_toolbar(Step::Previous, window, cx);
-                        }),
-                    ))
-                    .child(tool_button(
-                        "viewer-next",
-                        IconName::ChevronRight,
-                        "Next Photo",
-                        self.can_step(Step::Next),
-                        cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                            viewer.go_from_toolbar(Step::Next, window, cx);
-                        }),
-                    ))
+                    .child(
+                        tool_button(
+                            "viewer-previous",
+                            IconName::ChevronLeft,
+                            "Previous Photo",
+                            self.can_step(Step::Previous),
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.go_from_toolbar(Step::Previous, window, cx);
+                            }),
+                        )
+                        .tooltip(stepping("Previous Photo", "Previous Shot")),
+                    )
+                    .child(
+                        tool_button(
+                            "viewer-next",
+                            IconName::ChevronRight,
+                            "Next Photo",
+                            self.can_step(Step::Next),
+                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
+                                viewer.go_from_toolbar(Step::Next, window, cx);
+                            }),
+                        )
+                        .tooltip(stepping("Next Photo", "Next Shot")),
+                    )
                     // Set apart from stepping, so a click that misses Next doesn't land on it.
                     .child(div().pl_3().child(tool_button(
                         "viewer-delete",
@@ -5076,7 +5221,9 @@ impl Viewer {
                             }),
                         )
                         .selected(editing),
-                    ),
+                    )
+                    .child(div().pl_3().child(self.render_stepping(narrow, cx)))
+                    .children(self.render_format(cx)),
             )
             .child(
                 h_flex()
@@ -5139,31 +5286,6 @@ impl Viewer {
                         )
                         .disabled(cropping),
                     )
-                    .child(
-                        tool_button(
-                            "viewer-side-by-side",
-                            Lucide::Columns2,
-                            "Formats Side by Side",
-                            !editing,
-                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                                viewer.toggle_from_toolbar(window, cx);
-                            }),
-                        )
-                        .selected(self.is_side_by_side()),
-                    )
-                    // Pressed while stepping by shot, side by side too, which always does.
-                    .child(
-                        tool_button(
-                            "viewer-step-by-shot",
-                            Lucide::Layers,
-                            "Step by Shot",
-                            !editing && !self.is_side_by_side(),
-                            cx.listener(|viewer, _: &ClickEvent, window, cx| {
-                                viewer.toggle_step_by_shot_from_toolbar(window, cx);
-                            }),
-                        )
-                        .selected(self.steps_by_shot()),
-                    )
                     .child(tool_button(
                         "viewer-full-screen",
                         Lucide::Maximize,
@@ -5176,6 +5298,128 @@ impl Viewer {
                         }),
                     )),
             )
+    }
+
+    /// How the viewer steps, as three buttons in one: photo by photo, by shot with the photo
+    /// alone, or side by side, the one on in the accent; with `narrow`, their icons alone. A
+    /// click on the one on changes nothing. Waits while editing, which doesn't step.
+    fn render_stepping(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let on = self.state.stepping();
+        let editing = self.editing.is_some();
+        let toggles = STEPPINGS.map(|(stepping, id, icon, label, command)| {
+            let checked = stepping == on;
+            Toggle::new(id)
+                .icon(icon)
+                .when(!narrow, |toggle| toggle.label(label))
+                .checked(checked)
+                .tooltip(commands::tooltip(command))
+                .gap_1()
+                .px_2()
+                .border_color(theme.input)
+                .when(checked && !editing, |toggle| {
+                    toggle
+                        .bg(theme.primary)
+                        .text_color(theme.primary_foreground)
+                })
+        });
+        ToggleGroup::new("viewer-stepping")
+            .segmented()
+            .single()
+            .outline()
+            .small()
+            .disabled(editing)
+            .children(toggles)
+            .on_click(cx.listener(|viewer, checks: &Vec<bool>, window, cx| {
+                // A click on the one on clears every check: it stays on.
+                if let Some(at) = checks.iter().position(|checked| *checked) {
+                    viewer.set_stepping_from_toolbar(STEPPINGS[at].0, window, cx);
+                }
+            }))
+    }
+
+    /// Stepping by shot alone, the format shown, named by its extension, with a menu of the
+    /// shot's photos to show in its place, the one shown checked; where the shot has none in the
+    /// format steps open, that it hasn't, as `no HIF`. Greyed out for a shot of one photo, and
+    /// while editing. A test reads it as `ARW, no HIF`.
+    fn render_format(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.state.stepping() != Stepping::Shot || self.state.position().is_none() {
+            return None;
+        }
+        let open = self.state.path().to_path_buf();
+        let shown = extension_of(&open);
+        let formats: Vec<PathBuf> = self
+            .state
+            .formats()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        let missing = self
+            .state
+            .kept_format()
+            .filter(|kept| ImageFormat::from_path(&open) != Some(kept.format))
+            .map(|kept| kept.extension.clone());
+        let name = open
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let alone = formats.len() < 2;
+        let said = match &missing {
+            Some(missing) => format!("{shown}, no {missing}"),
+            None => shown.clone(),
+        };
+        let viewer = cx.weak_entity();
+        let menu = Button::new("viewer-format-menu")
+            .label(if alone {
+                shown.clone()
+            } else {
+                format!("{shown} ▾")
+            })
+            .outline()
+            .small()
+            .disabled(alone || self.editing.is_some())
+            .tooltip(if alone {
+                format!("{name} has no other format")
+            } else {
+                "Format shown (Up, Down)".to_owned()
+            })
+            .dropdown_menu(move |menu, _, _| {
+                formats.iter().fold(menu, |menu, photo| {
+                    let (viewer, picked) = (viewer.clone(), photo.clone());
+                    menu.item(
+                        PopupMenuItem::new(file_name(photo))
+                            .checked(*photo == open)
+                            .on_click(move |_, window, cx| {
+                                let _ = viewer.update(cx, |viewer, cx| {
+                                    viewer.format_from_menu(&picked, window, cx);
+                                });
+                            }),
+                    )
+                })
+            });
+        let missing = missing.map(|missing| {
+            let tooltip = SharedString::from(format!(
+                "{name} has no {missing}: the next shot with one shows its {missing}"
+            ));
+            div()
+                .id("viewer-format-missing")
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .whitespace_nowrap()
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(format!("no {missing}"))
+        });
+        Some(
+            h_flex()
+                .id("viewer-format")
+                .test_support()
+                .aria_label(SharedString::from(said))
+                .pl_2()
+                .gap_2()
+                .child(menu)
+                .children(missing)
+                .into_any_element(),
+        )
     }
 
     /// The pane the photos are drawn in: on the theme's background, or on black in full screen.
@@ -5333,6 +5577,7 @@ impl Viewer {
             .on_pinch(cx.listener(|viewer, event: &PinchEvent, _, cx| viewer.pinch(event, cx)))
             .child(picture)
             .children(self.render_overlays(cx))
+            .children(self.render_shot_name())
             .children(self.render_previewing(cx))
             .children(self.render_pins(cx))
             .children(self.render_action_bar(cx))
@@ -5387,6 +5632,39 @@ impl Viewer {
                 cell_overlay(at, cell, name, Some(delete), self.render_notice(photo, cx))
             })
             .collect()
+    }
+
+    /// The name the pane shows in its corner, stepping by shot alone: the photo open's, as the
+    /// formats of a shot look alike. None while editing, as the panel's header names it, and it
+    /// would be over what's retouched.
+    fn shot_tag(&self) -> Option<SharedString> {
+        let shows = self.state.stepping() == Stepping::Shot
+            && self.editing.is_none()
+            && self.state.position().is_some();
+        shows.then(|| file_name(self.state.path()).into())
+    }
+
+    /// The photo's name in the pane's top left, stepping by shot alone, full screen too, where
+    /// it's all that says which format shows. Through a step, the last photo's stays with its
+    /// picture until the next one's shows. A test reads it as its label.
+    fn render_shot_name(&self) -> Option<AnyElement> {
+        let now = self.shot_tag()?;
+        let name = match self.stale.as_ref().and_then(|stale| stale.tag.clone()) {
+            Some(last) => last,
+            None => now,
+        };
+        let tag = name_chip(name.clone())
+            .id("viewer-shot-name")
+            .test_support()
+            .aria_label(name);
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .left_2()
+                .child(tag)
+                .into_any_element(),
+        )
     }
 
     /// While the pointer rests on a look's tile in the strip, what the photo shows meanwhile, at
@@ -5481,10 +5759,16 @@ impl Viewer {
             let names: Vec<String> = shot.into_iter().map(file_name).collect();
             names.join(", ")
         };
+        // Stepping by shot, the place counts shots, and says so.
+        let by_shot = self.state.steps_by_shot();
         let place = self
             .state
             .position()
-            .map(|(at, of)| format!("{at} / {of}"))
+            .map(|(at, of)| match (by_shot, of) {
+                (false, _) => format!("{at} / {of}"),
+                (true, 1) => format!("{at} / {of} shot"),
+                (true, _) => format!("{at} / {of} shots"),
+            })
             .unwrap_or_default();
         // While editing, the size of the frame the edit makes, which a crop dragged changes, of
         // the photo turned, the original shown in it too.
@@ -5554,6 +5838,7 @@ impl Render for Viewer {
         // Full screen, the photo is alone: no toolbar or status bar, and the browser hides the
         // menu bar.
         let full_screen = window.is_fullscreen();
+        let narrow = window.viewport_size().width < px(NARROW_TOOLBAR);
         let (panel, strip) = self
             .editing
             .as_ref()
@@ -5626,6 +5911,15 @@ impl Render for Viewer {
             }))
             .on_action(cx.listener(|viewer, _: &ToggleStepByShot, _, cx| {
                 viewer.toggle_step_by_shot(cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &StepByPhoto, _, cx| {
+                viewer.set_stepping(Stepping::Photo, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &PreviousFormat, _, cx| {
+                viewer.switch_format(false, cx);
+            }))
+            .on_action(cx.listener(|viewer, _: &NextFormat, _, cx| {
+                viewer.switch_format(true, cx);
             }))
             .on_action(cx.listener(|viewer, _: &EditPhoto, window, cx| {
                 viewer.edit_command(false, None, window, cx);
@@ -5827,7 +6121,9 @@ impl Render for Viewer {
                 viewer.zoom(|state| state.zoom_to(1.0, None), cx);
             }))
             .size_full()
-            .when(!full_screen, |viewer| viewer.child(self.render_toolbar(cx)))
+            .when(!full_screen, |viewer| {
+                viewer.child(self.render_toolbar(narrow, cx))
+            })
             // The edit panel, while editing, beside the photo, and the looks strip under it.
             .child(
                 div()
@@ -6242,20 +6538,24 @@ fn cell_overlay(
                 .top_2()
                 .left_2()
                 .gap_1()
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(black().opacity(0.6))
-                        .text_color(white())
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .child(name),
-                )
+                .child(name_chip(name))
                 .children(delete),
         )
         .into_any_element()
+}
+
+/// A photo's file name over its picture, white on a dark chip, which shows on light and dark
+/// photos alike.
+fn name_chip(name: SharedString) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(black().opacity(0.6))
+        .text_color(white())
+        .text_xs()
+        .whitespace_nowrap()
+        .child(name)
 }
 
 /// Where in the window to draw a picture placed `at` in the pane `pane`, on a display with `scale`

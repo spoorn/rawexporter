@@ -113,11 +113,20 @@ gpui_kit::actions!(
         ActualSize,
         /// Shows the photo alone on black, filling the screen, or back in the window.
         ToggleFullScreen,
-        /// Shows the photo with the folder's other photos of the same name, or alone.
+        /// Shows the photo with the folder's other photos of the same name, or alone again,
+        /// stepping as it did before.
         ToggleSideBySide,
         /// With the photo shown alone, steps from one name to the next, as side by side does,
         /// showing the format open, or steps photo by photo again.
         ToggleStepByShot,
+        /// Steps photo by photo, each photo shown alone.
+        StepByPhoto,
+        /// Stepping by shot, shows the photo of the shot before the one shown in its place,
+        /// going round.
+        PreviousFormat,
+        /// Stepping by shot, shows the photo of the shot after the one shown in its place, going
+        /// round.
+        NextFormat,
         /// Asks before deleting the photos selected, or in the viewer, the photo shown, or side
         /// by side, the photos of its name.
         DeletePhoto,
@@ -341,7 +350,8 @@ pub struct Availability {
     pub actual_size: bool,
     /// The photo is shown with the others of its name.
     pub side_by_side: bool,
-    /// The viewer steps from one name to the next: with Step by Shot, or side by side.
+    /// Step by Shot is on: the photo shown alone steps from one name to the next, as it does
+    /// side by side, and does again once side by side is off.
     pub by_shot: bool,
     /// The photos selected, or in the viewer those shown, can be deleted: there's a photo among
     /// them, and no delete is under way.
@@ -609,6 +619,23 @@ impl Command {
 /// Whether the folder is sorted by `key`, for the Sort by menu.
 fn sorted_by(availability: &Availability, key: SortKey) -> bool {
     availability.sort.key == key
+}
+
+/// Whether the viewer steps photo by photo, each photo alone.
+fn by_photo(availability: &Availability) -> bool {
+    availability.viewing && !availability.by_shot && !availability.side_by_side
+}
+
+/// Whether the viewer steps by shot with the photo shown alone: Step by Shot, side by side off.
+fn by_shot_alone(availability: &Availability) -> bool {
+    availability.viewing && availability.by_shot && !availability.side_by_side
+}
+
+/// What a command that steps says, as `Previous Shot`, while the viewer steps from one name to
+/// the next, alone or side by side, in place of `Previous Photo`.
+fn by_shot_label(availability: &Availability, label: &'static str) -> Option<&'static str> {
+    let by_shot = availability.viewing && (availability.by_shot || availability.side_by_side);
+    by_shot.then_some(label)
 }
 
 /// Every command, in menu order: made once, as the toolbars ask for their tooltips at every
@@ -1126,6 +1153,21 @@ fn every_command() -> Vec<Command> {
             .in_context_menus(&[(Viewer, 4)])
             .available_when(|available| available.viewing && !available.cropping)
             .checked_when(|available| available.actual_size),
+        // The three ways the viewer steps, one of which is checked, as the toolbar's control has
+        // them. No key: Shift+S goes back to it from stepping by shot. Editing doesn't step at
+        // all, and shows the photo alone or the whole shot as the edit is.
+        Command::new::<StepByPhoto>("Step by Photo")
+            .in_viewer()
+            .menu(View, 4)
+            .available_when(|available| available.viewing && !available.editing)
+            .checked_when(by_photo),
+        // The formats of a name one at a time, from side by side too.
+        Command::new::<ToggleStepByShot>("Step by Shot")
+            .keys(&["shift-s"])
+            .in_viewer()
+            .menu(View, 4)
+            .available_when(|available| available.viewing && !available.editing)
+            .checked_when(by_shot_alone),
         // The photo is edited alone, in the window, with the panel beside it.
         Command::new::<ToggleSideBySide>("Formats Side by Side")
             .keys(&["s"])
@@ -1134,16 +1176,6 @@ fn every_command() -> Vec<Command> {
             .in_context_menus(&[(Viewer, 5)])
             .available_when(|available| available.viewing && !available.editing)
             .checked_when(|available| available.side_by_side),
-        // The formats of a name one at a time. Side by side always steps by shot, so the item is
-        // greyed out and checked then; editing doesn't step at all.
-        Command::new::<ToggleStepByShot>("Step by Shot")
-            .keys(&["shift-s"])
-            .in_viewer()
-            .menu(View, 4)
-            .available_when(|available| {
-                available.viewing && !available.side_by_side && !available.editing
-            })
-            .checked_when(|available| available.by_shot),
         // The menu bar hides in full screen, so the item never needs a check mark.
         Command::new::<ToggleFullScreen>("Full Screen")
             .keys(&["f11"])
@@ -1165,26 +1197,47 @@ fn every_command() -> Vec<Command> {
             .available_when(|available| available.up),
         // Stepping through the folder's photos, in the browser's order. The keys are the ones that
         // move the selection in the browser, so Left and Right go through the photos either way.
+        // Stepping by shot, they go from name to name, and say so.
         Command::new::<PreviousPhoto>("Previous Photo")
             .keys(&["left", "pageup"])
             .in_viewer()
             .menu(Go, 1)
+            .label_when(|available| by_shot_label(available, "Previous Shot"))
             .available_when(|available| available.previous_photo),
         Command::new::<NextPhoto>("Next Photo")
             .keys(&["right", "pagedown"])
             .in_viewer()
             .menu(Go, 1)
+            .label_when(|available| by_shot_label(available, "Next Shot"))
             .available_when(|available| available.next_photo),
         Command::new::<FirstPhoto>("First Photo")
             .keys(&["home"])
             .in_viewer()
             .menu(Go, 1)
+            .label_when(|available| by_shot_label(available, "First Shot"))
             .available_when(|available| available.first_photo),
         Command::new::<LastPhoto>("Last Photo")
             .keys(&["end"])
             .in_viewer()
             .menu(Go, 1)
+            .label_when(|available| by_shot_label(available, "Last Shot"))
             .available_when(|available| available.last_photo),
+        // Up and Down, across from stepping, go round the formats of the shot shown, stepping by
+        // shot alone. While editing, they go on to the slider that has the keyboard.
+        Command::new::<PreviousFormat>("Previous Format")
+            .keys(&["up"])
+            .in_viewer()
+            .menu(Go, 2)
+            .available_when(|available| {
+                by_shot_alone(available) && available.formats && !available.editing
+            }),
+        Command::new::<NextFormat>("Next Format")
+            .keys(&["down"])
+            .in_viewer()
+            .menu(Go, 2)
+            .available_when(|available| {
+                by_shot_alone(available) && available.formats && !available.editing
+            }),
         Command::new::<ShowShortcuts>("Keyboard Shortcuts")
             .in_app()
             .menu(Help, 0),
@@ -1300,6 +1353,14 @@ pub fn tooltip(label: &'static str) -> SharedString {
         .get(label)
         .cloned()
         .unwrap_or_else(|| SharedString::new_static(label))
+}
+
+/// A command's tooltip as [`tooltip`] gives it, saying `name` in place of its label, as
+/// `Previous Shot (Left)` for Previous Photo while the viewer steps by shot.
+pub fn tooltip_as(label: &'static str, name: &str) -> SharedString {
+    let tooltip = tooltip(label);
+    let key = tooltip.strip_prefix(label).unwrap_or_default();
+    format!("{name}{key}").into()
 }
 
 /// What a command's tooltip says: its label, with its first key.
@@ -1708,8 +1769,9 @@ mod tests {
                 "(Fit to Window)",
                 "(100%)",
                 "---",
-                "(Formats Side by Side)",
+                "(Step by Photo)",
                 "(Step by Shot)",
+                "(Formats Side by Side)",
                 "(Full Screen)"
             ]
         );
@@ -1723,7 +1785,10 @@ mod tests {
                 "(Previous Photo)",
                 "(Next Photo)",
                 "(First Photo)",
-                "(Last Photo)"
+                "(Last Photo)",
+                "---",
+                "(Previous Format)",
+                "(Next Format)"
             ]
         );
         assert_eq!(
@@ -1795,19 +1860,22 @@ mod tests {
                 "✓ Fit to Window",
                 "100%",
                 "---",
-                "Formats Side by Side",
+                "✓ Step by Photo",
                 "Step by Shot",
+                "Formats Side by Side",
                 "Full Screen"
             ]
         );
-        // Zoomed in to 100%, with the other formats of the photo side by side, which steps by
-        // shot, as the browser describes it then.
+        // Zoomed in to 100%, with the other formats of the photo side by side, as the browser
+        // describes it then, Step by Shot kept for once side by side is off. Each way of stepping
+        // is a click away.
         let actual_size = Availability {
             zoom_out: true,
             fitted: false,
             actual_size: true,
             side_by_side: true,
             by_shot: true,
+            formats: true,
             ..viewing()
         };
         let view = items(&super::menus(&actual_size), "View");
@@ -1815,14 +1883,62 @@ mod tests {
             view[9..13],
             ["Zoom In", "Zoom Out", "Fit to Window", "✓ 100%"]
         );
-        assert_eq!(view[14], "✓ Formats Side by Side");
-        assert_eq!(view[15], "(Step by Shot)");
-        // Alone, stepping by shot.
+        assert_eq!(
+            view[14..17],
+            ["Step by Photo", "Step by Shot", "✓ Formats Side by Side"]
+        );
+        // Side by side steps by shot, and has no format to switch to.
+        assert_eq!(
+            items(&super::menus(&actual_size), "Go")[4..],
+            [
+                "Previous Shot",
+                "Next Shot",
+                "First Shot",
+                "Last Shot",
+                "---",
+                "(Previous Format)",
+                "(Next Format)"
+            ]
+        );
+        // Alone, stepping by shot, the formats of the shot shown go round.
         let by_shot = Availability {
             by_shot: true,
+            formats: true,
             ..viewing()
         };
-        assert_eq!(items(&super::menus(&by_shot), "View")[15], "✓ Step by Shot");
+        assert_eq!(
+            items(&super::menus(&by_shot), "View")[14..17],
+            ["Step by Photo", "✓ Step by Shot", "Formats Side by Side"]
+        );
+        assert_eq!(
+            items(&super::menus(&by_shot), "Go")[8..],
+            ["---", "Previous Format", "Next Format"]
+        );
+        // A shot of one photo has none to switch to, and while editing nothing steps.
+        let alone = Availability {
+            formats: false,
+            ..by_shot
+        };
+        assert_eq!(
+            items(&super::menus(&alone), "Go")[9..],
+            ["(Previous Format)", "(Next Format)"]
+        );
+        let editing = Availability {
+            editing: true,
+            ..by_shot
+        };
+        assert_eq!(
+            items(&super::menus(&editing), "View")[14..17],
+            [
+                "(Step by Photo)",
+                "(Step by Shot)",
+                "(Formats Side by Side)"
+            ]
+        );
+        assert_eq!(
+            items(&super::menus(&editing), "Go")[9..],
+            ["(Previous Format)", "(Next Format)"]
+        );
         assert_eq!(
             items(&menus, "Go"),
             [
@@ -1833,7 +1949,10 @@ mod tests {
                 "Previous Photo",
                 "Next Photo",
                 "First Photo",
-                "Last Photo"
+                "Last Photo",
+                "---",
+                "(Previous Format)",
+                "(Next Format)"
             ]
         );
         // Windows takes no request to pin here.
@@ -1919,7 +2038,13 @@ mod tests {
 
     #[test]
     fn the_selection_keys_work_in_both_views_and_left_and_right_in_the_grid() {
-        assert_eq!(contexts_of("down"), [TABLE_CONTEXT, GRID_CONTEXT]);
+        // In the viewer, Up and Down go round the formats of the shot shown.
+        assert_eq!(
+            contexts_of("down"),
+            [TABLE_CONTEXT, GRID_CONTEXT, VIEWER_CONTEXT]
+        );
+        assert_eq!(command_of("down", VIEWER_CONTEXT), Some("Next Format"));
+        assert_eq!(command_of("up", VIEWER_CONTEXT), Some("Previous Format"));
         assert_eq!(contexts_of("ctrl-a"), [TABLE_CONTEXT, GRID_CONTEXT]);
         assert_eq!(contexts_of("right"), [GRID_CONTEXT, VIEWER_CONTEXT]);
         assert_eq!(contexts_of("shift-left"), [GRID_CONTEXT]);
@@ -1956,6 +2081,12 @@ mod tests {
         assert_eq!(contexts_of("s"), [VIEWER_CONTEXT]);
         assert_eq!(command_of("shift-s", VIEWER_CONTEXT), Some("Step by Shot"));
         assert_eq!(tooltip("Step by Shot"), "Step by Shot (Shift+S)");
+        assert_eq!(tooltip("Step by Photo"), "Step by Photo");
+        // Stepping by shot, the toolbar's buttons say so, with the same keys.
+        assert_eq!(
+            tooltip_as("Previous Photo", "Previous Shot"),
+            "Previous Shot (Left)"
+        );
         assert!(contexts_of("shift-delete").is_empty());
         // Moving by format is the browser's, with the folder shown.
         assert_eq!(contexts_of("ctrl-m"), [BROWSER_CONTEXT]);
@@ -2147,7 +2278,12 @@ mod tests {
         // It shows alone, in the window, and doesn't step.
         assert_eq!(
             items(&menus, "View")[14..],
-            ["(Formats Side by Side)", "(Step by Shot)", "(Full Screen)"]
+            [
+                "(Step by Photo)",
+                "(Step by Shot)",
+                "(Formats Side by Side)",
+                "(Full Screen)"
+            ]
         );
         assert_eq!(items(&menus, "Go")[4], "(Previous Photo)");
         assert_eq!(
@@ -2480,7 +2616,7 @@ mod tests {
             ..viewing()
         };
         assert_eq!(
-            items(&menus(&first), "Go")[4..],
+            items(&menus(&first), "Go")[4..8],
             [
                 "(Previous Photo)",
                 "Next Photo",

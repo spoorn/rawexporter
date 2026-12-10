@@ -47,7 +47,6 @@ use imangoe_core::browse::{
 };
 use imangoe_core::delete::Outcome;
 use imangoe_core::fileops::{self, Found};
-use imangoe_core::format::ImageFormat;
 use imangoe_core::taskbar::Pinning;
 use imangoe_core::thumbnail::ThumbnailCache;
 use imangoe_core::title_bar;
@@ -73,7 +72,7 @@ use crate::settings::{self, AppSettings, Settings, TREE_WIDTHS};
 use crate::system::System;
 use crate::themes;
 use crate::transfer::{Transfer, TransferEvent};
-use crate::viewer::{AvailabilityOf, Step, Viewer, ViewerEvent, ViewerState};
+use crate::viewer::{AvailabilityOf, KeptFormat, Step, Viewer, ViewerEvent, ViewerState};
 use details_table::{DetailsTable, NO_ROW};
 /// Move by Format counts its photos' sizes as the Details table does, and Photo Details gives
 /// sizes and times as it does too.
@@ -197,7 +196,7 @@ pub struct Browser {
     viewer_contents: u64,
     /// The photo an undo has the viewer open again once it's listed, with the format the viewer
     /// kept, which it goes on keeping: a step to a shot opens the format it did before.
-    reopen_format: Option<(PathBuf, ImageFormat)>,
+    reopen_format: Option<(PathBuf, KeptFormat)>,
     /// Where deleted photos go, the clipboard and Explorer.
     system: System,
     /// Finds out whether photos to delete would go to the Recycle Bin, before the dialog asks, or
@@ -1291,7 +1290,7 @@ impl Browser {
                 fitted: viewer.is_fitted(),
                 actual_size: viewer.is_actual_size(),
                 side_by_side: viewer.is_side_by_side(),
-                by_shot: viewer.steps_by_shot(),
+                by_shot: viewer.is_by_shot(),
                 delete: viewer.can_delete() && !busy && edit.is_none(),
                 undo,
                 redo,
@@ -2658,14 +2657,16 @@ mod tests {
 
         act(window, cx, |window, cx| window.press("alt-left", cx));
         assert_eq!(menu("Go", cx)[..3], ["(Back)", "Forward", "Up"]);
-        // No photo is open to step through.
+        // No photo is open to step through, nor a shot to switch the format of.
         assert_eq!(
             menu("Go", cx)[3..],
             [
                 "(Previous Photo)",
                 "(Next Photo)",
                 "(First Photo)",
-                "(Last Photo)"
+                "(Last Photo)",
+                "(Previous Format)",
+                "(Next Format)"
             ]
         );
     }
@@ -3609,6 +3610,7 @@ mod tests {
                 "(Refresh)"
             ]
         );
+        // Photo by photo, there's no format to switch to.
         assert_eq!(
             menu("Go", cx),
             [
@@ -3618,13 +3620,15 @@ mod tests {
                 "(Previous Photo)",
                 "Next Photo",
                 "(First Photo)",
-                "Last Photo"
+                "Last Photo",
+                "(Previous Format)",
+                "(Next Format)"
             ]
         );
 
         act(window, cx, |window, cx| window.press("end", cx));
         assert_eq!(
-            menu("Go", cx)[3..],
+            menu("Go", cx)[3..7],
             [
                 "Previous Photo",
                 "(Next Photo)",
@@ -4205,7 +4209,9 @@ mod tests {
             label("viewer-name", window, cx),
             "DSC00001.ARW, DSC00001.HIF"
         );
-        assert_eq!(label("viewer-place", window, cx), "1 / 2");
+        assert_eq!(label("viewer-place", window, cx), "1 / 2 shots");
+        assert!(pressed("viewer-side-by-side", window, cx));
+        assert!(!pressed("viewer-step-by-photo", window, cx));
         // The zoom follows the HIF, the photo open.
         assert_eq!(label("viewer-dimensions", window, cx), "6192 × 4128");
         let view = menu("View", cx);
@@ -4231,7 +4237,7 @@ mod tests {
         // Right goes to the next name, a photo alone, and the pair's pictures leave the GPU.
         act(window, cx, |window, cx| window.press("right", cx));
         assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
-        assert_eq!(label("viewer-place", window, cx), "2 / 2");
+        assert_eq!(label("viewer-place", window, cx), "2 / 2 shots");
         assert!(cell_names(window, cx).is_empty());
         for picture in &pair {
             assert!(!on_gpu(picture, window, cx));
@@ -4266,9 +4272,14 @@ mod tests {
         });
         assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
 
-        // S again shows the photo open alone, and the place counts photos again.
+        // Side by side again in the toolbar changes nothing; Photo shows the photo open alone,
+        // and the place counts photos again.
         act(window, cx, |window, cx| {
             window.click("viewer-side-by-side", cx)
+        });
+        assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+        act(window, cx, |window, cx| {
+            window.click("viewer-step-by-photo", cx)
         });
         assert!(cell_names(window, cx).is_empty());
         assert_eq!(label("viewer-name", window, cx), "DSC00001.HIF");
@@ -4277,6 +4288,15 @@ mod tests {
         // The keyboard stays with the viewer.
         act(window, cx, |window, cx| window.press("s", cx));
         assert_eq!(cell_names(window, cx), ["DSC00001.ARW", "DSC00001.HIF"]);
+    }
+
+    /// Whether a button that's on or off, as the viewer's ways of stepping, is on.
+    fn pressed(id: &'static str, window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).checked() == Some(true)
+        })
+        .expect("read the window")
     }
 
     /// A folder of three shots of small JPEGs and PNGs: two of both formats, and between them one
@@ -4301,24 +4321,36 @@ mod tests {
             window.double_click(("tile", 0_usize), cx)
         });
         assert_eq!(label("viewer-place", window, cx), "1 / 5");
-        assert!(menu("View", cx).contains(&"Step by Shot".to_owned()));
+        assert!(menu("View", cx).contains(&"✓ Step by Photo".to_owned()));
+        assert!(pressed("viewer-step-by-photo", window, cx));
+        // Photo by photo, there's no format to pick, and the photo's name is in the status bar.
+        assert!(!shows("viewer-format", window, cx));
+        assert!(!shows("viewer-shot-name", window, cx));
 
-        // Shift+S steps from name to name, with the JPEG alone, and the place counts names.
+        // Shift+S steps from name to name, with the JPEG alone: the toolbar says so, the photo
+        // has its name in its corner, and the place counts shots.
         act(window, cx, |window, cx| window.press("shift-s", cx));
         assert!(cx.read(|cx| AppSettings::get(cx).step_by_shot));
         assert!(menu("View", cx).contains(&"✓ Step by Shot".to_owned()));
+        assert!(pressed("viewer-step-by-shot", window, cx));
+        assert!(!pressed("viewer-step-by-photo", window, cx));
         assert!(cell_names(window, cx).is_empty());
         assert_eq!(label("viewer-name", window, cx), "DSC00001.jpg");
-        assert_eq!(label("viewer-place", window, cx), "1 / 3");
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.jpg");
+        assert_eq!(says("viewer-format", window, cx), "JPG");
+        assert_eq!(label("viewer-place", window, cx), "1 / 3 shots");
 
-        // A name without a JPEG shows its PNG, and the next name its JPEG again.
+        // A name without a JPEG shows its PNG, saying it has none, and the next name its JPEG
+        // again.
         act(window, cx, |window, cx| window.press("right", cx));
         assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
-        assert_eq!(label("viewer-place", window, cx), "2 / 3");
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00002.png");
+        assert_eq!(says("viewer-format", window, cx), "PNG, no JPG");
+        assert_eq!(label("viewer-place", window, cx), "2 / 3 shots");
         act(window, cx, |window, cx| window.press("right", cx));
         assert_eq!(label("viewer-name", window, cx), "DSC00003.jpg");
-        assert_eq!(label("viewer-place", window, cx), "3 / 3");
-        assert!(menu("Go", cx).contains(&"(Next Photo)".to_owned()));
+        assert_eq!(label("viewer-place", window, cx), "3 / 3 shots");
+        assert!(menu("Go", cx).contains(&"(Next Shot)".to_owned()));
 
         // Esc goes back to the folder with the photo shown selected, and the next photo opened
         // steps by shot too, in its own format.
@@ -4328,33 +4360,212 @@ mod tests {
             window.double_click(("tile", 4_usize), cx)
         });
         assert_eq!(label("viewer-name", window, cx), "DSC00003.png");
-        assert_eq!(label("viewer-place", window, cx), "3 / 3");
+        assert_eq!(label("viewer-place", window, cx), "3 / 3 shots");
         act(window, cx, |window, cx| window.press("home", cx));
         assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
 
-        // Side by side always steps by shot: Step by Shot is greyed out meanwhile, and stays on.
+        // Side by side keeps Step by Shot for once it's off; Shift+S goes from it to stepping by
+        // shot alone, at once.
         act(window, cx, |window, cx| window.press("s", cx));
         assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
-        assert!(menu("View", cx).contains(&"(Step by Shot)".to_owned()));
-        assert!(disabled("viewer-step-by-shot", window, cx));
-        act(window, cx, |window, cx| window.press("shift-s", cx));
-        assert!(cx.read(|cx| AppSettings::get(cx).step_by_shot));
-        act(window, cx, |window, cx| window.press("s", cx));
-        assert!(cell_names(window, cx).is_empty());
-        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
-        assert_eq!(label("viewer-place", window, cx), "1 / 3");
-
-        // The toolbar's button steps photo by photo again, and the keyboard stays with the viewer.
+        assert!(menu("View", cx).contains(&"Step by Shot".to_owned()));
         assert!(!disabled("viewer-step-by-shot", window, cx));
+        assert!(!pressed("viewer-step-by-shot", window, cx));
+        assert!(!shows("viewer-format", window, cx));
+        act(window, cx, |window, cx| window.press("shift-s", cx));
+        assert!(cell_names(window, cx).is_empty());
+        assert!(!cx.read(|cx| AppSettings::get(cx).side_by_side));
+        assert!(cx.read(|cx| AppSettings::get(cx).step_by_shot));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
+        assert_eq!(label("viewer-place", window, cx), "1 / 3 shots");
+
+        // The toolbar goes from each way to any other, leaving the keyboard with the viewer; a
+        // click on the one on changes nothing.
         act(window, cx, |window, cx| {
             window.click("viewer-step-by-shot", cx)
         });
-        assert!(!cx.read(|cx| AppSettings::get(cx).step_by_shot));
-        assert!(menu("View", cx).contains(&"Step by Shot".to_owned()));
+        assert!(pressed("viewer-step-by-shot", window, cx));
+        assert_eq!(label("viewer-place", window, cx), "1 / 3 shots");
+        act(window, cx, |window, cx| {
+            window.click("viewer-side-by-side", cx)
+        });
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+        assert!(cx.read(|cx| AppSettings::get(cx).side_by_side));
+        act(window, cx, |window, cx| {
+            window.click("viewer-step-by-photo", cx)
+        });
+        assert!(cell_names(window, cx).is_empty());
+        let (side_by_side, by_shot) = cx.read(|cx| {
+            let settings = AppSettings::get(cx);
+            (settings.side_by_side, settings.step_by_shot)
+        });
+        assert!(!side_by_side && !by_shot);
+        assert!(menu("View", cx).contains(&"✓ Step by Photo".to_owned()));
         assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
         assert_eq!(label("viewer-place", window, cx), "2 / 5");
         act(window, cx, |window, cx| window.press("shift-s", cx));
-        assert_eq!(label("viewer-place", window, cx), "1 / 3");
+        assert_eq!(label("viewer-place", window, cx), "1 / 3 shots");
+    }
+
+    #[gpui_kit::test]
+    fn stepping_by_shot_the_format_shown_is_picked_or_switched_with_up_and_down(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = three_shots();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        let (window, browser) = open_window(dir.path(), None, cx);
+        // Entries: DSC00001.jpg, DSC00001.png, DSC00002.png, DSC00003.jpg, DSC00003.png. The JPEG
+        // is opened, alone.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        assert_eq!(says("viewer-format", window, cx), "JPG");
+
+        // The menu has the shot's photos. The PNG picked shows in the JPEG's place, selected in
+        // the folder, and steps open PNGs from now on.
+        act(window, cx, |window, cx| {
+            window.click("viewer-format-menu", cx)
+        });
+        assert_eq!(popup(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+        choose("DSC00001.png", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.png");
+        assert_eq!(says("viewer-format", window, cx), "PNG");
+        assert_eq!(label("viewer-place", window, cx), "1 / 3 shots");
+        assert_eq!(focus(&browser, cx), Some(1));
+        // The keyboard is the viewer's: a shot of one photo has no other format to pick.
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+        assert!(disabled("viewer-format-menu", window, cx));
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.png");
+        assert!(menu("Go", cx).contains(&"Next Format".to_owned()));
+
+        // Down and Up go round the shot's formats, and steps open the one shown.
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.jpg");
+        assert_eq!(focus(&browser, cx), Some(3));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.png");
+        act(window, cx, |window, cx| window.press("up", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00003.jpg");
+        act(window, cx, |window, cx| window.press("left", cx));
+        assert_eq!(says("viewer-format", window, cx), "PNG, no JPG");
+        // A shot of one photo has none to go round.
+        assert!(menu("Go", cx).contains(&"(Next Format)".to_owned()));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+        act(window, cx, |window, cx| window.press("left", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.jpg");
+        // Stepping stops a while: steps that close together passed the photos by, as a held
+        // key does, and the one it stops on is made now.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        settle(window, cx);
+
+        // Photo by photo, and side by side, there's no format to switch: the menu goes, and Up
+        // and Down do nothing.
+        act(window, cx, |window, cx| {
+            window.click("viewer-step-by-photo", cx)
+        });
+        assert!(!shows("viewer-format", window, cx));
+        assert!(!shows("viewer-shot-name", window, cx));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.jpg");
+        assert_eq!(label("viewer-place", window, cx), "1 / 5");
+        act(window, cx, |window, cx| window.press("s", cx));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+        assert_eq!(focus(&browser, cx), Some(0));
+    }
+
+    #[gpui_kit::test]
+    fn stepping_by_shot_the_photo_is_named_on_it_full_screen_too_but_not_while_editing(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = three_shots();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        let (window, _) = open_window(dir.path(), None, cx);
+        // Entries: DSC00001.jpg, DSC00001.png, DSC00002.png, DSC00003.jpg, DSC00003.png.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.jpg");
+
+        // Full screen has no toolbar or status bar: the name on the photo says which shows.
+        act(window, cx, |window, cx| window.press("f11", cx));
+        assert!(full_screen(window, cx));
+        assert!(!shows("viewer-format", window, cx));
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.jpg");
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.png");
+        act(window, cx, |window, cx| window.press("f11", cx));
+
+        // While editing, the panel's header names the photo, and nothing steps or switches: the
+        // ways of stepping and the format menu wait, and Down goes on to the edit.
+        act(window, cx, |window, cx| window.press("e", cx));
+        assert!(!shows("viewer-shot-name", window, cx));
+        assert!(disabled("viewer-step-by-photo", window, cx));
+        assert!(disabled("viewer-format-menu", window, cx));
+        assert!(menu("Go", cx).contains(&"(Next Format)".to_owned()));
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
+        act(window, cx, |window, cx| window.press("escape", cx));
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.png");
+        assert!(!disabled("viewer-format-menu", window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_format_switched_to_shows_at_once_and_zoomed_in_where_the_last_one_was(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        png(&dir.path().join("large.png"), 1800, 1200);
+        jpeg(&dir.path().join("large.jpg"), 900, 600);
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        // A window small enough that 100% is past Fit for both.
+        let (window, browser) = open_window_sized(dir.path(), None, size(px(500.), px(350.)), cx);
+        // Entries: large.jpg, large.png. The JPEG is opened, alone.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        let jpg = viewer_picture(&browser, cx);
+
+        // At Fit, the PNG was made ahead: it shows at once, in the JPEG's place.
+        press_now("down", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "large.png");
+        let png_fitted = viewer_picture(&browser, cx);
+        assert!(on_gpu(&png_fitted, window, cx));
+        assert!(!on_gpu(&jpg, window, cx));
+        settle(window, cx);
+
+        // Zoomed in to 100%, the JPEG, half the PNG's size, is drawn where the PNG was, at 200%;
+        // the PNG stays on screen until the JPEG's full picture is made. The switch comes a
+        // while after the last, so it doesn't pass the JPEG by, as a held key would.
+        act(window, cx, |window, cx| window.press("ctrl-alt-0", cx));
+        assert_eq!(label("viewer-zoom", window, cx), "100%");
+        let path = |name: &str| dir.path().join(name);
+        let before = bounds_in_cell(&browser, &path("large.png"), cx);
+        let png_full = viewer_picture(&browser, cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        press_now("down", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "large.jpg");
+        assert!(on_gpu(&png_full, window, cx));
+        settle(window, cx);
+        assert!(!on_gpu(&png_full, window, cx));
+        assert_eq!(label("viewer-zoom", window, cx), "200%");
+        let after = bounds_in_cell(&browser, &path("large.jpg"), cx);
+        assert!(close_to((before.0, before.1), (after.0, after.1)));
+        assert!(close_to((before.2, before.3), (after.2, after.3)));
+        assert_eq!(shown(&browser, cx)[0].1, Some(900));
+
+        // Back to the PNG, it's at 100% again.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        act(window, cx, |window, cx| window.press("up", cx));
+        assert_eq!(label("viewer-zoom", window, cx), "100%");
+        assert_eq!(shown(&browser, cx)[0].1, Some(1800));
     }
 
     #[gpui_kit::test]
@@ -4589,7 +4800,7 @@ mod tests {
         assert_eq!(bin.recycled(), ["DSC00001.ARW"]);
         assert!(cell_names(window, cx).is_empty());
         assert_eq!(label("viewer-name", window, cx), "DSC00001.HIF");
-        assert_eq!(label("viewer-place", window, cx), "1 / 2");
+        assert_eq!(label("viewer-place", window, cx), "1 / 2 shots");
 
         // The last format of the name goes too, and the next name shows.
         act(window, cx, |window, cx| window.press("delete", cx));
@@ -4615,7 +4826,7 @@ mod tests {
             window.double_click(("tile", 2_usize), cx)
         });
         assert!(cell_names(window, cx).is_empty());
-        assert_eq!(label("viewer-place", window, cx), "1 / 2");
+        assert_eq!(label("viewer-place", window, cx), "1 / 2 shots");
 
         // Copy Path takes every format of the name, as side by side.
         act(window, cx, |window, cx| window.press("alt-shift-c", cx));
@@ -4648,7 +4859,7 @@ mod tests {
         assert!(cell_names(window, cx).is_empty());
         assert_eq!(label("viewer-name", window, cx), "DSC00001.ARW");
         assert_eq!(label("viewer-dimensions", window, cx), "1616 × 1080");
-        assert_eq!(label("viewer-place", window, cx), "1 / 2");
+        assert_eq!(label("viewer-place", window, cx), "1 / 2 shots");
         assert_eq!(focus(&browser, cx), Some(1));
 
         // The last format of the name goes too, and the next name shows.
@@ -4677,8 +4888,9 @@ mod tests {
         let hif = viewer_picture(&browser, cx);
         assert!(on_gpu(&hif, window, cx));
 
-        // The HIF goes, as another program could take it, and the folder is listed again: the
-        // ARW takes its place, and until the ARW has a picture, the HIF's stays on screen.
+        // The HIF goes, as another program could take it, before the ARW was made ahead, and the
+        // folder is listed again: the ARW takes its place, and until the ARW has a picture, the
+        // HIF's stays on screen.
         fs::remove_file(dir.path().join("DSC00001.HIF")).unwrap();
         cx.update_window(window, |_, window, cx| {
             let (entries, viewer) = {
@@ -4693,7 +4905,10 @@ mod tests {
                     .collect();
                 (entries, browser.viewer.clone().expect("an open photo"))
             };
-            viewer.update(cx, |viewer, cx| viewer.update_entries(&entries, cx));
+            viewer.update(cx, |viewer, cx| {
+                viewer.forget_made_ahead();
+                viewer.update_entries(&entries, cx);
+            });
             window.render_frame(cx);
         })
         .expect("list the folder again");

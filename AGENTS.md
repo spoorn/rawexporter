@@ -59,6 +59,10 @@ Formats Side by Side shows the photo with the folder's other photos of the
 same name, such as an ARW with its HIF, in cells that zoom and pan together.
 Step by Shot steps from name to name with the photo shown alone, and either
 way a step shows the next name in the format open, or another of its formats.
+The toolbar has the three ways of stepping as one control, photo by photo, by
+shot and side by side, the one on in the accent, and stepping by shot alone,
+a menu of the shot's formats, which Up and Down go round too, the one picked
+shown where the last was, at the same zoom, with its name on the photo.
 Delete moves the photo shown, or side by side or by shot the formats ticked,
 to the Recycle Bin after asking, or on a drive without one, as the camera's
 card, deletes them for good once the dialog has said so. Move by Format moves
@@ -931,11 +935,17 @@ in `crates/app/src/viewer/`:
   listing (`keys`).
 - Stepping by shot (`set_by_shot`, Step by Shot), `ViewerState` steps through
   shots as side by side does, with the photo open shown alone (`members`);
-  `steps_by_shot` says whether either does. Either way, a step opens the
-  shot's photo in the format kept (`format`, `lead`): that of the photo
-  opened, stepped to photo by photo, or made the one open side by side
-  (`open_shown`); a shot without one in it opens on its first. Steps by shot
-  leave the format kept, so a shot without a HIF doesn't end a run of HIFs.
+  `steps_by_shot` says whether either does. `stepping` says how it steps as
+  one of three (`Stepping`: `Photo`, `Shot` or `SideBySide`, side by side
+  whichever way it steps alone), and `set_stepping` steps so, regrouping once:
+  side by side keeps `by_shot` as it was, for when it's off. Either way, a
+  step opens the shot's photo in the format kept (`format`, `lead`): that of
+  the photo opened, stepped to photo by photo, made the one open side by side
+  (`open_shown`), or switched to; a shot without one in it opens on its
+  first. Steps by shot leave the format kept, so a shot without a HIF doesn't
+  end a run of HIFs. The format kept is a `KeptFormat`: the `ImageFormat`,
+  with the extension of the photo it was taken from in capitals
+  (`extension_of`), as `HIF`, which the toolbar names it by.
   `destination_shot` gives the photo a step opens first, and alone what's
   shown alone. `whole_shot` is what the commands for the photos shown take:
   the shot, side by side or stepping by shot, whether its photos are shown or
@@ -945,6 +955,16 @@ in `crates/app/src/viewer/`:
   and set the format kept, for the viewer an undo opens again. Switching
   either way of stepping while the photo open is gone keeps its place among
   the others (`regroup`), counted by the first photo of each shot.
+- Stepping by shot alone, `open_format` shows another photo of the shot open
+  in its place, as the format menu and Up and Down do: it's the photo open,
+  its format kept. Zoomed in, where the photo was drawn is kept (`KeptView`:
+  its frame, scale and pan) until the new one's size is read
+  (`set_dimensions`), which then draws it in that rectangle, as large as it
+  fits there, within Fit and 1600%, with the same point of the shot in the
+  middle (`draw_where`); until then, at Fit, and if its size can't be read,
+  it's fitted. A step, a regroup, a new frame or the photo replaced forgets
+  it. `other_format` gives the photo after the one open or before it, going
+  round, and `other_formats` the others, which the viewer makes ahead.
 - `pictures.rs`: making a photo's pictures in the background, `wanted`,
   which decides what to make next for a photo shown, `wanted_ahead`, what to
   make ahead for the photos next to them, and `best`, which picks the one to
@@ -1404,9 +1424,10 @@ in `crates/app/src/viewer/`:
 
 `Viewer` holds what it has of each photo as a `Photo`: one for each photo
 shown, in the order of their cells, and the previous and next photos' size
-and fitted picture, made ahead or kept from a step away. It tracks every load
-by the photo it's for (`Load`), so a result goes to a photo shown, to a
-neighbor, or nowhere. It tells the browser through `ViewerEvent`:
+and fitted picture, made ahead or kept from a step away, and stepping by shot
+alone, the shot's other formats' (`neighbor_paths`, after what's ahead). It
+tracks every load by the photo it's for (`Load`), so a result goes to a photo
+shown, to a neighbor, or nowhere. It tells the browser through `ViewerEvent`:
 `Showing(path)` after each step, which the browser selects, `Delete(paths)`
 for the photos the user asked to delete, `Act(FileAction, paths)` for the
 other file commands, `SaveEdit` and `CopyEdit` from edit mode, `CancelJob`
@@ -1422,8 +1443,38 @@ keeps the photo on screen under its new name. `update_entries` has the
 browser select the photo of its name that takes the place of one gone;
 shown alone, that one wasn't shown, so what was on screen stays there
 (`stale`) until it has a picture, as through a step.
-`toggle_step_by_shot` turns Step by Shot on or off, with the setting, but
-not side by side or while editing. While a photo is edited alone, the state
+`set_stepping` steps photo by photo, by shot or side by side, writing both
+settings, `side_by_side` and `step_by_shot`, in one update, but not while
+editing, and `shown_changed` takes the photos shown then.
+`toggle_step_by_shot` (Shift+S) goes to stepping by shot alone from either
+other way, and from it back to photo by photo; `toggle_side_by_side` (S)
+turns side by side on, or off back to how the photo alone stepped. The
+toolbar's control is `render_stepping`: GPUI Kit's `ToggleGroup`, segmented
+and single, of a `Toggle` each (`STEPPINGS`: `viewer-step-by-photo`,
+`viewer-step-by-shot` and `viewer-side-by-side`), the one on filled with the
+accent (`primary`), labelled but in a window narrower than `NARROW_TOOLBAR`
+(860), where they're icons alone; a click on the one on clears every check,
+which the handler takes as nothing. Stepping by shot alone, `render_format`
+names the format shown by its extension, `viewer-format` (`HIF`, or
+`PNG, no JPG` for a shot without the format kept, with `no JPG` beside the
+button, `viewer-format-missing`), its button, `viewer-format-menu`, a
+dropdown of the shot's photos, greyed out for a shot of one and while
+editing; one picked goes to `format_from_menu`. `open_format` shows it, as
+`switch_format` does for Up and Down (Previous Format and Next Format), which
+otherwise lets the key go on, as to a slider while editing. A switch is a
+step in all but its heading (`moved_on`, which `go` shares): passing by as a
+held key does, keeping what's on screen, the photo left kept as a neighbor,
+and the browser told (`Showing`). Zoomed in, what's on screen stays until the
+photo has a picture as sharp as the zoom needs (`wait_for_sharp`, `sharp`:
+`pictures::wanted` asks for nothing more but a copy at the zoom), not the
+fitted one made ahead, or until "Loading…" may show; at Fit, the one made
+ahead shows at once. Stepping by shot alone, `render_shot_name` puts the
+photo open's name in the pane's top left (`viewer-shot-name`, `name_chip`,
+as side by side's cells have them), full screen too, and through a step the
+last photo's (`Stale::tag`) until the next one's shows; `shot_tag` is none
+while editing. The status bar counts shots while stepping by shot, alone or
+side by side, as `3 / 120 shots`, and Previous and Next say Shot
+(`commands::tooltip_as`). While a photo is edited alone, the state
 holds it (`hold_edited_photo`), so an edit never moves to another format of
 its name: gone, the photo says so, as photo by photo.
 
@@ -1661,9 +1712,9 @@ cancelled, leaves the edit open and unsaved.
 Save as Look… goes to the panel (`save_as_look`), which asks for the name
 itself, as a look is no file. The edit left is kept for Previous in the
 `PreviousEdit` global. While editing, stepping is off (the keys go on to the
-slider with the keyboard, `step_by_key`), and so are Formats Side by Side,
-Step by Shot, Full Screen, and the file commands that move, rename or delete
-the photo; Copy
+slider with the keyboard, `step_by_key`, as Up and Down do,
+`switch_format`), and so are the ways of stepping, the format menu, Full
+Screen, and the file commands that move, rename or delete the photo; Copy
 copies the edit of the photo open once it changes the photo, or from a cell's
 right-click menu, of the photo in that cell (`copy_edit`), and
 Undo and Redo are the edit's.
@@ -1717,7 +1768,16 @@ Around the explorer and the viewer, in `crates/app/src/`:
   of its choosing. A command whose menu items say more than its label, as
   Undo's `Undo Move`, takes it from
   `Availability` (`label_when`, `label_for`); the tooltips and the Keyboard
-  Shortcuts dialog keep its label. One whose menu bar item says less, as
+  Shortcuts dialog keep its label. So Previous Photo, Next Photo, First Photo
+  and Last Photo say Shot while the viewer steps by shot (`by_shot_label`,
+  from `Availability::by_shot`, Step by Shot on, and `side_by_side`), and the
+  viewer's toolbar says so in its tooltips with `tooltip_as`, which keeps the
+  key. The ways of stepping are Step by Photo (`StepByPhoto`, no key), Step by
+  Shot (Shift+S) and Formats Side by Side (S), checked by `by_photo`,
+  `by_shot_alone` and `side_by_side`; Previous Format and Next Format (Up and
+  Down, `PreviousFormat`, `NextFormat`) are the Go menu's last group,
+  available stepping by shot alone with other formats (`formats`), not
+  editing. One whose menu bar item says less, as
   `Selected Photos…` in the File menu's Move by Format submenu, has a
   `menu_label`, which nothing else uses.
 - `system.rs`: `System`, what the browser asks of Windows: the `Bin`, a
@@ -2836,10 +2896,11 @@ mean rewriting `crates/app`.
   submenu and the Keyboard Shortcuts dialog, rather than listed one by one.
   Every menu shows whole, with no scrolling: none has more than 20 entries.
 - Viewer: a photo opens in place of the browser, under the same menu bar,
-  with a toolbar (Close, Previous, Next, Delete, Edit Photo; Zoom Out, the
-  zoom, Zoom In, Fit, 100%, Formats Side by Side, Step by Shot, Full Screen)
-  and a status bar (name,
-  dimensions, zoom, place such as `2 / 4`). It's fitted to the pane, never
+  with a toolbar (Close, Previous, Next, Delete, Edit Photo, the ways of
+  stepping, Photo, Shot and Side by side, and stepping by shot alone, the
+  format shown; Zoom Out, the zoom, Zoom In, Fit, 100%, Full Screen) and a
+  status bar (name, dimensions, zoom, place such as `2 / 4`, or stepping by
+  shot, `2 / 4 shots`). It's fitted to the pane, never
   enlarged past its own size. Left or Page Up and Right or Page Down, and
   the mouse's back and forward buttons, step through the folder's photos in
   the browser's order, skipping folders, and Home and End go to the first
@@ -2851,6 +2912,12 @@ mean rewriting `crates/app`.
   black, filling the screen, without the menu bar, toolbar and status bar;
   the keys and the mouse work as before. F11 puts it back in the window, and
   Esc closes the photo and leaves full screen with it.
+- Ways of stepping: the toolbar has three buttons in one, Photo, Shot and Side
+  by side, the one on filled with the accent, each a click from the others; a
+  click on the one on does nothing. The View menu has them too, as Step by
+  Photo, Step by Shot and Formats Side by Side, the one on checked. All wait
+  while editing, which doesn't step. In a window narrower than 860 pixels the
+  buttons show their icons alone, so the toolbar fits one 640 wide.
 - Formats Side by Side: S, the View menu or the toolbar shows the photo with
   the folder's other photos of the same name, whatever the case of their
   letters, such as `DSC01234.ARW` with `DSC01234.HIF`. Each has a cell of
@@ -2869,20 +2936,37 @@ mean rewriting `crates/app`.
   that joins the name while it's shown, as a JPEG made of it, gets a cell,
   and if the open photo goes, another of its name takes its place. Switching
   keeps the photo, its zoom and the part in view, and the viewer opens the
-  way it was left.
+  way it was left. S again, or Photo or Shot in the toolbar, shows the photo
+  alone: S goes back to how it stepped before, by shot or photo by photo,
+  which side by side keeps.
 - Step by Shot: Shift+S, the View menu or the toolbar steps from name to name
   as side by side does, with the photo shown alone in the whole pane, and the
-  place counts names. A step opens the next name's photo in the format open:
-  a HIF after a HIF, or for a name without one, its first photo, and a HIF
-  again after that, as the format is that of the photo opened, stepped to
-  photo by photo, or made the one open from a cell side by side. Delete…,
-  Move to…, Copy to…, Copy Path and Show in Explorer take every photo of the
-  name, shown or not, as side by side; Copy, Copy as JPEG, Properties and
-  Photo Details… the photo shown. A format kept in the Delete dialog takes the
-  place of the one deleted, the last picture staying on screen until it has
-  one. Side by side always steps by shot, so meanwhile the item is greyed out
-  and checked, and the toolbar's button pressed; editing doesn't step, so it's
-  greyed out then too. The viewer opens the way it was left.
+  place counts shots, as `1 / 3 shots`. Shift+S goes there from side by side
+  too, and from it back to photo by photo, as Step by Photo does. A step opens
+  the next name's photo in the format open: a HIF after a HIF, or for a name
+  without one, its first photo, and a HIF again after that, as the format is
+  that of the photo opened, stepped to photo by photo, made the one open from
+  a cell side by side, or switched to. Meanwhile the photo has its file name
+  in the pane's top left, full screen too, kept with the last picture through
+  a step until the next one shows, and none while editing. The toolbar names
+  the format shown by its extension, as `HIF`, and for a name without the
+  format kept, says so beside it, as `no HIF`: its menu lists the name's
+  photos, the one shown checked, greyed out for a name of one photo. One
+  picked, or Down (Next Format) and Up (Previous Format), which go round them
+  in the browser's order, shows in the photo's place, selected in the
+  browser, and steps open its format from then on. At Fit, it was made ahead
+  and shows at once; zoomed in, it's drawn where the photo was, as large as
+  it fits there, with the same point of the shot in the middle, and the photo
+  stays on screen until its full picture is made, to compare the two. The Go
+  menu has Previous Format and Next Format after Last Photo, greyed out but
+  stepping by shot alone with other formats, not editing; Up and Down
+  otherwise go on, as to a slider while editing. Stepping by shot, alone or
+  side by side, the Go menu's and the toolbar's Previous and Next say Shot,
+  as `Next Shot`. Delete…, Move to…, Copy to…, Copy Path and Show in Explorer
+  take every photo of the name, shown or not, as side by side; Copy, Copy as
+  JPEG, Properties and Photo Details… the photo shown. A format kept in the
+  Delete dialog takes the place of the one deleted, the last picture staying
+  on screen until it has one. The viewer opens the way it was left.
 - Edit mode: E, Edit > Edit Photo, the toolbar or the right-click menu opens
   the edit panel to the right of the photo, which shows alone and in the
   window, and the looks strip under the photo: Edit leaves full screen, and
@@ -2917,7 +3001,7 @@ mean rewriting `crates/app`.
   one per slider let go, per look picked, Previous, Reset or a section's
   reset. While editing,
   stepping is off, the arrow keys move the slider that has the keyboard, and
-  Formats Side by Side, Step by Shot, Full Screen, Rename…, Move to…, Copy
+  the ways of stepping, the format menu, Full Screen, Rename…, Move to…, Copy
   to… and Delete… are greyed out. Save as JPEG… (Ctrl+S, the panel or the
   File menu) asks for
   a name and a folder, Save in: the name `DSC01234 edit` first, numbered
@@ -3245,7 +3329,10 @@ mean rewriting `crates/app`.
   dropped, and holds back the pictures made ahead until it's done. Side by
   side, every photo of the names before and after is made ahead, fitted to a
   cell of the pane split for its name, the one a step opens first; stepping
-  by shot, only the photo a step to each of those names opens.
+  by shot, only the photo a step to each of those names opens, and after the
+  one ahead, the other formats of the name shown, fitted to the pane, so a
+  switch to one at Fit shows it at once. A format switched to is a step of
+  its own: switches within 100 ms pass formats by, as steps do.
 - Actions apply to the selection in both views, from a context menu and a
   shortcut. Register each in one place, `commands.rs` (label, keys, menus,
   right-click menus, when it can run), so adding one is cheap.
@@ -3920,6 +4007,20 @@ entries stay until trimmed; say so, or clean up only what the check added.
   retouch made in it, an empty layer no edit to save, Merge Down, and a
   layer's area. Core's `mask.rs` tests `Coverage::outlined`, and
   `retouch.rs` `Area::extent`.
+- Stepping: the viewer's tests click the ways of stepping by their ids
+  (`viewer-step-by-photo`, `viewer-step-by-shot`, `viewer-side-by-side`), and
+  `pressed` says which is on, from the snapshot's `checked`, as a `Toggle`
+  says it; the format menu opens from `viewer-format-menu`, read with `popup`
+  and picked with `choose`, and `says("viewer-format")` and
+  `says("viewer-shot-name")` read what the toolbar and the photo say. A test's
+  clock only moves when the test moves it, so steps and switches come within
+  100 ms of each other and pass photos by, as a held key does, making nothing:
+  a test that looks at pictures after more than one moves the clock on
+  between them (`advance_clock`), as a user pausing would. `forget_made_ahead`
+  drops what was made ahead, for a test of what shows before it's made.
+  `state.rs` tests the ways of stepping and a format switched to without a
+  window: its zoom kept once its size is read, for one of another size or
+  shape, and none for one that can't be read or a step.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

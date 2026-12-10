@@ -43,21 +43,31 @@ dragging moves a zoomed photo; Ctrl+0 fits, Ctrl+Alt+0 shows 100%, and + and -
 zoom in and out. A touchpad's pinch and two-finger scroll zoom and pan too. F11
 shows the photo alone on black, filling the screen, until F11 or Esc.
 
-S, or Formats Side by Side in the View menu or the toolbar, shows the photo
-with the folder's other photos of the same name, such as the HIF the camera
-wrote with an ARW: two side by side, more in a grid, each with its file name in
-a corner. They zoom and pan together, so each shows the same part of the shot,
-and stepping goes from one name to the next. The viewer stays that way for the
-photos opened later, until S switches it off.
+The viewer's toolbar shows how it steps, as three buttons in one, the one on in
+the app's accent color: Photo steps through every photo, Shot from one name to
+the next with the photo alone, and Side by side shows the photos of a name
+together. Each is a click from the others, and the viewer stays the way it was
+left for the photos opened later. In a narrow window the buttons show their
+icons alone.
 
-Shift+S, or Step by Shot in the View menu or the toolbar, steps from one name
-to the next the same way with the photo shown alone, so an ARW and its HIF are
-one step, and the place in the status bar counts names. Either way, a step
-shows the next name in the format you're on: the HIF after a HIF, or a name's
-other format when it has no HIF, and the HIF again after that. Delete…, Move
-to…, Copy to…, Copy Path and Show in Explorer then take every format of the
-name, as they do side by side. The viewer stays that way too, until Shift+S
-switches it off.
+S, or Formats Side by Side in the View menu, shows the photo with the folder's
+other photos of the same name, such as the HIF the camera wrote with an ARW:
+two side by side, more in a grid, each with its file name in a corner. They zoom
+and pan together, so each shows the same part of the shot, and stepping goes
+from one name to the next. S again goes back to stepping as before.
+
+Shift+S, or Step by Shot in the View menu, steps from one name to the next with
+the photo shown alone, so an ARW and its HIF are one step; Shift+S again, or
+Step by Photo, steps photo by photo. Meanwhile the photo has its file name in
+its top left corner, full screen too, and the toolbar names the format shown,
+as `HIF`: its menu lists the photos of the name, and Up and Down go through
+them, showing the one picked in the same place at the same zoom, to compare an
+ARW and its HIF at 100%. Stepping by shot, alone or side by side, the place in
+the status bar counts shots, as `3 / 120 shots`, and a step shows the next name
+in the format you're on: the HIF after a HIF, or a name's other format when it
+has no HIF, which the toolbar says, as `no HIF`, and the HIF again after that.
+Delete…, Move to…, Copy to…, Copy Path and Show in Explorer then take every
+format of the name, as they do side by side.
 
 Del, or Delete… in the File menu or the toolbar, deletes the photo shown, after
 asking. Side by side, or stepping by shot, the dialog lists every format of the
@@ -298,13 +308,13 @@ of the edit on the clipboard instead of the photo, ready to paste into a chat or
 an editor. Esc, or Done, leaves the panel; if the edit hasn't been saved, it
 asks first whether to save it, discard it, or keep editing. Saving leaves once
 the JPEG is saved: if it can't be, the edit stays open to try again. The photo
-is edited on its own and in the window, so stepping,
+is edited on its own and in the window, so stepping, switching the format,
 side by side and full screen wait until you're done. An edit isn't kept with
 the photo once you leave: save it, or use Previous to give it to the next one.
 
 With an ARW and a HIF of one shot, E edits the photo that's open. To edit the
-other, right-click its cell side by side and choose Edit Photo: the panel's
-header names the file being edited. Edit Whole Shot (Shift+E, the right-click
+other, switch to it first, stepping by shot, or right-click its cell side by
+side and choose Edit Photo: the panel's header names the file being edited. Edit Whole Shot (Shift+E, the right-click
 menu, or the Whole shot button in the panel) edits every format of the name at
 once, side by side, each graded alike; Save as JPEG… then asks for one name and
 one folder, and saves a JPEG of each there, as `DSC01234 edit ARW.jpg` and

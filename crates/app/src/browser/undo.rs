@@ -364,7 +364,10 @@ impl Browser {
                 .collect();
             let photo = photos
                 .iter()
-                .find(|path| ImageFormat::from_path(path) == kept)
+                .find(|path| {
+                    kept.as_ref()
+                        .is_some_and(|kept| ImageFormat::from_path(path) == Some(kept.format))
+                })
                 .or(photos.first());
             if let Some(&photo) = photo {
                 self.reopen_format = kept.map(|format| (photo.clone(), format));

@@ -11,6 +11,8 @@
 //! With Step by Shot on, the photo shows alone, and stepping goes from shot to shot as side by
 //! side does. Either way, a step opens the shot's photo in the format kept, that of the photo
 //! opened or stepped to photo by photo, or the shot's first photo when it has none in that format.
+//! Stepping by shot alone, another format of the shot can take the photo's place
+//! ([`ViewerState::open_format`]), drawn where it was.
 //!
 //! While it's edited, the photo may be turned, mirrored and cropped: the zoom fits, places and
 //! pans its frame, the part shown, turned, as [`ViewerState::set_frame`] says, while the pictures
@@ -71,6 +73,52 @@ pub enum Step {
     Previous,
     Next,
     Last,
+}
+
+/// How the viewer steps, and what it shows of each step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stepping {
+    /// Photo by photo, every photo alone.
+    Photo,
+    /// Shot by shot, the shot's photo in the format kept alone: Step by Shot.
+    Shot,
+    /// Shot by shot, the shot's photos side by side: Formats Side by Side.
+    SideBySide,
+}
+
+/// The format a step to a shot opens: a photo's, with that photo's extension in capitals, as
+/// `HIF`, which the toolbar names it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptFormat {
+    pub format: ImageFormat,
+    pub extension: String,
+}
+
+impl KeptFormat {
+    /// The format of the photo at `path`, as its extension says.
+    pub fn of(path: &Path) -> Option<Self> {
+        Some(Self {
+            format: ImageFormat::from_path(path)?,
+            extension: extension_of(path),
+        })
+    }
+}
+
+/// A photo's extension in capitals, as `HIF`, which the toolbar names its format by.
+pub fn extension_of(path: &Path) -> String {
+    path.extension()
+        .map(|extension| extension.to_string_lossy().to_uppercase())
+        .unwrap_or_default()
+}
+
+/// Where the photo open was drawn, zoomed in, as another format of its shot took its place: the
+/// size of its frame, its scale, physical pixels to a photo pixel, and its pan. The other is
+/// drawn there once its size is read.
+#[derive(Debug, Clone, Copy)]
+struct KeptView {
+    frame: (u32, u32),
+    scale: f64,
+    pan: (f64, f64),
 }
 
 /// The whole picture's rectangle in its cell, before clipping to the cell.
@@ -152,8 +200,11 @@ pub struct ViewerState {
     /// Step by Shot: with the photo shown alone, stepping goes from shot to shot.
     by_shot: bool,
     /// The format a step to a shot opens, when the shot has a photo in it: that of the photo
-    /// opened, stepped to photo by photo, or made the one open side by side.
-    format: Option<ImageFormat>,
+    /// opened, stepped to photo by photo, made the one open side by side, or switched to.
+    format: Option<KeptFormat>,
+    /// Where the photo open was drawn before another format of its shot took its place, zoomed
+    /// in, until that one's size is read.
+    kept_view: Option<KeptView>,
     /// The photo open stays the one open, gone or not: another of its name doesn't take its
     /// place, as while it's edited alone.
     held: bool,
@@ -193,7 +244,8 @@ impl ViewerState {
             keys,
             side_by_side,
             by_shot: false,
-            format: ImageFormat::from_path(path),
+            format: KeptFormat::of(path),
+            kept_view: None,
             held: false,
             path: path.to_owned(),
             index: 0,
@@ -225,6 +277,7 @@ impl ViewerState {
         self.margin = margin;
         self.zoom = Zoom::Fit;
         self.pan = (0.0, 0.0);
+        self.kept_view = None;
         self.relayout();
         true
     }
@@ -252,6 +305,35 @@ impl ViewerState {
         self.side_by_side || self.by_shot
     }
 
+    /// How the viewer steps: side by side, whichever way it steps alone; otherwise shot by shot
+    /// with Step by Shot, or photo by photo.
+    pub fn stepping(&self) -> Stepping {
+        if self.side_by_side {
+            Stepping::SideBySide
+        } else if self.by_shot {
+            Stepping::Shot
+        } else {
+            Stepping::Photo
+        }
+    }
+
+    /// Steps as `stepping` says. Side by side keeps how the photo alone steps, which it goes back
+    /// to once it's off. The photo stays open, at the same zoom with the same photo pixel in the
+    /// middle of its cell, as far as the edges allow.
+    pub fn set_stepping(&mut self, stepping: Stepping) {
+        let (side_by_side, by_shot) = match stepping {
+            Stepping::Photo => (false, false),
+            Stepping::Shot => (false, true),
+            Stepping::SideBySide => (true, self.by_shot),
+        };
+        if (side_by_side, by_shot) == (self.side_by_side, self.by_shot) {
+            return;
+        }
+        self.side_by_side = side_by_side;
+        self.by_shot = by_shot;
+        self.regroup();
+    }
+
     /// Shows the photo with the others of its name, or alone. It stays open, at the same zoom
     /// with the same photo pixel in the middle of its cell, as far as the edges allow.
     pub fn set_side_by_side(&mut self, on: bool) {
@@ -273,13 +355,13 @@ impl ViewerState {
     }
 
     /// The format a step to a shot opens, when the shot has a photo in it.
-    pub fn kept_format(&self) -> Option<ImageFormat> {
-        self.format
+    pub fn kept_format(&self) -> Option<&KeptFormat> {
+        self.format.as_ref()
     }
 
     /// Has steps to a shot open its photo in `format`, whatever the photo open's format, as
     /// the viewer did before it was opened again.
-    pub fn keep_format(&mut self, format: ImageFormat) {
+    pub fn keep_format(&mut self, format: KeptFormat) {
         self.format = Some(format);
     }
 
@@ -303,6 +385,8 @@ impl ViewerState {
             // After every shot whose first photo comes before that one.
             None => self.shots.iter().filter(|shot| shot[0] < next).count(),
         };
+        // A format switched to and not yet read stays fitted.
+        self.kept_view = None;
         self.forget_others();
         self.relayout();
     }
@@ -359,7 +443,7 @@ impl ViewerState {
             .and_then(|size| self.scale_for(self.frame_of(size)));
         self.path = path.to_owned();
         // Steps open its format from now on.
-        self.format = ImageFormat::from_path(path);
+        self.format = KeptFormat::of(path);
         if let (Zoom::Scale(_), Some(scale)) = (self.zoom, scale) {
             self.zoom = Zoom::Scale(scale as f32);
         }
@@ -371,6 +455,72 @@ impl ViewerState {
         }
         self.clamp_pan();
         true
+    }
+
+    /// Shows `path`, another photo of the shot open, in place of the photo open, stepping by shot
+    /// alone, as the format menu does: it's the photo open, and steps open its format from now
+    /// on. Zoomed in, it's drawn where the photo was, as large as it fits there, with the same
+    /// point of the shot in the middle, once its size is read; until then, and at Fit, it's
+    /// fitted. Says whether it did.
+    pub fn open_format(&mut self, path: &Path) -> bool {
+        if self.stepping() != Stepping::Shot
+            || self.path == path
+            || self.position().is_none()
+            || !self.formats().contains(&path)
+        {
+            return false;
+        }
+        let view = match self.zoom {
+            Zoom::Fit => None,
+            Zoom::Scale(_) => self
+                .dimensions()
+                .zip(self.scale())
+                .map(|(frame, scale)| KeptView {
+                    frame,
+                    scale,
+                    pan: self.pan,
+                }),
+        };
+        self.path = path.to_owned();
+        self.format = KeptFormat::of(path);
+        self.zoom = Zoom::Fit;
+        self.pan = (0.0, 0.0);
+        self.forget_others();
+        self.kept_view = view;
+        self.relayout();
+        true
+    }
+
+    /// The photo of the shot open after the one open, or before it, going round, as Next Format
+    /// and Previous Format show it, stepping by shot alone; none for a shot of one photo.
+    pub fn other_format(&self, forward: bool) -> Option<&Path> {
+        if self.stepping() != Stepping::Shot || self.position().is_none() {
+            return None;
+        }
+        let formats = self.formats();
+        let count = formats.len();
+        let at = formats.iter().position(|photo| *photo == self.path)?;
+        if count < 2 {
+            return None;
+        }
+        let to = if forward {
+            (at + 1) % count
+        } else {
+            (at + count - 1) % count
+        };
+        Some(formats[to])
+    }
+
+    /// The other photos of the shot open, stepping by shot alone, which the format menu and Up
+    /// and Down show in its place: what Fit draws of them is made ahead.
+    pub fn other_formats(&self) -> Vec<&Path> {
+        if self.stepping() != Stepping::Shot || self.position().is_none() {
+            return Vec::new();
+        }
+        self.formats()
+            .into_iter()
+            .filter(|photo| *photo != self.path)
+            .collect()
     }
 
     /// The photos shown, as indexes into `photos`: side by side, the shot; otherwise the photo
@@ -392,10 +542,11 @@ impl ViewerState {
     fn lead(&self, index: usize) -> usize {
         let shot = &self.shots[index];
         self.format
-            .and_then(|format| {
+            .as_ref()
+            .and_then(|kept| {
                 shot.iter()
                     .copied()
-                    .find(|&photo| ImageFormat::from_path(&self.photos[photo]) == Some(format))
+                    .find(|&photo| ImageFormat::from_path(&self.photos[photo]) == Some(kept.format))
             })
             .unwrap_or(shot[0])
     }
@@ -465,6 +616,7 @@ impl ViewerState {
             self.path.clone_from(&self.photos[self.lead(index)]);
             self.zoom = Zoom::Fit;
             self.pan = (0.0, 0.0);
+            self.kept_view = None;
         } else {
             self.reset_picture();
         }
@@ -515,7 +667,7 @@ impl ViewerState {
         self.path.clone_from(&self.photos[self.lead(index)]);
         // Photo by photo, the format stepped to is the one shots open after.
         if !self.steps_by_shot() {
-            self.format = ImageFormat::from_path(&self.path);
+            self.format = KeptFormat::of(&self.path);
         }
         self.reset_picture();
         self.relayout();
@@ -526,6 +678,7 @@ impl ViewerState {
         self.sizes.clear();
         self.zoom = Zoom::Fit;
         self.pan = (0.0, 0.0);
+        self.kept_view = None;
     }
 
     /// Lets go of the sizes of photos no longer shown.
@@ -539,8 +692,31 @@ impl ViewerState {
     pub fn set_dimensions(&mut self, path: &Path, width: u32, height: u32) {
         if width > 0 && height > 0 && self.is_shown(path) {
             self.sizes.insert(path.to_owned(), Some((width, height)));
+            // A format switched to zoomed in is drawn where the one before it was.
+            if path == self.path
+                && let Some(view) = self.kept_view.take()
+            {
+                self.draw_where(view);
+            }
             self.clamp_pan();
         }
+    }
+
+    /// Draws the photo open where `view` says another was: as large as it fits in that
+    /// rectangle, within Fit and 1600%, with the same point of the shot in the middle.
+    fn draw_where(&mut self, view: KeptView) {
+        let Some(frame) = self.dimensions() else {
+            return;
+        };
+        self.zoom_to(fitted_into(view.frame, view.scale, frame), None);
+        // The pan is in the photo's own pixels, from the middle: as far, drawn as large.
+        if let Some(scale) = self.scale()
+            && scale > 0.0
+        {
+            let ratio = view.scale / scale;
+            self.pan = (view.pan.0 * ratio, view.pan.1 * ratio);
+        }
+        self.clamp_pan();
     }
 
     /// Notes that a photo shown has no size that can be read. If it's the one open, the zoom
@@ -548,6 +724,9 @@ impl ViewerState {
     pub fn set_unreadable(&mut self, path: &Path) {
         if self.is_shown(path) && self.size_of(path).is_none() {
             self.sizes.insert(path.to_owned(), None);
+            if path == self.path {
+                self.kept_view = None;
+            }
             self.clamp_pan();
         }
     }
@@ -1979,11 +2158,157 @@ mod tests {
         let listing = entries(&["DSC1.ARW", "DSC2.ARW", "DSC2.HIF"]);
         let mut state = ViewerState::open(&listing, Path::new("DSC1.ARW"), false).unwrap();
         state.set_by_shot(true);
-        assert_eq!(state.kept_format(), Some(ImageFormat::Arw));
+        let arw = KeptFormat {
+            format: ImageFormat::Arw,
+            extension: "ARW".to_owned(),
+        };
+        assert_eq!(state.kept_format(), Some(&arw));
         assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.ARW")));
 
-        state.keep_format(ImageFormat::Heif);
+        state.keep_format(KeptFormat::of(Path::new("DSC9.HIF")).unwrap());
         assert_eq!(state.path(), Path::new("DSC1.ARW"));
         assert_eq!(state.destination(Step::Next), Some(Path::new("DSC2.HIF")));
+    }
+
+    #[test]
+    fn a_format_is_named_by_the_extension_it_was_kept_from() {
+        let hif = KeptFormat::of(Path::new("dsc00001.hif")).unwrap();
+        assert_eq!(hif.format, ImageFormat::Heif);
+        assert_eq!(hif.extension, "HIF");
+        assert_eq!(
+            KeptFormat::of(Path::new("export.Jpeg")).unwrap().extension,
+            "JPEG"
+        );
+        assert_eq!(KeptFormat::of(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn steps_photo_by_photo_by_shot_or_side_by_side() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF", "DSC2.ARW"]);
+        let hif = Path::new("DSC1.HIF");
+        let mut state = ViewerState::open(&listing, hif, false).unwrap();
+        assert_eq!(state.stepping(), Stepping::Photo);
+        assert_eq!(state.position(), Some((2, 3)));
+
+        state.set_stepping(Stepping::Shot);
+        assert_eq!(state.stepping(), Stepping::Shot);
+        assert!(state.is_by_shot() && !state.is_side_by_side());
+        assert_eq!(state.shot(), paths(&["DSC1.HIF"]));
+        assert_eq!(state.position(), Some((1, 2)));
+
+        // Side by side keeps how the photo alone stepped, and goes back to it once it's off.
+        state.set_stepping(Stepping::SideBySide);
+        assert_eq!(state.stepping(), Stepping::SideBySide);
+        assert!(state.is_by_shot() && state.is_side_by_side());
+        assert_eq!(state.shot(), paths(&["DSC1.ARW", "DSC1.HIF"]));
+        state.set_side_by_side(false);
+        assert_eq!(state.stepping(), Stepping::Shot);
+
+        // From side by side straight to photo by photo, the photo open staying open.
+        state.set_stepping(Stepping::SideBySide);
+        state.set_stepping(Stepping::Photo);
+        assert!(!state.is_by_shot() && !state.is_side_by_side());
+        assert_eq!(state.path(), hif);
+        assert_eq!(state.position(), Some((2, 3)));
+        state.set_stepping(Stepping::SideBySide);
+        state.set_side_by_side(false);
+        assert_eq!(state.stepping(), Stepping::Photo);
+    }
+
+    #[test]
+    fn another_format_of_the_shot_takes_the_place_of_the_photo_open() {
+        let listing = entries(&["DSC1.ARW", "DSC1.HIF", "DSC1.JPG", "DSC2.ARW"]);
+        let (arw, hif, jpg) = (
+            Path::new("DSC1.ARW"),
+            Path::new("DSC1.HIF"),
+            Path::new("DSC1.JPG"),
+        );
+        let mut state = ViewerState::open(&listing, arw, false).unwrap();
+        // Photo by photo, and side by side, the menu has no say.
+        assert!(!state.open_format(hif));
+        assert_eq!(state.other_format(true), None);
+        assert!(state.other_formats().is_empty());
+        state.set_stepping(Stepping::SideBySide);
+        assert!(!state.open_format(hif));
+        state.set_stepping(Stepping::Shot);
+        assert_eq!(state.other_formats(), paths(&["DSC1.HIF", "DSC1.JPG"]));
+        assert_eq!(state.other_format(true), Some(hif));
+        assert_eq!(state.other_format(false), Some(jpg), "round to the last");
+        assert!(!state.open_format(arw), "open already");
+        assert!(!state.open_format(Path::new("DSC2.ARW")), "another shot");
+
+        // At Fit, the HIF shows fitted, its size still to be read, and steps open HIFs.
+        state.set_dimensions(arw, 6000, 4000);
+        state.resize(1000.0, 600.0, 1.0);
+        assert!(state.open_format(hif));
+        assert_eq!(state.path(), hif);
+        assert_eq!(state.shot(), paths(&["DSC1.HIF"]));
+        assert_eq!(state.position(), Some((1, 2)));
+        assert_eq!(state.dimensions(), None);
+        assert_eq!(state.zoom(), Zoom::Fit);
+        assert_eq!(state.kept_format(), KeptFormat::of(hif).as_ref());
+        assert_eq!(state.other_format(true), Some(jpg));
+        assert_eq!(state.other_format(false), Some(arw));
+        state.set_dimensions(hif, 6000, 4000);
+        assert_eq!(state.zoom(), Zoom::Fit);
+    }
+
+    #[test]
+    fn a_format_switched_to_zoomed_in_is_drawn_where_the_photo_was() {
+        let listing = entries(&["DSC1.ARW", "DSC1.JPG", "DSC1.PNG"]);
+        let (arw, jpg, png) = (
+            Path::new("DSC1.ARW"),
+            Path::new("DSC1.JPG"),
+            Path::new("DSC1.PNG"),
+        );
+        let mut state = ViewerState::open(&listing, arw, false).unwrap();
+        state.set_stepping(Stepping::Shot);
+        state.set_dimensions(arw, 6000, 4000);
+        state.resize(1000.0, 600.0, 2.0);
+        state.zoom_to(1.0, None);
+        state.pan_by(120.0, -65.0);
+        let drawn = state.bounds().unwrap();
+
+        // The JPEG, half the ARW's pixels across and down, waits for its size...
+        assert!(state.open_format(jpg));
+        assert_eq!(state.zoom(), Zoom::Fit);
+        assert_eq!(state.bounds(), None);
+        // ...then takes the ARW's place, at 200%, with the same point in the middle.
+        state.set_dimensions(jpg, 3000, 2000);
+        assert_eq!(state.zoom(), Zoom::Scale(2.0));
+        let now = state.bounds().unwrap();
+        for (now, drawn) in [
+            (now.left, drawn.left),
+            (now.top, drawn.top),
+            (now.width, drawn.width),
+            (now.height, drawn.height),
+        ] {
+            close(now, drawn);
+        }
+
+        // One of another shape fits in that rectangle, in its middle; one that can't be read
+        // stays fitted.
+        assert!(state.open_format(png));
+        state.set_dimensions(png, 4000, 4000);
+        let square = state.bounds().unwrap();
+        close(square.height, now.height);
+        close(square.width, now.height);
+        close(square.left + square.width / 2.0, now.left + now.width / 2.0);
+        close(square.top + square.height / 2.0, now.top + now.height / 2.0);
+        assert!(state.open_format(arw));
+        state.set_unreadable(arw);
+        assert_eq!(state.zoom(), Zoom::Fit);
+
+        // A step opens the next shot fitted, as always: nothing waits for its size.
+        let listing = entries(&["DSC1.ARW", "DSC1.JPG", "DSC2.ARW"]);
+        let mut state = ViewerState::open(&listing, arw, false).unwrap();
+        state.set_stepping(Stepping::Shot);
+        state.set_dimensions(arw, 6000, 4000);
+        state.resize(1000.0, 600.0, 1.0);
+        state.zoom_to(1.0, None);
+        assert!(state.open_format(jpg));
+        assert!(state.step(Step::Next));
+        state.set_dimensions(Path::new("DSC2.ARW"), 6000, 4000);
+        assert_eq!(state.zoom(), Zoom::Fit);
     }
 }
