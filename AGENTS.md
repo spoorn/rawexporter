@@ -2117,6 +2117,12 @@ Update this section as code moves:
   (Apache-2.0, Copyright 2021 Samsung Research, which has no NOTICE file),
   under a header naming where the file shipped comes from: LaMa's big-lama,
   Carve's ONNX export and ipsilondev's fp16 weights at their revision.
+- `docs/plans/`: finished plans, one file each, named after its title, as
+  each stood once its last step was done: its decisions, the facts it relied
+  on and what each step did. A plan in progress lives in OpenChamber's
+  Project knowledge, outside the repository, and moves here with its last
+  step. Where the work differs from its plan, this file and the README say
+  what was built.
 
 Nothing UI-specific goes into `core`. Replacing the UI framework should only
 mean rewriting `crates/app`.
@@ -3272,8 +3278,9 @@ mean rewriting `crates/app`.
   three times faster. `rust_h265` and `rusty_h265` refuse 4:2:2, and the
   `heic` crate is AGPL.
 - a6700 HIF is 10-bit HEVC in 4:2:0 or 4:2:2. With HLG Still Image on, it is
-  BT.2020 with an HLG curve and needs tone mapping. Not done yet: no HLG
-  sample exists, so HLG files are converted as if they were SDR.
+  BT.2020 with an HLG curve and needs tone mapping. Not done: HLG files are
+  converted as if they were SDR, and as the user doesn't shoot HLG, it isn't
+  planned.
 - Inside an a6700 HIF (read from a 4:2:2 sample's boxes): the 6192x4128 image
   is a 2x2 grid of 4:2:2 HEVC tiles, about 5 MB, next to a 1616x1080 4:2:2
   preview (160 KB), a 320x212 4:2:0 thumbnail (16 KB) and a 160x120 JPEG.
@@ -3328,8 +3335,8 @@ mean rewriting `crates/app`.
 - Orientation: apply EXIF orientation to JPEG and ARW (the embedded JPEG is
   stored unrotated). HEIF applies its own `irot` (quarter turns anticlockwise)
   and `imir` (axis 0 swaps top and bottom, as libheif reads it) and ignores
-  EXIF orientation, as the format says, so nothing turns twice. Whether the
-  a6700 sets `irot` on a portrait shot still needs a portrait sample.
+  EXIF orientation, as the format says, so nothing turns twice. A portrait
+  HIF from the a6700 shows upright in the app, as checked by hand.
 - Retouches: each pixel of an edit goes from the photo, whole and upright,
   through the retouches that change pixels in turn (Remove, Blur, Pixelate),
   then the geometry's turn, mirror and crop, then the look and the panel's
@@ -3918,7 +3925,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
   task only runs once the test lets it, and `says` draws a frame without
   running it, as the move dialog's test presses its Cancel.
 - Still missing from `samples/` for HEIF: a 4:2:0 HIF (the 320x212 thumbnail
-  covers 4:2:0 decoding, not a 4:2:0 file), an HLG one and a portrait shot.
+  covers 4:2:0 decoding, not a 4:2:0 file) and a portrait shot, which a
+  portrait HIF seen upright in the app by hand stands in for. No HLG one is
+  needed, as HLG isn't shot.
 - Deleting: UI tests delete into `TestBin` (`crate::delete::tests`), a temp
   folder that also plays a drive without a Recycle Bin
   (`without_recycle_bin`), a photo Windows won't take (`refuse`) and one
