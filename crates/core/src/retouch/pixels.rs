@@ -6,7 +6,7 @@
 //! pixels over it, as much of it as they cover.
 
 use super::fill::Image;
-use super::{Patch, Rect};
+use super::{Part, Patch, Rect};
 use crate::grade::ChannelOrder;
 use crate::thumbnail::FullPixels;
 
@@ -132,18 +132,25 @@ impl Target<'_> {
 }
 
 /// Puts `patch` into `target`, a picture of the whole photo, upright, which is `full` at its full
-/// size: each of its pixels the patch's pixels over it, the mean of them as much as each covers
-/// and as much of the pixel as they cover together, mixed in by that.
+/// size, each of its parts in turn: each of its pixels the part's pixels over it, the mean of them
+/// as much as each covers and as much of the pixel as they cover together, mixed in by that.
 pub(super) fn put(target: &mut Target<'_>, full: (u32, u32), patch: &Patch) {
+    for part in &patch.parts {
+        put_part(target, full, part);
+    }
+}
+
+/// Puts `part`, of a patch, into `target`, as [`put`] does.
+fn put_part(target: &mut Target<'_>, full: (u32, u32), part: &Part) {
     let (width, height) = target.size();
     let (across, down) = (
         f64::from(width) / f64::from(full.0.max(1)),
         f64::from(height) / f64::from(full.1.max(1)),
     );
     // How many pixels of the full size a pixel of the patch is across and down.
-    let step = f64::from(1_u32 << patch.halvings.min(16));
-    let (patch_width, patch_height) = patch.pixels.dimensions();
-    let (left, top) = (f64::from(patch.bounds.left), f64::from(patch.bounds.top));
+    let step = f64::from(1_u32 << part.halvings.min(16));
+    let (patch_width, patch_height) = part.pixels.dimensions();
+    let (left, top) = (f64::from(part.bounds.left), f64::from(part.bounds.top));
     let right = left + f64::from(patch_width) * step;
     let bottom = top + f64::from(patch_height) * step;
     let start =
@@ -158,7 +165,7 @@ pub(super) fn put(target: &mut Target<'_>, full: (u32, u32), patch: &Patch) {
     if rect.is_empty() || patch_width == 0 || patch_height == 0 {
         return;
     }
-    let source = read_patch(&patch.pixels);
+    let source = read_patch(&part.pixels);
     let mut samples = Vec::with_capacity((rect.width * rect.height) as usize * SAMPLES);
     let mut alpha = Vec::with_capacity((rect.width * rect.height) as usize);
     // Where a pixel of the target starts and ends in the patch's pixels, one way.
@@ -185,7 +192,7 @@ pub(super) fn put(target: &mut Target<'_>, full: (u32, u32), patch: &Patch) {
                         - left_in.max(f64::from(column)))
                     .max(0.0);
                     let at = (row * patch_width + column) as usize;
-                    let weight = tall * wide * f64::from(patch.alpha[at]) / 255.0;
+                    let weight = tall * wide * f64::from(part.alpha[at]) / 255.0;
                     if weight <= 0.0 {
                         continue;
                     }
@@ -248,6 +255,8 @@ fn read_patch(pixels: &FullPixels) -> Image {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use image::{Rgb, Rgba, RgbaImage};
 
     use super::*;
@@ -318,18 +327,32 @@ mod tests {
 
     #[test]
     fn a_patch_goes_in_at_any_size_as_much_as_it_covers() {
-        // A red patch 4 by 4 at (8, 8) of a photo 32 by 32, covering its left half.
+        // A red patch 4 by 4 at (8, 8) of a photo 32 by 32, covering its left half, and a blue
+        // part of it at (24, 24), all of it.
+        let part = |left, color, alpha: Vec<u8>| {
+            Arc::new(Part {
+                bounds: Rect {
+                    left,
+                    top: left,
+                    width: 4,
+                    height: 4,
+                },
+                halvings: 0,
+                pixels: FullPixels::Rgba8(RgbaImage::from_pixel(4, 4, Rgba(color))),
+                alpha,
+            })
+        };
         let patch = Patch {
             photo: (32, 32),
-            bounds: Rect {
-                left: 8,
-                top: 8,
-                width: 4,
-                height: 4,
-            },
-            halvings: 0,
-            pixels: FullPixels::Rgba8(RgbaImage::from_pixel(4, 4, Rgba([255, 0, 0, 255]))),
-            alpha: (0..16).map(|at| if at % 4 < 2 { 255 } else { 0 }).collect(),
+            part_count: 2,
+            parts: vec![
+                part(
+                    8,
+                    [255, 0, 0, 255],
+                    (0..16).map(|at| if at % 4 < 2 { 255 } else { 0 }).collect(),
+                ),
+                part(24, [0, 0, 255, 255], vec![255; 16]),
+            ],
         };
         let grey = || FullPixels::Rgba8(RgbaImage::from_pixel(32, 32, Rgba([100, 100, 100, 255])));
         let mut full = grey();
@@ -340,6 +363,12 @@ mod tests {
         assert_eq!(full.get_pixel(9, 9).0, [255, 0, 0, 255]);
         assert_eq!(full.get_pixel(10, 9).0, [100, 100, 100, 255]);
         assert_eq!(full.get_pixel(7, 9).0, [100, 100, 100, 255]);
+        assert_eq!(full.get_pixel(25, 27).0, [0, 0, 255, 255]);
+        assert_eq!(
+            full.get_pixel(20, 20).0,
+            [100, 100, 100, 255],
+            "between the parts"
+        );
         // At a quarter, the 4 by 4 is a pixel, half covered.
         let mut pixels = vec![100_u8; 8 * 8 * 4];
         put(

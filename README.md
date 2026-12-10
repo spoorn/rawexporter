@@ -177,10 +177,13 @@ the Wand; the Brush always adds, and takes away with Alt. A bar beside the
 selection says what to do with it:
 
 - Remove takes out what's there and fills it from the photo around it, by the
-  tool's Fill with (below). It shimmers until the fill is in. Fill again, in
-  the panel, fills it another way. Removing more than about 15% of the photo
-  works, slowly, and comes out better in parts. Enter removes what's selected
-  too.
+  tool's Fill with (below). It shimmers until the fill is in. Parts selected
+  far apart, as several spots with Shift, are each filled on their own, one
+  after the other, each showing as it's done, so each comes out as sharp as if
+  removed alone; up to 12, the nearest filled together past that. Fill again,
+  in the panel, fills it another way. Removing more than about 15% of the
+  photo in one piece works, slowly, and comes out better in parts. Enter
+  removes what's selected too.
 - Blur blurs it, by its Amount.
 - Pixelate makes it blocks of one color, by their Size.
 - Adjust gives it Light & Color of its own, from Exposure to Saturation, on

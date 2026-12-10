@@ -12,7 +12,9 @@
 //! full picture, for a JPEG, and [`apply_scaled`] on a picture of it on screen. A Remove's fill
 //! takes a second or more at the full size, so it's made once, as a [`Patch`], and kept in
 //! [`Patches`], by the photo and what the retouches up to it make of it ([`chain`]): [`removed`]
-//! makes one, telling of the sizes it fills on the way, which the screen can show first. A Remove
+//! makes one, filling the parts of its hole far enough apart each on its own ([`fill::parts`]), and
+//! telling of the sizes it fills on the way and of each part filled, which the screen can show
+//! first. A Remove
 //! fills with the content-aware fill built in or with LaMa, an AI model, as its [`FillEngine`]
 //! says, which [`Engines`] gives. A Remove's patch depends only on the retouches before it that
 //! reach the part of the photo its fill reads, so changing one far from it fills nothing again.
@@ -40,7 +42,7 @@ use serde::{Deserialize, Serialize};
 pub use self::engines::{Engines, FillEngine, Filler};
 use self::fill::Fill;
 pub use self::mask::Coverage;
-pub use self::patches::{PATCHES_KEPT, Patch, PatchKey, Patches};
+pub use self::patches::{PATCHES_KEPT, Part, Patch, PatchKey, Patches};
 use self::pixels::Target;
 pub use self::wand::{WAND_MOST, wand};
 use crate::grade::{ChannelOrder, Grade};
@@ -613,10 +615,10 @@ pub fn apply_until_cancelled(
 
 /// Makes `retouches` of `pixels`, a picture `size` of the whole photo `photo`, upright, which is
 /// `full` at its full size, with its samples in `order`, for the screen, each in turn: a Remove's
-/// patch as `patches` keeps it, at the full size or on the way to it, scaled to this picture, or
-/// until one's made, the patch it had last, as `landed` says by its number the `made` of each
-/// Remove's patch that landed last, so a Remove changed, or one under it, doesn't show what it
-/// took out meanwhile, or else nothing; a Blur and a Pixelate as they'd be at the full size,
+/// patch as `patches` keeps it, at the full size or on the way to it, scaled to this picture,
+/// over the patch it had last until every part of its own shows, as `landed` says by its number
+/// the `made` of each Remove's patch that landed last, so a Remove changed, or one under it,
+/// doesn't show what it took out meanwhile; a Blur and a Pixelate as they'd be at the full size,
 /// scaled.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_scaled(
@@ -650,8 +652,17 @@ pub fn apply_scaled(
                     };
                     patches.shown(&key).filter(|patch| patch.photo == full)
                 };
-                let last = || landed.get(&retouch.id).and_then(|&made| shown(made));
-                if let Some(patch) = shown(made).or_else(last) {
+                let now = shown(made);
+                if now.as_ref().is_none_or(|patch| !patch.covers_all()) {
+                    let last = landed
+                        .get(&retouch.id)
+                        .filter(|&&last| last != made)
+                        .and_then(|&last| shown(last));
+                    if let Some(last) = last {
+                        pixels::put(&mut target, full, &last);
+                    }
+                }
+                if let Some(patch) = now {
                     pixels::put(&mut target, full, &patch);
                 }
             }
@@ -673,10 +684,12 @@ pub fn apply_scaled(
 
 /// What a Remove of `area` fills in `picture`, the full picture of a photo, upright, as `fill`
 /// fills it from `seed`: the hole the area leaves, grown by `WIDENING` to take the soft edge of
-/// what's in it, filled from the part of the picture around it the fill takes. `on_way` is told of each size the hole is filled at on the
-/// way to the full size, and can ask for its patch, to show first. `None` once `cancel` is set, or
-/// when the area covers none of the picture. Fills the hole at the full size, so call it off the
-/// UI thread.
+/// what's in it, in parts far enough apart to fill each on its own ([`fill::parts`]), one after the
+/// other, each from the part of the picture around it the fill takes. `on_way` is told of each
+/// size a part is filled at on the way to the full size, and of each part filled at the full size
+/// while others are still to fill, and can ask for the patch so far, to show first. `None` once
+/// `cancel` is set, or when the area covers none of the picture. Fills the hole at the full size,
+/// so call it off the UI thread.
 pub fn removed(
     picture: &FullPixels,
     area: &Area,
@@ -689,43 +702,82 @@ pub fn removed(
     let long = f64::from(size.0.max(size.1));
     let widening = (WIDENING * long).max(LEAST_WIDENING);
     let hole = area.mask(size.0, size.1)?.hole(widening, size)?;
-    let window = fill.window(&hole, size, seed);
-    let region = fill::Region::of(picture, window, &hole);
-    let filled = fill.fill(&region, seed, cancel, &mut |level| {
-        on_way(&OnTheWay {
-            level,
-            window,
-            hole: &hole,
-            photo: size,
-        });
-    })?;
-    Some(Patch::filled(picture, &filled, window, &hole))
+    let holes = fill::parts(&hole, |bounds| fill.reads(bounds, size, seed));
+    let mut parts: Vec<Arc<Part>> = Vec::with_capacity(holes.len());
+    for hole in &holes {
+        let window = fill.window(hole, size, seed);
+        let region = fill::Region::of(picture, window, hole);
+        let filled = fill.fill(&region, seed, cancel, &mut |level| {
+            on_way(&OnTheWay {
+                level: Some(level),
+                window,
+                hole,
+                photo: size,
+                filled: &parts,
+                part_count: holes.len(),
+            });
+        })?;
+        parts.push(Arc::new(Part::filled(picture, &filled, window, hole)));
+        if parts.len() < holes.len() {
+            on_way(&OnTheWay {
+                level: None,
+                window,
+                hole,
+                photo: size,
+                filled: &parts,
+                part_count: holes.len(),
+            });
+        }
+    }
+    Some(Patch {
+        photo: size,
+        part_count: holes.len(),
+        parts,
+    })
 }
 
-/// A size a Remove's hole has been filled at, on the way to the full size.
+/// How far a Remove's fill has got on the way to the full size: a size a part of its hole has been
+/// filled at, or a part filled at the full size while others are still to fill.
 pub struct OnTheWay<'a> {
-    level: &'a fill::Level<'a>,
+    /// The size the part is filled at; none once it's filled at the full size.
+    level: Option<&'a fill::Level<'a>>,
     window: Rect,
     hole: &'a fill::Mask,
     photo: (u32, u32),
+    /// The parts filled at the full size so far, this one among them once it's filled.
+    filled: &'a [Arc<Part>],
+    part_count: usize,
 }
 
 impl OnTheWay<'_> {
     /// How many times the photo was halved for this size: 0 at the full size.
     pub fn halvings(&self) -> u32 {
-        self.level.halvings()
+        self.level.map_or(0, fill::Level::halvings)
     }
 
-    /// The patch of this size, 8 bits a sample, made on asking: its pixels as the fill gives
-    /// them at this size, and how much of the hole each covers.
+    /// Whether a part has been filled at the full size, while others are still to fill.
+    pub fn part_filled(&self) -> bool {
+        self.level.is_none()
+    }
+
+    /// The patch so far, made on asking: the parts filled at the full size, then the one on its
+    /// way at this size, if it is, 8 bits a sample, its pixels as the fill gives them at this size,
+    /// and how much of its hole each covers.
     pub fn patch(&self) -> Patch {
-        Patch::on_the_way(
-            &self.level.picture(),
-            self.level.halvings(),
-            self.window,
-            self.hole,
-            self.photo,
-        )
+        let mut parts = self.filled.to_vec();
+        if let Some(level) = self.level {
+            parts.push(Arc::new(Part::on_the_way(
+                &level.picture(),
+                level.halvings(),
+                self.window,
+                self.hole,
+            )));
+        }
+        Patch {
+            photo: self.photo,
+            part_count: self.part_count,
+            parts,
+        }
     }
 }
 
@@ -1104,6 +1156,13 @@ pub(crate) mod tests {
             square(-0.1, -0.1, 0.12, 0.08),
             square(0.3, 0.2, 0.9, 0.95),
             Area::stroke([[0.05, 0.5], [0.95, 0.52]], 0.004),
+            squares(&[[0.05, 0.1, 0.08, 0.14], [0.8, 0.7, 0.9, 0.85]]),
+            squares(&[
+                [0.05, 0.1, 0.06, 0.12],
+                [0.3, 0.12, 0.31, 0.13],
+                [0.5, 0.5, 0.52, 0.53],
+                [0.97, 0.95, 0.99, 0.99],
+            ]),
         ];
         let kinds = [
             Kind::Remove {
@@ -1139,13 +1198,24 @@ pub(crate) mod tests {
                             let widening = (WIDENING * f64::from(long)).max(LEAST_WIDENING);
                             let hole = coverage.hole(widening, size).unwrap();
                             inside(changes, hole.bounds, "the hole");
-                            inside(
-                                reads,
-                                fill::window(&hole, size),
-                                "the fill built in's window",
-                            );
-                            if *engine == FillEngine::Lama {
-                                inside(reads, lama.window(&hole, size, *seed), "LaMa's window");
+                            // LaMa without its model takes the fill built in.
+                            let built_in = PatchMatch::default();
+                            let fills: Vec<&dyn Fill> = match engine {
+                                FillEngine::BuiltIn => vec![&built_in],
+                                FillEngine::Lama => vec![&built_in, &lama],
+                            };
+                            for fill in fills {
+                                let parts =
+                                    fill::parts(&hole, |bounds| fill.reads(bounds, size, *seed));
+                                for part in &parts {
+                                    let window = fill.window(part, size, *seed);
+                                    inside(reads, window, "a part's window");
+                                    inside(
+                                        fill.reads(part.bounds, size, *seed),
+                                        window,
+                                        "a part's window, as its fill says",
+                                    );
+                                }
                             }
                         }
                         Kind::Blur { amount } => {
@@ -1326,7 +1396,8 @@ pub(crate) mod tests {
                 made: chain(std::slice::from_ref(&remove), (100, 80))[0],
             })
             .unwrap();
-        assert_eq!(kept.halvings, 0);
+        assert!(kept.is_full());
+        assert_eq!(kept.parts.len(), 1, "a hole of a piece is one part");
     }
 
     #[test]
@@ -1431,7 +1502,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let on_way = on_way.unwrap();
-        assert!(on_way.halvings > 0);
+        assert!(on_way.parts[0].halvings > 0);
         patches.keep(
             PatchKey {
                 photo: key.clone(),
@@ -1517,5 +1588,203 @@ pub(crate) mod tests {
         // Another Remove's last patch isn't its.
         let other = HashMap::from([(8, made)]);
         assert_eq!(shown(remove(6), &other), [220, 30, 30, 255]);
+    }
+
+    /// An area of the squares `squares`, each its left, top, right and bottom, as parts of the
+    /// photo's width and height.
+    fn squares(squares: &[[f32; 4]]) -> Area {
+        Area {
+            shapes: squares
+                .iter()
+                .flat_map(|&[left, top, right, bottom]| square(left, top, right, bottom).shapes)
+                .collect(),
+            feather: 0.0,
+        }
+    }
+
+    /// A grey picture 900 by 300 with a red square near each end, and the areas round them, the
+    /// left, the right and both.
+    fn far_apart() -> (FullPixels, [Area; 3]) {
+        let picture = FullPixels::Rgba8(RgbaImage::from_fn(900, 300, |x, y| {
+            let red = (60..100).contains(&y) && ((40..80).contains(&x) || (800..840).contains(&x));
+            if red {
+                Rgba([220, 30, 30, 255])
+            } else {
+                Rgba([128, 128, 128, 255])
+            }
+        }));
+        let (left, right) = ([0.04, 0.18, 0.1, 0.36], [0.88, 0.18, 0.94, 0.36]);
+        let areas = [squares(&[left]), squares(&[right]), squares(&[left, right])];
+        (picture, areas)
+    }
+
+    /// The bytes of a part's pixels, of 8 bits.
+    fn bytes_of(part: &Part) -> &[u8] {
+        let FullPixels::Rgba8(pixels) = &part.pixels else {
+            unreachable!()
+        };
+        pixels.as_raw()
+    }
+
+    #[test]
+    fn a_remove_of_parts_far_apart_fills_each_as_it_would_alone() {
+        let (original, [left, right, both]) = far_apart();
+        let fill = PatchMatch::default();
+        let mut told = Vec::new();
+        let patch = removed(
+            &original,
+            &both,
+            5,
+            &fill,
+            &AtomicBool::new(false),
+            &mut |on_way| {
+                if on_way.part_filled() {
+                    told.push(on_way.patch());
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(patch.part_count, 2);
+        assert!(patch.is_full());
+        for (part, area) in patch.parts.iter().zip([&left, &right]) {
+            let alone = removed(
+                &original,
+                area,
+                5,
+                &fill,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(alone.parts.len(), 1);
+            assert_eq!(part.bounds, alone.parts[0].bounds);
+            assert_eq!(bytes_of(part), bytes_of(&alone.parts[0]));
+            assert_eq!(part.alpha, alone.parts[0].alpha);
+        }
+        // Told of the first part filled, the second still to fill.
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].parts.len(), 1);
+        assert!(!told[0].covers_all() && !told[0].is_full());
+        // Put in, both squares are gone.
+        let mut picture = original.clone();
+        pixels::put(&mut Target::Full(&mut picture), (900, 300), &patch);
+        let FullPixels::Rgba8(made) = &picture else {
+            unreachable!()
+        };
+        assert!(made.pixels().all(|pixel| pixel.0 == [128, 128, 128, 255]));
+    }
+
+    /// A model that fills with grey, counting how often it's asked.
+    #[derive(Default)]
+    struct Grey(std::sync::atomic::AtomicUsize);
+
+    impl fill::Inpaint for Grey {
+        fn inpaint(&self, image: Vec<f32>, _: Vec<f32>) -> Result<Vec<f32>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![128.0; image.len()])
+        }
+    }
+
+    #[test]
+    fn lama_fills_each_part_in_a_square_of_its_own() {
+        let (original, [_, _, both]) = far_apart();
+        let model = Arc::new(Grey::default());
+        let lama = fill::Lama::new(model.clone());
+
+        let patch = removed(
+            &original,
+            &both,
+            1,
+            &lama,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(model.0.load(Ordering::Relaxed), 2);
+        assert_eq!(patch.parts.len(), 2);
+        assert!(patch.parts.iter().all(|part| part.bounds.width < 100));
+    }
+
+    #[test]
+    fn a_remove_of_parts_shows_its_last_patch_under_the_parts_not_filled_yet() {
+        let (original, [_, _, both]) = far_apart();
+        let remove = |seed| Retouch {
+            id: 3,
+            kind: Kind::Remove {
+                seed,
+                engine: FillEngine::BuiltIn,
+            },
+            area: both.clone(),
+        };
+        let key = photo("two.png");
+        let patches = Patches::default();
+        let made = |seed| chain(&[remove(seed)], (900, 300))[0];
+        let fill = PatchMatch::default();
+        let filled = |seed, on_way: &mut dyn FnMut(&OnTheWay<'_>)| {
+            removed(
+                &original,
+                &both,
+                seed,
+                &fill,
+                &AtomicBool::new(false),
+                on_way,
+            )
+            .unwrap()
+        };
+        // Filled whole from seed 5, then from seed 6 its first part alone so far.
+        let whole = filled(5, &mut |_| {});
+        patches.keep(
+            PatchKey {
+                photo: key.clone(),
+                made: made(5),
+            },
+            whole,
+        );
+        let mut first = None;
+        filled(6, &mut |on_way| {
+            if on_way.part_filled() {
+                first.get_or_insert_with(|| on_way.patch());
+            }
+        });
+        patches.keep(
+            PatchKey {
+                photo: key.clone(),
+                made: made(6),
+            },
+            first.unwrap(),
+        );
+        let FullPixels::Rgba8(full) = &original else {
+            unreachable!()
+        };
+        let third = image::imageops::thumbnail(full, 300, 100);
+        let shown = |landed: &HashMap<u64, u64>| {
+            let mut pixels = third.as_raw().clone();
+            apply_scaled(
+                &mut pixels,
+                (300, 100),
+                ChannelOrder::Rgba,
+                (900, 300),
+                &[remove(6)],
+                &patches,
+                &key,
+                landed,
+            );
+            let picture = RgbaImage::from_raw(300, 100, pixels).unwrap();
+            // The middles of the left and right squares.
+            (picture.get_pixel(20, 26).0, picture.get_pixel(273, 26).0)
+        };
+        let is_grey = |[r, g, b, _]: [u8; 4]| {
+            r.abs_diff(128) <= 2 && g.abs_diff(128) <= 2 && b.abs_diff(128) <= 2
+        };
+
+        // Its first part shows; its second, without its last patch, is red still.
+        let (left, right) = shown(&HashMap::new());
+        assert!(is_grey(left), "{left:?}");
+        assert_eq!(right, [220, 30, 30, 255]);
+        // With the last, the second part shows that one's fill.
+        let (left, right) = shown(&HashMap::from([(3, made(5))]));
+        assert!(is_grey(left) && is_grey(right), "{left:?} {right:?}");
     }
 }

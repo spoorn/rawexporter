@@ -569,9 +569,10 @@ struct Editing {
     /// read, and those that filled, even once their patches have gone from the shared patches
     /// past their budget, which would otherwise fill them one after the other for ever.
     finished: Vec<(PathBuf, u64)>,
-    /// The patch each Remove of each photo shown showed last, by photo and the Remove's number,
-    /// as what made the photo then: it shows in place of the Remove's own until that lands, so a
-    /// Remove changed, or one under it that it reads, doesn't show what it took out meanwhile.
+    /// The patch each Remove of each photo shown last showed whole, every part of its hole at the
+    /// full size, by photo and the Remove's number, as what made the photo then: it shows under
+    /// the Remove's own until every part of that shows, so a Remove changed, or one under it that
+    /// it reads, doesn't show what it took out meanwhile.
     landed: HashMap<PathBuf, HashMap<u64, u64>>,
     /// Steps the shimmer over the areas waiting for their fills, while any is, and how far it's
     /// gone.
@@ -648,10 +649,10 @@ impl Editing {
             .and_then(|(_, file)| file.clone())
     }
 
-    /// The patch each Remove of `retouches` of the photo at `path` showed last, by the Remove's
-    /// number, as what made the photo then, for [`retouch::apply_scaled`] to show until its own
-    /// lands; not for one whose own fill, `made` as [`retouch::chain`] gives it, has ended, as
-    /// with nothing to fill.
+    /// The patch each Remove of `retouches` of the photo at `path` last showed whole, by the
+    /// Remove's number, as what made the photo then, for [`retouch::apply_scaled`] to show under
+    /// its own until every part of that shows; not for one whose own fill, `made` as
+    /// [`retouch::chain`] gives it, has ended, as with nothing to fill.
     fn last_landed(&self, path: &Path, retouches: &[Retouch], made: &[u64]) -> HashMap<u64, u64> {
         let Some(landed) = self.landed.get(path) else {
             return HashMap::new();
@@ -2658,7 +2659,7 @@ impl Viewer {
                         .any(|(retouch, &made)| fill.fills(&fill.photo, retouch.id, made))
             })
         });
-        // The patch each Remove shows now is the one it shows until its next lands.
+        // The patch each Remove has whole now is the one it shows until its next is whole.
         for (photo, full, made) in &shown {
             let Some(file) = editing.file_of(&photo.path) else {
                 continue;
@@ -2669,9 +2670,7 @@ impl Viewer {
                     made,
                 };
                 if matches!(retouch.kind, Kind::Remove { .. })
-                    && patches
-                        .shown(&key)
-                        .is_some_and(|patch| patch.photo == *full)
+                    && patches.full(&key).is_some_and(|patch| patch.photo == *full)
                 {
                     let landed = editing.landed.entry(photo.path.clone()).or_default();
                     landed.insert(retouch.id, made);
@@ -2724,14 +2723,22 @@ impl Viewer {
     }
 
     /// A patch of the fill of the Remove numbered `retouch` of the photo at `photo`, as `made`
-    /// says it makes the photo, landed in the shared patches: its area waits no longer, and the
-    /// pictures with retouches are made again.
-    fn fill_landed(&mut self, photo: &Path, retouch: u64, made: u64, cx: &mut Context<Self>) {
+    /// says it makes the photo, landed in the shared patches, every part of its hole in it if
+    /// `whole`: the pictures with retouches are made again, and with every part, its area waits no
+    /// longer.
+    fn fill_landed(
+        &mut self,
+        photo: &Path,
+        retouch: u64,
+        made: u64,
+        whole: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(editing) = &mut self.editing {
             editing.seen.patches += 1;
             for fill in &mut editing.fills {
                 if fill.fills(photo, retouch, made) {
-                    fill.shown = true;
+                    fill.shown |= whole;
                 }
             }
         }
@@ -6006,12 +6013,35 @@ fn fitted(whole: (u32, u32), side: u32) -> (u32, u32) {
     (length(whole.0), length(whole.1))
 }
 
-/// Whether `area` covers more of a photo `whole` than a Remove fills well, [`LARGE_REMOVE`],
-/// as a small picture of it says.
+/// Whether a part of `area` covers more of a photo `whole` than a Remove fills well,
+/// [`LARGE_REMOVE`], as a small picture of it says: its parts there are its pieces that don't
+/// touch, as a Remove fills those far apart each on its own ([`retouch::fill::parts`]).
 fn covers_much(area: &Area, whole: (u32, u32)) -> bool {
     let size = fitted(whole, 256);
-    area.mask(size.0, size.1)
-        .is_some_and(|coverage| coverage.share_of(size) > LARGE_REMOVE)
+    let Some(coverage) = area.mask(size.0, size.1) else {
+        return false;
+    };
+    let bounds = coverage.bounds;
+    let hole = retouch::fill::Mask {
+        bounds,
+        inside: coverage.alpha.iter().map(|&alpha| alpha > 0.0).collect(),
+    };
+    // How much of the photo each part covers, as the coverage has it.
+    let covered = |part: &retouch::fill::Mask| -> f64 {
+        let width = part.bounds.width as usize;
+        (part.inside.iter().enumerate())
+            .filter(|(_, inside)| **inside)
+            .map(|(at, _)| {
+                let x = (part.bounds.left - bounds.left) as usize + at % width;
+                let y = (part.bounds.top - bounds.top) as usize + at / width;
+                f64::from(coverage.alpha[y * bounds.width as usize + x])
+            })
+            .sum()
+    };
+    let whole_size = f64::from(size.0) * f64::from(size.1);
+    retouch::fill::parts(&hole, |bounds| bounds)
+        .iter()
+        .any(|part| covered(part) / whole_size.max(1.0) > LARGE_REMOVE)
 }
 
 /// Says that much of the photo was taken out at once: its fill takes a while and comes out
@@ -6083,8 +6113,8 @@ fn start_fill(
     let work = {
         let cancel = cancel.clone();
         cx.background_spawn(async move {
-            fills::fill(&request, &patches, &engines, &cancel, &mut || {
-                let _ = landed.try_send(());
+            fills::fill(&request, &patches, &engines, &cancel, &mut |whole| {
+                let _ = landed.try_send(whole);
             })
         })
     };
@@ -6092,9 +6122,9 @@ fn start_fill(
         let photo = photo.clone();
         async move |viewer, cx| {
             // The work's end closes the channel.
-            while landings.recv().await.is_ok() {
+            while let Ok(whole) = landings.recv().await {
                 let landed = viewer.update(cx, |viewer, cx| {
-                    viewer.fill_landed(&photo, retouch, made, cx);
+                    viewer.fill_landed(&photo, retouch, made, whole, cx);
                 });
                 if landed.is_err() {
                     return;
@@ -6301,6 +6331,30 @@ mod tests {
         let drawn = placed(pane, ImageBounds { left: 0.4, ..at }, 1.5);
         assert!((drawn.origin.x.as_f32() * 1.5 - 1.0).abs() < 1e-4);
         assert_eq!(drawn.size, size(px(1548.), px(1032.)));
+    }
+
+    #[test]
+    fn a_remove_covers_much_by_its_largest_part() {
+        let whole = (6000, 4000);
+        let squares = |squares: &[[f32; 4]]| Area {
+            shapes: (squares.iter())
+                .flat_map(|&[left, top, right, bottom]| {
+                    Area::lasso([[left, top], [right, top], [right, bottom], [left, bottom]]).shapes
+                })
+                .collect(),
+            feather: 0.0,
+        };
+        // A fifth of the photo at once.
+        assert!(covers_much(&squares(&[[0.1, 0.1, 0.5, 0.6]]), whole));
+        // Five of about a twentieth each, 22% in all, far apart: each filled on its own.
+        let apart: Vec<[f32; 4]> = (0..5)
+            .map(|at| {
+                let left = 0.02 + 0.2 * at as f32;
+                [left, 0.1, left + 0.15, 0.4]
+            })
+            .collect();
+        assert!(!covers_much(&squares(&apart), whole));
+        assert!(!covers_much(&squares(&[[0.4, 0.4, 0.5, 0.5]]), whole));
     }
 
     #[test]

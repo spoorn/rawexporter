@@ -1,7 +1,9 @@
-//! A Remove's fill kept as a patch: the part of the photo it covers, its pixels there and how much
-//! of each it covers; and the patches kept while the app is open, by the photo and what the
-//! retouches up to each make of it, so the screen, a save and a copy don't fill one hole twice.
+//! A Remove's fill kept as a patch: for each part of its hole filled on its own, the part of the
+//! photo it covers, its pixels there and how much of each it covers; and the patches kept while
+//! the app is open, by the photo and what the retouches up to each make of it, so the screen, a
+//! save and a copy don't fill one hole twice.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,11 +16,54 @@ use crate::thumbnail::{FullPixels, Rgb16Image, Rgba16Image};
 /// How many bytes of patches [`Patches`] keeps by default.
 pub const PATCHES_KEPT: usize = 256 << 20;
 
-/// A Remove's fill, at the full size or on the way to it.
+/// A Remove's fill, at the full size or on the way to it: a [`Part`] for each part of its hole the
+/// fill fills on its own ([`fill::parts`]), as far as it's got.
 #[derive(Debug, Clone)]
 pub struct Patch {
     /// The full size, upright, of the photo it's of.
     pub photo: (u32, u32),
+    /// How many parts its hole is filled in.
+    pub part_count: usize,
+    /// The parts filled so far, in turn: at the full size, but for the last of a patch on the
+    /// way, which may be on its way to it.
+    pub parts: Vec<Arc<Part>>,
+}
+
+impl Patch {
+    /// How many bytes it takes.
+    pub fn bytes(&self) -> usize {
+        self.parts.iter().map(|part| part.bytes()).sum()
+    }
+
+    /// Whether it's the fill at the full size: every part of the hole filled there.
+    pub fn is_full(&self) -> bool {
+        self.covers_all() && self.parts.iter().all(|part| part.halvings == 0)
+    }
+
+    /// Whether every part of the hole shows something, at the full size or on the way to it.
+    pub fn covers_all(&self) -> bool {
+        self.parts.len() >= self.part_count
+    }
+
+    /// How far it's got: how many parts are filled at the full size, then how little the one on
+    /// its way is halved, if one is.
+    fn progress(&self) -> (usize, Reverse<u32>) {
+        let full = self.parts.iter().filter(|part| part.halvings == 0).count();
+        let on_way = self
+            .parts
+            .iter()
+            .map(|part| part.halvings)
+            .filter(|&halvings| halvings > 0)
+            .min()
+            .unwrap_or(u32::MAX);
+        (full, Reverse(on_way))
+    }
+}
+
+/// A part of a Remove's fill: one part of its hole filled on its own, at the full size or on the
+/// way to it.
+#[derive(Debug, Clone)]
+pub struct Part {
     /// The part of the photo its pixels cover, in pixels of the full size.
     pub bounds: Rect,
     /// How many times its pixels are halved from the full size's: at 0 each is a pixel of the
@@ -30,7 +75,7 @@ pub struct Patch {
     pub alpha: Vec<u8>,
 }
 
-impl Patch {
+impl Part {
     /// How many bytes it takes.
     pub fn bytes(&self) -> usize {
         let samples = match &self.pixels {
@@ -41,7 +86,7 @@ impl Patch {
         samples + self.alpha.len()
     }
 
-    /// The patch of `filled`, the fill of the part `window` of `picture`, a full picture, over
+    /// The part of `filled`, the fill of the part `window` of `picture`, a full picture, over
     /// `hole`'s rectangle, at the picture's precision: the hole's pixels as filled, covered in
     /// full, and the others as they were, not at all.
     pub(super) fn filled(
@@ -99,7 +144,6 @@ impl Patch {
             .map(|&inside| if inside { 255 } else { 0 })
             .collect();
         Self {
-            photo: picture.dimensions(),
             bounds,
             halvings: 0,
             pixels,
@@ -107,15 +151,14 @@ impl Patch {
         }
     }
 
-    /// The patch of `picture`, the part `window` of a photo `photo` halved `halvings` times with
-    /// `hole` filled, over the hole's rectangle, 8 bits a sample: each pixel covering as much as
-    /// the hole has of those under it.
+    /// The part of `picture`, the part `window` of a photo halved `halvings` times with `hole`
+    /// filled, over the hole's rectangle, 8 bits a sample: each pixel covering as much as the
+    /// hole has of those under it.
     pub(super) fn on_the_way(
         picture: &Image,
         halvings: u32,
         window: Rect,
         hole: &fill::Mask,
-        photo: (u32, u32),
     ) -> Self {
         let step = 1_u32 << halvings.min(16);
         let bounds = hole.bounds;
@@ -162,7 +205,6 @@ impl Patch {
             }
         }
         Self {
-            photo,
             bounds: Rect {
                 left: window.left + left * step,
                 top: window.top + top * step,
@@ -261,7 +303,7 @@ impl Patches {
     }
 
     /// Keeps `patch` of `key`, and gives it back to share: at the full size in place of the one
-    /// on the way, which goes; on the way unless the full size's is in, or one less halved is.
+    /// on the way, which goes; on the way unless the full size's is in, or one further on is.
     /// Patches used longest ago go until those kept fit the budget, this one staying.
     pub fn keep(&self, key: PatchKey, patch: Patch) -> Arc<Patch> {
         let patch = Arc::new(patch);
@@ -275,14 +317,14 @@ impl Patches {
         });
         let before = entry.bytes();
         entry.used = clock;
-        if patch.halvings == 0 {
+        if patch.is_full() {
             entry.full = Some(patch.clone());
             entry.on_way = None;
         } else if entry.full.is_none()
             && entry
                 .on_way
                 .as_ref()
-                .is_none_or(|on_way| on_way.halvings >= patch.halvings)
+                .is_none_or(|on_way| on_way.progress() <= patch.progress())
         {
             entry.on_way = Some(patch.clone());
         }
@@ -319,14 +361,13 @@ mod tests {
     use super::super::tests::photo;
     use super::*;
 
-    /// A patch 10 by 10 of a photo 100 by 100, halved `halvings` times, 400 bytes of pixels and 100
-    /// of alpha, or a quarter as many for each halving.
-    fn patch(halvings: u32) -> Patch {
+    /// A part 10 by 10 from `(left, 0)`, halved `halvings` times, 400 bytes of pixels and 100 of
+    /// alpha, or a quarter as many for each halving.
+    fn part(left: u32, halvings: u32) -> Arc<Part> {
         let side = 10 >> halvings;
-        Patch {
-            photo: (100, 100),
+        Arc::new(Part {
             bounds: Rect {
-                left: 0,
+                left,
                 top: 0,
                 width: 10,
                 height: 10,
@@ -334,6 +375,15 @@ mod tests {
             halvings,
             pixels: FullPixels::Rgba8(RgbaImage::new(side, side)),
             alpha: vec![255; (side * side) as usize],
+        })
+    }
+
+    /// A patch of a hole of one part, of a photo 100 by 100, halved `halvings` times.
+    fn patch(halvings: u32) -> Patch {
+        Patch {
+            photo: (100, 100),
+            part_count: 1,
+            parts: vec![part(0, halvings)],
         }
     }
 
@@ -348,20 +398,50 @@ mod tests {
     fn shows_the_full_sizes_patch_or_else_the_one_on_the_way() {
         let patches = Patches::default();
         assert!(patches.shown(&key(1)).is_none());
+        let halvings = |patches: &Patches| patches.shown(&key(1)).unwrap().parts[0].halvings;
         patches.keep(key(1), patch(2));
-        assert_eq!(patches.shown(&key(1)).unwrap().halvings, 2);
+        assert_eq!(halvings(&patches), 2);
         assert!(patches.full(&key(1)).is_none());
         // One less halved takes its place; one more doesn't.
         patches.keep(key(1), patch(1));
         patches.keep(key(1), patch(2));
-        assert_eq!(patches.shown(&key(1)).unwrap().halvings, 1);
+        assert_eq!(halvings(&patches), 1);
         // The full size's takes the place of the one on the way, which goes.
         patches.keep(key(1), patch(0));
-        assert_eq!(patches.shown(&key(1)).unwrap().halvings, 0);
+        assert_eq!(halvings(&patches), 0);
         assert_eq!(patches.bytes(), 500);
         patches.keep(key(1), patch(1));
-        assert_eq!(patches.shown(&key(1)).unwrap().halvings, 0);
+        assert_eq!(halvings(&patches), 0);
         assert_eq!(patches.bytes(), 500);
+    }
+
+    #[test]
+    fn a_hole_of_parts_is_on_the_way_until_every_part_is_filled_at_the_full_size() {
+        let patches = Patches::default();
+        let of_two = |parts: Vec<Arc<Part>>| Patch {
+            photo: (100, 100),
+            part_count: 2,
+            parts,
+        };
+        // The first part filled, the second not yet: on the way, not covering all.
+        let first = of_two(vec![part(0, 0)]);
+        assert!(!first.is_full() && !first.covers_all());
+        patches.keep(key(1), first);
+        assert!(patches.full(&key(1)).is_none());
+        assert_eq!(patches.shown(&key(1)).unwrap().parts.len(), 1);
+        // The second on its way takes its place, and one less far on doesn't.
+        let second = of_two(vec![part(0, 0), part(50, 2)]);
+        assert!(second.covers_all() && !second.is_full());
+        patches.keep(key(1), second);
+        patches.keep(key(1), of_two(vec![part(0, 0)]));
+        patches.keep(key(1), of_two(vec![part(0, 0), part(50, 3)]));
+        let shown = patches.shown(&key(1)).unwrap();
+        assert_eq!(shown.parts.len(), 2);
+        assert_eq!(shown.parts[1].halvings, 2);
+        // Both at the full size, it's the fill.
+        patches.keep(key(1), of_two(vec![part(0, 0), part(50, 0)]));
+        assert!(patches.full(&key(1)).unwrap().is_full());
+        assert_eq!(patches.bytes(), 1000);
     }
 
     #[test]

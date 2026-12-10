@@ -1,9 +1,10 @@
 //! The fills of an edit's Removes, made in the background for the photos shown while editing. A
 //! Remove's fill takes a second or more at the full size, so each is made once, as a patch kept in
 //! the [`Patches`] the viewer shares with Save and Copy, and the screen shows it once it's made.
-//! A fill tells of the size the screen shows first, as it's filled on the way, then of the full
-//! size's. The viewer makes one at a time for each photo, the newest Remove first, and a fill no
-//! longer wanted stops: its Remove gone or changed, the photo no longer shown, or edit mode left.
+//! A fill tells of the size the screen shows first, as it's filled on the way, of each part of the
+//! hole filled on its own as it's done, then of the whole at the full size. The viewer makes one
+//! at a time for each photo, the newest Remove first, and a fill no longer wanted stops: its
+//! Remove gone or changed, the photo no longer shown, or edit mode left.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +21,8 @@ pub struct Fill {
     pub photo: PathBuf,
     pub retouch: u64,
     pub made: u64,
-    /// A patch of it has landed, which the screen shows: its area waits no longer.
+    /// A patch of it has landed with every part of its hole, which the screen shows: its area
+    /// waits no longer.
     pub shown: bool,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
@@ -113,16 +115,17 @@ pub struct Request {
 /// Fills what `request` asks for as a JPEG saved of the edit has it filled: reads the photo's full
 /// picture, makes the retouches before the Remove, their Removes' patches as `patches` keeps them
 /// or filled now, then fills its hole with the fill `engines` gives for it, keeping its patch in
-/// `patches`. On the way, the size the screen shows first is kept too, if the fill fills one, as
-/// the fill built in does and LaMa doesn't. `landed` is told of each patch kept. Stops once
-/// `cancel` is set. Reads and fills the whole photo, a second or more, so call it off the UI
-/// thread.
+/// `patches`. On the way, the patch so far is kept too: with each part of the hole filled while
+/// others are still to fill, and for each part, the size the screen shows first, if the fill fills
+/// one, as the fill built in does and LaMa doesn't. `landed` is told of each patch kept, and
+/// whether it shows every part of the hole. Stops once `cancel` is set. Reads and fills the whole
+/// photo, a second or more, so call it off the UI thread.
 pub fn fill(
     request: &Request,
     patches: &Patches,
     engines: &Engines,
     cancel: &AtomicBool,
-    landed: &mut dyn FnMut(),
+    landed: &mut dyn FnMut(bool),
 ) -> Outcome {
     let Request {
         path,
@@ -150,7 +153,7 @@ pub fn fill(
     }
     // A save may have filled it since the fill was asked for.
     if patches.full(&key).is_some() {
-        landed();
+        landed(true);
         return Outcome::Filled;
     }
     let mut picture = match full_picture(path) {
@@ -163,9 +166,10 @@ pub fn fill(
         return Outcome::Cancelled;
     }
     if patches.full(&key).is_some() {
-        landed();
+        landed(true);
         return Outcome::Filled;
     }
+    // Whether the part being filled is yet to show at a size on the way.
     let mut first = shown > 0;
     let filled = retouch::removed(
         &picture,
@@ -175,17 +179,19 @@ pub fn fill(
         cancel,
         &mut |on_way| {
             let halvings = on_way.halvings();
-            if first && halvings > 0 && halvings <= shown {
-                first = false;
-                patches.keep(key.clone(), on_way.patch());
-                landed();
+            let part_filled = on_way.part_filled();
+            if part_filled || (first && halvings > 0 && halvings <= shown) {
+                // The next part shows a size on the way first too.
+                first = part_filled && shown > 0;
+                let patch = patches.keep(key.clone(), on_way.patch());
+                landed(patch.covers_all());
             }
         },
     );
     match filled {
         Some(patch) => {
             patches.keep(key, patch);
-            landed();
+            landed(true);
             Outcome::Filled
         }
         None if cancelled() => Outcome::Cancelled,
@@ -295,20 +301,22 @@ mod tests {
             shown: 1,
         };
         let patches = Patches::default();
-        let mut landings = 0;
+        let mut landings = Vec::new();
 
         let outcome = fill(
             &request,
             &patches,
             &Engines::default(),
             &AtomicBool::new(false),
-            &mut || {
-                landings += 1;
-            },
+            &mut |whole| landings.push(whole),
         );
 
         assert_eq!(outcome, Outcome::Filled);
-        assert_eq!(landings, 2, "halved once on the way, then at the full size");
+        assert_eq!(
+            landings,
+            [true, true],
+            "halved once on the way, then at the full size"
+        );
         let key = PatchKey {
             photo,
             made: retouch::chain(&request.retouches, request.full)[1],
@@ -323,9 +331,7 @@ mod tests {
             &patches,
             &Engines::default(),
             &AtomicBool::new(false),
-            &mut || {
-                again += 1;
-            },
+            &mut |_| again += 1,
         );
         assert_eq!(outcome, Outcome::Filled);
         assert_eq!(again, 1);
@@ -367,9 +373,7 @@ mod tests {
             &patches,
             &engines,
             &AtomicBool::new(false),
-            &mut || {
-                landings += 1;
-            },
+            &mut |_| landings += 1,
         );
 
         assert_eq!(outcome, Outcome::Filled);
@@ -378,8 +382,69 @@ mod tests {
             photo,
             made: retouch::chain(&request.retouches, request.full)[0],
         };
-        assert_eq!(patches.full(&key).unwrap().halvings, 0);
+        assert!(patches.full(&key).unwrap().is_full());
         assert!(engines.is_loaded());
+    }
+
+    #[test]
+    fn a_remove_of_parts_far_apart_lands_part_by_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        // Two red squares far apart.
+        RgbaImage::from_fn(900, 300, |x, y| {
+            let red = (60..100).contains(&y) && ((40..80).contains(&x) || (800..840).contains(&x));
+            if red {
+                Rgba([220, 30, 30, 255])
+            } else {
+                Rgba([128, 128, 128, 255])
+            }
+        })
+        .save(&path)
+        .unwrap();
+        let both = Area {
+            shapes: [
+                square(0.04, 0.18, 0.1, 0.36),
+                square(0.88, 0.18, 0.94, 0.36),
+            ]
+            .into_iter()
+            .flat_map(|area| area.shapes)
+            .collect(),
+            feather: 0.0,
+        };
+        let request = |engine| Request {
+            path: path.clone(),
+            photo: PhotoKey::of(&path).unwrap(),
+            full: (900, 300),
+            retouches: vec![Retouch {
+                id: 1,
+                kind: Kind::Remove { seed: 1, engine },
+                area: both.clone(),
+            }],
+            at: 0,
+            shown: 1,
+        };
+        let landings = |engine, engines: &Engines| {
+            let mut landings = Vec::new();
+            let outcome = fill(
+                &request(engine),
+                &Patches::default(),
+                engines,
+                &AtomicBool::new(false),
+                &mut |whole| landings.push(whole),
+            );
+            assert_eq!(outcome, Outcome::Filled);
+            landings
+        };
+
+        // The fill built in: the first part on the way, then filled, then the second on the way,
+        // with which every part shows, then the whole.
+        assert_eq!(
+            landings(FillEngine::BuiltIn, &Engines::default()),
+            [false, false, true, true]
+        );
+        // LaMa: the first part, then the whole.
+        let engines = Engines::with_lama(Arc::new(Black));
+        assert_eq!(landings(FillEngine::Lama, &engines), [false, true]);
     }
 
     #[test]
@@ -409,9 +474,7 @@ mod tests {
             &patches,
             &Engines::default(),
             &AtomicBool::new(true),
-            &mut || {
-                landings += 1;
-            },
+            &mut |_| landings += 1,
         );
         assert_eq!(cancelled, Outcome::Cancelled);
 
@@ -421,9 +484,7 @@ mod tests {
             &patches,
             &Engines::default(),
             &AtomicBool::new(false),
-            &mut || {
-                landings += 1;
-            },
+            &mut |_| landings += 1,
         );
         assert!(matches!(gone, Outcome::Failed(_)), "{gone:?}");
         assert_eq!(landings, 0);

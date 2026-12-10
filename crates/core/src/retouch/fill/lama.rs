@@ -166,6 +166,12 @@ impl Fill for Lama {
             .unwrap_or(hole.bounds)
     }
 
+    /// The squares of any hole within `bounds`, as [`reads`] says: what the fill built in takes
+    /// in LaMa's place, as for alpha round the hole, is the region LaMa's given.
+    fn reads(&self, bounds: Rect, size: (u32, u32), seed: u64) -> Rect {
+        reads(bounds, size, seed)
+    }
+
     fn fill(
         &self,
         region: &Region,

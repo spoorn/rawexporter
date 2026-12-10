@@ -173,6 +173,13 @@ impl Fill for Filler {
         }
     }
 
+    fn reads(&self, bounds: Rect, size: (u32, u32), seed: u64) -> Rect {
+        match self {
+            Self::BuiltIn(fill) => fill.reads(bounds, size, seed),
+            Self::Lama(fill) => fill.reads(bounds, size, seed),
+        }
+    }
+
     fn fill(
         &self,
         region: &Region,

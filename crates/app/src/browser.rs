@@ -11056,6 +11056,47 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn parts_selected_far_apart_are_removed_each_on_its_own(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_two_squares(&dir.path().join("a.png"), 1600, 300);
+        let (window, browser, doubles) = open_doubled(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        // Round the part of the photo from `left` to `right` across, and its middle half down.
+        let round_part = |left: f32, right: f32| {
+            let part = Bounds {
+                origin: point(
+                    photo.left() + photo.size.width * left,
+                    photo.top() + photo.size.height * 0.25,
+                ),
+                size: size(photo.size.width * (right - left), photo.size.height * 0.5),
+            };
+            round(part, 0.0, 1.0)
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+
+        // Each square selected, the second with Shift, and removed at once: one Remove.
+        draw_lasso(&round_part(0.08, 0.32), Modifiers::default(), window, cx);
+        draw_lasso(&round_part(0.68, 0.92), shift, window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        settle(window, cx);
+
+        assert_eq!(adjustments(&browser, cx).retouches().len(), 1);
+        assert!(!has_red(&drawn(&browser, cx)), "both squares are gone");
+        assert_eq!(
+            doubles.lama.asked(),
+            2,
+            "LaMa filled each in a square of its own"
+        );
+    }
+
+    #[gpui_kit::test]
     fn a_layer_changed_to_a_remove_fills_as_the_tool_open_says_or_with_lama(
         cx: &mut TestAppContext,
     ) {

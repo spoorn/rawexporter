@@ -576,11 +576,17 @@ For the explorer, `core` also has:
   picture's as much smaller, each pixel the mean of its whole block's.
   `pixels.rs` reads a part of either a full picture, at its precision, or a
   picture on screen, RGBA or BGRA (`Target`), as `f32` RGBA, and mixes it
-  back, rounding once; `put` puts a patch in at any size, each pixel the mean
-  of the patch's pixels over it, as much as they cover. A Remove's fill is a
-  `Patch` (`patches.rs`): the photo's full size, the rectangle it covers, its
-  pixels at the photo's precision at the full size or 8 bits on the way
-  (`halvings`), and its alpha. `Patches` keeps them, shared between threads,
+  back, rounding once; `put` puts a patch in at any size, part by part, each
+  pixel the mean of the part's pixels over it, as much as they cover. A
+  Remove's fill is a `Patch` (`patches.rs`): the photo's full size, how many
+  parts its hole is filled in (`part_count`), and a `Part` for each filled so
+  far, shared (`Arc`): the rectangle it covers, its pixels at the photo's
+  precision at the full size or 8 bits on the way (`halvings`), and its
+  alpha. It's at the full size (`is_full`) once every part is there, and
+  shows every part (`covers_all`) once each has one at least on the way; one
+  on the way gives way only to one further on (`progress`: the parts at the
+  full size, then the one on its way less halved). `Patches` keeps them,
+  shared between threads,
   up to `PATCHES_KEPT` (256 MB), those used longest ago going first, by a
   `PatchKey`: the photo (`PhotoKey`: path, length and modified time) and
   `chain`'s number for what it makes of the photo, never the geometry; one on
@@ -599,13 +605,15 @@ For the explorer, `core` also has:
   for its engine, and `apply_until_cancelled` the same,
   stopping once its Cancel is set, as a fill no longer wanted does;
   `apply_scaled` on a picture on screen,
-  `Patches::shown` scaled for a Remove, or until one's made, the patch it had
-  last, which the map it's given names by the Remove's number, or else
-  nothing, a Blur
+  `Patches::shown` scaled for a Remove, over the patch it had last, which the
+  map it's given names by the Remove's number, until every part of its own
+  shows, a Blur
   and a Pixelate as they'd be at the full size, scaled. `removed` fills a
-  Remove's hole, grown by `WIDENING`, from the part of the picture its fill
-  takes (`Fill::window`), telling of each size on the way
-  (`OnTheWay`, its `patch` made on asking). `Engines` (`engines.rs`) are the
+  Remove's hole, grown by `WIDENING`, in parts (`fill::parts`), one after the
+  other, each from the part of the picture its fill takes (`Fill::window`),
+  telling of each size on the way and of each part filled while others are
+  still to fill (`OnTheWay`, `part_filled`, its `patch`, the patch so far,
+  made on asking). `Engines` (`engines.rs`) are the
   fills Removes are made with, which the screen, Save and Copy share: the
   fill built in, and LaMa from its model's file (`with_lama_file`) or a model
   given (`with_lama`, as tests' fakes), loaded with the first fill that asks
@@ -629,9 +637,22 @@ For the explorer, `core` also has:
   16-bit picture's fractions, alpha too where the window isn't opaque, and
   `put` the filled hole back at the picture's precision. The `Fill` trait is
   how a fill is asked for: the part of a picture it takes from (`window`, the
-  fill built in's by default), and the fill, with a seed, a Cancel and a
-  callback told of each size (`Level`: `halvings`, `size`, and `picture`,
-  made on asking). The fill built in, `PatchMatch` (Wexler,
+  fill built in's by default), a rectangle holding that for any hole within a
+  rectangle, from the rectangle alone (`reads`: `window_reads` for the fill
+  built in, LaMa's squares for LaMa), and the fill, with a seed, a Cancel and
+  a callback told of each size (`Level`: `halvings`, `size`, and `picture`,
+  made on asking). `parts` splits a hole into the parts a Remove fills one
+  after the other, each on its own: its pieces that don't touch, across or at
+  a corner, found from its runs of pixels (`runs_of`, `pieces_of`, joined in
+  `Joins`), each put together with those its fill would read or whose fill
+  would read it, by `reads`, again as those put together reach further
+  (`settle`), so each is filled from the picture as it is, with nothing of
+  what's taken out of another; past `MOST_PARTS` (12), the two nearest are put
+  together in turn (`join_nearest`), and past `MOST_APART` (256) pieces, as
+  the wand's specks, those in a square of the picture first, from 64 pixels
+  across, the squares doubled (`by_square`). A hole of one piece is itself,
+  so it fills as it always has; each part fills as it would removed alone.
+  The fill built in, `PatchMatch` (Wexler,
   Shechtman and Irani 2007, with Barnes and others' PatchMatch 2009), copies
   7×7 patches from the window into the hole: it halves the window until the
   hole reaches at most 7 pixels in from its edge (`START_REACH`) or its
@@ -952,12 +973,14 @@ in `crates/app/src/viewer/`:
   retouches before the Remove (`retouch::apply_until_cancelled`), fills its
   hole (`retouch::removed`) with the fill the shared `Engines` give for its
   engine, and keeps its patch in the shared `Patches`, and
-  on the way the size the screen shows first (`shown_halvings`: the coarsest
-  as sharp as the fitted picture), if the fill fills one on the way, as the
-  fill built in does and LaMa doesn't, telling of each as it lands; its
+  on the way the patch so far: with each part of its hole filled while others
+  are still to fill, and for each part, the size the screen shows first
+  (`shown_halvings`: the coarsest as sharp as the fitted picture), if the
+  fill fills one on the way, as the fill built in does and LaMa doesn't,
+  telling of each as it lands and whether it shows every part; its
   `Outcome` says how it ended. `next_to_fill` picks the newest Remove a
-  photo needs filled. A `Fill` is `shown` once a patch of it has landed,
-  so its area no longer shimmers.
+  photo needs filled. A `Fill` is `shown` once a patch of it has landed
+  showing every part of its hole, so its area no longer shimmers.
 - `edit.rs`: `EditState`, edit mode's model, UI-free and unit-tested: the
   `Adjustments` the panel says (the look `Picked`: a built-in one by its
   place in `looks()`, or one of My looks by its id, with its grades as they
@@ -1432,13 +1455,15 @@ of the photo (`retouch::made_by`), so a local adjustment's slider grades
 again without making them again, and for the same patches; the original
 shows without them. A Remove whose patch isn't kept, as while it's filled
 again once it or a retouch it reaches has changed, shows the patch it
-showed last (`Editing::last_landed`, from `landed`, which `update_fills`
-notes of each Remove's patch shown), unless its fill has ended, as with
+showed last whole (`Editing::last_landed`, from `landed`, which
+`update_fills` notes of each Remove's patch at the full size), under its own
+until every part of that shows, unless its fill has ended, as with
 nothing to fill, so a change doesn't show for a moment what the Removes took
 out. A Remove's number never comes back in an edit (`next_retouch_id`, past
-`last_retouch_id`), so its last patch is its own. The patches of Removes' fills are a global the viewer
-shares with Save as JPEG and Copy (`SharedPatches`, from `patches`), and so
-are the fills they're made with (`SharedEngines`, from `engines`), the
+`last_retouch_id`), so its last patch is its own. The patches of Removes'
+fills are a global the viewer shares with Save as JPEG and Copy
+(`SharedPatches`, from `patches`), and so are the fills they're made with
+(`SharedEngines`, from `engines`), the
 system's, which the browser sets as it's made (`set_engines`); `has_lama`
 says whether LaMa has its model, for the menus. Edit mode's end lets go of
 LaMa's model (`drop_editing`, `Engines::release`).
@@ -1541,10 +1566,11 @@ open (`select_area`, `Selection::set`), opening the Lasso if no retouch tool
 is. A new Remove takes its fill from the settings as it's made
 (`new_remove`, by the retouch tool open): Heal's, Remove Selection's, and
 the action bar's Remove button's, which doesn't take one as the bar is
-drawn, as a change of the setting doesn't draw the viewer again. A Remove of
-more than `LARGE_REMOVE`
-(15%) of the photo is made, and a notification says it fills better in
-parts (`tell_large_remove`). Esc lets go of the lasso being drawn, drops
+drawn, as a change of the setting doesn't draw the viewer again. A Remove a
+part of which covers more than `LARGE_REMOVE` (15%) of the photo
+(`covers_much`: its area at 256 pixels split by `fill::parts` into the
+pieces that don't touch) is made, and a notification says it fills better
+in parts (`tell_large_remove`). Esc lets go of the lasso being drawn, drops
 the selection, or with none closes the tool (Drop Selection). A
 double-click with nothing selected zooms, as without the tool. With Space
 held (`space`, from the viewer's key listeners, as nothing binds it) a drag
@@ -2999,14 +3025,19 @@ mean rewriting `crates/app`.
   it's enlarged from 512: the area shimmers until its fill lands whole. The
   content-aware fill built in copies from around it, keeping the grain: the
   area shimmers until a fill as sharp as Fit draws lands, then the full
-  size's takes its place. Without LaMa's model, every menu says "LaMa (not
-  installed)", Removes fill with the built-in fill, and a notification says
-  so, with why, once while the app is open. A Remove of
-  more than 15% of the photo is made, and a notification says it fills
-  better in parts. Blur's Amount, from 40, reaches a σ up to 2% of the long
-  side; Pixelate's Size, from 20, makes blocks from 0.5% to 5% of it, on a
-  grid from the photo's top left; Adjust is a local adjustment, Light & Color
-  of its own, starting where they change nothing, after the edit's grades,
+  size's takes its place. Parts of a Remove far enough apart that neither's
+  fill would take from the other, as spots selected with Shift, are filled
+  each on its own, one after the other, as each would be removed alone, and
+  each shows as it lands, the area shimmering until every part shows; up to
+  12, the nearest filled together past that. Without LaMa's model, every menu
+  says "LaMa (not installed)", Removes fill with the built-in fill, and a
+  notification says so, with why, once while the app is open. A Remove a part
+  of which covers more than 15% of the photo is made, and a notification says
+  it fills better in parts. Blur's Amount, from 40, reaches a σ up to 2% of
+  the long side; Pixelate's Size, from 20, makes blocks from 0.5% to 5% of
+  it, on a grid from the photo's top left; Adjust is a local adjustment,
+  Light & Color of its own, starting where they change nothing, after the
+  edit's grades,
   mixed in by its area. Esc lets go of a lasso being drawn, else drops the
   selection and the wand's clicks waiting, else closes the tool, then leaves
   edit mode. Each retouch is a layer, which the panel's Layers section lists
@@ -3601,7 +3632,13 @@ entries stay until trimmed; say so, or clean up only what the check added.
   `apply` and `apply_scaled` with a Remove (a square taken out of grey leaves
   grey, the same bytes from a patch kept and filled again, by LaMa through a
   fake model too, and on screen the patch on the way, then the full size's,
-  and a Remove changed showing its last patch until its own lands);
+  and a Remove changed showing its last patch until its own lands, under the
+  parts not filled yet), a Remove of squares far apart filling each as it
+  would alone, told of the first filled, and LaMa a square for each through a
+  fake model; `fill.rs` how `parts` splits a hole (one of a piece itself,
+  squares far apart, near, joined through one between them, touching at a
+  corner, and specks, tens and thousands, put together into at most
+  `MOST_PARTS`, each pixel in one part and none reading another);
   `engines.rs` LaMa's model loaded once and let go of, and without it the
   fill built in and why; `mask.rs` the coverage (a square's edges in
   part, a star's middle and a bow tie's loops, a shape taken away, a group
@@ -3763,7 +3800,10 @@ entries stay until trimmed; say so, or clean up only what the check added.
   Remove reads lies far from the other, so a change to one fills that one
   again alone.
   `viewer/fills.rs` tests the fill itself on a PNG in a temp folder, a LaMa
-  fill landing whole through a fake model, and which Remove comes first.
+  fill landing whole through a fake model, a Remove of squares far apart
+  landing part by part, and which Remove comes first; the browser's
+  `parts_selected_far_apart_are_removed_each_on_its_own` selects two squares
+  with Shift and removes them at once, LaMa asked once for each.
   The fills in the browser's tests are LaMa's through `TestLama`, which the
   test's system gives (`Doubles::lama`, counting its fills), or the fill
   built in, as `add_remove` asks for; a system given

@@ -30,6 +30,7 @@ mod blend;
 mod lama;
 mod search;
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -94,6 +95,15 @@ const TEXTURE: f32 = 2.5;
 const MOST_SAMPLES: usize = 6;
 /// How many targets, or pixels, are worth a thread of their own.
 const PER_THREAD: usize = 4096;
+/// The most parts a hole is filled in, one after the other: past it, those nearest each other are
+/// filled together, as each of LaMa's takes a second or more.
+const MOST_PARTS: usize = 12;
+/// The most pieces of a hole told apart one by one: past it, those whose middles lie in one square
+/// of the picture are put together first, the squares larger and larger, so a hole of thousands of
+/// specks, as the wand can pick, is split quickly.
+const MOST_APART: usize = 256;
+/// The side, in pixels, of the first squares pieces past [`MOST_APART`] are put together in.
+const FIRST_SQUARE: u32 = 64;
 
 /// A hole in a picture: the rectangle it lies in, and for each pixel of that, row by row, whether
 /// it's in the hole.
@@ -184,6 +194,276 @@ pub(super) fn window_reads(bounds: Rect, size: (u32, u32)) -> Rect {
     let thickest = f64::from(bounds.width.min(bounds.height) + 2);
     let margin = ((thickest * MARGIN).ceil() as u32).max(LEAST_MARGIN);
     bounds.grown(margin, size)
+}
+
+/// `hole` split into the parts a fill fills one after the other, each on its own: its pieces that
+/// don't touch, across or at a corner, each put together with those its fill would take from or
+/// whose fill would take from it, as `reads` gives the most of the picture a fill of a hole within
+/// a rectangle takes from ([`Fill::reads`]), so each part is filled from the picture as it is,
+/// with nothing of what's taken out of another. At most [`MOST_PARTS`], those nearest each other
+/// put together past that. In turn from the top, then from the left. A hole all of a piece is one
+/// part, itself.
+pub fn parts(hole: &Mask, reads: impl Fn(Rect) -> Rect) -> Vec<Mask> {
+    let runs = runs_of(hole);
+    let mut groups = pieces_of(hole, &runs);
+    if groups.len() <= 1 {
+        return vec![hole.clone()];
+    }
+    let mut square = FIRST_SQUARE;
+    while groups.len() > MOST_APART {
+        groups = by_square(groups, square);
+        square = square.saturating_mul(2);
+    }
+    settle(&mut groups, &reads);
+    while groups.len() > MOST_PARTS {
+        join_nearest(&mut groups);
+        settle(&mut groups, &reads);
+    }
+    groups.sort_by_key(|group| (group.bounds.top, group.bounds.left));
+    groups.iter().map(|group| group.mask(hole, &runs)).collect()
+}
+
+/// A run of a hole's pixels along a row of its rectangle: the row, and its first pixel and the one
+/// past its last, from the rectangle's top left.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    y: u32,
+    from: u32,
+    to: u32,
+}
+
+/// The runs of `hole`'s pixels, row by row, from the left.
+fn runs_of(hole: &Mask) -> Vec<Run> {
+    let width = hole.bounds.width as usize;
+    let mut runs = Vec::new();
+    if width == 0 {
+        return runs;
+    }
+    for (y, row) in hole.inside.chunks_exact(width).enumerate() {
+        let mut x = 0;
+        while x < width {
+            if !row[x] {
+                x += 1;
+                continue;
+            }
+            let from = x;
+            while x < width && row[x] {
+                x += 1;
+            }
+            runs.push(Run {
+                y: y as u32,
+                from: from as u32,
+                to: x as u32,
+            });
+        }
+    }
+    runs
+}
+
+/// Pieces of a hole put together, to fill as one: the rectangle of the picture they lie in, and
+/// their runs, by their places among the hole's.
+#[derive(Debug, Clone)]
+struct Group {
+    bounds: Rect,
+    runs: Vec<usize>,
+}
+
+impl Group {
+    /// Takes in `other`.
+    fn join(&mut self, other: Self) {
+        self.bounds = self.bounds.union(other.bounds);
+        self.runs.extend(other.runs);
+    }
+
+    /// Its pixels of `hole`, whose runs are `runs`, as a mask of the rectangle they lie in.
+    fn mask(&self, hole: &Mask, runs: &[Run]) -> Mask {
+        let bounds = self.bounds;
+        let width = bounds.width as usize;
+        let mut inside = vec![false; width * bounds.height as usize];
+        for run in self.runs.iter().map(|&at| runs[at]) {
+            let y = (hole.bounds.top + run.y - bounds.top) as usize;
+            let from = (hole.bounds.left + run.from - bounds.left) as usize;
+            let to = (hole.bounds.left + run.to - bounds.left) as usize;
+            inside[y * width + from..y * width + to].fill(true);
+        }
+        Mask { bounds, inside }
+    }
+}
+
+/// Which of a number of things are joined, as each one's parent, the first of those joined
+/// their root.
+struct Joins {
+    parent: Vec<usize>,
+}
+
+impl Joins {
+    fn new(count: usize) -> Self {
+        Self {
+            parent: (0..count).collect(),
+        }
+    }
+
+    /// The first of those `at` is joined with.
+    fn root(&mut self, mut at: usize) -> usize {
+        while self.parent[at] != at {
+            self.parent[at] = self.parent[self.parent[at]];
+            at = self.parent[at];
+        }
+        at
+    }
+
+    /// Joins `one` and `other`, saying whether they weren't joined yet.
+    fn join(&mut self, one: usize, other: usize) -> bool {
+        let (one, other) = (self.root(one), self.root(other));
+        if one == other {
+            return false;
+        }
+        self.parent[one.max(other)] = one.min(other);
+        true
+    }
+}
+
+/// The pieces of `hole`, whose runs are `runs`: runs in rows next to each other that touch, across
+/// or at a corner, together. In turn as their first runs are.
+fn pieces_of(hole: &Mask, runs: &[Run]) -> Vec<Group> {
+    let mut joins = Joins::new(runs.len());
+    // The runs of the row before this one, as places among `runs`.
+    let mut before = 0..0;
+    let mut at = 0;
+    while at < runs.len() {
+        let y = runs[at].y;
+        let row = at..at + runs[at..].iter().take_while(|run| run.y == y).count();
+        if !before.is_empty() && runs[before.start].y + 1 == y {
+            let mut first = before.start;
+            for here in row.clone() {
+                let run = runs[here];
+                // A run that ends before this one starts, a pixel off at a corner, touches none
+                // of those after this one either.
+                while first < before.end && runs[first].to < run.from {
+                    first += 1;
+                }
+                let touching = runs[first..before.end]
+                    .iter()
+                    .take_while(|above| above.from <= run.to)
+                    .count();
+                for above in first..first + touching {
+                    joins.join(here, above);
+                }
+            }
+        }
+        before = row.clone();
+        at = row.end;
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_of: HashMap<usize, usize> = HashMap::new();
+    for (at, run) in runs.iter().enumerate() {
+        let rect = Rect {
+            left: hole.bounds.left + run.from,
+            top: hole.bounds.top + run.y,
+            width: run.to - run.from,
+            height: 1,
+        };
+        let root = joins.root(at);
+        match group_of.get(&root) {
+            Some(&group) => groups[group].join(Group {
+                bounds: rect,
+                runs: vec![at],
+            }),
+            None => {
+                group_of.insert(root, groups.len());
+                groups.push(Group {
+                    bounds: rect,
+                    runs: vec![at],
+                });
+            }
+        }
+    }
+    groups
+}
+
+/// `groups` put together by the square of the picture `side` pixels across each one's middle lies
+/// in, in turn as the first in each.
+fn by_square(groups: Vec<Group>, side: u32) -> Vec<Group> {
+    let side = side.max(1);
+    let mut joined: Vec<Group> = Vec::new();
+    let mut in_square: HashMap<(u32, u32), usize> = HashMap::new();
+    for group in groups {
+        let bounds = group.bounds;
+        let middle = (
+            bounds.left + bounds.width / 2,
+            bounds.top + bounds.height / 2,
+        );
+        let square = (middle.0 / side, middle.1 / side);
+        match in_square.get(&square) {
+            Some(&at) => joined[at].join(group),
+            None => {
+                in_square.insert(square, joined.len());
+                joined.push(group);
+            }
+        }
+    }
+    joined
+}
+
+/// Puts together the groups of `groups` of which a fill of one would take from another, as `reads`
+/// says, again and again, as those put together reach further, until none would.
+fn settle(groups: &mut Vec<Group>, reads: &impl Fn(Rect) -> Rect) {
+    loop {
+        let reach: Vec<Rect> = groups.iter().map(|group| reads(group.bounds)).collect();
+        let mut joins = Joins::new(groups.len());
+        let mut joined = false;
+        for one in 0..groups.len() {
+            for other in one + 1..groups.len() {
+                if reach[one].overlaps(&groups[other].bounds)
+                    || reach[other].overlaps(&groups[one].bounds)
+                {
+                    joined |= joins.join(one, other);
+                }
+            }
+        }
+        if !joined {
+            return;
+        }
+        let mut gathered: Vec<Group> = Vec::new();
+        let mut at_root: HashMap<usize, usize> = HashMap::new();
+        for (at, group) in std::mem::take(groups).into_iter().enumerate() {
+            let root = joins.root(at);
+            match at_root.get(&root) {
+                Some(&into) => gathered[into].join(group),
+                None => {
+                    at_root.insert(root, gathered.len());
+                    gathered.push(group);
+                }
+            }
+        }
+        *groups = gathered;
+    }
+}
+
+/// Puts together the two of `groups` whose rectangles are nearest each other, the first such.
+fn join_nearest(groups: &mut Vec<Group>) {
+    // The square of how far apart two rectangles are: 0 where they meet.
+    let apart = |one: Rect, other: Rect| {
+        let gap = |start: u32, end: u32, from: u32, to: u32| {
+            u64::from(from.saturating_sub(end).max(start.saturating_sub(to)))
+        };
+        let across = gap(one.left, one.right(), other.left, other.right());
+        let down = gap(one.top, one.bottom(), other.top, other.bottom());
+        across * across + down * down
+    };
+    let mut nearest: Option<(u64, usize, usize)> = None;
+    for one in 0..groups.len() {
+        for other in one + 1..groups.len() {
+            let distance = apart(groups[one].bounds, groups[other].bounds);
+            if nearest.is_none_or(|(least, _, _)| distance < least) {
+                nearest = Some((distance, one, other));
+            }
+        }
+    }
+    if let Some((_, one, other)) = nearest {
+        let other = groups.remove(other);
+        groups[one].join(other);
+    }
 }
 
 /// A picture as a fill works on it: `channels` samples a pixel, red, green and blue, then alpha
@@ -391,6 +671,13 @@ pub trait Fill {
     /// which [`Region::of`] makes the region it's given of: the fill built in takes [`window`]'s.
     fn window(&self, mask: &Mask, size: (u32, u32), _seed: u64) -> Rect {
         window(mask, size)
+    }
+
+    /// A rectangle of a picture `size` that holds the [`Fill::window`] for `seed` of any hole
+    /// within `bounds`, worked out from `bounds` alone, so quickly, as [`parts`] splits a hole by
+    /// it: the fill built in's is [`window_reads`].
+    fn reads(&self, bounds: Rect, size: (u32, u32), _seed: u64) -> Rect {
+        window_reads(bounds, size)
     }
 
     /// `region`'s picture with its hole filled from the rest of it, the same every time for the
@@ -1780,6 +2067,131 @@ mod tests {
 
     use super::*;
     use crate::thumbnail::{Rgb16Image, Rgba16Image};
+
+    fn rect(left: u32, top: u32, width: u32, height: u32) -> Rect {
+        Rect {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    /// A hole of the rectangles `holes`, within the rectangle they lie in.
+    fn mask_of(holes: &[Rect]) -> Mask {
+        let bounds = holes.iter().copied().reduce(Rect::union).unwrap();
+        let width = bounds.width as usize;
+        let mut inside = vec![false; width * bounds.height as usize];
+        for hole in holes {
+            for y in hole.top..hole.bottom() {
+                for x in hole.left..hole.right() {
+                    inside[(y - bounds.top) as usize * width + (x - bounds.left) as usize] = true;
+                }
+            }
+        }
+        Mask { bounds, inside }
+    }
+
+    /// The pixels of `mask`'s hole, in the picture, in turn.
+    fn pixels_of(mask: &Mask) -> Vec<(u32, u32)> {
+        let width = mask.bounds.width as usize;
+        let mut pixels: Vec<(u32, u32)> = (mask.inside.iter().enumerate())
+            .filter(|(_, inside)| **inside)
+            .map(|(at, _)| {
+                let x = mask.bounds.left + (at % width) as u32;
+                (x, mask.bounds.top + (at / width) as u32)
+            })
+            .collect();
+        pixels.sort_unstable();
+        pixels
+    }
+
+    /// Checks that `parts` hold each of `hole`'s pixels once, and that none takes from another, as
+    /// `reads` says.
+    fn check_parts(hole: &Mask, parts: &[Mask], reads: impl Fn(Rect) -> Rect) {
+        let mut all: Vec<(u32, u32)> = parts.iter().flat_map(pixels_of).collect();
+        all.sort_unstable();
+        assert_eq!(all, pixels_of(hole));
+        for (at, one) in parts.iter().enumerate() {
+            for other in &parts[at + 1..] {
+                assert!(
+                    !reads(one.bounds).overlaps(&other.bounds)
+                        && !reads(other.bounds).overlaps(&one.bounds),
+                    "{:?} and {:?} take from each other",
+                    one.bounds,
+                    other.bounds
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hole_splits_into_parts_far_enough_apart_to_fill_each_on_its_own() {
+        let size = (4000, 3000);
+        let reads = |bounds: Rect| window_reads(bounds, size);
+        // Of a piece, it's one part, itself.
+        let one = mask_of(&[rect(100, 100, 50, 50), rect(150, 120, 30, 10)]);
+        assert_eq!(parts(&one, reads), std::slice::from_ref(&one));
+        // Far apart, each square is a part, in turn from the top.
+        let far = mask_of(&[rect(3000, 2000, 40, 40), rect(100, 100, 40, 40)]);
+        let split = parts(&far, reads);
+        let bounds: Vec<Rect> = split.iter().map(|part| part.bounds).collect();
+        assert_eq!(bounds, [rect(100, 100, 40, 40), rect(3000, 2000, 40, 40)]);
+        check_parts(&far, &split, reads);
+        // Near, a fill of either would take from the other: one part.
+        let near = mask_of(&[rect(100, 100, 40, 40), rect(200, 100, 40, 40)]);
+        assert_eq!(parts(&near, reads).len(), 1);
+        // Through one between them, those further apart are one part too.
+        let chained = mask_of(&[
+            rect(100, 100, 40, 40),
+            rect(260, 100, 40, 40),
+            rect(420, 100, 40, 40),
+            rect(3000, 100, 40, 40),
+        ]);
+        let split = parts(&chained, reads);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].bounds, rect(100, 100, 360, 40));
+        check_parts(&chained, &split, reads);
+    }
+
+    #[test]
+    fn pieces_touching_at_a_corner_are_one() {
+        // Taking from nothing round a hole, only touching pieces are one part.
+        let itself = |bounds: Rect| bounds;
+        let corner = mask_of(&[rect(10, 10, 10, 10), rect(20, 20, 10, 10)]);
+        assert_eq!(parts(&corner, itself).len(), 1);
+        let apart = mask_of(&[rect(10, 10, 10, 10), rect(21, 20, 10, 10)]);
+        let split = parts(&apart, itself);
+        assert_eq!(split.len(), 2);
+        check_parts(&apart, &split, itself);
+    }
+
+    #[test]
+    fn many_specks_are_put_together_into_at_most_the_most_parts() {
+        let itself = |bounds: Rect| bounds;
+        // 70 specks far apart: the nearest are put together.
+        let specks: Vec<Rect> = (0..7)
+            .flat_map(|row| (0..10).map(move |column| rect(column * 400, row * 400, 3, 3)))
+            .collect();
+        let hole = mask_of(&specks);
+        let split = parts(&hole, itself);
+        // Those put together may then lie round another, which joins them.
+        assert!((2..=MOST_PARTS).contains(&split.len()), "{}", split.len());
+        check_parts(&hole, &split, itself);
+        // Thousands, as the wand can pick: put together by where they lie first.
+        let dust: Vec<Rect> = (0..50)
+            .flat_map(|row| {
+                (0..60).map(move |column| rect(column * 50 + row % 7, row * 50 + column % 5, 2, 2))
+            })
+            .collect();
+        let hole = mask_of(&dust);
+        let split = parts(&hole, itself);
+        assert!((2..=MOST_PARTS).contains(&split.len()), "{}", split.len());
+        check_parts(&hole, &split, itself);
+        // A fill taking 128 pixels round each takes from them all: one part.
+        let reads = |bounds: Rect| window_reads(bounds, (3000, 2500));
+        assert_eq!(parts(&hole, reads).len(), 1);
+    }
 
     /// A region `width` by `height` painted as `paint` says, with the hole `hole` says.
     fn region(
