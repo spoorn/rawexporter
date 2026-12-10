@@ -173,8 +173,12 @@ too, opening the edit panel first, and pressed again closes the tool:
   taken out at once, filled from around it, the brush as large as its Size.
 
 Shift adds to what's selected and Alt takes away from it, with the Lasso and
-the Wand; the Brush always adds, and takes away with Alt. A bar beside the
-selection says what to do with it:
+the Wand; the Brush always adds, and takes away with Alt. Selection, in the
+Lasso's and the Wand's settings, says what they do with no key held: New, a new
+selection each time, as at first, Add, so lasso after lasso adds up, or
+Subtract. Each tool keeps its own, and Shift and Alt still go over it, both
+together making a new selection. A bar beside the selection says what to do
+with it:
 
 - Remove takes out what's there and fills it from the photo around it, by the
   tool's Fill with (below). It shimmers until the fill is in. Parts selected
@@ -205,40 +209,55 @@ which Settings > Editing has too:
   with, as it takes a spot out at once, where LaMa takes a second or two
   whatever its size.
 
-A Remove's layer has its own Fill with: switching it fills it again, as a step
-Ctrl+Z takes back. With LaMa, Fill again goes through four ways of showing it
-the hole, then back to the first. While a Remove fills again, its last fill
-stays on screen under the shimmer. A change to a layer fills again only the
-Removes above it near enough to take from what it changed: one across the
-photo keeps its fill. LaMa's model comes with the setup; where
-it's missing, the menus say "LaMa (not installed)", and Remove fills with the
+A Remove has its own Fill with, in its settings: switching it fills it again,
+as a step Ctrl+Z takes back. With LaMa, Fill again goes through four ways of
+showing it the hole, then back to the first. While a Remove fills again, its
+last fill stays on screen under the shimmer. A change to a retouch fills again
+only the Removes after it near enough to take from what it changed: one across
+the photo keeps its fill. LaMa's model comes with the setup; where it's
+missing, the menus say "LaMa (not installed)", and Remove fills with the
 built-in fill, which a notification says once.
 
-The panel's Feather softens the edge of the next retouch. Each retouch is a
-layer, listed in the panel's Layers section, the newest on top, with its
-number and a picture of its area in the photo. Its eye hides it, leaving the
-photo, and the JPEG, as if it weren't there, while keeping it to show again.
-Click a layer for its settings, under it: its effect's, its own Feather,
-Change to another effect that keeps its area, Duplicate and Delete. Its ⋯
-button, or a right-click, renames it, duplicates it, changes it, selects its
-area, moves it up or down, or deletes it, and the round arrow by Layers
-deletes them all. Drag a layer onto another to put it there. Rest the pointer
-on a layer to see its area tinted on the photo, with a tool open or not.
+The panel's Feather softens the edge of the next retouch. Retouches go into
+layers, listed in the panel's Layers section, the top one first, each with a
+picture of its retouches' areas in the photo, its name, as Layer 1 until you
+rename it, and what it holds, as `2 removes · 1 blur`. Each retouch goes into
+the active layer, which is marked, its retouches listed under it, the newest
+first; the first retouch makes Layer 1. The button in the Layers header makes
+a new layer on top, active, for the retouches that follow, as a layer for dust
+spots kept apart from one for people taken out; click a layer to make it
+active. A layer's eye hides all its retouches, leaving the photo, and the
+JPEG, as if they weren't there, while keeping them to show again; a retouch
+made in a hidden layer shows it again. Its ⋯ button, or a right-click, renames
+it, duplicates it, merges it into the layer under it, while neither is hidden,
+selects its area, moves
+it up or down, or deletes it with its retouches, and the round arrow by Layers
+deletes them all. Drag a layer onto another to put it there. An empty layer
+changes nothing, so it's no edit to save on its own; a layer stays when its
+last retouch is deleted.
 
-While the Lasso, the Brush or the Wand is open, each layer has a pin on the
-photo, numbered as its row is, in the middle of its area: click a pin to pick
-its layer, and rest the pointer on it to see its area. Heal has none, so its
-clicks land on the spots next to those it took out. The layer picked has its pin in the accent and
-its area outlined. With a layer picked, the bar beside a selection also has
-Add to and Take from, with the layer's number: they add the selection to the
-layer's area, or take it away, so a Blur can be made to cover a little more,
-or a Remove a little less. Select Area, from a layer's menu, makes its area
-the selection, to retouch it again another way or to start from it.
+Click a retouch under its layer for its settings: its effect's, its own
+Feather, Change to another effect that keeps its area, Select Area,
+Duplicate, the copy just after it, and Delete. Rest the pointer on a retouch,
+or a layer, to see its area tinted on the photo, with a tool open or not.
 
-The top layer is made last: a Remove fills from what the layers under it made.
-Each retouch, and each change to one, is a step of the edit that Ctrl+Z takes
-back, as Undo Remove, Undo Hide Blur, Undo Blur Amount, Undo Add to Blur,
-Undo Fill with Built-in or Undo Move Blur. Esc drops what's selected; pressed again, it closes the tool,
+While the Lasso, the Brush or the Wand is open, each retouch of the active
+layer has a pin on the photo, numbered as its row is, in the middle of its
+area: click a pin to pick it, and rest the pointer on it to see its area. Heal
+has none, so its clicks land on the spots next to those it took out. The
+retouch picked has its pin in the accent and its area outlined. With a
+retouch picked, the bar beside a selection also has Add to and Take from, with
+its number: they add the selection to its area, or take it away, so a Blur
+can be made to cover a little more, or a Remove a little less. Select Area
+makes a retouch's area the selection, or a layer's all its retouches', to
+retouch it again another way or to start from it.
+
+Retouches are made a layer at a time, the bottom layer's first, each layer's
+in the order they were made: a Remove fills from what those before it made.
+Each retouch, and each change to one or to a layer, is a step of the edit that
+Ctrl+Z takes back, as Undo Remove, Undo Blur Amount, Undo Add to Blur, Undo
+Fill with Built-in, Undo New Layer, Undo Hide Layer, Undo Merge Down or Undo
+Move Layer. Esc drops what's selected; pressed again, it closes the tool,
 then leaves edit mode. Unlike Crop, the rest of the panel, the looks and the
 zoom stay in use while a tool is open; hold Space and drag, or drag with the
 middle button, to move a zoomed photo. Crop, or another retouch tool, drops a

@@ -301,6 +301,13 @@ in the project's knowledge), in `core::retouch`, `viewer/selection.rs`,
   opacity, as `Window::with_element_opacity` is private to it.
 - Showing a retouch's area as a mask, as Lightroom's O shows one in red,
   rather than its outline, or for what the wand picked, a veil of white.
+- Moving a retouch from one layer to another, as by dragging its row onto
+  another layer's: layers move whole, and a retouch stays in the layer it
+  was made in, unless its layer is merged down.
+- A Remove of parts far apart lands part by part, but its whole area
+  shimmers until every part shows: the shimmer could leave the parts done.
+- A layer's opacity, or a blend of its retouches with the photo, as
+  Photoshop's layers have: a layer only groups its retouches and hides them.
 
 ## Selecting the subject or the sky
 

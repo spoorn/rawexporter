@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use imangoe_core::geometry::Geometry;
 use imangoe_core::retouch::{Area, Op, Shape};
+use serde::{Deserialize, Serialize};
 
 /// How far apart, in logical pixels, a lasso's points are at least: the pointer moving less adds
 /// none.
@@ -49,25 +50,30 @@ pub fn drawn_at(drawn: Drawn, geometry: &Geometry, [x, y]: [f32; 2]) -> (f64, f6
     )
 }
 
-/// What a lasso does to the selection, by the keys held as it began.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a lasso, a brush's stroke or a click of the wand does to the selection: by the keys held
+/// as it began, or else the tool's mode, which the settings keep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Making {
     /// It's the selection, in place of what was selected.
+    #[default]
     New,
-    /// It's added to the selection, with Shift.
+    /// It's added to the selection, as with Shift.
     Add,
-    /// It's taken away from the selection, with Alt.
+    /// It's taken away from the selection, as with Alt.
     Subtract,
 }
 
 impl Making {
-    /// What a lasso begun with `shift` or `alt` held does: Shift adds, Alt takes away, and
-    /// neither, or both, makes a new selection.
-    pub fn of(shift: bool, alt: bool) -> Self {
+    /// What a lasso or a click of the wand begun with `shift` or `alt` held does, its tool's mode
+    /// being `mode`: Shift adds, Alt takes away, both make a new selection, and neither does as
+    /// the mode says.
+    pub fn of(shift: bool, alt: bool, mode: Self) -> Self {
         match (shift, alt) {
             (true, false) => Self::Add,
             (false, true) => Self::Subtract,
-            _ => Self::New,
+            (true, true) => Self::New,
+            (false, false) => mode,
         }
     }
 
@@ -391,10 +397,16 @@ mod tests {
 
     #[test]
     fn shift_adds_alt_takes_away_and_neither_starts_over() {
-        assert_eq!(Making::of(true, false), Making::Add);
-        assert_eq!(Making::of(false, true), Making::Subtract);
-        assert_eq!(Making::of(false, false), Making::New);
-        assert_eq!(Making::of(true, true), Making::New);
+        assert_eq!(Making::of(true, false, Making::New), Making::Add);
+        assert_eq!(Making::of(false, true, Making::New), Making::Subtract);
+        assert_eq!(Making::of(false, false, Making::New), Making::New);
+        assert_eq!(Making::of(true, true, Making::New), Making::New);
+        // With no key held, the tool's mode; the keys go over it.
+        assert_eq!(Making::of(false, false, Making::Add), Making::Add);
+        assert_eq!(Making::of(false, false, Making::Subtract), Making::Subtract);
+        assert_eq!(Making::of(true, false, Making::Subtract), Making::Add);
+        assert_eq!(Making::of(false, true, Making::Add), Making::Subtract);
+        assert_eq!(Making::of(true, true, Making::Add), Making::New);
 
         let mut selection = Selection::default();
         // Taking away from nothing selected selects nothing.

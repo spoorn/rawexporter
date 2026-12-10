@@ -1,5 +1,6 @@
 //! The user's settings: the theme, the dark theme and its accent, whether hidden files show, the
-//! folder to start in, and what each retouch tool's Remove fills with, plus how the browser was
+//! folder to start in, what each retouch tool's Remove fills with, and what the Lasso and the Wand
+//! do to the selection with no key held, plus how the browser was
 //! last left: the folder, the view, the sort order, the thumbnail size and shape and the folder
 //! tree's width, whether the viewer showed photos side by side, how wide the edit panel was and
 //! whether the looks showed under the photo, the aspect ratio the crop tool last kept, and where
@@ -30,7 +31,7 @@ use serde_json::{Map, Value};
 
 use crate::browser::{ThumbnailShape, ViewMode};
 use crate::themes;
-use crate::viewer::{Aspect, Tool};
+use crate::viewer::{Aspect, Making, Tool};
 
 /// The thumbnail size the grid starts with, in logical pixels, and the range it may have.
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 160;
@@ -342,6 +343,56 @@ impl<'de> Deserialize<'de> for FillWith {
     }
 }
 
+/// What a lasso, or a click of the wand, does to the selection with no key held, for the Lasso
+/// and the Wand, as it was last picked: a new selection at first, Shift adding and Alt taking away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Selecting {
+    pub lasso: Making,
+    pub wand: Making,
+}
+
+impl Selecting {
+    /// What `tool` does to the selection with no key held: the Lasso's and the Wand's own, and
+    /// for the others, as the Brush paints on, a new selection.
+    pub fn of(&self, tool: Tool) -> Making {
+        match tool {
+            Tool::Lasso => self.lasso,
+            Tool::Wand => self.wand,
+            Tool::Brush | Tool::Heal | Tool::Crop => Making::New,
+        }
+    }
+
+    /// Makes `tool` do `making` with no key held: the Lasso and the Wand alone.
+    pub fn set(&mut self, tool: Tool, making: Making) {
+        match tool {
+            Tool::Lasso => self.lasso = making,
+            Tool::Wand => self.wand = making,
+            Tool::Brush | Tool::Heal | Tool::Crop => {}
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Selecting {
+    /// Each tool's as the file has it, or its default where it has none or one this version
+    /// can't read: that tool's starts over rather than both.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let mut selecting = Self::default();
+        for (tool, making) in [
+            ("lasso", &mut selecting.lasso),
+            ("wand", &mut selecting.wand),
+        ] {
+            if let Some(read) = value
+                .get(tool)
+                .and_then(|kept| Making::deserialize(kept).ok())
+            {
+                *making = read;
+            }
+        }
+        Ok(selecting)
+    }
+}
+
 /// A look the user saved: the grades of the edit it was saved from, which it applies in turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedLook {
@@ -437,6 +488,8 @@ pub struct Settings {
     pub crop_aspect: Aspect,
     /// What each retouch tool's Remove fills with.
     pub fill_with: FillWith,
+    /// What the Lasso and the Wand do to the selection with no key held.
+    pub selecting: Selecting,
     pub move_by_format: MoveSettings,
     /// The looks the user saved, My looks, in the order they were saved.
     #[serde(deserialize_with = "looks_that_read")]
@@ -467,6 +520,7 @@ impl Default for Settings {
             save_jpeg_folder: String::new(),
             crop_aspect: Aspect::default(),
             fill_with: FillWith::default(),
+            selecting: Selecting::default(),
             move_by_format: MoveSettings::default(),
             my_looks: Vec::new(),
             last_look_id: 0,
@@ -534,14 +588,15 @@ pub fn settings_file() -> Option<PathBuf> {
 
 /// The keys of the settings file that are merged by rules of their own: My looks by their ids,
 /// the id the last look was given as the larger, Move by Format's folders by format, and what each
-/// tool fills with by tool. Every other key is a setting, which takes a window's value where the
-/// window changed it.
+/// tool fills with and does to the selection by tool. Every other key is a setting, which takes a
+/// window's value where the window changed it.
 const MY_LOOKS: &str = "my_looks";
 const LOOK_ID: &str = "id";
 const LAST_LOOK_ID: &str = "last_look_id";
 const MOVE_BY_FORMAT: &str = "move_by_format";
 const DESTINATIONS: &str = "destinations";
 const FILL_WITH: &str = "fill_with";
+const SELECTING: &str = "selecting";
 
 /// The settings file, which every window of the app open shares: each writes what it changed
 /// since it last read or wrote the file, over what the file holds, which the others may have
@@ -665,7 +720,7 @@ fn write_settings(path: &Path, text: &str) -> Result<()> {
 /// since: each setting the window changed takes its value, and every other keeps the file's,
 /// settings this version doesn't know or can't read among them, or where the file has none, takes
 /// the window's. My looks go by their ids, Move by Format's folders by format, what each tool fills
-/// with by tool, and the id the last look was given is the larger.
+/// with and does to the selection by tool, and the id the last look was given is the larger.
 fn merged(
     mut saved: Map<String, Value>,
     base: &Settings,
@@ -685,16 +740,23 @@ fn merged(
         base.remove(MOVE_BY_FORMAT),
         mine.remove(MOVE_BY_FORMAT),
     );
-    let fill_with = keys_merged(
-        object(saved.remove(FILL_WITH)),
-        &object(base.remove(FILL_WITH)),
-        object(mine.remove(FILL_WITH)),
-    );
+    let by_tool = |key: &str, saved: &mut Map<String, Value>, base: &mut Map<String, Value>| {
+        keys_merged(
+            object(saved.remove(key)),
+            &object(base.remove(key)),
+            object(mine.get(key).cloned()),
+        )
+    };
+    let fill_with = by_tool(FILL_WITH, &mut saved, &mut base);
+    let selecting = by_tool(SELECTING, &mut saved, &mut base);
+    mine.remove(FILL_WITH);
+    mine.remove(SELECTING);
     let mut written = keys_merged(saved, &base, mine);
     written.insert(MY_LOOKS.to_owned(), looks);
     written.insert(LAST_LOOK_ID.to_owned(), Value::from(last_look_id));
     written.insert(MOVE_BY_FORMAT.to_owned(), moves);
     written.insert(FILL_WITH.to_owned(), Value::Object(fill_with));
+    written.insert(SELECTING.to_owned(), Value::Object(selecting));
     Ok(written)
 }
 
@@ -959,6 +1021,10 @@ mod tests {
                 brush: FillEngine::Lama,
                 wand: FillEngine::BuiltIn,
                 heal: FillEngine::Lama,
+            },
+            selecting: Selecting {
+                lasso: Making::Add,
+                wand: Making::Subtract,
             },
             move_by_format: MoveSettings {
                 destinations: BTreeMap::from([
@@ -1303,6 +1369,7 @@ mod tests {
                 "crop_aspect": "65:24",
                 "move_by_format": { "on_conflict": "ask" },
                 "fill_with": { "lasso": "migan", "heal": "lama" },
+                "selecting": { "lasso": "intersect", "wand": "add" },
                 "tree_width": 320,
                 "my_looks": [{ "id": 2, "name": "Teal", "grades": [] }]
             }"#,
@@ -1322,6 +1389,9 @@ mod tests {
         assert_eq!(settings.fill_with.lasso, FillEngine::Lama);
         assert_eq!(settings.fill_with.heal, FillEngine::Lama);
         assert_eq!(settings.fill_with.brush, FillEngine::Lama);
+        // And a tool's way of selecting.
+        assert_eq!(settings.selecting.lasso, Making::New);
+        assert_eq!(settings.selecting.wand, Making::Add);
         // The others stay as the file has them.
         assert_eq!(settings.theme, ThemeChoice::Dark);
         assert!(settings.show_hidden);
@@ -1499,6 +1569,36 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn stores_what_the_lasso_and_the_wand_do_with_no_key_held_new_at_first() {
+        let selecting = Selecting::default();
+        let tools = [Tool::Lasso, Tool::Brush, Tool::Wand, Tool::Heal, Tool::Crop];
+        assert_eq!(tools.map(|tool| selecting.of(tool)), [Making::New; 5]);
+        let mut changed = selecting;
+        changed.set(Tool::Wand, Making::Subtract);
+        changed.set(Tool::Brush, Making::Subtract);
+        assert_eq!(changed.of(Tool::Wand), Making::Subtract);
+        assert_eq!(changed.of(Tool::Brush), Making::New);
+        assert_eq!(changed.of(Tool::Lasso), Making::New);
+
+        let text = serde_json::to_string(&customized()).unwrap();
+        assert!(
+            text.contains(r#""selecting":{"lasso":"add","wand":"subtract"}"#),
+            "{text}"
+        );
+        // Another window made the Lasso add; this one, the Wand take away.
+        let with = |change: fn(&mut Selecting)| {
+            let mut settings = Settings::default();
+            change(&mut settings.selecting);
+            settings
+        };
+        let saved = with(|selecting| selecting.lasso = Making::Add);
+        let mine = with(|selecting| selecting.wand = Making::Subtract);
+        let merged = merge(&saved, &Settings::default(), &mine);
+        assert_eq!(merged.selecting.lasso, Making::Add);
+        assert_eq!(merged.selecting.wand, Making::Subtract);
     }
 
     #[test]

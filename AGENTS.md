@@ -105,9 +105,12 @@ part of the photo, which a bar beside the selection removes, filled from
 around it, blurs, pixelates or gives Light & Color of its own, and Heal (J)
 takes out a spot or a stroke at once. A Remove fills with LaMa, an AI model
 the setup carries, run in the app by rten, or with a content-aware fill of
-the app's own, as each tool's Fill with says, LaMa but for Heal at first.
-Each retouch is a step of the edit, listed in the panel with its settings,
-and shows at any zoom, in any crop, and in the JPEG saved.
+the app's own, as each tool's Fill with says, LaMa but for Heal at first,
+parts of it far apart each on its own. Each retouch is a step of the edit,
+goes into the active layer of the panel's Layers, the first making Layer 1,
+each layer with an eye that hides its retouches, and shows at any zoom, in
+any crop, and in the JPEG saved. The Lasso's and the Wand's Selection says
+what they do with no key held: New, Add or Subtract.
 Edit Whole Shot (Shift+E) edits every format of a name with one edit, side by
 side, and saves a JPEG of each; a cell's right-click menu edits that format.
 
@@ -1042,39 +1045,62 @@ in `crates/app/src/viewer/`:
   geometry shown, whole and turned while the crop is chosen. While the
   original shows (`shows_original`, which waits while cropping), it's still
   what the edit shows: the viewer shows the photo's own colors in its frame.
-  `Adjustments::layers` are the photo's retouches (`core::retouch`) as
-  layers (`Layer`: the retouch, a name the user gave it, and whether it's
-  `hidden`; `label` is its name or what it does), the first made first, which
-  stay with it as the geometry does: `with_look` and Previous
-  (`with_colors_of`) keep them, `colors` leaves them out, `changes_anything`
-  counts them, hidden ones too, as leaving would lose them, `reset` clears
+  `Adjustments::layers` are the photo's retouches (`core::retouch`) in
+  layers (`Layer`: a number no layer of the edit has had, `id`, a name the
+  user gave it, whether it's `hidden`, and its `retouches`, the first made
+  first; `label` is its name or `Layer 2` by its number, `contents` what it
+  holds by effect, as `2 removes · 1 blur` or `Empty`, `number_of` a
+  retouch's place in it from 1, and `area` its retouches' areas, each added
+  whole, as a `Shape::Group` where it takes parts of itself away), the first
+  layer first, which stay with the photo as the geometry does: `with_look`
+  and Previous (`with_colors_of`) keep them, `colors` leaves them out,
+  `changes_anything` counts their retouches, a hidden layer's too, as leaving
+  would lose them, but not an empty layer (`has_retouches`, and
+  `without_empty_layers`, which `is_unsaved` compares by), `reset` clears
   them, and `Showing::retouches` is the version of those shown
   (`retouches_version`, which goes up only when the retouches shown change),
-  shown while the crop is chosen too. A hidden layer is left out of what the
-  photo is made of: `Adjustments::retouches`, `EditState::retouches` and the
-  `Edit` give the layers shown alone, so the screen, the fills, the wand, Save
-  and Copy go without it, and a Remove above it is filled as if it weren't
-  there, its patch kept by what the layers shown before it make; `layers`
-  and `layer` give them all. `Touched` names a step that changed them
-  (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo Blur
-  Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`, `Undo Fill
-  with LaMa`, `Undo Fill with Built-in`, `Undo Hide Blur`, `Undo Show Blur`, `Undo Rename Layer`, `Undo Move Blur`, `Undo
-  Duplicate Blur`, `Undo Change to Pixelate`, `Undo Add to Blur`, `Undo Take
-  from Blur`, `Undo Reset Layers`, or `Undo Retouch` (`RetouchName::pick`
-  gives each effect's). `retouches_committed` says whether the layers are as
-  the step the edit is at has them. A retouch is added as a layer on top
-  (`add_retouch`, with a number no retouch of the edit has had), deleted
-  (`remove_retouch`), filled again from another seed (`refill`), given
-  another fill to fill with, keeping its seed (`set_fill_engine`), hidden or
-  shown (`set_hidden`), named or given back its own (`rename_layer`), moved
-  among the layers (`move_layer`), made again just above itself with a
-  number of its own and `copy` after a name it was given (`duplicate_layer`),
-  given another effect keeping its area and name (`change_kind`), given what
-  a selection covers or has it taken away, as one shape, a `Shape::Group`
-  where the selection takes parts of itself away (`reshape_layer`), all of
-  them deleted (`reset_layers`), none of which is done while the crop is
-  chosen (`layer_at`), each a step of its own (`change_layer`), and its
-  settings moved as a slider does
+  shown while the crop is chosen too. A hidden layer's retouches are left out
+  of what the photo is made of: `Adjustments::retouches`,
+  `EditState::retouches` and the `Edit` give those of the layers shown alone,
+  each layer's in turn, the first layer's first, so the screen, the fills,
+  the wand, Save and Copy go without them, and a Remove after them is filled
+  as if they weren't there, its patch kept by what the retouches shown before
+  it make; `layers`, `layer` by its number, `retouch` and `layer_of` by a
+  retouch's give them all. One layer is active (`active_layer`): the one
+  made active last (`set_active_layer`, `active`, kept beside the history,
+  not in it) while the edit has it, or else the top one, so an undo that
+  takes it away leaves the top one active and the redo makes it active
+  again. `AreaOf` names a layer's area or a retouch's (`area_of`,
+  `retouches_of`), for Select Area and the tints. `Touched` names a step that
+  changed them (`Changed::Retouch`): `Undo Remove`, `Undo Delete Blur`, `Undo
+  Blur Amount`, `Undo Pixelate Size`, `Undo Feather`, `Undo Fill Again`,
+  `Undo Fill with LaMa`, `Undo Fill with Built-in`, `Undo Duplicate Blur`,
+  `Undo Change to Pixelate`, `Undo Add to Blur`, `Undo Take from Blur`, `Undo
+  New Layer`, `Undo Delete Layer`, `Undo Hide Layer`, `Undo Show Layer`,
+  `Undo Rename Layer`, `Undo Move Layer`, `Undo Duplicate Layer`, `Undo Merge
+  Down`, `Undo Reset Layers`, or `Undo Retouch` (`RetouchName::pick` gives
+  each effect's, and `counted` its words in a count). `retouches_committed`
+  says whether the layers are as the step the edit is at has them. A retouch
+  is added to the active layer (`add_retouch`, with a number no retouch of the
+  edit has had), showing it again if it's hidden, in the same step, or with no
+  layer, to Layer 1, made for it and active; deleted, its layer staying, empty
+  or not (`remove_retouch`); filled again from another seed (`refill`); given
+  another fill to fill with, keeping its seed (`set_fill_engine`); made again
+  just after itself with a number of its own (`duplicate_retouch`); given
+  another effect keeping its area (`change_kind`); given what a selection
+  covers or has it taken away, as one shape, a `Shape::Group` where the
+  selection takes parts of itself away (`reshape_retouch`). A layer is made,
+  empty, on top and active (`new_layer`, with a number no layer of the edit
+  has had, `next_layer_id`, past `last_layer_id`), deleted with its retouches
+  (`remove_layer`), hidden or shown (`set_hidden`), named or given back its
+  number (`rename_layer`), moved among the layers (`move_layer`), made again
+  just above itself, active, with numbers of its own for it and its retouches,
+  called after it with ` copy` (`duplicate_layer`), or merged into the layer
+  under it, its retouches after that one's, so they're made as before, while
+  neither is hidden (`merge_down`, `can_merge_down`); all of them are deleted
+  by `reset_layers`. None of this is done while the crop is chosen
+  (`layer_at`, `retouch_at`), each is a step of its own (`change_layers`,
+  `change_retouch`), and a retouch's settings move as a slider does
   (`set_retouch` by `RetouchControl`, 0 to 100, a Feather of `feather_of`:
   σ up to 1% of the long side); a local adjustment's Light & Color move as
   the panel's do, on their steps (`set_adjust`, `adjust_value`,
@@ -1139,8 +1165,11 @@ in `crates/app/src/viewer/`:
 - `selection.rs`: the retouch tools' selection, UI-free and unit-tested
   (`Selection`): the lassos and strokes closed, each added or taken away in
   turn, and the one being drawn, by a `Pen`, its points in the upright photo,
-  as an area's are. A lasso begins at a press (`begin`), with Shift to add to
-  the selection and Alt to take away from it (`Making`), goes on with the
+  as an area's are. A lasso begins at a press (`begin`), doing to the
+  selection what its tool's mode says, or with Shift adding to it, with Alt
+  taking away from it, and with both making a new one (`Making::of`; the
+  modes, `Making` New, Add and Subtract, the settings' `selecting` keeps for
+  the Lasso and the Wand, New at first), goes on with the
   pointer, leaving out points less than a screen pixel from the last
   (`extend`), and closes as the button is let go (`close`): one reaching
   less than 4 pixels either way, as a click, is let go of, and taking away
@@ -1148,9 +1177,10 @@ in `crates/app/src/viewer/`:
   a step apart the viewer gives) adds to the selection, or with Alt takes
   away from it (`Making::painting`), and a click alone is a dot; Heal takes
   it whole, the selection left as it is (`take`). What the wand picks goes
-  in as a lasso closed does (`put`): the selection, added to it with Shift,
-  or taken away from it with Alt. A layer's area goes in whole, in place of
-  the selection, as its Select Area does (`set`).
+  in as a lasso closed does (`put`): the selection, added to it, or taken
+  away from it, as the Wand's mode and the keys say. A layer's or a
+  retouch's area goes in whole, in place of the selection, as its Select
+  Area does (`set`).
   `area` is what a retouch takes, with the tools' Feather. `upright_at`
   takes a point of the window to the upright photo, the frame drawn at a
   `Drawn` through `Geometry::upright_point`, and `drawn_at` the other way.
@@ -1162,9 +1192,9 @@ in `crates/app/src/viewer/`:
   its cell, each shape `Drawn` as a lasso or a stroke as wide as its brush:
   what the wand picked of the retouch marked and of the areas waiting, which
   has no lines, as pictures in white (`veils`), the areas
-  waiting for their fills shimmering, white, the area of the layer the
-  pointer is on tinted, a picture of its own (`tint`), which shows with or
-  without a tool open, the selection's picture filled
+  waiting for their fills shimmering, white, the areas of the layer or the
+  retouch the pointer is on tinted, a picture of each (`tints`), which show
+  with or without a tool open, the selection's picture filled
   with the accent, the retouch picked in the panel in white, the
   lassos selected and being drawn outlined in the accent, over a darker
   line, a stroke being drawn in the accent, round at its ends and corners
@@ -1221,56 +1251,71 @@ in `crates/app/src/viewer/`:
   and a `Checkbox`, `wand-contiguous`), what its Remove fills with, as the
   settings' `fill_with` keep it (`render_tool_fill`, `retouch-fill` saying
   `Fill with LaMa`, its dropdown `retouch-fill-with`, `pick_tool_fill`),
-  and the tools' Feather (`tool_feather`, for the next layer). A Fill with
+  for the Lasso and the Wand what they do to the selection with no key held
+  (`render_selecting`, `retouch-selecting` saying `Selection: Add`, a button
+  for each, `select-new`, `select-add` and `select-subtract`, the one it does
+  pressed, `pick_selecting`, as the settings' `selecting` keep it), and the
+  tools' Feather (`tool_feather`, for the next retouch). A Fill with
   is a row of `fill_row`: "Fill with", then a button naming the fill, as
   `FillWith::label` says, "LaMa (not installed)" where the shared engines have
   no model (`viewer::has_lama`), whose menu offers each, the one it has
   checked. Under them, while the edit has layers or a retouch
   tool is open, is the Layers section (`render_layers`, `edit-layers`): its
   header (`edit-layers-header`) opens and closes it, kept for the session
-  in `Layout::layers` and opened as a tool opens or a layer is made
-  (`open_layers`), says how many there are and are hidden while it's closed
-  (`edit-layers-summary`, `layers_summary`, as `3 layers · 1 hidden`), and
-  resets them (`edit-layers-reset`, `reset_layers`). Each layer has a row,
-  the newest on top (`render_layer_row`, `("layer-row", id)`, its
-  `Layer::label`, with ` (hidden)` for assistive technology while it's
-  hidden), marked while the pointer is on its pin on the photo
-  (`set_pin_hovered`): a grip, an eye that hides it or shows it
-  (`("layer-eye", id)`, `toggle_hidden`), its number among the layers, from
-  1, the first made, as its pin says (`("layer-number", id)`), in the accent
-  while it's picked, a picture of its area in its box (`render_layer_thumbnail`,
-  `THUMBNAIL_BOX`, 42 by 28: `layer_thumbnail` draws the area unfeathered,
-  white, over the photo's frame as the edit turns and crops it, at twice
-  that, kept as a `LayerThumbnail` for its area, geometry and photo and let
-  go of from the GPU once those change, `update_layer_thumbnails`), its
-  name, muted while it's hidden, and a menu (`("layer-more", id)`, a right
-  click on the row too, `layer_menu`): Rename… (`ask_layer_name`, the name
-  dialog's `Rules::Layer`, opened once the menu has closed, so it gives the
-  keyboard back to the photo; its own name, what it does, lets it go by that
-  again), Duplicate (`duplicate_layer`, the copy picked), Change to the
-  other effects (`effects_menu`, from `effects`, each as it starts, a
-  Remove filling as the retouch tool open's Fill with says, or with LaMa,
-  `change_kind`), Select
-  Area (`select_area`, which the viewer does, `PanelEvent::SelectArea`), Move
-  Up and Move Down (`move_layer_by`, greyed out at the top and the bottom, by
-  the row's `Place`), and Delete. A row dragged (`DraggedLayer`, GPUI's
+  in `Layout::layers` and opened as a tool opens or a retouch or a layer is
+  made (`open_layers`), says how many layers there are and are hidden while
+  it's closed (`edit-layers-summary`, `layers_summary`, as `3 layers · 1
+  hidden`), makes a new layer, empty, on top and active (`edit-layers-new`,
+  `new_layer`), and resets them (`edit-layers-reset`, `reset_layers`). Each
+  layer has a row, the top one first (`render_layer_row`,
+  `("layer-row", id)` by the layer's number, saying `Layer 1 · 2 removes ·
+  1 blur` for assistive technology, with ` (hidden)` while it's hidden),
+  marked while it's active, which a click makes it (`activate`, letting go of
+  the retouch picked unless it's in it): a grip, an eye that hides it or
+  shows it (`("layer-eye", id)`, `toggle_hidden`), a picture of its
+  retouches' areas in its box (`render_layer_thumbnail`, `THUMBNAIL_BOX`, 42
+  by 28: `layer_thumbnail` draws `Layer::area` unfeathered, white, over the
+  photo's frame as the edit turns and crops it, at twice that, kept as a
+  `LayerThumbnail` for its shapes, geometry and photo and let go of from the
+  GPU once those change, `update_layer_thumbnails`; none for an empty layer),
+  its name, muted while it's hidden, what it holds (`Layer::contents`), and a
+  menu (`("layer-more", id)`, a right click on the row too, `layer_menu`):
+  Rename… (`ask_layer_name`, the name dialog's `Rules::Layer`, opened once the
+  menu has closed, so it gives the keyboard back to the photo; its own name,
+  `Layer 2`, lets it go by its number again), Duplicate (`duplicate_layer`),
+  Merge Down (`merge_down`, greyed out where `can_merge_down` says it can't),
+  Select Area (`select_area`, `AreaOf::Layer`, which the viewer does,
+  `PanelEvent::SelectArea`, greyed out for an empty layer), Move Up and Move
+  Down (`move_layer_by`, greyed out at the top and the bottom, by the row's
+  `Place`), and Delete (`remove_layer`). A row dragged (`DraggedLayer`, GPUI's
   `on_drag`) onto another takes its place (`on_drop`, `move_layer_onto`), a
   line over or under that row saying where it goes (`drag_over`); GPUI drops
-  the click of a press once its drag starts. A click on a row picks it or
-  lets it go (`pick`, `picked_retouch`); a press on its pin picks it
-  (`select_layer`), opening the section; `picked_layer` gives the one picked
-  with its number, for Add to and Take from, which reshape it
-  (`reshape_layer`). The layer picked shows its settings under its row
-  (`render_layer_card`, `layer-card`, `Layer 2 · Blur`): Change to
-  (`("layer-change", id)`), a Blur's Amount or a Pixelate's Size, or for a
-  Remove, its Fill with (`("layer-fill", id)`, its dropdown `("layer-fill-with",
-  id)`, `set_fill_engine`, which fills it again as a step of the edit) and
-  Fill again (`retouch-refill`), wrapping under it where the card has no
-  room, or for a local adjustment, Light &
-  Color's sliders (`adjust-settings`, `("adjust-slider", index)` and
-  `("adjust-slider-bar", index)` by the `Control`'s index, `adjust_slid`,
-  drawn as the others are, `slider_row`), its Feather, Duplicate
-  (`("layer-duplicate", id)`) and Delete (`("layer-delete", id)`). Their
+  the click of a press once its drag starts. Under the active layer's row,
+  its retouches have rows of their own, the newest first
+  (`render_retouch_row`, `("retouch-row", id)` by the retouch's number,
+  saying what it does, as `Blur 40`, marked while the pointer is on its pin
+  on the photo, `set_pin_hovered`): its number in the layer, from 1, the
+  first made, as its pin says (`("retouch-number", id)`), in the accent while
+  it's picked, and `retouch_label`, muted while the layer is hidden. A click
+  on one picks it or lets it go (`pick`, `picked_retouch`), its layer active;
+  a press on its pin picks it (`select_retouch`), opening the section;
+  `picked_number` gives the one picked with its number, for Add to and Take
+  from, which reshape it (`reshape_retouch`). The pointer on a layer's row or
+  a retouch's tells the viewer (`hover`, `PanelEvent::Hover`, an `AreaOf`),
+  which tints the area. The retouch picked shows its settings under its row
+  (`render_retouch_card`, `retouch-card`, `2 · Blur`): Change to
+  (`("card-change", id)`, `effects_menu`, from `effects`, each as it starts,
+  a Remove filling as the retouch tool open's Fill with says, or with LaMa,
+  `change_kind`), a Blur's Amount or a Pixelate's Size, or for a Remove, its
+  Fill with (`("card-fill", id)`, its dropdown `("card-fill-with", id)`,
+  `set_fill_engine`, which fills it again as a step of the edit) and Fill
+  again (`retouch-refill`), wrapping under it where the card has no room, or
+  for a local adjustment, Light & Color's sliders (`adjust-settings`,
+  `("adjust-slider", index)` and `("adjust-slider-bar", index)` by the
+  `Control`'s index, `adjust_slid`, drawn as the others are, `slider_row`),
+  its Feather, Select Area (`("card-select", id)`, `AreaOf::Retouch`),
+  Duplicate (`("card-duplicate", id)`, `duplicate_retouch`, the copy picked)
+  and Delete (`("card-delete", id)`, the layer staying). Their
   sliders are a `RetouchSlider` each (`("retouch-slider", index)`), moving
   the edit at once and committing it once let go (`retouch_slid`). The
   layers' buttons and menus give the keyboard back to the photo
@@ -1319,9 +1364,9 @@ in `crates/app/src/viewer/`:
   with the name dialog's `Rules::Look` (`save_as_look`). It tells the viewer
   through `PanelEvent`: `Edited` whenever the edit, its history or the
   preview changed, `Done`, `Copy`, `Save`, `WholeShot`, `Browse` (the look's
-  thumbnail or Browse), `LookSaved`, `HoverRetouch` as the pointer goes
-  onto a retouch in the list or off them all, which the photo tints, and
-  `SelectArea`.
+  thumbnail or Browse), `LookSaved`, `Hover` as the pointer goes onto a
+  layer or a retouch in the list or off them all, which the photo tints, and
+  `SelectArea`, of a layer or a retouch.
 - `look_thumbnails.rs`: `LookThumbnails`, the looks' thumbnails, a model the
   strip and the panel observe: made in the background of the photo edited's
   fitted picture, turned and cropped as the edit says, shrunk to 288 pixels
@@ -1538,32 +1583,33 @@ picks lie in, under it or over it, inside the pane (`render_action_bar`,
 `retouch-bar`): Remove (`retouch-remove`), Blur (`retouch-blur`), Pixelate
 (`retouch-pixelate`) and Adjust (`retouch-adjust`, a local adjustment that
 changes nothing yet, picked so the panel shows its sliders), which make a
-retouch of the selection with the tools' Feather and drop it
-(`retouch_selection`, as Remove Selection, Blur Selection, Pixelate
-Selection and Adjust Selection do), with a layer picked
-(`EditPanel::picked_layer`), Add to and Take from (`retouch-add-to`,
-`retouch-take-from`, `reshape_selection`), by the layer's number, which add
-the selection to its area or take it away as one shape, a step of the edit
-(`Undo Add to Blur`), and drop it, the pointer on either tinting the layer's
-area (`bar_hovered`), and a button that drops it (`retouch-close`,
+retouch of the selection in the active layer with the tools' Feather and
+drop it (`retouch_selection`, as Remove Selection, Blur Selection, Pixelate
+Selection and Adjust Selection do), with a retouch picked
+(`EditPanel::picked_number`), Add to and Take from (`retouch-add-to`,
+`retouch-take-from`, `reshape_selection`), by its number in its layer, which
+add the selection to its area or take it away as one shape, a step of the
+edit (`Undo Add to Blur`), and drop it, the pointer on either tinting the
+retouch's area (`bar_hovered`), and a button that drops it (`retouch-close`,
 `drop_selection`). The bar is placed by its size as it was last drawn, which
 a `canvas` inside it measures (`measured_bar`, `bar_size`, `BAR_SIZE` until
 then), so it stays inside the pane however many buttons it has. While the
-Lasso, the Brush or the Wand is open, each layer has a pin over each photo
-shown, though not with Heal, whose clicks would land on them over the spots
-healed
+Lasso, the Brush or the Wand is open, each retouch of the active layer has a
+pin over each photo shown, though not with Heal, whose clicks would land on
+them over the spots healed
 (`render_pins`, a box of each photo's, `("viewer-pins", at)`, of pins
-`("layer-pin", id)`, `Layer 2 · Blur 40`): a circle `PIN_SIDE` wide with
-the layer's number, in the middle of the part of its area in the frame
+`("retouch-pin", id)`, `2 · Blur 40`): a circle `PIN_SIDE` wide with its
+number in the layer, in the middle of the part of its area in the frame
 (`pin_places`, by `Area::extent`), moved along to the right while it would
-be over one before it, as a copy's would; in the accent for the layer
-picked, white for the one the pointer is on, faint for one hidden. A press
-on one picks its layer (`pin_pressed`), stopping there, so no selection
-begins, but with Space held, which pans; the pointer on one tints its area
-and marks its row (`pin_hovered`, which a lasso being drawn over it leaves
-as it is). A layer's Select Area makes its area the selection over the photo
-open (`select_area`, `Selection::set`), opening the Lasso if no retouch tool
-is. A new Remove takes its fill from the settings as it's made
+be over one before it, as a copy's would; in the accent for the retouch
+picked, white for one whose area is tinted, faint in a hidden layer. A press
+on one picks its retouch (`pin_pressed`, `select_retouch`), stopping there,
+so no selection begins, but with Space held, which pans; the pointer on one
+tints its area and marks its row (`pin_hovered`, which a lasso being drawn
+over it leaves as it is). A layer's or a retouch's Select Area makes its area
+the selection over the photo open (`select_area`, `EditState::area_of`,
+`Selection::set`), opening the Lasso if no retouch tool is. A new Remove
+takes its fill from the settings as it's made
 (`new_remove`, by the retouch tool open): Heal's, Remove Selection's, and
 the action bar's Remove button's, which doesn't take one as the bar is
 drawn, as a change of the setting doesn't draw the viewer again. A Remove a
@@ -1586,11 +1632,13 @@ one being drawn, the retouch picked in the panel, and the areas whose fills
 haven't landed, shimmering as a timer steps it while any is
 (`update_shimmer`, `SHIMMER_STEP`); what the wand picked of the retouch
 picked and of the areas waiting is a picture of its own in white (`Veil`,
-`VEIL_COLOR`), as it has no lines to draw, and doesn't shimmer. The area of
-the layer the pointer is on, in the panel's list (`hovered`, from
-`PanelEvent::HoverRetouch`), on its pin or on Add to or Take from
-(`Editing::tinted`), is tinted, with or without a tool open, but not while
-the crop is chosen: a `Veil` of all of it, `tinted`, unfeathered, white at
+`VEIL_COLOR`), as it has no lines to draw, and doesn't shimmer. The areas
+of the layer or the retouch the pointer is on in the panel's list
+(`hovered`, an `AreaOf`, from `PanelEvent::Hover`), of the retouch whose pin
+it's on, or of the one picked while it's on Add to or Take from
+(`Editing::tinted`, `EditState::retouches_of`), are tinted, with or without a
+tool open, but not while the crop is chosen: a `Veil` of all of each,
+`tinted`, unfeathered, white at
 `TINT_FILL` with a line and a shade along its edge (`tint_picture`,
 `Coverage::outlined`, `TINT_LINE`, `TINT_SHADE`), which shows a group's
 parts taken away and what the wand picked as they are. Veils are made as
@@ -1827,7 +1875,10 @@ Around the explorer and the viewer, in `crates/app/src/`:
   `fill_with`, a `FillWith` of the Lasso's, the Brush's, the Wand's and
   Heal's, LaMa but for Heal at first, each read on its own so one a later
   version adds starts over alone, `FillWith::of` by tool, LaMa for none, and
-  `FillWith::label` naming one as the menus do) and how
+  `FillWith::label` naming one as the menus do, and what the Lasso and the
+  Wand do to the selection with no key held, `selecting`, a `Selecting` of
+  `Making`s, New at first, read tool by tool too, `Selecting::of` by tool,
+  New for the others) and how
   the browser was left (last folder, view, sort order, thumbnail size and
   shape, tree width, whether the viewer showed formats side by side, whether
   it stepped by shot, `step_by_shot`, the edit
@@ -1864,7 +1915,8 @@ Around the explorer and the viewer, in `crates/app/src/`:
   version doesn't know or values it can't read among them, so an older
   version open beside a newer one drops nothing; a key the file lacks takes
   the window's. My looks go by their ids (`looks_merged`), Move by Format's
-  folders by format (`moves_merged`), what each tool fills with by tool, and
+  folders by format (`moves_merged`), what each tool fills with and does to
+  the selection by tool, and
   `last_look_id` is the larger. A
   write writes nothing where the lock can't be taken, as another window could
   write meanwhile, or the file is there but can't be read (`read_saved`), as
@@ -3009,9 +3061,12 @@ mean rewriting `crates/app`.
   2048 pixels long with the retouches before it, made ahead as the Wand
   opens, a click beside the photo selecting nothing; Heal paints a stroke, or
   with a click a round spot, taken out at once as it's let go. With the Lasso
-  and the Wand, Shift adds to the selection and Alt takes away from it, both
-  or neither making a new one; the Brush always adds, and takes away with
-  Alt. With Space held, or with the middle button, a drag pans; a
+  and the Wand, what a lasso or a click does with no key held is the tool's
+  Selection, New, Add or Subtract, in its settings and kept in the settings
+  tool by tool, New at first; Shift adds to the selection and Alt takes away
+  from it whatever the Selection, and both make a new one; the Brush always
+  adds, and takes away with Alt. With Space held, or with the middle button, a
+  drag pans; a
   double-click with the Lasso and nothing selected zooms, as with no tool,
   and the other tools take every click.
 - The selection, filled with the accent and its lassos outlined, has a bar
@@ -3040,26 +3095,35 @@ mean rewriting `crates/app`.
   edit's grades,
   mixed in by its area. Esc lets go of a lasso being drawn, else drops the
   selection and the wand's clicks waiting, else closes the tool, then leaves
-  edit mode. Each retouch is a layer, which the panel's Layers section lists
-  while there are any or a tool is open, the newest on top, as `Remove`,
-  `Blur 40`, `Pixelate 20`, `Adjust` or a name given it, each with an eye
-  that hides it from the photo, its fills and the JPEG, keeping it in the
-  edit (`Undo Hide Blur`), a picture of its area, white, in the photo's frame
-  as the edit shows it, and a menu, from its button or a right-click:
-  Rename…, any name, Duplicate, the copy just above it, Change to another
-  effect, keeping its area and name, as it starts, and Delete. The one the
-  pointer is on and the one picked show their areas over the photo in
-  white while a tool is open. A click picks one, or lets it go, and the one
-  picked shows its settings under its row, as `Layer 2 · Blur`: Change to,
-  a Remove taking the tool open's Fill with or LaMa, a Blur's Amount, a
-  Pixelate's Size, a Remove's Fill with, which fills it again as a step of
-  its own, `Undo Fill with Built-in`, and Fill again, from another seed, for
-  LaMa the next of its four ways of being given the hole, or an adjustment's
-  Light & Color, its own Feather, each a step once
-  let go, as `Undo Blur Amount` or `Undo Adjust Exposure`, Duplicate and
-  Delete. Closed, the section's header says how many there are, as `3
-  layers · 1 hidden`; its round arrow deletes them all (`Undo Reset
-  Layers`).
+  edit mode. Retouches go into layers, which the panel's Layers section lists
+  while there are any or a tool is open, the top one first, each as `Layer 1`
+  or a name given it, with what it holds, as `2 removes · 1 blur`, an eye
+  that hides all its retouches from the photo, their fills and the JPEG,
+  keeping them in the edit (`Undo Hide Layer`), a picture of its retouches'
+  areas, white, in the photo's frame as the edit shows it, and a menu, from
+  its button or a right-click: Rename…, any name, Duplicate, the copy just
+  above it, Merge Down, its retouches going into the layer under it after
+  that one's, so made as before, while neither is hidden, Select Area, Move
+  Up, Move Down, and Delete, its retouches with it. Each retouch goes into
+  the active layer, marked, which a click on a layer makes it; the first
+  retouch makes Layer 1, and the header's button makes a new layer, empty, on
+  top and active (`Undo New Layer`). A retouch made in a hidden layer shows
+  it again, in the same step. An empty layer changes nothing, so on its own
+  it's no edit to save; a layer stays when its last retouch is deleted. The
+  active layer's retouches are listed under it, the newest first, as
+  `Remove`, `Blur 40`, `Pixelate 20` or `Adjust`, numbered in the layer from
+  1 as their pins are. The layer or the retouch the pointer is on, and the
+  retouch picked while a tool is open, show their areas over the photo in
+  white. A click on a retouch picks it, or lets it go, and the one picked
+  shows its settings under its row, as `2 · Blur`: Change to, a Remove taking
+  the tool open's Fill with or LaMa, a Blur's Amount, a Pixelate's Size, a
+  Remove's Fill with, which fills it again as a step of its own, `Undo Fill
+  with Built-in`, and Fill again, from another seed, for LaMa the next of its
+  four ways of being given the hole, or an adjustment's Light & Color, its own
+  Feather, each a step once let go, as `Undo Blur Amount` or `Undo Adjust
+  Exposure`, Select Area, Duplicate, the copy just after it, and Delete.
+  Closed, the section's header says how many layers there are, as `3 layers
+  · 1 hidden`; its round arrow deletes them all (`Undo Reset Layers`).
 - Retouches are part of the edit, made on the whole photo, upright, before
   it's turned, cropped and graded: they show at any zoom, while the crop is
   chosen too, and in any crop and turn, which never makes them again, and in
@@ -3808,8 +3872,8 @@ entries stay until trimmed; say so, or clean up only what the check added.
   test's system gives (`Doubles::lama`, counting its fills), or the fill
   built in, as `add_remove` asks for; a system given
   `Engines::with_lama_file` of a file that isn't there plays LaMa not
-  installed. A tool's Fill with is read from `retouch-fill`, and a layer's
-  from `("layer-fill", id)`, their menus through `popup` and `choose`;
+  installed. A tool's Fill with is read from `retouch-fill`, and a Remove's
+  from `("card-fill", id)`, their menus through `popup` and `choose`;
   `retouch_kind` gives a retouch's kind, and `remove_with` a Remove's with a
   fill. A notification cleared (`clear_notifications`) goes once the clock
   has moved past its fade. The Lasso is drawn with mouse events
@@ -3822,7 +3886,9 @@ entries stay until trimmed; say so, or clean up only what the check added.
   red dot in its middle (`grey_with_dot`); `press_times` presses `[` or `]`
   over and over. The Wand is clicked with `click_at`, or with keys held
   through `draw_lasso` at one point, on `grey_with_red` and on a picture of
-  two red squares (`grey_with_two_squares`); `selected_shapes` reads what's
+  two red squares (`grey_with_two_squares`); a tool's Selection is set with
+  its buttons (`select-add`) and read from `retouch-selecting`, and the
+  settings' `selecting` keeps it; `selected_shapes` reads what's
   selected and `runs_of` a bitmap's runs, which a PNG smaller than
   `WAND_MOST` gives at its own size, pixel for pixel. `viewer/selection.rs`
   tests the selection without a window, and core's `mask.rs` a stroke's
@@ -3833,14 +3899,20 @@ entries stay until trimmed; say so, or clean up only what the check added.
   slider is clicked near its end (`("adjust-slider-bar", index)`), and core's
   `pipeline.rs` tests one inside and outside its area, its feather between,
   the screen's tables within a level of `render`, and with the photo turned
-  and cropped. The layers' tests make them through the action bar; on a photo
+  and cropped. The layers' tests make retouches through the action bar and
+  layers through the Layers header's button (`edit-layers-new`); on a photo
   of 600 by 400, drawn 300 by 200, the pins, 20 wide, leave room for the
-  lassos that follow, which mustn't begin on one. `layer_pin` reads a pin's
+  lassos that follow, which mustn't begin on one. `retouch_pin` reads a pin's
   words and where it's drawn, within the photo open's box of pins
-  (`("viewer-pins", 0)`), `tinted` the layer whose area is tinted,
-  `layer_ids` the layers in turn, and a row is dragged onto another with
-  `drag_to`. Core's `mask.rs` tests `Coverage::outlined`, and `retouch.rs`
-  `Area::extent`.
+  (`("viewer-pins", 0)`), `tinted` the retouches whose areas are tinted,
+  `active_layer` the active layer, `layer_ids` the layers in turn and
+  `retouch_ids` their retouches, and a layer's row is dragged onto another's
+  with `drag_to`. `viewer/edit.rs` tests the layers without a window: the
+  first retouch making Layer 1, a new layer taking the next, the active one
+  taken away by an undo and back with the redo, a hidden layer shown by a
+  retouch made in it, an empty layer no edit to save, Merge Down, and a
+  layer's area. Core's `mask.rs` tests `Coverage::outlined`, and
+  `retouch.rs` `Area::extent`.
 - Jobs: a test sees a job under way, and presses its Cancel (`job-cancel`),
   by starting it in an `update_window` of its own, without `act`: the job's
   task only runs once the test lets it, and `says` draws a frame without

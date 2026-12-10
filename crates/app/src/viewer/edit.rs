@@ -557,35 +557,97 @@ impl Picked {
     }
 }
 
-/// A retouch as the edit keeps it, a layer over the photo: the retouch, the name the user gave
-/// it, if any, and whether it's hidden, which leaves the photo as if it weren't there, on screen,
-/// in the fills of the layers above it and in the JPEG, while it stays in the edit.
+/// Whose area: a layer's, all its retouches', or a retouch's, by their numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaOf {
+    Layer(u64),
+    Retouch(u64),
+}
+
+/// A layer over the photo: the retouches made in it, in turn, the name the user gave it, if any,
+/// and whether it's hidden, which leaves the photo as if none of its retouches were there, on
+/// screen, in the fills of the layers above it and in the JPEG, while they stay in the edit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
-    pub retouch: Retouch,
+    /// Tells it from the others while the edit lasts: no layer of the edit has had it before.
+    pub id: u64,
     pub name: Option<String>,
     pub hidden: bool,
+    /// Its retouches, the first made first.
+    pub retouches: Vec<Retouch>,
 }
 
 impl Layer {
-    /// A layer of `retouch`, shown, going by what it does.
-    pub fn of(retouch: Retouch) -> Self {
+    /// A layer numbered `id`, shown, with no retouches yet.
+    pub fn new(id: u64) -> Self {
         Self {
-            retouch,
+            id,
             name: None,
             hidden: false,
+            retouches: Vec::new(),
         }
     }
 
-    pub fn id(&self) -> u64 {
-        self.retouch.id
-    }
-
-    /// What the panel calls it: its name, or else what it does, as `Blur 40`.
+    /// What the panel calls it: its name, or else `Layer 2`, by its number.
     pub fn label(&self) -> String {
         self.name
             .clone()
-            .unwrap_or_else(|| retouch_label(&self.retouch))
+            .unwrap_or_else(|| format!("Layer {}", self.id))
+    }
+
+    /// What it holds, by effect, in the order each was first made, as `2 removes · 1 blur`, or
+    /// `Empty`.
+    pub fn contents(&self) -> String {
+        let mut counts: Vec<(RetouchName, usize)> = Vec::new();
+        for retouch in &self.retouches {
+            let name = RetouchName::of(&retouch.kind);
+            match counts.iter_mut().find(|(each, _)| *each == name) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((name, 1)),
+            }
+        }
+        if counts.is_empty() {
+            return "Empty".to_owned();
+        }
+        counts
+            .iter()
+            .map(|(name, count)| {
+                let (one, many) = name.counted();
+                if *count == 1 {
+                    format!("1 {one}")
+                } else {
+                    format!("{count} {many}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// Where the retouch numbered `id` is among its retouches, from 1, the first made, as its pin
+    /// and its row say.
+    pub fn number_of(&self, id: u64) -> Option<usize> {
+        self.retouches
+            .iter()
+            .position(|retouch| retouch.id == id)
+            .map(|at| at + 1)
+    }
+
+    /// What its retouches cover, as one area, each retouch's added whole, the parts it takes
+    /// away of itself its own: what its Select Area selects. None while it has none.
+    pub fn area(&self) -> Option<Area> {
+        let shapes: Vec<(Op, Shape)> = self
+            .retouches
+            .iter()
+            .filter(|retouch| !retouch.area.shapes.is_empty())
+            .map(|retouch| match retouch.area.shapes.as_slice() {
+                [(Op::Add, shape)] => (Op::Add, shape.clone()),
+                shapes => (Op::Add, Shape::Group(shapes.into())),
+            })
+            .collect();
+        (!shapes.is_empty()).then_some(Area {
+            shapes,
+            feather: 0.0,
+        })
     }
 }
 
@@ -601,9 +663,10 @@ pub struct Adjustments {
     /// How the photo is turned, mirrored and cropped. It stays with the photo: Previous and a
     /// look saved carry only the rest.
     pub geometry: Geometry,
-    /// The changes to parts of the photo, as layers, made in turn before its colors are graded,
-    /// of the photo upright, the hidden ones not at all. They stay with the photo, as the
-    /// geometry does. Their areas' points are shared, so the history's steps are cheap to keep.
+    /// The changes to parts of the photo, in layers, made in turn before its colors are graded,
+    /// of the photo upright, the first layer's first, those of hidden layers not at all. They stay
+    /// with the photo, as the geometry does. Their areas' points are shared, so the history's
+    /// steps are cheap to keep.
     pub layers: Vec<Layer>,
 }
 
@@ -631,19 +694,40 @@ impl Adjustments {
         }
     }
 
-    /// The retouches of the layers shown, in the order they're made.
+    /// The retouches of the layers shown, in the order they're made: each layer's in turn, the
+    /// first layer's first.
     pub fn retouches(&self) -> Vec<Retouch> {
         self.layers
             .iter()
             .filter(|layer| !layer.hidden)
-            .map(|layer| layer.retouch.clone())
+            .flat_map(|layer| layer.retouches.iter().cloned())
             .collect()
     }
 
     /// Whether it changes the photo: its colors, how it's turned, mirrored or cropped, or a part
-    /// of it. A layer hidden counts too, as leaving would lose it.
+    /// of it. A retouch in a layer hidden counts too, as leaving would lose it; an empty layer
+    /// doesn't.
     pub fn changes_anything(&self) -> bool {
-        self.changes_colors() || !self.geometry.is_identity() || !self.layers.is_empty()
+        self.changes_colors() || !self.geometry.is_identity() || self.has_retouches()
+    }
+
+    /// Whether any layer, hidden or not, has a retouch.
+    pub fn has_retouches(&self) -> bool {
+        self.layers.iter().any(|layer| !layer.retouches.is_empty())
+    }
+
+    /// It without its empty layers, which change nothing of the photo: what tells whether it was
+    /// saved as it is.
+    fn without_empty_layers(&self) -> Self {
+        Self {
+            layers: self
+                .layers
+                .iter()
+                .filter(|layer| !layer.retouches.is_empty())
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
     }
 
     /// Whether it changes the photo's colors: a look at more than 0%, or a setting that changes
@@ -1065,6 +1149,16 @@ impl RetouchName {
     fn pick(self, labels: [(&'static str, &'static str); 4]) -> (&'static str, &'static str) {
         labels[self as usize]
     }
+
+    /// What one of it is called in a count, and what more than one are.
+    fn counted(self) -> (&'static str, &'static str) {
+        self.pick([
+            ("remove", "removes"),
+            ("blur", "blurs"),
+            ("pixelate", "pixelates"),
+            ("adjust", "adjusts"),
+        ])
+    }
 }
 
 /// What a step did to a retouch.
@@ -1085,20 +1179,28 @@ enum Touched {
     FillWith(FillEngine),
     /// A setting of a local adjustment's Light & Color moved.
     Adjusted(Control),
+    /// A retouch was made again, just after itself.
+    Duplicated(RetouchName),
+    /// A retouch was given another effect, keeping its area.
+    ChangedTo(RetouchName),
+    /// A selection was added to a retouch's area, or taken from it.
+    AddedTo(RetouchName),
+    TakenFrom(RetouchName),
+    /// A layer was made, empty.
+    NewLayer,
+    /// A layer was deleted, with its retouches.
+    DeletedLayer,
     /// A layer was hidden, or shown again.
-    Hidden(RetouchName),
-    Shown(RetouchName),
+    HiddenLayer,
+    ShownLayer,
     /// A layer was given a name, or its own again.
     Renamed,
     /// A layer was moved, made before or after others.
-    Moved(RetouchName),
+    MovedLayer,
     /// A layer was made again, above itself.
-    Duplicated(RetouchName),
-    /// A layer was given another effect, keeping its area.
-    ChangedTo(RetouchName),
-    /// A selection was added to a layer's area, or taken from it.
-    AddedTo(RetouchName),
-    TakenFrom(RetouchName),
+    DuplicatedLayer,
+    /// A layer's retouches went into the layer under it, after its own.
+    MergedDown,
     /// Every layer was deleted.
     ResetLayers,
     /// Anything else.
@@ -1106,20 +1208,21 @@ enum Touched {
 }
 
 impl Touched {
-    /// What changed from the layers `before` to those `after`: each added or deleted, by its
+    /// What changed from the layers `before` to those `after`: each layer made or deleted, by its
     /// number, and what changed of each kept; anything else, as their order, is another change.
     fn between(before: &[Layer], after: &[Layer]) -> Vec<Self> {
         let mut touched = Vec::new();
         for layer in after {
-            match before.iter().find(|was| was.id() == layer.id()) {
-                None => touched.push(Self::Added(RetouchName::of(&layer.retouch.kind))),
+            match before.iter().find(|was| was.id == layer.id) {
+                None => touched.push(Self::NewLayer),
                 Some(was) => touched.extend(Self::of_layer(was, layer)),
             }
         }
-        for was in before {
-            if !after.iter().any(|layer| layer.id() == was.id()) {
-                touched.push(Self::Deleted(RetouchName::of(&was.retouch.kind)));
-            }
+        if before
+            .iter()
+            .any(|was| !after.iter().any(|layer| layer.id == was.id))
+        {
+            touched.push(Self::DeletedLayer);
         }
         if touched.is_empty() && before != after {
             touched.push(Self::Other);
@@ -1127,15 +1230,26 @@ impl Touched {
         touched
     }
 
-    /// What changed of the layer `was`, now `is`: its retouch, whether it's hidden, its name.
+    /// What changed of the layer `was`, now `is`: each of its retouches added or deleted, by its
+    /// number, what changed of each kept, whether it's hidden, and its name.
     fn of_layer(was: &Layer, is: &Layer) -> Vec<Self> {
-        let mut touched = Self::of_one(&was.retouch, &is.retouch);
-        let name = RetouchName::of(&is.retouch.kind);
+        let mut touched = Vec::new();
+        for retouch in &is.retouches {
+            match was.retouches.iter().find(|before| before.id == retouch.id) {
+                None => touched.push(Self::Added(RetouchName::of(&retouch.kind))),
+                Some(before) => touched.extend(Self::of_one(before, retouch)),
+            }
+        }
+        for gone in &was.retouches {
+            if !is.retouches.iter().any(|retouch| retouch.id == gone.id) {
+                touched.push(Self::Deleted(RetouchName::of(&gone.kind)));
+            }
+        }
         if was.hidden != is.hidden {
             touched.push(if is.hidden {
-                Self::Hidden(name)
+                Self::HiddenLayer
             } else {
-                Self::Shown(name)
+                Self::ShownLayer
             });
         }
         if was.name != is.name {
@@ -1215,25 +1329,14 @@ impl Touched {
             Self::FillWith(FillEngine::BuiltIn) => {
                 ("Undo Fill with Built-in", "Redo Fill with Built-in")
             }
-            Self::Hidden(name) => name.pick([
-                ("Undo Hide Remove", "Redo Hide Remove"),
-                ("Undo Hide Blur", "Redo Hide Blur"),
-                ("Undo Hide Pixelate", "Redo Hide Pixelate"),
-                ("Undo Hide Adjust", "Redo Hide Adjust"),
-            ]),
-            Self::Shown(name) => name.pick([
-                ("Undo Show Remove", "Redo Show Remove"),
-                ("Undo Show Blur", "Redo Show Blur"),
-                ("Undo Show Pixelate", "Redo Show Pixelate"),
-                ("Undo Show Adjust", "Redo Show Adjust"),
-            ]),
+            Self::NewLayer => ("Undo New Layer", "Redo New Layer"),
+            Self::DeletedLayer => ("Undo Delete Layer", "Redo Delete Layer"),
+            Self::HiddenLayer => ("Undo Hide Layer", "Redo Hide Layer"),
+            Self::ShownLayer => ("Undo Show Layer", "Redo Show Layer"),
             Self::Renamed => ("Undo Rename Layer", "Redo Rename Layer"),
-            Self::Moved(name) => name.pick([
-                ("Undo Move Remove", "Redo Move Remove"),
-                ("Undo Move Blur", "Redo Move Blur"),
-                ("Undo Move Pixelate", "Redo Move Pixelate"),
-                ("Undo Move Adjust", "Redo Move Adjust"),
-            ]),
+            Self::MovedLayer => ("Undo Move Layer", "Redo Move Layer"),
+            Self::DuplicatedLayer => ("Undo Duplicate Layer", "Redo Duplicate Layer"),
+            Self::MergedDown => ("Undo Merge Down", "Redo Merge Down"),
             Self::Duplicated(name) => name.pick([
                 ("Undo Duplicate Remove", "Redo Duplicate Remove"),
                 ("Undo Duplicate Blur", "Redo Duplicate Blur"),
@@ -1550,6 +1653,11 @@ pub struct EditState {
     /// The highest number a retouch was given, so none is given twice, even once the step that
     /// gave it has gone from the history: the viewer shows a Remove's last fill by its number.
     last_retouch_id: u64,
+    /// The highest number a layer was given, likewise, as a layer goes by its number.
+    last_layer_id: u64,
+    /// The layer made active last, which retouches go into while the edit has it. Not a step of
+    /// the history: undone away, the top layer takes its place, and redone, it's active again.
+    active: Option<u64>,
 }
 
 impl Default for EditState {
@@ -1575,6 +1683,8 @@ impl Default for EditState {
             changes: false,
             colors_change: false,
             last_retouch_id: 0,
+            last_layer_id: 0,
+            active: None,
         }
     }
 }
@@ -1626,9 +1736,66 @@ impl EditState {
         &self.now.layers
     }
 
-    /// The layer of the retouch numbered `id`, hidden or not.
+    /// The layer numbered `id`, hidden or not.
     pub fn layer(&self, id: u64) -> Option<&Layer> {
-        self.now.layers.iter().find(|layer| layer.id() == id)
+        self.now.layers.iter().find(|layer| layer.id == id)
+    }
+
+    /// The retouch numbered `id`, of a layer hidden or not.
+    pub fn retouch(&self, id: u64) -> Option<&Retouch> {
+        self.now
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.retouches)
+            .find(|retouch| retouch.id == id)
+    }
+
+    /// The layer of the retouch numbered `id`.
+    pub fn layer_of(&self, id: u64) -> Option<&Layer> {
+        self.now
+            .layers
+            .iter()
+            .find(|layer| layer.retouches.iter().any(|retouch| retouch.id == id))
+    }
+
+    /// The layer retouches go into, by its number: the one made active last while the edit has
+    /// it, or else the top one; none while there's none.
+    pub fn active_layer(&self) -> Option<u64> {
+        self.active
+            .filter(|&id| self.layer(id).is_some())
+            .or_else(|| self.now.layers.last().map(|layer| layer.id))
+    }
+
+    /// Makes the layer numbered `id` the one retouches go into, which no step of the history
+    /// records. Says whether it wasn't.
+    pub fn set_active_layer(&mut self, id: u64) -> bool {
+        if self.layer(id).is_none() || self.active_layer() == Some(id) {
+            return false;
+        }
+        self.active = Some(id);
+        true
+    }
+
+    /// The area of `of`: a layer's, as [`Layer::area`] says, or a retouch's; none for one the
+    /// edit doesn't have, or a layer with no retouches.
+    pub fn area_of(&self, of: AreaOf) -> Option<Area> {
+        match of {
+            AreaOf::Layer(id) => self.layer(id)?.area(),
+            AreaOf::Retouch(id) => Some(self.retouch(id)?.area.clone()),
+        }
+    }
+
+    /// The numbers of the retouches whose areas make `of`'s, the first made first.
+    pub fn retouches_of(&self, of: AreaOf) -> Vec<u64> {
+        let ids = |retouches: &[Retouch]| retouches.iter().map(|retouch| retouch.id).collect();
+        match of {
+            AreaOf::Layer(id) => self
+                .layer(id)
+                .map_or_else(Vec::new, |layer| ids(&layer.retouches)),
+            AreaOf::Retouch(id) => self
+                .retouch(id)
+                .map_or_else(Vec::new, |retouch| ids(std::slice::from_ref(retouch))),
+        }
     }
 
     /// Whether the layers are as the step the edit is at has them: not while a retouch's slider
@@ -1648,7 +1815,7 @@ impl EditState {
         self.note_retouches();
         self.colors_change = self.shades.change_anything();
         self.changes =
-            self.colors_change || !self.now.geometry.is_identity() || !self.now.layers.is_empty();
+            self.colors_change || !self.now.geometry.is_identity() || self.now.has_retouches();
     }
 
     /// Whether the colors wait, as they do while the crop is chosen: what's done meanwhile is the
@@ -1728,7 +1895,7 @@ impl EditState {
             retouches: shown
                 .layers
                 .iter()
-                .any(|layer| !layer.hidden)
+                .any(|layer| !layer.hidden && !layer.retouches.is_empty())
                 .then_some(self.retouches_version),
         }
     }
@@ -2202,10 +2369,12 @@ impl EditState {
     }
 
     /// Whether the edit changes the photo in a way that hasn't been saved for each of `photos`,
-    /// those it's of now: leaving would lose it.
+    /// those it's of now: leaving would lose it. Empty layers, which change nothing, don't count.
     pub fn is_unsaved(&self, photos: &[PathBuf]) -> bool {
+        let now = self.now.without_empty_layers();
         let saved = self.saved.as_ref().is_some_and(|(adjustments, of)| {
-            *adjustments == self.now && photos.iter().all(|photo| of.contains(photo))
+            adjustments.without_empty_layers() == now
+                && photos.iter().all(|photo| of.contains(photo))
         });
         self.changes_anything() && !saved
     }
@@ -2327,9 +2496,10 @@ fn adjusted_labels(control: Control) -> (&'static str, &'static str) {
 /// The layers' changes, which the retouch tools and the panel's list of layers make. None is made
 /// while the crop is chosen.
 impl EditState {
-    /// Adds a layer of a retouch of `kind` over `area`, on top of those the edit has, as a step
-    /// of its own named for it, as `Undo Remove`, with a number no retouch of the edit has had.
-    /// Gives its number.
+    /// Adds a retouch of `kind` over `area` to the active layer, after those it has, showing the
+    /// layer again if it's hidden, or with no layer, to a layer made for it, Layer 1, which is
+    /// active then: a step of its own named for it, as `Undo Remove`, with a number no retouch of
+    /// the edit has had. Gives its number.
     pub fn add_retouch(&mut self, kind: Kind, area: Area) -> Option<u64> {
         if self.is_cropping() {
             return None;
@@ -2337,9 +2507,43 @@ impl EditState {
         self.commit();
         let id = self.next_retouch_id();
         let name = RetouchName::of(&kind);
-        self.now.layers.push(Layer::of(Retouch { id, kind, area }));
+        let retouch = Retouch { id, kind, area };
+        let active = self.active_layer();
+        match self
+            .now
+            .layers
+            .iter_mut()
+            .find(|layer| Some(layer.id) == active)
+        {
+            Some(layer) => {
+                layer.retouches.push(retouch);
+                layer.hidden = false;
+            }
+            None => {
+                let mut layer = Layer::new(self.next_layer_id());
+                layer.retouches.push(retouch);
+                self.active = Some(layer.id);
+                self.now.layers.push(layer);
+            }
+        }
         self.changed();
         self.push(Changed::Retouch(Touched::Added(name)));
+        Some(id)
+    }
+
+    /// Makes an empty layer on top of the others, active: a step of its own, `Undo New Layer`.
+    /// Gives its number.
+    pub fn new_layer(&mut self) -> Option<u64> {
+        if self.is_cropping() {
+            return None;
+        }
+        self.commit();
+        let layer = Layer::new(self.next_layer_id());
+        let id = layer.id;
+        self.now.layers.push(layer);
+        self.active = Some(id);
+        self.changed();
+        self.push(Changed::Retouch(Touched::NewLayer));
         Some(id)
     }
 
@@ -2351,34 +2555,60 @@ impl EditState {
             .map(|step| &step.adjustments)
             .chain([&self.now])
             .flat_map(|adjustments| &adjustments.layers)
-            .map(Layer::id)
+            .flat_map(|layer| &layer.retouches)
+            .map(|retouch| retouch.id)
             .max()
             .unwrap_or(0);
         self.last_retouch_id = self.last_retouch_id.max(highest) + 1;
         self.last_retouch_id
     }
 
-    /// Where the layer of the retouch numbered `id` is among the edit's, unless the crop is
-    /// chosen, while the layers wait.
+    /// A number for a new layer: higher than any layer of the edit has had.
+    fn next_layer_id(&mut self) -> u64 {
+        let highest = self
+            .history
+            .iter()
+            .map(|step| &step.adjustments)
+            .chain([&self.now])
+            .flat_map(|adjustments| &adjustments.layers)
+            .map(|layer| layer.id)
+            .max()
+            .unwrap_or(0);
+        self.last_layer_id = self.last_layer_id.max(highest) + 1;
+        self.last_layer_id
+    }
+
+    /// Where the layer numbered `id` is among the edit's, unless the crop is chosen, while the
+    /// layers wait.
     fn layer_at(&self, id: u64) -> Option<usize> {
         if self.is_cropping() {
             return None;
         }
-        self.now.layers.iter().position(|layer| layer.id() == id)
+        self.now.layers.iter().position(|layer| layer.id == id)
     }
 
-    /// Changes the layer at `at` as `change` does, as a step of its own, `touched`, if that
-    /// changes it. Says whether it did.
-    fn change_layer(
-        &mut self,
-        at: usize,
-        touched: Touched,
-        change: impl FnOnce(&mut Layer),
-    ) -> bool {
+    /// Where the retouch numbered `id` is: its layer's place among the edit's, and its own in
+    /// that layer, unless the crop is chosen.
+    fn retouch_at(&self, id: u64) -> Option<(usize, usize)> {
+        if self.is_cropping() {
+            return None;
+        }
+        self.now.layers.iter().enumerate().find_map(|(at, layer)| {
+            let place = layer
+                .retouches
+                .iter()
+                .position(|retouch| retouch.id == id)?;
+            Some((at, place))
+        })
+    }
+
+    /// Changes the layers as `change` does, as a step of its own, `touched`, if that changes
+    /// them. Says whether it did.
+    fn change_layers(&mut self, touched: Touched, change: impl FnOnce(&mut Vec<Layer>)) -> bool {
         self.commit();
-        let was = self.now.layers[at].clone();
-        change(&mut self.now.layers[at]);
-        if self.now.layers[at] == was {
+        let was = self.now.layers.clone();
+        change(&mut self.now.layers);
+        if self.now.layers == was {
             return false;
         }
         self.changed();
@@ -2386,49 +2616,72 @@ impl EditState {
         true
     }
 
-    /// Deletes the layer of the retouch numbered `id`, as a step of its own, as `Undo Delete
-    /// Blur`. Says whether it did.
+    /// Changes the retouch numbered `id` as `change` does, as a step of its own, `touched`, if
+    /// that changes it. Says whether it did.
+    fn change_retouch(
+        &mut self,
+        id: u64,
+        touched: Touched,
+        change: impl FnOnce(&mut Retouch),
+    ) -> bool {
+        let Some((at, place)) = self.retouch_at(id) else {
+            return false;
+        };
+        self.change_layers(touched, |layers| change(&mut layers[at].retouches[place]))
+    }
+
+    /// Deletes the retouch numbered `id`, its layer staying, empty or not, as a step of its own,
+    /// as `Undo Delete Blur`. Says whether it did.
     pub fn remove_retouch(&mut self, id: u64) -> bool {
+        let Some((at, place)) = self.retouch_at(id) else {
+            return false;
+        };
+        let name = RetouchName::of(&self.now.layers[at].retouches[place].kind);
+        self.change_layers(Touched::Deleted(name), |layers| {
+            layers[at].retouches.remove(place);
+        })
+    }
+
+    /// Deletes the layer numbered `id`, with its retouches, as a step of its own, `Undo Delete
+    /// Layer`. Says whether it did.
+    pub fn remove_layer(&mut self, id: u64) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
         };
-        self.commit();
-        let gone = self.now.layers.remove(at);
-        self.changed();
-        let name = RetouchName::of(&gone.retouch.kind);
-        self.push(Changed::Retouch(Touched::Deleted(name)));
-        true
+        self.change_layers(Touched::DeletedLayer, |layers| {
+            layers.remove(at);
+        })
     }
 
-    /// Hides the layer of the retouch numbered `id`, with `hidden`, so it changes nothing of the
-    /// photo, or shows it again: a step of its own, as `Undo Hide Blur`. Says whether it changed.
+    /// Hides the layer numbered `id`, with `hidden`, so its retouches change nothing of the
+    /// photo, or shows it again: a step of its own, as `Undo Hide Layer`. Says whether it
+    /// changed.
     pub fn set_hidden(&mut self, id: u64, hidden: bool) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
         };
-        let name = RetouchName::of(&self.now.layers[at].retouch.kind);
         let touched = if hidden {
-            Touched::Hidden(name)
+            Touched::HiddenLayer
         } else {
-            Touched::Shown(name)
+            Touched::ShownLayer
         };
-        self.change_layer(at, touched, |layer| layer.hidden = hidden)
+        self.change_layers(touched, |layers| layers[at].hidden = hidden)
     }
 
-    /// Names the layer of the retouch numbered `id` `name`, its spaces at either end left out,
-    /// or with no name, lets it go by what it does again: a step of its own, `Undo Rename
-    /// Layer`. Says whether it changed.
+    /// Names the layer numbered `id` `name`, its spaces at either end left out, or with no name,
+    /// lets it go by its number again: a step of its own, `Undo Rename Layer`. Says whether it
+    /// changed.
     pub fn rename_layer(&mut self, id: u64, name: &str) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
         };
         let name = Some(name.trim().to_owned()).filter(|name| !name.is_empty());
-        self.change_layer(at, Touched::Renamed, |layer| layer.name = name)
+        self.change_layers(Touched::Renamed, |layers| layers[at].name = name)
     }
 
-    /// Moves the layer of the retouch numbered `id` to `to` among the layers, counted from the
-    /// first made, the others making way: it's made after those before it there. A step of its
-    /// own, as `Undo Move Blur`. Says whether it moved.
+    /// Moves the layer numbered `id` to `to` among the layers, counted from the first made, the
+    /// others making way: its retouches are made after those of the layers before it there. A
+    /// step of its own, `Undo Move Layer`. Says whether it moved.
     pub fn move_layer(&mut self, id: u64, to: usize) -> bool {
         let Some(at) = self.layer_at(id) else {
             return false;
@@ -2437,69 +2690,110 @@ impl EditState {
         if to == at {
             return false;
         }
-        self.commit();
-        let layer = self.now.layers.remove(at);
-        let name = RetouchName::of(&layer.retouch.kind);
-        self.now.layers.insert(to, layer);
-        self.changed();
-        self.push(Changed::Retouch(Touched::Moved(name)));
-        true
+        self.change_layers(Touched::MovedLayer, |layers| {
+            let layer = layers.remove(at);
+            layers.insert(to, layer);
+        })
     }
 
-    /// Makes the layer of the retouch numbered `id` again, just above it, with a number of its
-    /// own, a name it was given followed by ` copy`: a step of its own, as `Undo Duplicate
-    /// Blur`. Gives the copy's number.
+    /// Makes the layer numbered `id` again, just above it, active, with numbers of its own for it
+    /// and its retouches, called after it with ` copy`: a step of its own, `Undo Duplicate
+    /// Layer`. Gives the copy's number.
     pub fn duplicate_layer(&mut self, id: u64) -> Option<u64> {
         let at = self.layer_at(id)?;
         self.commit();
-        let copy_id = self.next_retouch_id();
         let mut copy = self.now.layers[at].clone();
-        copy.retouch.id = copy_id;
-        copy.name = copy.name.map(|name| format!("{name} copy"));
-        let name = RetouchName::of(&copy.retouch.kind);
+        copy.name = Some(format!("{} copy", copy.label()));
+        copy.id = self.next_layer_id();
+        for retouch in &mut copy.retouches {
+            retouch.id = self.next_retouch_id();
+        }
+        let copy_id = copy.id;
         self.now.layers.insert(at + 1, copy);
+        self.active = Some(copy_id);
+        self.changed();
+        self.push(Changed::Retouch(Touched::DuplicatedLayer));
+        Some(copy_id)
+    }
+
+    /// Whether the layer numbered `id` can be merged into the one under it: there's one, and
+    /// neither is hidden, which would show or hide retouches.
+    pub fn can_merge_down(&self, id: u64) -> bool {
+        self.layer_at(id).is_some_and(|at| {
+            at > 0 && !self.now.layers[at].hidden && !self.now.layers[at - 1].hidden
+        })
+    }
+
+    /// Puts the retouches of the layer numbered `id` into the layer under it, after its own, so
+    /// they're made as before, and deletes it, the layer under it active: a step of its own,
+    /// `Undo Merge Down`. Says whether it did, which it can't where
+    /// [`EditState::can_merge_down`] says so.
+    pub fn merge_down(&mut self, id: u64) -> bool {
+        if !self.can_merge_down(id) {
+            return false;
+        }
+        let Some(at) = self.layer_at(id) else {
+            return false;
+        };
+        self.active = Some(self.now.layers[at - 1].id);
+        self.change_layers(Touched::MergedDown, |layers| {
+            let merged = layers.remove(at);
+            layers[at - 1].retouches.extend(merged.retouches);
+        })
+    }
+
+    /// Makes the retouch numbered `id` again, just after it in its layer, with a number of its
+    /// own: a step of its own, as `Undo Duplicate Blur`. Gives the copy's number.
+    pub fn duplicate_retouch(&mut self, id: u64) -> Option<u64> {
+        let (at, place) = self.retouch_at(id)?;
+        self.commit();
+        let mut copy = self.now.layers[at].retouches[place].clone();
+        copy.id = self.next_retouch_id();
+        let copy_id = copy.id;
+        let name = RetouchName::of(&copy.kind);
+        self.now.layers[at].retouches.insert(place + 1, copy);
         self.changed();
         self.push(Changed::Retouch(Touched::Duplicated(name)));
         Some(copy_id)
     }
 
-    /// Gives the layer of the retouch numbered `id` the effect `kind` in place of its own,
-    /// keeping its area and its name: a step of its own, as `Undo Change to Pixelate`. Says
-    /// whether it changed, which one of the same effect doesn't.
+    /// Gives the retouch numbered `id` the effect `kind` in place of its own, keeping its area: a
+    /// step of its own, as `Undo Change to Pixelate`. Says whether it changed, which one of the
+    /// same effect doesn't.
     pub fn change_kind(&mut self, id: u64, kind: Kind) -> bool {
-        let Some(at) = self.layer_at(id) else {
-            return false;
-        };
         let name = RetouchName::of(&kind);
-        if RetouchName::of(&self.now.layers[at].retouch.kind) == name {
+        if self
+            .retouch(id)
+            .is_none_or(|retouch| RetouchName::of(&retouch.kind) == name)
+        {
             return false;
         }
-        self.change_layer(at, Touched::ChangedTo(name), |layer| {
-            layer.retouch.kind = kind;
-        })
+        self.change_retouch(id, Touched::ChangedTo(name), |retouch| retouch.kind = kind)
     }
 
-    /// Adds what `selection` covers to the area of the layer of the retouch numbered `id`, with
-    /// `Op::Add`, or takes it away, as one shape, so what the selection takes away of itself is
-    /// its own: a step of its own, as `Undo Add to Blur` or `Undo Take from Blur`. The layer's
-    /// feather stays its own. Says whether it changed.
-    pub fn reshape_layer(&mut self, id: u64, op: Op, selection: &Area) -> bool {
-        let Some(at) = self.layer_at(id) else {
-            return false;
-        };
+    /// Adds what `selection` covers to the area of the retouch numbered `id`, with `Op::Add`, or
+    /// takes it away, as one shape, so what the selection takes away of itself is its own: a step
+    /// of its own, as `Undo Add to Blur` or `Undo Take from Blur`. The retouch's feather stays
+    /// its own. Says whether it changed.
+    pub fn reshape_retouch(&mut self, id: u64, op: Op, selection: &Area) -> bool {
         let shape = match selection.shapes.as_slice() {
             [] => return false,
             // A shape added alone is what a group of it would be.
             [(Op::Add, shape)] => shape.clone(),
             shapes => Shape::Group(shapes.into()),
         };
-        let name = RetouchName::of(&self.now.layers[at].retouch.kind);
+        let Some(name) = self
+            .retouch(id)
+            .map(|retouch| RetouchName::of(&retouch.kind))
+        else {
+            return false;
+        };
         let touched = match op {
             Op::Add => Touched::AddedTo(name),
             Op::Subtract => Touched::TakenFrom(name),
         };
-        self.change_layer(at, touched, |layer| {
-            layer.retouch.area.shapes.push((op, shape));
+        self.change_retouch(id, touched, |retouch| {
+            retouch.area.shapes.push((op, shape));
         })
     }
 
@@ -2509,11 +2803,7 @@ impl EditState {
         if self.is_cropping() || self.now.layers.is_empty() {
             return false;
         }
-        self.commit();
-        self.now.layers.clear();
-        self.changed();
-        self.push(Changed::Retouch(Touched::ResetLayers));
-        true
+        self.change_layers(Touched::ResetLayers, Vec::clear)
     }
 
     /// The retouch numbered `id`, of a layer hidden or not, to change.
@@ -2521,7 +2811,7 @@ impl EditState {
         self.now
             .layers
             .iter_mut()
-            .map(|layer| &mut layer.retouch)
+            .flat_map(|layer| &mut layer.retouches)
             .find(|retouch| retouch.id == id)
     }
 
@@ -2560,7 +2850,7 @@ impl EditState {
 
     /// Where the slider of `control` of the retouch numbered `id` is, if it has one.
     pub fn retouch_value(&self, id: u64, control: RetouchControl) -> Option<f32> {
-        let retouch = &self.layer(id)?.retouch;
+        let retouch = self.retouch(id)?;
         match (control, &retouch.kind) {
             (RetouchControl::Amount, Kind::Blur { amount }) => Some(*amount),
             (RetouchControl::Size, Kind::Pixelate { size }) => Some(*size),
@@ -2598,7 +2888,7 @@ impl EditState {
 
     /// Where the slider of `control` of the local adjustment numbered `id` is, if it has one.
     pub fn adjust_value(&self, id: u64, control: Control) -> Option<f32> {
-        let Kind::Adjust(grade) = &self.layer(id)?.retouch.kind else {
+        let Kind::Adjust(grade) = &self.retouch(id)?.kind else {
             return None;
         };
         light_and_color(grade, control)
@@ -2608,11 +2898,8 @@ impl EditState {
     /// own, as `Undo Fill with LaMa`. Says whether it did: one that fills with it already
     /// doesn't.
     pub fn set_fill_engine(&mut self, id: u64, engine: FillEngine) -> bool {
-        let Some(at) = self.layer_at(id) else {
-            return false;
-        };
-        self.change_layer(at, Touched::FillWith(engine), |layer| {
-            if let Kind::Remove { engine: had, .. } = &mut layer.retouch.kind {
+        self.change_retouch(id, Touched::FillWith(engine), |retouch| {
+            if let Kind::Remove { engine: had, .. } = &mut retouch.kind {
                 *had = engine;
             }
         })
@@ -2621,14 +2908,8 @@ impl EditState {
     /// Fills the Remove numbered `id` again, from another seed, as a step of its own,
     /// `Undo Fill Again`. Says whether it did.
     pub fn refill(&mut self, id: u64) -> bool {
-        let Some(at) = self.layer_at(id) else {
-            return false;
-        };
-        if !matches!(self.now.layers[at].retouch.kind, Kind::Remove { .. }) {
-            return false;
-        }
-        self.change_layer(at, Touched::FillAgain, |layer| {
-            if let Kind::Remove { seed, .. } = &mut layer.retouch.kind {
+        self.change_retouch(id, Touched::FillAgain, |retouch| {
+            if let Kind::Remove { seed, .. } = &mut retouch.kind {
                 *seed = seed.wrapping_add(1);
             }
         })
@@ -3834,7 +4115,7 @@ mod tests {
 
         assert!(state.set_fill_engine(id, FillEngine::BuiltIn));
         assert_eq!(state.undo_label(), Some("Undo Fill with Built-in"));
-        let kind = |state: &EditState| state.layer(id).unwrap().retouch.kind.clone();
+        let kind = |state: &EditState| state.retouch(id).unwrap().kind.clone();
         assert_eq!(kind(&state), remove(FillEngine::BuiltIn), "its seed kept");
         assert!(!state.set_fill_engine(id, FillEngine::BuiltIn), "it has it");
         assert!(
@@ -3881,17 +4162,16 @@ mod tests {
     #[test]
     fn a_hidden_layer_changes_nothing_of_the_photo_but_stays_in_the_edit() {
         let mut state = EditState::default();
-        let blur = state
-            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
-            .unwrap();
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let layer = state.active_layer().unwrap();
         let photo = [PathBuf::from("DSC00001.ARW")];
         let saved = state.adjustments().clone();
         state.mark_saved(&saved, &photo);
         assert!(!state.is_unsaved(&photo));
 
-        assert!(state.set_hidden(blur, true));
+        assert!(state.set_hidden(layer, true));
 
-        assert_eq!(state.undo_label(), Some("Undo Hide Blur"));
+        assert_eq!(state.undo_label(), Some("Undo Hide Layer"));
         assert!(
             state.edit().retouches.is_empty(),
             "not graded, filled or saved"
@@ -3901,15 +4181,15 @@ mod tests {
         assert_eq!(state.showing().retouches, None, "the photo shows as it is");
         assert!(state.changes_anything(), "leaving would lose it");
         assert!(state.is_unsaved(&photo), "saved shown");
-        assert!(!state.set_hidden(blur, true), "hidden already");
+        assert!(!state.set_hidden(layer, true), "hidden already");
         // Shown again, a step of its own.
-        assert!(state.set_hidden(blur, false));
-        assert_eq!(state.undo_label(), Some("Undo Show Blur"));
+        assert!(state.set_hidden(layer, false));
+        assert_eq!(state.undo_label(), Some("Undo Show Layer"));
         assert_eq!(state.retouches().len(), 1);
         assert!(state.showing().retouches.is_some());
         state.undo();
         assert!(state.layers()[0].hidden);
-        assert_eq!(state.redo_label(), Some("Redo Show Blur"));
+        assert_eq!(state.redo_label(), Some("Redo Show Layer"));
     }
 
     #[test]
@@ -3931,8 +4211,15 @@ mod tests {
             .add_retouch(blur(), square(0.5, 0.5, 0.6, 0.6))
             .unwrap();
         assert!(third > second, "{third} after {second}");
-        let copy = state.duplicate_layer(first).unwrap();
+        let copy = state.duplicate_retouch(first).unwrap();
         assert!(copy > third);
+        // Nor a layer's.
+        let layer = state.new_layer().unwrap();
+        state.undo();
+        state.set(Control::Exposure, 0.7);
+        state.commit();
+        let next = state.new_layer().unwrap();
+        assert!(next > layer, "{next} after {layer}");
     }
 
     #[test]
@@ -3941,9 +4228,9 @@ mod tests {
         let size = (600, 400);
         let chain = |state: &EditState| imangoe_core::retouch::chain(&state.edit().retouches, size);
         let mut state = EditState::default();
-        let blur = state
-            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
-            .unwrap();
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let blurred = state.active_layer().unwrap();
+        state.new_layer();
         let remove = state
             .add_retouch(
                 Kind::Remove {
@@ -3956,19 +4243,17 @@ mod tests {
         let with_blur = chain(&state);
 
         // Its patch is kept by what's made before it: hidden, the blur makes nothing.
-        state.set_hidden(blur, true);
-        let alone =
-            imangoe_core::retouch::chain(&[state.layer(remove).unwrap().retouch.clone()], size);
+        state.set_hidden(blurred, true);
+        let alone = imangoe_core::retouch::chain(&[state.retouch(remove).unwrap().clone()], size);
         assert_eq!(chain(&state), alone);
         assert_ne!(alone[0], with_blur[1]);
         // Shown again, it's the patch it had.
-        state.set_hidden(blur, false);
+        state.set_hidden(blurred, false);
         assert_eq!(chain(&state), with_blur);
         // A layer above it changes nothing of it, hidden or not.
-        let pixelate = state
-            .add_retouch(Kind::Pixelate { size: 20.0 }, square(0.5, 0.5, 0.9, 0.9))
-            .unwrap();
-        state.set_hidden(pixelate, true);
+        let above = state.new_layer().unwrap();
+        state.add_retouch(Kind::Pixelate { size: 20.0 }, square(0.5, 0.5, 0.9, 0.9));
+        state.set_hidden(above, true);
         assert_eq!(chain(&state), with_blur);
     }
 
@@ -3978,6 +4263,8 @@ mod tests {
         let blur = state
             .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
             .unwrap();
+        let first = state.active_layer().unwrap();
+        let second = state.new_layer().unwrap();
         let remove = state
             .add_retouch(
                 Kind::Remove {
@@ -3987,55 +4274,65 @@ mod tests {
                 square(0.5, 0.5, 0.6, 0.6),
             )
             .unwrap();
+        let order = |state: &EditState| -> Vec<u64> {
+            state.layers().iter().map(|layer| layer.id).collect()
+        };
 
-        // Named, it goes by its name; with none, by what it does again.
-        assert!(state.rename_layer(blur, "  Face  "));
+        // Named, it goes by its name; with none, by its number again.
+        assert!(state.rename_layer(first, "  Face  "));
         assert_eq!(state.undo_label(), Some("Undo Rename Layer"));
-        assert_eq!(state.layer(blur).unwrap().label(), "Face");
-        assert!(!state.rename_layer(blur, "Face"), "named so already");
-        assert!(state.rename_layer(blur, " "));
-        assert_eq!(state.layer(blur).unwrap().label(), "Blur 40");
+        assert_eq!(state.layer(first).unwrap().label(), "Face");
+        assert!(!state.rename_layer(first, "Face"), "named so already");
+        assert!(state.rename_layer(first, " "));
+        assert_eq!(state.layer(first).unwrap().label(), "Layer 1");
         state.undo();
-        assert_eq!(state.layer(blur).unwrap().label(), "Face");
+        assert_eq!(state.layer(first).unwrap().label(), "Face");
 
-        // Moved after the Remove, it's made after it.
-        assert!(state.move_layer(blur, 1));
-        assert_eq!(state.undo_label(), Some("Undo Move Blur"));
-        let order: Vec<u64> = state.layers().iter().map(Layer::id).collect();
-        assert_eq!(order, [remove, blur]);
-        assert_eq!(state.retouches()[1].id, blur);
-        assert!(!state.move_layer(blur, 5), "the last already");
+        // Moved over the second, its retouches are made after the Remove.
+        assert!(state.move_layer(first, 1));
+        assert_eq!(state.undo_label(), Some("Undo Move Layer"));
+        assert_eq!(order(&state), [second, first]);
+        let made: Vec<u64> = state.retouches().iter().map(|retouch| retouch.id).collect();
+        assert_eq!(made, [remove, blur]);
+        assert!(!state.move_layer(first, 5), "the last already");
 
-        // Duplicated, a copy just above it, named after it, with a number of its own.
-        let copy = state.duplicate_layer(blur).unwrap();
-        assert_eq!(state.undo_label(), Some("Undo Duplicate Blur"));
-        assert!(copy != blur && copy != remove);
+        // Duplicated, a copy just above it, active, named after it, with numbers of its own.
+        let copy = state.duplicate_layer(first).unwrap();
+        assert_eq!(state.undo_label(), Some("Undo Duplicate Layer"));
+        assert_eq!(order(&state), [second, first, copy]);
+        assert_eq!(state.active_layer(), Some(copy));
         let layers = state.layers();
-        let order: Vec<u64> = layers.iter().map(Layer::id).collect();
-        assert_eq!(order, [remove, blur, copy]);
         assert_eq!(layers[2].label(), "Face copy");
-        assert_eq!(layers[2].retouch.area, layers[1].retouch.area);
+        let copied = layers[2].retouches[0].clone();
+        assert!(copied.id != blur && copied.id != remove);
+        assert_eq!(copied.area, layers[1].retouches[0].area);
 
-        // Another effect keeps its area and its name.
+        // A retouch given another effect keeps its area.
         let pixelate = Kind::Pixelate {
             size: PIXELATE_START,
         };
-        assert!(state.change_kind(copy, pixelate.clone()));
+        assert!(state.change_kind(copied.id, pixelate.clone()));
         assert_eq!(state.undo_label(), Some("Undo Change to Pixelate"));
-        let changed = state.layer(copy).unwrap();
-        assert_eq!(changed.retouch.kind, pixelate);
-        assert_eq!(changed.label(), "Face copy");
+        assert_eq!(state.retouch(copied.id).unwrap().kind, pixelate);
+        assert_eq!(state.retouch(copied.id).unwrap().area, copied.area);
         assert!(
-            !state.change_kind(copy, Kind::Pixelate { size: 70.0 }),
+            !state.change_kind(copied.id, Kind::Pixelate { size: 70.0 }),
             "a pixelate already"
         );
+        // Duplicated alone, a retouch's copy is just after it, in its layer.
+        let again = state.duplicate_retouch(blur).unwrap();
+        assert_eq!(state.undo_label(), Some("Undo Duplicate Blur"));
+        assert_eq!(state.layer(first).unwrap().number_of(again), Some(2));
 
         // While the crop is chosen, the layers wait.
         state.start_crop();
-        assert!(!state.set_hidden(blur, true));
-        assert!(!state.rename_layer(blur, "Other"));
-        assert!(!state.move_layer(blur, 0));
-        assert_eq!(state.duplicate_layer(blur), None);
+        assert!(!state.set_hidden(first, true));
+        assert!(!state.rename_layer(first, "Other"));
+        assert!(!state.move_layer(first, 0));
+        assert_eq!(state.duplicate_layer(first), None);
+        assert_eq!(state.new_layer(), None);
+        assert!(!state.merge_down(copy));
+        assert!(!state.remove_layer(first));
         assert!(!state.change_kind(
             blur,
             Kind::Remove {
@@ -4047,6 +4344,158 @@ mod tests {
     }
 
     #[test]
+    fn retouches_go_into_the_active_layer_the_first_making_layer_1() {
+        let mut state = EditState::default();
+        assert_eq!(state.active_layer(), None);
+        let blurred = state
+            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+        let first = state.active_layer().expect("a layer made for it");
+        assert_eq!(state.layer(first).unwrap().label(), "Layer 1");
+        assert_eq!(state.undo_label(), Some("Undo Blur"));
+        let remove = state
+            .add_retouch(
+                Kind::Remove {
+                    seed: 1,
+                    engine: FillEngine::BuiltIn,
+                },
+                square(0.5, 0.5, 0.6, 0.6),
+            )
+            .unwrap();
+        assert_eq!(state.layers().len(), 1, "into the same layer");
+        let layer = state.layer(first).unwrap();
+        assert_eq!(layer.contents(), "1 blur · 1 remove");
+        assert_eq!(layer.number_of(remove), Some(2));
+
+        // A new layer, empty, on top, active: the next retouch goes into it.
+        let second = state.new_layer().unwrap();
+        assert_eq!(state.undo_label(), Some("Undo New Layer"));
+        assert_eq!(state.active_layer(), Some(second));
+        assert_eq!(state.layer(second).unwrap().label(), "Layer 2");
+        assert_eq!(state.layer(second).unwrap().contents(), "Empty");
+        let pixelate = state
+            .add_retouch(Kind::Pixelate { size: 20.0 }, square(0.7, 0.7, 0.9, 0.9))
+            .unwrap();
+        assert_eq!(state.layer_of(pixelate).unwrap().id, second);
+        // Made active again, the first takes the next, and the retouches are made layer by
+        // layer.
+        assert!(state.set_active_layer(first));
+        assert!(!state.set_active_layer(first), "active already");
+        let another = state
+            .add_retouch(blur(), square(0.2, 0.6, 0.3, 0.7))
+            .unwrap();
+        assert_eq!(state.layer_of(another).unwrap().id, first);
+        let made: Vec<u64> = state.retouches().iter().map(|retouch| retouch.id).collect();
+        assert_eq!(made, [blurred, remove, another, pixelate]);
+
+        // Undone away, the top layer is active; redone, it's active again.
+        state.set_active_layer(second);
+        state.undo();
+        state.undo();
+        state.undo();
+        assert_eq!(state.layers().len(), 1);
+        assert_eq!(state.active_layer(), Some(first));
+        state.redo();
+        assert_eq!(state.active_layer(), Some(second));
+    }
+
+    #[test]
+    fn a_retouch_made_in_a_hidden_layer_shows_it_again_in_the_same_step() {
+        let mut state = EditState::default();
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let layer = state.active_layer().unwrap();
+        state.set_hidden(layer, true);
+
+        state.add_retouch(Kind::Pixelate { size: 20.0 }, square(0.5, 0.5, 0.6, 0.6));
+
+        assert!(!state.layers()[0].hidden);
+        assert_eq!(state.retouches().len(), 2);
+        assert_eq!(state.undo_label(), Some("Undo Pixelate"));
+        state.undo();
+        assert!(state.layers()[0].hidden, "hidden again, as it was");
+    }
+
+    #[test]
+    fn an_empty_layer_changes_nothing_and_a_layer_keeps_until_deleted() {
+        let photo = [PathBuf::from("a.png")];
+        let mut state = EditState::default();
+        state.new_layer();
+        assert!(!state.changes_anything());
+        assert!(!state.is_unsaved(&photo));
+        assert_eq!(state.showing().retouches, None);
+        // Saved with a retouch, then given an empty layer, it's saved still.
+        let blur = state
+            .add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4))
+            .unwrap();
+        state.mark_saved(&state.adjustments().clone(), &photo);
+        state.new_layer();
+        assert!(!state.is_unsaved(&photo));
+
+        // Its last retouch deleted, a layer stays, empty.
+        let layer = state.layer_of(blur).unwrap().id;
+        assert!(state.remove_retouch(blur));
+        assert_eq!(state.undo_label(), Some("Undo Delete Blur"));
+        assert_eq!(state.layer(layer).unwrap().contents(), "Empty");
+        // Deleted, a layer takes its retouches with it.
+        state.undo();
+        assert!(state.remove_layer(layer));
+        assert_eq!(state.undo_label(), Some("Undo Delete Layer"));
+        assert!(state.retouches().is_empty());
+        assert!(state.layer(layer).is_none());
+    }
+
+    #[test]
+    fn merge_down_keeps_the_retouches_in_turn_and_waits_for_hidden_layers() {
+        let mut state = EditState::default();
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let first = state.active_layer().unwrap();
+        let second = state.new_layer().unwrap();
+        state.add_retouch(
+            Kind::Remove {
+                seed: 1,
+                engine: FillEngine::BuiltIn,
+            },
+            square(0.5, 0.5, 0.6, 0.6),
+        );
+        let before = state.retouches();
+        assert!(!state.can_merge_down(first), "none under it");
+        state.set_hidden(first, true);
+        assert!(!state.can_merge_down(second), "the one under it hidden");
+        state.undo();
+
+        assert!(state.merge_down(second));
+
+        assert_eq!(state.undo_label(), Some("Undo Merge Down"));
+        assert_eq!(state.layers().len(), 1);
+        assert_eq!(
+            state.retouches(),
+            before,
+            "made as before, so filled as before"
+        );
+        assert_eq!(state.active_layer(), Some(first));
+        assert_eq!(state.layer(first).unwrap().contents(), "1 blur · 1 remove");
+        state.undo();
+        assert_eq!(state.layers().len(), 2);
+    }
+
+    #[test]
+    fn a_layers_area_is_each_of_its_retouches_added_whole() {
+        let mut state = EditState::default();
+        state.add_retouch(blur(), square(0.1, 0.1, 0.4, 0.4));
+        let mut cut = square(0.6, 0.1, 0.9, 0.4);
+        cut.shapes
+            .push((Op::Subtract, square(0.7, 0.2, 0.8, 0.3).shapes[0].1.clone()));
+        state.add_retouch(Kind::Pixelate { size: 20.0 }, cut);
+
+        let area = state.layers()[0].area().unwrap();
+
+        assert_eq!(area.shapes.len(), 2);
+        assert!(matches!(area.shapes[0], (Op::Add, Shape::Lasso(_))));
+        assert!(matches!(&area.shapes[1], (Op::Add, Shape::Group(group)) if group.len() == 2));
+        assert_eq!(Layer::new(9).area(), None);
+    }
+
+    #[test]
     fn a_selection_added_to_a_layer_or_taken_from_it_goes_as_one_shape() {
         let mut state = EditState::default();
         let blur = state
@@ -4054,30 +4503,30 @@ mod tests {
             .unwrap();
 
         // A lasso alone goes as it is.
-        assert!(state.reshape_layer(blur, Op::Add, &square(0.5, 0.5, 0.6, 0.6)));
+        assert!(state.reshape_retouch(blur, Op::Add, &square(0.5, 0.5, 0.6, 0.6)));
         assert_eq!(state.undo_label(), Some("Undo Add to Blur"));
         // One with a part taken away of its own goes as a group, which keeps that part its own.
         let mut cut = square(0.6, 0.1, 0.9, 0.4);
         cut.shapes
             .push((Op::Subtract, square(0.7, 0.2, 0.8, 0.3).shapes[0].1.clone()));
         cut.feather = 0.005;
-        assert!(state.reshape_layer(blur, Op::Subtract, &cut));
+        assert!(state.reshape_retouch(blur, Op::Subtract, &cut));
         assert_eq!(state.undo_label(), Some("Undo Take from Blur"));
 
-        let area = &state.layer(blur).unwrap().retouch.area;
+        let area = &state.retouch(blur).unwrap().area;
         assert_eq!(area.shapes.len(), 3);
         assert!(matches!(area.shapes[1], (Op::Add, Shape::Lasso(_))));
         assert!(matches!(&area.shapes[2], (Op::Subtract, Shape::Group(group)) if group.len() == 2));
         assert_eq!(
             area.feather, 0.0,
-            "the layer's feather, not the selection's"
+            "the retouch's feather, not the selection's"
         );
         assert!(
-            !state.reshape_layer(blur, Op::Add, &Area::default()),
+            !state.reshape_retouch(blur, Op::Add, &Area::default()),
             "nothing selected"
         );
         state.undo();
-        let area = &state.layer(blur).unwrap().retouch.area;
+        let area = &state.retouch(blur).unwrap().area;
         assert_eq!(area.shapes.len(), 2);
     }
 
@@ -4102,7 +4551,8 @@ mod tests {
         assert_eq!(state.undo_label(), Some("Undo Reset Layers"));
         assert!(!state.reset_layers(), "none left");
         state.undo();
-        assert_eq!(state.layers().len(), 2);
+        assert_eq!(state.layers().len(), 1);
+        assert_eq!(state.retouches().len(), 2);
     }
 
     #[test]

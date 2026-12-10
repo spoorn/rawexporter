@@ -10,9 +10,9 @@
 //! While a retouch tool is open, the photo shows as edited, with the selection over it: filled
 //! with the accent, its lassos outlined, the one being drawn too, and the retouch picked in the
 //! panel outlined in white. An area whose fill hasn't landed shimmers. What the wand picked has
-//! no lines: of the retouch picked, and of an area waiting, it shows in white. The area of the
-//! layer the pointer is on, in the panel or on its pin, is tinted white, its edge outlined, with
-//! or without a tool open.
+//! no lines: of the retouch picked, and of an area waiting, it shows in white. The areas of the
+//! layer or retouch the pointer is on, in the panel or on a pin, are tinted white, their edges
+//! outlined, with or without a tool open.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -119,9 +119,9 @@ pub struct RetouchOverlay {
     /// Pictures of what the wand picked of the retouch marked and of the areas waiting for their
     /// fills, in white, which have no lines to draw, and where they're drawn.
     pub veils: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
-    /// A picture of the area of the layer the pointer is on, tinted with its edge outlined, and
-    /// where it's drawn.
-    pub tint: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
+    /// Pictures of the areas of the layer or retouch the pointer is on, tinted with their edges
+    /// outlined, and where they're drawn.
+    pub tints: Vec<(Arc<RenderImage>, Bounds<Pixels>)>,
     /// A picture of the selection, filled with the accent, and where it's drawn.
     pub fill: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     /// The shapes selected, and the one being drawn.
@@ -157,7 +157,7 @@ pub fn paint_retouch(overlays: Vec<RetouchOverlay>, accent: Hsla, window: &mut W
                     Drawn::Stroke(points, width) => paint_stroke(points, *width, shimmer, window),
                 }
             }
-            if let Some((image, at)) = overlay.tint {
+            for (image, at) in overlay.tints {
                 let _ = window.paint_image(at, at, Corners::default(), image, 0, false);
             }
             if let Some((image, at)) = overlay.fill {

@@ -123,6 +123,7 @@ use crate::settings::AppSettings;
 pub use crop::Aspect;
 use crop::Grip;
 pub use edit::Adjustments;
+pub use edit::AreaOf;
 pub use edit::Tool;
 use edit::{BLUR_START, PIXELATE_START, Showing};
 #[cfg(test)]
@@ -136,7 +137,8 @@ use fills::Fill;
 use look_thumbnails::LookThumbnails;
 use looks_strip::{LooksStrip, StripEvent, Tile};
 use pictures::{First, Grading, Have, Picture, Wanted};
-use selection::{Drawn, Making, Pen, Selection};
+pub use selection::Making;
+use selection::{Drawn, Pen, Selection};
 pub(crate) use state::LINES_PER_NOTCH;
 use state::{Cell, ImageBounds, PictureSize, Zoom};
 pub use state::{Step, ViewerState};
@@ -586,8 +588,9 @@ struct Editing {
     selected_on: Option<PathBuf>,
     /// The pictures of the selection drawn over each photo shown.
     selection_pictures: Vec<SelectionPicture>,
-    /// The pictures of the area of the layer the pointer is on, and of what the wand picked of
-    /// the retouch picked and of the areas waiting for their fills, over each photo shown.
+    /// The pictures of the areas of the layer or retouch the pointer is on, and of what the wand
+    /// picked of the retouch picked and of the areas waiting for their fills, over each photo
+    /// shown.
     veils: Vec<Veil>,
     /// The wand's clicks waiting for what they pick, in turn, what it does in the background, one
     /// thing at a time, and the pictures it picks from, one for each photo shown it was clicked
@@ -595,9 +598,10 @@ struct Editing {
     wand_clicks: VecDeque<WandClick>,
     wanding: Option<Wanding>,
     wand_sources: Vec<WandSource>,
-    /// The retouch the pointer is on in the panel's list, on its pin over the photo, or on Add
-    /// to or Take from of the action bar, whose area is tinted over the photo.
-    hovered: Option<u64>,
+    /// The layer or retouch the pointer is on in the panel's list, the retouch whose pin over the
+    /// photo it's on, and the one picked while it's on Add to or Take from of the action bar,
+    /// whose areas are tinted over the photo.
+    hovered: Option<AreaOf>,
     pin_hovered: Option<u64>,
     bar_hovered: Option<u64>,
     /// How large the action bar was drawn, in logical pixels, to keep it inside the pane.
@@ -623,22 +627,23 @@ struct Editing {
 }
 
 impl Editing {
-    /// The layer whose area is tinted over the photo, by the number of its retouch: the one the
-    /// pointer is on in the panel's list, on its pin, or on Add to or Take from, while there is
-    /// one; none while the crop is chosen.
-    fn tinted(&self, state: &edit::EditState) -> Option<u64> {
+    /// The retouches whose areas are tinted over the photo, by their numbers: those of the layer
+    /// or the retouch the pointer is on in the panel's list, the retouch whose pin it's on, or the
+    /// one picked while it's on Add to or Take from; none while the crop is chosen.
+    fn tinted(&self, state: &edit::EditState) -> Vec<u64> {
         if self.seen.cropping {
-            return None;
+            return Vec::new();
         }
         let retouching = self.seen.retouching.is_some();
-        let on_pin = self.pin_hovered.filter(|_| retouching);
+        let on_pin = self.pin_hovered.filter(|_| retouching).map(AreaOf::Retouch);
         let on_bar = self
             .bar_hovered
-            .filter(|_| retouching && !self.selection.is_empty());
+            .filter(|_| retouching && !self.selection.is_empty())
+            .map(AreaOf::Retouch);
         self.hovered
             .or(on_pin)
             .or(on_bar)
-            .filter(|&id| state.layer(id).is_some())
+            .map_or_else(Vec::new, |of| state.retouches_of(of))
     }
 
     /// What the file of the photo at `path` is, once it's been looked at, if it could be.
@@ -1743,22 +1748,22 @@ impl Viewer {
         if editing.selection.is_drawing() {
             return;
         }
-        // The layer keeps its own feather.
+        // The retouch keeps its own feather.
         let Some(area) = editing.selection.area(0.0) else {
             return;
         };
         editing.drop_selection();
         editing.panel.update(cx, |panel, cx| {
-            panel.reshape_layer(id, op, &area, window, cx)
+            panel.reshape_retouch(id, op, &area, window, cx)
         });
         // Off the action bar's button.
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    /// Makes the area of the layer of the retouch numbered `id` the selection, as its Select
-    /// Area does, over the photo open: with no retouch tool open, the Lasso opens for it.
-    fn select_area(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Makes the area of `of`, a layer or a retouch, the selection, as its Select Area does, over
+    /// the photo open: with no retouch tool open, the Lasso opens for it.
+    fn select_area(&mut self, of: AreaOf, window: &mut Window, cx: &mut Context<Self>) {
         if self.retouch_tool().is_none() {
             self.retouch_command(Tool::Lasso, window, cx);
         }
@@ -1774,8 +1779,8 @@ impl Viewer {
             .panel
             .read(cx)
             .state()
-            .layer(id)
-            .map(|layer| layer.retouch.area.shapes.clone())
+            .area_of(of)
+            .map(|area| area.shapes)
         else {
             return;
         };
@@ -2204,12 +2209,12 @@ impl Viewer {
                 self.switch_editing(!shot, None, window, cx);
             }
             PanelEvent::Browse => self.browse_looks(cx),
-            PanelEvent::SelectArea(id) => self.select_area(*id, window, cx),
-            PanelEvent::HoverRetouch(id) => {
+            PanelEvent::SelectArea(of) => self.select_area(*of, window, cx),
+            PanelEvent::Hover(of) => {
                 if let Some(editing) = &mut self.editing
-                    && editing.hovered != *id
+                    && editing.hovered != *of
                 {
-                    editing.hovered = *id;
+                    editing.hovered = *of;
                     cx.notify();
                 }
             }
@@ -3113,9 +3118,10 @@ impl Viewer {
         editing.seen.retouching
     }
 
-    /// A press while the Lasso is open begins a lasso over the photo under it, with Shift to add
-    /// to the selection and Alt to take away from it. A double-click with nothing selected
-    /// switches between Fit and 100%, as without the tool.
+    /// A press while the Lasso is open begins a lasso over the photo under it, which does to the
+    /// selection what the Lasso's mode says, or with Shift adds to it, with Alt takes away from it
+    /// and with both is a new one. A double-click with nothing selected switches between Fit and
+    /// 100%, as without the tool.
     fn lasso_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
@@ -3142,7 +3148,8 @@ impl Viewer {
             return;
         };
         let point = selection::upright_at(drawn, &editing.seen.showing.geometry, at);
-        let making = Making::of(event.modifiers.shift, event.modifiers.alt);
+        let mode = AppSettings::get(cx).selecting.of(Tool::Lasso);
+        let making = Making::of(event.modifiers.shift, event.modifiers.alt, mode);
         editing.selection.begin(point, at, making);
         editing.lasso_on = Some(path);
         cx.notify();
@@ -3184,8 +3191,9 @@ impl Viewer {
     }
 
     /// A press while the Wand is open, on the photo drawn under it, picks the part of it like the
-    /// pixel pressed, in the background, which is the selection, or with Shift is added to it, or
-    /// with Alt is taken away from it. The second press of a double-click picks nothing more.
+    /// pixel pressed, in the background, which does to the selection what the Wand's mode says, or
+    /// with Shift is added to it, with Alt is taken away from it and with both is a new one. The
+    /// second press of a double-click picks nothing more.
     fn wand_pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if event.click_count >= 2 {
             return;
@@ -3208,10 +3216,11 @@ impl Viewer {
         };
         let point = selection::upright_at(drawn(frame), &editing.seen.showing.geometry, at);
         let (tolerance, contiguous) = editing.panel.read(cx).wand();
+        let mode = AppSettings::get(cx).selecting.of(Tool::Wand);
         editing.wand_clicks.push_back(WandClick {
             photo: path,
             at: point,
-            making: Making::of(event.modifiers.shift, event.modifiers.alt),
+            making: Making::of(event.modifiers.shift, event.modifiers.alt, mode),
             tolerance,
             contiguous,
         });
@@ -4086,7 +4095,9 @@ impl Viewer {
             return;
         };
         let panel = editing.panel.read(cx);
-        let layers = panel.state().layers();
+        let retouches: Vec<&Retouch> = (panel.state().layers().iter())
+            .flat_map(|layer| &layer.retouches)
+            .collect();
         let tinted = editing.tinted(panel.state());
         let retouching = editing.seen.retouching.is_some();
         let picked = panel.picked_retouch().filter(|_| retouching);
@@ -4094,7 +4105,7 @@ impl Viewer {
         let fills = &editing.fills;
         let wanted = |photo: &Path, retouch: u64, whole: bool| {
             if whole {
-                return tinted == Some(retouch);
+                return tinted.contains(&retouch);
             }
             picked == Some(retouch)
                 || retouching
@@ -4107,11 +4118,11 @@ impl Viewer {
             .iter()
             .filter(|photo| photo.error.is_none())
             .collect();
-        let shapes_of = |retouch: u64| {
-            layers
+        let shapes_of = |id: u64| {
+            retouches
                 .iter()
-                .find(|layer| layer.id() == retouch)
-                .map(|layer| &layer.retouch.area.shapes)
+                .find(|retouch| retouch.id == id)
+                .map(|retouch| &retouch.area.shapes)
         };
         let (kept, gone): (Vec<Veil>, Vec<Veil>) =
             mem::take(&mut editing.veils).into_iter().partition(|veil| {
@@ -4125,7 +4136,7 @@ impl Viewer {
             let Some(whole) = self.state.size_of(&photo.path) else {
                 continue;
             };
-            for retouch in layers.iter().map(|layer| &layer.retouch) {
+            for retouch in &retouches {
                 for tinted in [true, false] {
                     let made = veils.iter().any(|veil| {
                         veil.photo == photo.path
@@ -4175,14 +4186,11 @@ impl Viewer {
         let state = panel.state();
         let retouching = editing.seen.retouching.is_some();
         let tinted = editing.tinted(state);
-        if !retouching && tinted.is_none() {
+        if !retouching && tinted.is_empty() {
             return Vec::new();
         }
         let brush = panel.brush_radius();
-        let marked = panel
-            .picked_retouch()
-            .and_then(|id| state.layer(id))
-            .map(|layer| &layer.retouch);
+        let marked = panel.picked_retouch().and_then(|id| state.retouch(id));
         let geometry = editing.seen.showing.geometry;
         let shimmer = 0.2 + 0.12 * (editing.shimmer as f32 * 0.5).sin();
         self.shown
@@ -4208,16 +4216,17 @@ impl Viewer {
                     )
                 };
                 let veiled = |veil: &&Veil| veil.photo == photo.path && veil.turn == geometry.turn;
-                let tint = editing
+                let tints: Vec<_> = editing
                     .veils
                     .iter()
                     .filter(veiled)
-                    .find(|veil| veil.tinted && Some(veil.retouch) == tinted)
-                    .map(|veil| (veil.image.clone(), placed_at(veil.upright)));
+                    .filter(|veil| veil.tinted && tinted.contains(&veil.retouch))
+                    .map(|veil| (veil.image.clone(), placed_at(veil.upright)))
+                    .collect();
                 if !retouching {
                     return Some(RetouchOverlay {
                         clip,
-                        tint,
+                        tints,
                         ..RetouchOverlay::default()
                     });
                 }
@@ -4256,8 +4265,7 @@ impl Viewer {
                     .fills
                     .iter()
                     .filter(|fill| fill.photo == photo.path && !fill.shown)
-                    .filter_map(|fill| state.layer(fill.retouch))
-                    .map(|layer| &layer.retouch)
+                    .filter_map(|fill| state.retouch(fill.retouch))
                     .collect();
                 let waiting = waiting_retouches
                     .iter()
@@ -4300,7 +4308,7 @@ impl Viewer {
                 Some(RetouchOverlay {
                     clip,
                     veils,
-                    tint,
+                    tints,
                     fill,
                     outlines,
                     drawing,
@@ -4313,13 +4321,14 @@ impl Viewer {
             .collect()
     }
 
-    /// The layers' pins over each photo shown, while the Lasso, the Brush or the Wand is open,
-    /// not Heal, whose clicks would land on them over the spots healed: a numbered circle at
-    /// the middle of the part of each layer's area in its frame, by the layer's number among them,
-    /// from 1, the first made, as its row and settings in the panel say. The layer picked has its
-    /// pin in the accent, the one the pointer is on in white, and a hidden one's is faint. A press
-    /// on one picks its layer, rather than beginning a selection there, unless Space is held,
-    /// and the pointer on one tints its area and marks its row.
+    /// The pins of the active layer's retouches over each photo shown, while the Lasso, the Brush
+    /// or the Wand is open, not Heal, whose clicks would land on them over the spots healed: a
+    /// numbered circle at the middle of the part of each retouch's area in its frame, by its
+    /// number in the layer, from 1, the first made, as its row and settings in the panel say. The
+    /// retouch picked has its pin in the accent, one whose area is tinted in white, and those of
+    /// a hidden layer are faint. A press on one picks its retouch, rather than beginning a
+    /// selection there, unless Space is held, and the pointer on one tints its area and marks its
+    /// row.
     fn render_pins(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(editing) = self.editing.as_ref().filter(|editing| {
             editing
@@ -4334,13 +4343,16 @@ impl Viewer {
         };
         let panel = editing.panel.read(cx);
         let state = panel.state();
+        let Some(layer) = state.active_layer().and_then(|id| state.layer(id)) else {
+            return Vec::new();
+        };
         let picked = panel.picked_retouch();
         let tinted = editing.tinted(state);
         let geometry = editing.seen.showing.geometry;
         let theme = cx.theme();
-        let pin = |number: usize, layer: &edit::Layer, middle: Point<Pixels>| {
-            let id = layer.id();
-            let mut label = format!("Layer {number} · {}", layer.label());
+        let pin = |number: usize, retouch: &Retouch, middle: Point<Pixels>| {
+            let id = retouch.id;
+            let mut label = format!("{number} · {}", edit::retouch_label(retouch));
             if layer.hidden {
                 label.push_str(" (hidden)");
             }
@@ -4348,7 +4360,7 @@ impl Viewer {
             let tooltip = label.clone();
             let half = px(PIN_SIDE / 2.);
             div()
-                .id(("layer-pin", id))
+                .id(("retouch-pin", id))
                 .test_support()
                 .aria_label(label)
                 .absolute()
@@ -4367,7 +4379,7 @@ impl Viewer {
                 .map(|pin| {
                     if picked == Some(id) {
                         pin.bg(theme.primary).text_color(theme.primary_foreground)
-                    } else if tinted == Some(id) {
+                    } else if tinted.contains(&id) {
                         pin.bg(white()).text_color(black())
                     } else {
                         pin.bg(black().opacity(0.7)).text_color(white())
@@ -4402,7 +4414,7 @@ impl Viewer {
                 let frame = self.frame_bounds(&photo.path)?;
                 let whole = self.state.size_of(&photo.path)?;
                 let clip = frame.intersect(&cell_in(pane, cell));
-                let places = pin_places(state.layers(), whole, drawn(frame), &geometry, clip);
+                let places = pin_places(&layer.retouches, whole, drawn(frame), &geometry, clip);
                 // Each photo's pins in a box of their own, as their ids are the same.
                 let pins = div()
                     .id(("viewer-pins", at))
@@ -4414,17 +4426,16 @@ impl Viewer {
                     .children(
                         places
                             .into_iter()
-                            .map(|(number, layer, middle)| pin(number, layer, middle)),
+                            .map(|(number, retouch, middle)| pin(number, retouch, middle)),
                     );
                 Some(pins.into_any_element())
             })
             .collect()
     }
 
-    /// The pointer went onto the pin of the layer of the retouch numbered `id`, with `hovered`,
-    /// or off it: its area is tinted, and its row in the panel marked, while it's on it. Going
-    /// from one pin to the next, the two come in either order. A lasso drawn over a pin takes
-    /// nothing from it.
+    /// The pointer went onto the pin of the retouch numbered `id`, with `hovered`, or off it: its
+    /// area is tinted, and its row in the panel marked, while it's on it. Going from one pin to
+    /// the next, the two come in either order. A lasso drawn over a pin takes nothing from it.
     fn pin_hovered(&mut self, id: u64, hovered: bool, cx: &mut Context<Self>) {
         let Some(editing) = &mut self.editing else {
             return;
@@ -4445,22 +4456,23 @@ impl Viewer {
         }
     }
 
-    /// A press on the pin of the layer of the retouch numbered `id` picks the layer, its settings
-    /// showing in the panel.
+    /// A press on the pin of the retouch numbered `id` picks it, its settings showing in the
+    /// panel.
     fn pin_pressed(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
         };
         editing
             .panel
-            .update(cx, |panel, cx| panel.select_layer(id, window, cx));
+            .update(cx, |panel, cx| panel.select_retouch(id, window, cx));
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     /// The bar of what can be done with the selection, beside it, kept inside the pane: Remove,
-    /// Blur, Pixelate and Adjust, which make a retouch of it, with a layer picked, Add to and Take
-    /// from, which add it to its area or take it away, and a button that drops it.
+    /// Blur, Pixelate and Adjust, which make a retouch of it in the active layer, with a retouch
+    /// picked, Add to and Take from, which add it to its area or take it away, and a button that
+    /// drops it.
     fn render_action_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let editing = self
             .editing
@@ -4534,24 +4546,24 @@ impl Viewer {
                     viewer.retouch_selection(kind.clone(), window, cx);
                 }))
         };
-        // With a layer picked, what reshapes it, by its number, as its pin says: the pointer on
+        // With a retouch picked, what reshapes it, by its number, as its pin says: the pointer on
         // either tints its area.
-        let picked = editing.panel.read(cx).picked_layer();
-        let reshape = |id: &'static str, icon: Lucide, op: Op, (layer, number): (u64, usize)| {
+        let picked = editing.panel.read(cx).picked_number();
+        let reshape = |id: &'static str, icon: Lucide, op: Op, (retouch, number): (u64, usize)| {
             let (label, tooltip) = match op {
                 Op::Add => (
                     format!("Add to {number}"),
-                    format!("Add the selection to layer {number}"),
+                    format!("Add the selection to retouch {number}"),
                 ),
                 Op::Subtract => (
                     format!("Take from {number}"),
-                    format!("Take the selection away from layer {number}"),
+                    format!("Take the selection away from retouch {number}"),
                 ),
             };
             div()
                 .id(SharedString::from(format!("{id}-hover")))
                 .on_hover(cx.listener(move |viewer, hovered: &bool, _, cx| {
-                    viewer.bar_hovered(layer, *hovered, cx);
+                    viewer.bar_hovered(retouch, *hovered, cx);
                 }))
                 .child(
                     Button::new(id)
@@ -4561,7 +4573,7 @@ impl Viewer {
                         .small()
                         .tooltip(tooltip)
                         .on_click(cx.listener(move |viewer, _: &ClickEvent, window, cx| {
-                            viewer.reshape_selection(layer, op, window, cx);
+                            viewer.reshape_selection(retouch, op, window, cx);
                         })),
                 )
         };
@@ -4841,16 +4853,26 @@ impl Viewer {
             .map_or_else(Vec::new, |editing| editing.selection.shapes().to_vec())
     }
 
-    /// The layer whose area is tinted over the photo open, by the number of its retouch, once its
-    /// picture is made, for a test.
+    /// The retouches whose areas are tinted over the photo open, by their numbers, once their
+    /// pictures are made, for a test.
     #[cfg(test)]
-    pub fn tinted(&self) -> Option<u64> {
-        let editing = self.editing.as_ref()?;
-        editing
-            .veils
-            .iter()
-            .find(|veil| veil.tinted && veil.photo == self.state.path())
+    pub fn tinted(&self) -> Vec<u64> {
+        let Some(editing) = self.editing.as_ref() else {
+            return Vec::new();
+        };
+        let mut tinted: Vec<u64> = (editing.veils.iter())
+            .filter(|veil| veil.tinted && veil.photo == self.state.path())
             .map(|veil| veil.retouch)
+            .collect();
+        tinted.sort_unstable();
+        tinted
+    }
+
+    /// The active layer, by its number, for a test.
+    #[cfg(test)]
+    pub fn active_layer(&self, cx: &App) -> Option<u64> {
+        let editing = self.editing.as_ref()?;
+        editing.panel.read(cx).state().active_layer()
     }
 
     /// Whether what the wand picked of a retouch shows in white over a photo, for a test.
@@ -5936,18 +5958,18 @@ fn brush_on_screen(radius: f32, whole: (u32, u32), drawn: Drawn, geometry: &Geom
     f64::from(radius) * f64::from(whole.0.max(whole.1)) * per_pixel
 }
 
-/// Where the pins of `layers` go over a photo `whole`, upright, whose frame, as `geometry` makes
-/// it, is drawn at `drawn`: each at the middle of the part of its layer's area in the frame, with
-/// its number among the layers, from 1, the first made, moved along to the right while it would
-/// be over one before it. A layer whose area is outside the frame, or whose pin would be outside
-/// `clip`, has none.
+/// Where the pins of `retouches`, a layer's, go over a photo `whole`, upright, whose frame, as
+/// `geometry` makes it, is drawn at `drawn`: each at the middle of the part of its area in the
+/// frame, with its number in the layer, from 1, the first made, moved along to the right while it
+/// would be over one before it. A retouch whose area is outside the frame, or whose pin would be
+/// outside `clip`, has none.
 fn pin_places<'a>(
-    layers: &'a [edit::Layer],
+    retouches: &'a [Retouch],
     whole: (u32, u32),
     drawn: Drawn,
     geometry: &Geometry,
     clip: Bounds<Pixels>,
-) -> Vec<(usize, &'a edit::Layer, Point<Pixels>)> {
+) -> Vec<(usize, &'a Retouch, Point<Pixels>)> {
     // The frame in the upright photo, as parts of its width and height.
     let corners = [
         (drawn.left, drawn.top),
@@ -5963,9 +5985,9 @@ fn pin_places<'a>(
         corners[0][1].max(corners[1][1]),
     ];
     let side = px(PIN_SIDE);
-    let mut places: Vec<(usize, &edit::Layer, Point<Pixels>)> = Vec::new();
-    for (at, layer) in layers.iter().enumerate() {
-        let Some([left, top, right, bottom]) = layer.retouch.area.extent(whole) else {
+    let mut places: Vec<(usize, &Retouch, Point<Pixels>)> = Vec::new();
+    for (at, retouch) in retouches.iter().enumerate() {
+        let Some([left, top, right, bottom]) = retouch.area.extent(whole) else {
             continue;
         };
         let (left, top) = (left.max(least[0]), top.max(least[1]));
@@ -5981,7 +6003,7 @@ fn pin_places<'a>(
             place.x += side + px(PIN_GAP);
         }
         if clip.contains(&place) {
-            places.push((at + 1, layer, place));
+            places.push((at + 1, retouch, place));
         }
     }
     places

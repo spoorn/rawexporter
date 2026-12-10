@@ -2063,8 +2063,8 @@ mod tests {
     use crate::thumbnails::DISK_CACHE_LIMIT;
     use crate::thumbnails::tests::damage;
     use crate::viewer::{
-        self, Adjustments, Aspect, Control, EditState, MAX_CURVE_SIDE, MixSetting, PanelSection,
-        Picked, ROWS_FROM, RetouchControl, TintSetting, ToneRange, open_sections,
+        self, Adjustments, Aspect, Control, EditState, MAX_CURVE_SIDE, Making, MixSetting,
+        PanelSection, Picked, ROWS_FROM, RetouchControl, TintSetting, ToneRange, open_sections,
     };
     use imangoe_core::geometry::Geometry;
     use imangoe_core::grade::Band;
@@ -10542,7 +10542,7 @@ mod tests {
         assert!(is_the_grey(middle(&filled)), "{:?}", middle(&filled));
         assert_eq!(menu("Edit", cx)[0], "Undo Remove");
         // The Layers section lists it, picked, with what a Remove has: Fill again and its Feather.
-        assert_eq!(says(("layer-row", 1_u64), window, cx), "Remove");
+        assert_eq!(says(("retouch-row", 1_u64), window, cx), "Remove");
         assert!(shows("retouch-refill", window, cx));
         assert_eq!(says(("retouch-slider", 2_usize), window, cx), "Feather 10");
     }
@@ -10830,8 +10830,8 @@ mod tests {
             remove_with(retouch::FillEngine::Lama)
         );
         assert_eq!(doubles.lama.asked(), 1);
-        // Its layer's card says so too.
-        assert_eq!(says(("layer-fill", 1_u64), window, cx), "Fill with LaMa");
+        // Its settings say so too.
+        assert_eq!(says(("card-fill", 1_u64), window, cx), "Fill with LaMa");
 
         // Heal's is the fill built in.
         act(window, cx, |window, cx| window.press("j", cx));
@@ -10910,16 +10910,13 @@ mod tests {
         assert_eq!(doubles.lama.asked(), 1);
 
         act(window, cx, |window, cx| {
-            window.click(("layer-fill-with", 1_u64), cx)
+            window.click(("card-fill-with", 1_u64), cx)
         });
         assert_eq!(popup(window, cx), ["LaMa", "Built-in"]);
         choose("Built-in", window, cx);
         settle(window, cx);
 
-        assert_eq!(
-            says(("layer-fill", 1_u64), window, cx),
-            "Fill with Built-in"
-        );
+        assert_eq!(says(("card-fill", 1_u64), window, cx), "Fill with Built-in");
         assert_eq!(
             retouch_kind(0, &browser, cx),
             remove_with(retouch::FillEngine::BuiltIn)
@@ -11038,7 +11035,7 @@ mod tests {
         // Taken away whole, it covers nothing: it fills nothing, and its last fill goes.
         let all_of_it = retouch::Area::lasso([[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]);
         change_edit(
-            |state| state.reshape_layer(left, retouch::Op::Subtract, &all_of_it),
+            |state| state.reshape_retouch(left, retouch::Op::Subtract, &all_of_it),
             &browser,
             window,
             cx,
@@ -11097,6 +11094,72 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_lassos_mode_says_what_a_lasso_does_with_no_key_held_and_the_settings_keep_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_two_squares(&dir.path().join("a.png"), 1600, 300);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert_eq!(says("retouch-selecting", window, cx), "Selection: New");
+        let photo = photo_on_screen(&browser, cx);
+        let round_part = |left: f32, right: f32| {
+            let part = Bounds {
+                origin: point(
+                    photo.left() + photo.size.width * left,
+                    photo.top() + photo.size.height * 0.25,
+                ),
+                size: size(photo.size.width * (right - left), photo.size.height * 0.5),
+            };
+            round(part, 0.0, 1.0)
+        };
+        let ops = |cx: &TestAppContext| -> Vec<retouch::Op> {
+            (selected_shapes(&browser, cx).iter())
+                .map(|(op, _)| *op)
+                .collect()
+        };
+        let none = Modifiers::default();
+
+        // Adding, each lasso with no key held adds to the selection.
+        act(window, cx, |window, cx| window.click("select-add", cx));
+        assert_eq!(says("retouch-selecting", window, cx), "Selection: Add");
+        let kept = cx.read(|cx| AppSettings::get(cx).selecting);
+        assert_eq!((kept.lasso, kept.wand), (Making::Add, Making::New));
+        draw_lasso(&round_part(0.08, 0.32), none, window, cx);
+        draw_lasso(&round_part(0.68, 0.92), none, window, cx);
+        assert_eq!(ops(cx), [retouch::Op::Add, retouch::Op::Add]);
+        // Alt still takes away, and Shift with Alt makes a new one.
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        draw_lasso(&round_part(0.1, 0.2), alt, window, cx);
+        assert_eq!(
+            ops(cx),
+            [retouch::Op::Add, retouch::Op::Add, retouch::Op::Subtract]
+        );
+        let both = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+        draw_lasso(&round_part(0.68, 0.92), both, window, cx);
+        assert_eq!(ops(cx), [retouch::Op::Add]);
+        // Taking away, a lasso with no key held takes away.
+        act(window, cx, |window, cx| window.click("select-subtract", cx));
+        draw_lasso(&round_part(0.7, 0.8), none, window, cx);
+        assert_eq!(ops(cx), [retouch::Op::Add, retouch::Op::Subtract]);
+        // The Wand has a way of its own.
+        act(window, cx, |window, cx| window.press("w", cx));
+        assert_eq!(says("retouch-selecting", window, cx), "Selection: New");
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert_eq!(says("retouch-selecting", window, cx), "Selection: Subtract");
+    }
+
+    #[gpui_kit::test]
     fn a_layer_changed_to_a_remove_fills_as_the_tool_open_says_or_with_lama(
         cx: &mut TestAppContext,
     ) {
@@ -11118,7 +11181,7 @@ mod tests {
 
         // With the Brush open, as it fills.
         act(window, cx, |window, cx| {
-            window.click(("layer-change", 1_u64), cx)
+            window.click(("card-change", 1_u64), cx)
         });
         choose("Remove", window, cx);
         assert_eq!(
@@ -11126,14 +11189,14 @@ mod tests {
             remove_with(retouch::FillEngine::BuiltIn)
         );
 
-        // With no tool open, with LaMa. Closing the tool let go of the layer: a click picks it.
+        // With no tool open, with LaMa. Closing the tool let go of the retouch: a click picks it.
         act(window, cx, |window, cx| window.press("ctrl-z", cx));
         act(window, cx, |window, cx| window.press("b", cx));
         act(window, cx, |window, cx| {
-            window.click(("layer-row", 1_u64), cx)
+            window.click(("retouch-row", 1_u64), cx)
         });
         act(window, cx, |window, cx| {
-            window.click(("layer-change", 1_u64), cx)
+            window.click(("card-change", 1_u64), cx)
         });
         choose("Remove", window, cx);
         assert_eq!(
@@ -11377,7 +11440,7 @@ mod tests {
         // Adjust gives it Light & Color of its own, picked, its sliders showing.
         act(window, cx, |window, cx| window.click("retouch-adjust", cx));
         assert!(shows("adjust-settings", window, cx));
-        assert_eq!(says(("layer-row", 1_u64), window, cx), "Adjust");
+        assert_eq!(says(("retouch-row", 1_u64), window, cx), "Adjust");
         assert_eq!(menu("Edit", cx)[0], "Undo Adjust");
         // Its Exposure, toward its highest.
         let bar = bounds_of(("adjust-slider-bar", Control::Exposure.index()), window, cx);
@@ -11408,8 +11471,63 @@ mod tests {
         assert!(r.abs_diff(100) <= 2, "{r}");
     }
 
+    /// The active layer, by its number.
+    fn active_layer(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<u64> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).active_layer(cx)
+        })
+    }
+
+    /// The numbers of the edit's layers, the first made first.
+    fn layer_ids(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<u64> {
+        adjustments(browser, cx)
+            .layers
+            .iter()
+            .map(|layer| layer.id)
+            .collect()
+    }
+
+    /// The numbers of the retouches of the edit's layers, hidden or not, in the order they're
+    /// made.
+    fn retouch_ids(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<u64> {
+        adjustments(browser, cx)
+            .layers
+            .iter()
+            .flat_map(|layer| layer.retouches.iter().map(|retouch| retouch.id))
+            .collect()
+    }
+
+    /// The retouches whose areas are tinted over the photo open, by their numbers.
+    fn tinted(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<u64> {
+        cx.read(|cx| {
+            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
+            viewer.read(cx).tinted()
+        })
+    }
+
+    /// The pin of the retouch numbered `id` over the photo open, what it says and where it's
+    /// drawn, if it's there.
+    fn retouch_pin(
+        id: u64,
+        window: AnyWindowHandle,
+        cx: &mut TestAppContext,
+    ) -> Option<(String, Bounds<Pixels>)> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("viewer-pins", 0_usize))?;
+            let pin = window
+                .within(("viewer-pins", 0_usize))
+                .try_find(("retouch-pin", id))?;
+            Some((pin.label().unwrap_or_default().to_owned(), pin.bounds()))
+        })
+        .expect("look for a pin")
+    }
+
     #[gpui_kit::test]
-    fn the_layers_section_lists_the_newest_on_top_and_an_eye_hides_one(cx: &mut TestAppContext) {
+    fn the_layers_section_lists_the_active_layers_retouches_under_it_and_an_eye_hides_it(
+        cx: &mut TestAppContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         grey_with_red(&dir.path().join("a.png"), 300, 200);
         let (window, browser) = open(dir.path(), cx);
@@ -11418,8 +11536,9 @@ mod tests {
         });
         act(window, cx, |window, cx| window.press("q", cx));
         assert!(shows("edit-layers", window, cx), "where the layers will go");
+        assert_eq!(active_layer(&browser, cx), None);
         let photo = photo_on_screen(&browser, cx);
-        // A Remove over the square, then a Pixelate in a corner.
+        // A Remove over the square, then a Pixelate in a corner: the first makes Layer 1.
         draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| window.click("retouch-remove", cx));
         draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
@@ -11427,47 +11546,124 @@ mod tests {
             window.click("retouch-pixelate", cx)
         });
 
-        // The newest on top, picked, its settings under it.
-        let remove = bounds_of(("layer-row", 1_u64), window, cx);
-        let pixelate = bounds_of(("layer-row", 2_u64), window, cx);
-        assert!(pixelate.top() < remove.top());
-        assert_eq!(says(("layer-row", 2_u64), window, cx), "Pixelate 20");
-        assert_eq!(says("layer-card", window, cx), "Layer 2 · Pixelate");
+        let layer = active_layer(&browser, cx).expect("Layer 1, made for the first");
+        assert_eq!(layer_ids(&browser, cx), [layer]);
+        assert_eq!(
+            says(("layer-row", layer), window, cx),
+            "Layer 1 · 1 remove · 1 pixelate"
+        );
+        // Its retouches under it, the newest first, the Pixelate picked, its settings under it.
+        let ids = retouch_ids(&browser, cx);
+        let [remove, pixelate] = ids[..] else {
+            panic!("two retouches: {ids:?}")
+        };
+        let above = bounds_of(("retouch-row", pixelate), window, cx);
+        let below = bounds_of(("retouch-row", remove), window, cx);
+        assert!(above.top() < below.top());
+        assert!(bounds_of(("layer-row", layer), window, cx).top() < above.top());
+        assert_eq!(says(("retouch-row", pixelate), window, cx), "Pixelate 20");
+        assert_eq!(says(("retouch-number", pixelate), window, cx), "2");
+        assert_eq!(says("retouch-card", window, cx), "2 · Pixelate");
         assert!(!has_red(&drawn(&browser, cx)));
 
-        // The eye hides the Remove: the square shows again, the edit keeping it.
+        // The eye hides the layer: the square shows again, the edit keeping it.
         act(window, cx, |window, cx| {
-            window.click(("layer-eye", 1_u64), cx)
+            window.click(("layer-eye", layer), cx)
         });
-        assert_eq!(says(("layer-row", 1_u64), window, cx), "Remove (hidden)");
+        assert_eq!(
+            says(("layer-row", layer), window, cx),
+            "Layer 1 · 1 remove · 1 pixelate (hidden)"
+        );
         assert!(is_red(middle(&drawn(&browser, cx))));
-        assert_eq!(adjustments(&browser, cx).layers.len(), 2);
-        assert_eq!(menu("Edit", cx)[0], "Undo Hide Remove");
-        // Closed, the section says how many there are.
+        assert!(adjustments(&browser, cx).retouches().is_empty());
+        assert_eq!(retouch_ids(&browser, cx).len(), 2, "kept");
+        assert_eq!(menu("Edit", cx)[0], "Undo Hide Layer");
+        // Closed, the section says how many layers there are.
         act(window, cx, |window, cx| {
             window.click("edit-layers-header", cx)
         });
-        assert!(!shows(("layer-row", 1_u64), window, cx));
+        assert!(!shows(("layer-row", layer), window, cx));
         assert_eq!(
             says("edit-layers-summary", window, cx),
-            "2 layers · 1 hidden"
+            "1 layer · 1 hidden"
         );
         act(window, cx, |window, cx| {
             window.click("edit-layers-header", cx)
         });
         // Shown again, the square is gone again, from the fill kept.
         act(window, cx, |window, cx| {
-            window.click(("layer-eye", 1_u64), cx)
+            window.click(("layer-eye", layer), cx)
         });
         assert!(!has_red(&drawn(&browser, cx)));
         // The section stays as the tool closes.
         act(window, cx, |window, cx| window.press("q", cx));
         assert!(!shows("edit-retouch", window, cx));
-        assert!(shows(("layer-row", 1_u64), window, cx));
+        assert!(shows(("retouch-row", remove), window, cx));
     }
 
     #[gpui_kit::test]
-    fn a_layers_menu_renames_duplicates_changes_and_deletes_it(cx: &mut TestAppContext) {
+    fn a_new_layer_takes_the_next_retouches_and_a_click_makes_another_active(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 600, 400);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-blur", cx));
+        let first = active_layer(&browser, cx).unwrap();
+
+        // The button in the header makes Layer 2, empty, on top, active.
+        act(window, cx, |window, cx| window.click("edit-layers-new", cx));
+        let second = active_layer(&browser, cx).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(says(("layer-row", second), window, cx), "Layer 2 · Empty");
+        let top = bounds_of(("layer-row", second), window, cx);
+        assert!(top.top() < bounds_of(("layer-row", first), window, cx).top());
+        assert_eq!(menu("Edit", cx)[0], "Undo New Layer");
+        // The next retouch goes into it, and only its retouches are listed.
+        draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| {
+            window.click("retouch-pixelate", cx)
+        });
+        assert_eq!(
+            says(("layer-row", second), window, cx),
+            "Layer 2 · 1 pixelate"
+        );
+        let blur = retouch_ids(&browser, cx)[0];
+        assert!(!shows(("retouch-row", blur), window, cx));
+
+        // A click on the first makes it active, its retouches listed, and the next goes into it.
+        act(window, cx, |window, cx| {
+            window.click(("layer-row", first), cx)
+        });
+        assert_eq!(active_layer(&browser, cx), Some(first));
+        assert!(shows(("retouch-row", blur), window, cx));
+        draw_lasso(&round(photo, 0.75, 0.95), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-remove", cx));
+        assert_eq!(
+            says(("layer-row", first), window, cx),
+            "Layer 1 · 1 blur · 1 remove"
+        );
+        // Made while it's hidden, a retouch shows its layer again, in the same step.
+        act(window, cx, |window, cx| {
+            window.click(("layer-eye", first), cx)
+        });
+        draw_lasso(&round(photo, 0.6, 0.7), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-blur", cx));
+        assert_eq!(
+            says(("layer-row", first), window, cx),
+            "Layer 1 · 2 blurs · 1 remove"
+        );
+        assert_eq!(menu("Edit", cx)[0], "Undo Blur");
+    }
+
+    #[gpui_kit::test]
+    fn a_layers_menu_renames_duplicates_merges_and_deletes_it(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         grey_with_red(&dir.path().join("a.png"), 300, 200);
         let (window, browser) = open(dir.path(), cx);
@@ -11478,17 +11674,24 @@ mod tests {
         let photo = photo_on_screen(&browser, cx);
         draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
+        let first = active_layer(&browser, cx).unwrap();
+        act(window, cx, |window, cx| window.click("edit-layers-new", cx));
+        let second = active_layer(&browser, cx).unwrap();
+        draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| {
+            window.click("retouch-pixelate", cx)
+        });
 
         // Its menu renames it.
         act(window, cx, |window, cx| {
-            window.click(("layer-more", 1_u64), cx)
+            window.click(("layer-more", second), cx)
         });
         assert_eq!(
             popup(window, cx),
             [
                 "Rename…",
                 "Duplicate",
-                "Change to",
+                "Merge Down",
                 "Select Area",
                 "---",
                 "Move Up",
@@ -11505,43 +11708,46 @@ mod tests {
             window.input("Face", cx);
         });
         act(window, cx, |window, cx| window.press("enter", cx));
-        assert_eq!(says(("layer-row", 1_u64), window, cx), "Face");
+        assert_eq!(says(("layer-row", second), window, cx), "Face · 1 pixelate");
         assert_eq!(menu("Edit", cx)[0], "Undo Rename Layer");
         // The keyboard goes back to the photo once the dialog has gone.
         cx.executor().advance_clock(Duration::from_millis(300));
         settle(window, cx);
 
-        // Duplicated from its settings, the copy is just above it, picked.
+        // Duplicated, a copy just above it, active.
         act(window, cx, |window, cx| {
-            window.click(("layer-duplicate", 1_u64), cx)
+            window.click(("layer-more", second), cx)
         });
-        assert_eq!(says(("layer-row", 2_u64), window, cx), "Face copy");
-        assert_eq!(says("layer-card", window, cx), "Layer 2 · Blur");
-        assert_eq!(menu("Edit", cx)[0], "Undo Duplicate Blur");
-
-        // Given another effect, it keeps its area and its name.
-        act(window, cx, |window, cx| {
-            window.click(("layer-change", 2_u64), cx)
-        });
-        assert_eq!(popup(window, cx), ["Remove", "Blur", "Pixelate", "Adjust"]);
-        choose("Pixelate", window, cx);
-        assert_eq!(says("layer-card", window, cx), "Layer 2 · Pixelate");
-        assert_eq!(menu("Edit", cx)[0], "Undo Change to Pixelate");
-        let layers = adjustments(&browser, cx).layers;
+        choose("Duplicate", window, cx);
+        let copy = active_layer(&browser, cx).unwrap();
+        assert_eq!(layer_ids(&browser, cx), [first, second, copy]);
         assert_eq!(
-            layers[1].retouch.kind,
-            retouch::Kind::Pixelate { size: 20.0 }
+            says(("layer-row", copy), window, cx),
+            "Face copy · 1 pixelate"
         );
-        assert_eq!(layers[1].retouch.area, layers[0].retouch.area);
-        assert_eq!(says(("layer-row", 2_u64), window, cx), "Face copy");
+        assert_eq!(menu("Edit", cx)[0], "Undo Duplicate Layer");
 
-        // A right-click on its row opens its menu too.
+        // Merged down, its retouches go into the one under it, after its own.
         act(window, cx, |window, cx| {
-            window.right_click(("layer-row", 2_u64), cx)
+            window.click(("layer-more", copy), cx)
+        });
+        choose("Merge Down", window, cx);
+        assert_eq!(layer_ids(&browser, cx), [first, second]);
+        assert_eq!(
+            says(("layer-row", second), window, cx),
+            "Face · 2 pixelates"
+        );
+        assert_eq!(active_layer(&browser, cx), Some(second));
+        assert_eq!(menu("Edit", cx)[0], "Undo Merge Down");
+
+        // A right-click on its row opens its menu too; Delete takes its retouches with it.
+        act(window, cx, |window, cx| {
+            window.right_click(("layer-row", second), cx)
         });
         choose("Delete", window, cx);
-        assert!(!shows(("layer-row", 2_u64), window, cx));
-        assert_eq!(menu("Edit", cx)[0], "Undo Delete Pixelate");
+        assert!(!shows(("layer-row", second), window, cx));
+        assert_eq!(retouch_ids(&browser, cx).len(), 1);
+        assert_eq!(menu("Edit", cx)[0], "Undo Delete Layer");
 
         // Reset Layers deletes them all, as a step Undo takes back.
         act(window, cx, |window, cx| {
@@ -11552,46 +11758,71 @@ mod tests {
         act(window, cx, |window, cx| {
             window.dispatch_action(Box::new(Undo), cx)
         });
-        assert_eq!(adjustments(&browser, cx).layers.len(), 1);
-    }
-
-    /// The layer whose area is tinted over the photo open, by the number of its retouch.
-    fn tinted(browser: &Entity<Browser>, cx: &TestAppContext) -> Option<u64> {
-        cx.read(|cx| {
-            let viewer = browser.read(cx).viewer.as_ref().expect("an open photo");
-            viewer.read(cx).tinted()
-        })
-    }
-
-    /// The pin of the layer of the retouch numbered `id` over the photo open, what it says and
-    /// where it's drawn, if it's there.
-    fn layer_pin(
-        id: u64,
-        window: AnyWindowHandle,
-        cx: &mut TestAppContext,
-    ) -> Option<(String, Bounds<Pixels>)> {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.try_find(("viewer-pins", 0_usize))?;
-            let pin = window
-                .within(("viewer-pins", 0_usize))
-                .try_find(("layer-pin", id))?;
-            Some((pin.label().unwrap_or_default().to_owned(), pin.bounds()))
-        })
-        .expect("look for a pin")
-    }
-
-    /// The numbers of the retouches of the edit's layers, the first made first.
-    fn layer_ids(browser: &Entity<Browser>, cx: &TestAppContext) -> Vec<u64> {
-        adjustments(browser, cx)
-            .layers
-            .iter()
-            .map(|layer| layer.id())
-            .collect()
+        assert_eq!(layer_ids(&browser, cx), [first]);
     }
 
     #[gpui_kit::test]
-    fn pins_number_the_layers_and_a_press_on_one_picks_it(cx: &mut TestAppContext) {
+    fn a_retouchs_settings_change_duplicate_and_delete_it_its_layer_staying(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        grey_with_red(&dir.path().join("a.png"), 300, 200);
+        let (window, browser) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        let photo = photo_on_screen(&browser, cx);
+        draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| window.click("retouch-blur", cx));
+        let layer = active_layer(&browser, cx).unwrap();
+        let blur = retouch_ids(&browser, cx)[0];
+        assert_eq!(says("retouch-card", window, cx), "1 · Blur");
+
+        // Given another effect, it keeps its area.
+        act(window, cx, |window, cx| {
+            window.click(("card-change", blur), cx)
+        });
+        assert_eq!(popup(window, cx), ["Remove", "Blur", "Pixelate", "Adjust"]);
+        choose("Pixelate", window, cx);
+        assert_eq!(says("retouch-card", window, cx), "1 · Pixelate");
+        assert_eq!(menu("Edit", cx)[0], "Undo Change to Pixelate");
+        assert_eq!(
+            retouch_kind(0, &browser, cx),
+            retouch::Kind::Pixelate { size: 20.0 }
+        );
+
+        // Duplicated, its copy is just after it, picked.
+        act(window, cx, |window, cx| {
+            window.click(("card-duplicate", blur), cx)
+        });
+        let ids = retouch_ids(&browser, cx);
+        assert_eq!(ids.len(), 2);
+        let copy = ids[1];
+        assert_eq!(says("retouch-card", window, cx), "2 · Pixelate");
+        assert_eq!(menu("Edit", cx)[0], "Undo Duplicate Pixelate");
+        let retouches = adjustments(&browser, cx).layers[0].retouches.clone();
+        assert_eq!(retouches[1].area, retouches[0].area);
+
+        // Deleted, each is a step of its own, and the layer stays, empty once the last goes.
+        act(window, cx, |window, cx| {
+            window.click(("card-delete", copy), cx)
+        });
+        assert_eq!(menu("Edit", cx)[0], "Undo Delete Pixelate");
+        act(window, cx, |window, cx| {
+            window.click(("retouch-row", blur), cx)
+        });
+        act(window, cx, |window, cx| {
+            window.click(("card-delete", blur), cx)
+        });
+        assert_eq!(layer_ids(&browser, cx), [layer]);
+        assert_eq!(says(("layer-row", layer), window, cx), "Layer 1 · Empty");
+    }
+
+    #[gpui_kit::test]
+    fn pins_number_the_active_layers_retouches_and_a_press_on_one_picks_it(
+        cx: &mut TestAppContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         grey_with_red(&dir.path().join("a.png"), 600, 400);
         let (window, browser) = open(dir.path(), cx);
@@ -11607,6 +11838,10 @@ mod tests {
         act(window, cx, |window, cx| {
             window.click("retouch-pixelate", cx)
         });
+        let ids = retouch_ids(&browser, cx);
+        let [blur, pixelate] = ids[..] else {
+            panic!("two retouches: {ids:?}")
+        };
 
         // Each has a pin in the middle of its area, numbered as its row is, the first made 1.
         let near = |at: Point<Pixels>, x: f32, y: f32| {
@@ -11616,54 +11851,69 @@ mod tests {
             );
             (at.x - wanted.x).abs() < px(1.) && (at.y - wanted.y).abs() < px(1.)
         };
-        let (blur, at) = layer_pin(1, window, cx).expect("the Blur's pin");
-        assert_eq!(blur, "Layer 1 · Blur 40");
+        let (label, at) = retouch_pin(blur, window, cx).expect("the Blur's pin");
+        assert_eq!(label, "1 · Blur 40");
         assert!(near(at.center(), 0.5, 0.5), "{at:?} on {photo:?}");
-        let (pixelate, at) = layer_pin(2, window, cx).expect("the Pixelate's pin");
-        assert_eq!(pixelate, "Layer 2 · Pixelate 20");
+        let (label, at) = retouch_pin(pixelate, window, cx).expect("the Pixelate's pin");
+        assert_eq!(label, "2 · Pixelate 20");
         assert!(near(at.center(), 0.15, 0.15), "{at:?} on {photo:?}");
-        assert_eq!(says(("layer-number", 1_u64), window, cx), "1");
-        assert_eq!(says(("layer-number", 2_u64), window, cx), "2");
+        assert_eq!(says(("retouch-number", blur), window, cx), "1");
+        assert_eq!(says(("retouch-number", pixelate), window, cx), "2");
 
-        // A press on one picks its layer, beginning no selection.
+        // A press on one picks it, beginning no selection.
         act(window, cx, |window, cx| {
             window
                 .within(("viewer-pins", 0_usize))
-                .click(("layer-pin", 1_u64), cx)
+                .click(("retouch-pin", blur), cx)
         });
-        assert_eq!(says("layer-card", window, cx), "Layer 1 · Blur");
+        assert_eq!(says("retouch-card", window, cx), "1 · Blur");
         assert!(!has_selection(&browser, cx));
         // The pointer on one tints its area.
         act(window, cx, |window, cx| {
             window
                 .within(("viewer-pins", 0_usize))
-                .hover(("layer-pin", 2_u64), cx)
+                .hover(("retouch-pin", pixelate), cx)
         });
-        assert_eq!(tinted(&browser, cx), Some(2));
+        assert_eq!(tinted(&browser, cx), [pixelate]);
 
-        // A copy of a layer has its pin beside the other's, rather than over it, numbered as it
-        // is among them.
+        // A copy has its pin beside the other's, rather than over it, numbered as it is in the
+        // layer.
         act(window, cx, |window, cx| {
-            window.click(("layer-duplicate", 1_u64), cx)
+            window.click(("card-duplicate", blur), cx)
         });
-        let (_, first) = layer_pin(1, window, cx).unwrap();
-        let (copy, beside) = layer_pin(3, window, cx).expect("the copy's pin");
-        assert_eq!(copy, "Layer 2 · Blur 40");
+        let copy = retouch_ids(&browser, cx)[1];
+        let (_, first) = retouch_pin(blur, window, cx).unwrap();
+        let (label, beside) = retouch_pin(copy, window, cx).expect("the copy's pin");
+        assert_eq!(label, "2 · Blur 40");
         assert!((beside.top() - first.top()).abs() < px(0.6));
         assert!((beside.left() - first.left() - px(22.)).abs() < px(0.6));
-        assert_eq!(layer_pin(2, window, cx).unwrap().0, "Layer 3 · Pixelate 20");
+        assert_eq!(
+            retouch_pin(pixelate, window, cx).unwrap().0,
+            "3 · Pixelate 20"
+        );
+
+        // Another layer active, its retouches alone have pins: a new one, none.
+        act(window, cx, |window, cx| window.click("edit-layers-new", cx));
+        assert_eq!(retouch_pin(blur, window, cx), None);
+        let layer = layer_ids(&browser, cx)[0];
+        act(window, cx, |window, cx| {
+            window.click(("layer-row", layer), cx)
+        });
+        assert!(retouch_pin(blur, window, cx).is_some());
 
         // With Heal open, whose clicks would land on them, or no tool, there are none.
         act(window, cx, |window, cx| window.press("j", cx));
         assert!(shows("edit-retouch", window, cx));
-        assert_eq!(layer_pin(1, window, cx), None);
+        assert_eq!(retouch_pin(blur, window, cx), None);
         act(window, cx, |window, cx| window.press("j", cx));
         assert!(!shows("edit-retouch", window, cx));
-        assert_eq!(layer_pin(1, window, cx), None);
+        assert_eq!(retouch_pin(blur, window, cx), None);
     }
 
     #[gpui_kit::test]
-    fn the_pointer_on_a_layers_row_tints_its_area_with_a_tool_open_or_not(cx: &mut TestAppContext) {
+    fn the_pointer_on_a_row_tints_its_area_or_its_layers_with_a_tool_open_or_not(
+        cx: &mut TestAppContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         grey_with_red(&dir.path().join("a.png"), 300, 200);
         let (window, browser) = open(dir.path(), cx);
@@ -11674,28 +11924,42 @@ mod tests {
         let photo = photo_on_screen(&browser, cx);
         draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
-        // Picked, it's outlined rather than tinted, so what it does shows.
-        assert_eq!(tinted(&browser, cx), None);
+        draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
+        act(window, cx, |window, cx| {
+            window.click("retouch-pixelate", cx)
+        });
+        let ids = retouch_ids(&browser, cx);
+        let [blur, pixelate] = ids[..] else {
+            panic!("two retouches: {ids:?}")
+        };
+        let layer = layer_ids(&browser, cx)[0];
+        // Picked, the Pixelate is outlined rather than tinted, so what it does shows.
+        assert!(tinted(&browser, cx).is_empty());
 
         act(window, cx, |window, cx| {
-            window.hover(("layer-row", 1_u64), cx)
+            window.hover(("retouch-row", blur), cx)
         });
-        assert_eq!(tinted(&browser, cx), Some(1));
+        assert_eq!(tinted(&browser, cx), [blur]);
+        // A layer's row tints all its retouches' areas.
+        act(window, cx, |window, cx| {
+            window.hover(("layer-row", layer), cx)
+        });
+        assert_eq!(tinted(&browser, cx), [blur, pixelate]);
         act(window, cx, |window, cx| window.hover("edit-subject", cx));
-        assert_eq!(tinted(&browser, cx), None);
+        assert!(tinted(&browser, cx).is_empty());
         // With the tool closed too, but not while the crop is chosen.
         act(window, cx, |window, cx| window.press("q", cx));
         act(window, cx, |window, cx| {
-            window.hover(("layer-row", 1_u64), cx)
+            window.hover(("layer-row", layer), cx)
         });
-        assert_eq!(tinted(&browser, cx), Some(1));
+        assert_eq!(tinted(&browser, cx), [blur, pixelate]);
         act(window, cx, |window, cx| window.press("c", cx));
         assert!(shows("edit-crop", window, cx));
-        assert_eq!(tinted(&browser, cx), None);
+        assert!(tinted(&browser, cx).is_empty());
     }
 
     #[gpui_kit::test]
-    fn add_to_and_take_from_reshape_the_layer_picked(cx: &mut TestAppContext) {
+    fn add_to_and_take_from_reshape_the_retouch_picked(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         grey_with_red(&dir.path().join("a.png"), 600, 400);
         let (window, browser) = open(dir.path(), cx);
@@ -11706,22 +11970,25 @@ mod tests {
         let photo = photo_on_screen(&browser, cx);
         draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
+        let blur = retouch_ids(&browser, cx)[0];
+        let shapes = |cx: &TestAppContext| {
+            adjustments(&browser, cx).layers[0].retouches[0]
+                .area
+                .shapes
+                .clone()
+        };
 
         // With the Blur picked, the bar offers to add a selection to it, or take it away.
         draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
         assert_eq!(says("retouch-add-to", window, cx), "Add to 1");
         assert_eq!(says("retouch-take-from", window, cx), "Take from 1");
         act(window, cx, |window, cx| window.hover("retouch-add-to", cx));
-        assert_eq!(tinted(&browser, cx), Some(1), "the layer's area shows");
+        assert_eq!(tinted(&browser, cx), [blur], "the retouch's area shows");
         act(window, cx, |window, cx| window.click("retouch-add-to", cx));
         assert!(!has_selection(&browser, cx));
-        let shapes = adjustments(&browser, cx).layers[0]
-            .retouch
-            .area
-            .shapes
-            .clone();
-        assert_eq!(shapes.len(), 2);
-        assert!(shapes.iter().all(|(op, _)| *op == retouch::Op::Add));
+        let added = shapes(cx);
+        assert_eq!(added.len(), 2);
+        assert!(added.iter().all(|(op, _)| *op == retouch::Op::Add));
         assert_eq!(menu("Edit", cx)[0], "Undo Add to Blur");
 
         // Part of it taken away, as a step Undo takes back.
@@ -11729,62 +11996,76 @@ mod tests {
         act(window, cx, |window, cx| {
             window.click("retouch-take-from", cx)
         });
-        let shapes = adjustments(&browser, cx).layers[0]
-            .retouch
-            .area
-            .shapes
-            .clone();
-        assert_eq!(shapes.len(), 3);
-        assert_eq!(shapes[2].0, retouch::Op::Subtract);
+        let taken = shapes(cx);
+        assert_eq!(taken.len(), 3);
+        assert_eq!(taken[2].0, retouch::Op::Subtract);
         assert_eq!(menu("Edit", cx)[0], "Undo Take from Blur");
         act(window, cx, |window, cx| {
             window.dispatch_action(Box::new(Undo), cx)
         });
-        let shapes = &adjustments(&browser, cx).layers[0].retouch.area.shapes;
-        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes(cx).len(), 2);
 
-        // With no layer picked, the bar offers neither.
+        // With none picked, the bar offers neither.
         act(window, cx, |window, cx| {
-            window.click(("layer-row", 1_u64), cx)
+            window.click(("retouch-row", blur), cx)
         });
-        assert!(!shows("layer-card", window, cx));
+        assert!(!shows("retouch-card", window, cx));
         draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
         assert!(shows("retouch-bar", window, cx));
         assert!(!shows("retouch-add-to", window, cx));
     }
 
     #[gpui_kit::test]
-    fn select_area_makes_a_layers_area_the_selection(cx: &mut TestAppContext) {
+    fn select_area_makes_a_layers_or_a_retouchs_area_the_selection(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         grey_with_red(&dir.path().join("a.png"), 300, 200);
         let (window, browser) = open(dir.path(), cx);
         act(window, cx, |window, cx| {
             window.double_click(("tile", 0_usize), cx)
         });
-        // A stroke of the brush, blurred, then the brush closed.
+        // A stroke of the brush, blurred, and a lasso, pixelated, then the tool closed.
         act(window, cx, |window, cx| window.press("b", cx));
         let photo = photo_on_screen(&browser, cx);
         draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
-        act(window, cx, |window, cx| window.press("b", cx));
-        assert!(!shows("edit-retouch", window, cx));
-
-        // Its menu's Select Area makes its area the selection, the Lasso open for it.
+        act(window, cx, |window, cx| window.press("q", cx));
+        draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| {
-            window.click(("layer-more", 1_u64), cx)
+            window.click("retouch-pixelate", cx)
+        });
+        act(window, cx, |window, cx| window.press("q", cx));
+        assert!(!shows("edit-retouch", window, cx));
+        let layer = layer_ids(&browser, cx)[0];
+        let retouches = adjustments(&browser, cx).layers[0].retouches.clone();
+
+        // The layer's menu's Select Area makes both areas the selection, the Lasso open for it.
+        act(window, cx, |window, cx| {
+            window.click(("layer-more", layer), cx)
         });
         choose("Select Area", window, cx);
         assert_eq!(menu("Tools", cx)[1], "✓ Lasso");
-        let area = adjustments(&browser, cx).layers[0].retouch.area.clone();
-        assert_eq!(selected_shapes(&browser, cx), area.shapes);
+        let selected = selected_shapes(&browser, cx);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].1, retouches[0].area.shapes[0].1);
+        assert_eq!(selected[1].1, retouches[1].area.shapes[0].1);
         assert!(shows("retouch-bar", window, cx));
-        // Pixelated, it's a layer of its own over the same area.
+
+        // A retouch's own, from its settings, selects its area alone.
+        act(window, cx, |window, cx| {
+            window.click(("retouch-row", retouches[0].id), cx)
+        });
+        act(window, cx, |window, cx| {
+            window.click(("card-select", retouches[0].id), cx)
+        });
+        assert_eq!(selected_shapes(&browser, cx), retouches[0].area.shapes);
+        // Pixelated, it's a retouch of its own over the same area, in the same layer.
         act(window, cx, |window, cx| {
             window.click("retouch-pixelate", cx)
         });
         let layers = adjustments(&browser, cx).layers;
-        assert_eq!(layers.len(), 2);
-        assert_eq!(layers[1].retouch.area.shapes, area.shapes);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].retouches.len(), 3);
+        assert_eq!(layers[0].retouches[2].area.shapes, retouches[0].area.shapes);
     }
 
     #[gpui_kit::test]
@@ -11799,42 +12080,48 @@ mod tests {
         let photo = photo_on_screen(&browser, cx);
         draw_lasso(&round(photo, 0.3, 0.7), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
+        act(window, cx, |window, cx| window.click("edit-layers-new", cx));
         draw_lasso(&round(photo, 0.05, 0.2), Modifiers::default(), window, cx);
         act(window, cx, |window, cx| {
             window.click("retouch-pixelate", cx)
         });
-        assert_eq!(layer_ids(&browser, cx), [1, 2]);
+        let layers = layer_ids(&browser, cx);
+        let [first, second] = layers[..] else {
+            panic!("two layers: {layers:?}")
+        };
+        let ids = retouch_ids(&browser, cx);
+        let [blur, pixelate] = ids[..] else {
+            panic!("two retouches: {ids:?}")
+        };
 
-        // The top one's menu moves it down, a step of its own, and its number with it.
+        // The top one's menu moves it down, a step of its own: its retouches are made first.
         act(window, cx, |window, cx| {
-            window.click(("layer-more", 2_u64), cx)
+            window.click(("layer-more", second), cx)
         });
         choose("Move Down", window, cx);
-        assert_eq!(layer_ids(&browser, cx), [2, 1]);
-        assert_eq!(menu("Edit", cx)[0], "Undo Move Pixelate");
-        let blur = bounds_of(("layer-row", 1_u64), window, cx);
-        let pixelate = bounds_of(("layer-row", 2_u64), window, cx);
-        assert!(blur.top() < pixelate.top(), "the Blur is on top now");
-        assert_eq!(says(("layer-number", 2_u64), window, cx), "1");
-        assert_eq!(layer_pin(2, window, cx).unwrap().0, "Layer 1 · Pixelate 20");
+        assert_eq!(layer_ids(&browser, cx), [second, first]);
+        assert_eq!(retouch_ids(&browser, cx), [pixelate, blur]);
+        assert_eq!(menu("Edit", cx)[0], "Undo Move Layer");
+        let on_top = bounds_of(("layer-row", first), window, cx);
+        assert!(on_top.top() < bounds_of(("layer-row", second), window, cx).top());
         // At the bottom, it goes no further down.
         act(window, cx, |window, cx| {
-            window.right_click(("layer-row", 2_u64), cx)
+            window.right_click(("layer-row", second), cx)
         });
         choose("Move Down", window, cx);
-        assert_eq!(layer_ids(&browser, cx), [2, 1]);
+        assert_eq!(layer_ids(&browser, cx), [second, first]);
         act(window, cx, |window, cx| window.press("escape", cx));
 
-        // Dragged onto the Blur's row, it takes its place on top again.
+        // Dragged onto the other's row, it takes its place on top again.
         act(window, cx, |window, cx| {
-            window.drag_to(("layer-row", 2_u64), ("layer-row", 1_u64), cx)
+            window.drag_to(("layer-row", second), ("layer-row", first), cx)
         });
-        assert_eq!(layer_ids(&browser, cx), [1, 2]);
-        assert_eq!(menu("Edit", cx)[0], "Undo Move Pixelate");
+        assert_eq!(layer_ids(&browser, cx), [first, second]);
+        assert_eq!(menu("Edit", cx)[0], "Undo Move Layer");
         act(window, cx, |window, cx| {
             window.dispatch_action(Box::new(Undo), cx)
         });
-        assert_eq!(layer_ids(&browser, cx), [2, 1]);
+        assert_eq!(layer_ids(&browser, cx), [second, first]);
     }
 
     #[gpui_kit::test]
@@ -11851,7 +12138,7 @@ mod tests {
         act(window, cx, |window, cx| window.click("retouch-blur", cx));
 
         // The Layers section shows the Blur, picked, with its Amount.
-        assert_eq!(says(("layer-row", 1_u64), window, cx), "Blur 40");
+        assert_eq!(says(("retouch-row", 1_u64), window, cx), "Blur 40");
         assert_eq!(says(("retouch-slider", 1_usize), window, cx), "Amount 40");
         assert_eq!(menu("Edit", cx)[0], "Undo Blur");
 
@@ -11860,7 +12147,7 @@ mod tests {
             window.dispatch_action(Box::new(Undo), cx)
         });
         assert!(adjustments(&browser, cx).retouches().is_empty());
-        assert!(!shows(("layer-row", 1_u64), window, cx));
+        assert!(!shows(("retouch-row", 1_u64), window, cx));
         assert_eq!(menu("Edit", cx)[1], "Redo Blur");
         act(window, cx, |window, cx| {
             window.dispatch_action(Box::new(Redo), cx)
@@ -11879,7 +12166,7 @@ mod tests {
         // Deleted from its settings in the Layers section, it's a step of its own.
         act(window, cx, |window, cx| window.press("q", cx));
         act(window, cx, |window, cx| {
-            window.click(("layer-delete", 1_u64), cx)
+            window.click(("card-delete", 1_u64), cx)
         });
         assert!(adjustments(&browser, cx).retouches().is_empty());
         assert_eq!(menu("Edit", cx)[0], "Undo Delete Blur");
