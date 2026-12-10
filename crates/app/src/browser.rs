@@ -4484,6 +4484,11 @@ mod tests {
         assert_eq!(says("viewer-format", window, cx), "PNG");
         assert_eq!(label("viewer-place", window, cx), "1 / 3 shots");
         assert_eq!(focus(&browser, cx), Some(1));
+        // Up and Down go on from there at once.
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.jpg");
+        act(window, cx, |window, cx| window.press("up", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
         // The keyboard is the viewer's: a shot of one photo has no other format to pick.
         act(window, cx, |window, cx| window.press("right", cx));
         assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
