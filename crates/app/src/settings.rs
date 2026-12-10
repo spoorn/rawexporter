@@ -597,6 +597,8 @@ const MOVE_BY_FORMAT: &str = "move_by_format";
 const DESTINATIONS: &str = "destinations";
 const FILL_WITH: &str = "fill_with";
 const SELECTING: &str = "selecting";
+/// How the viewer steps, one choice of three kept as two settings, which go together.
+const STEPPING: [&str; 2] = ["side_by_side", "step_by_shot"];
 
 /// The settings file, which every window of the app open shares: each writes what it changed
 /// since it last read or wrote the file, over what the file holds, which the others may have
@@ -720,7 +722,9 @@ fn write_settings(path: &Path, text: &str) -> Result<()> {
 /// since: each setting the window changed takes its value, and every other keeps the file's,
 /// settings this version doesn't know or can't read among them, or where the file has none, takes
 /// the window's. My looks go by their ids, Move by Format's folders by format, what each tool fills
-/// with and does to the selection by tool, and the id the last look was given is the larger.
+/// with and does to the selection by tool, and the id the last look was given is the larger. How
+/// the viewer steps is one choice, though two settings: a window that changed either writes both,
+/// so its choice isn't half another window's.
 fn merged(
     mut saved: Map<String, Value>,
     base: &Settings,
@@ -751,6 +755,12 @@ fn merged(
     let selecting = by_tool(SELECTING, &mut saved, &mut base);
     mine.remove(FILL_WITH);
     mine.remove(SELECTING);
+    if STEPPING.iter().any(|key| base.get(*key) != mine.get(*key)) {
+        // Taken as changed, both are written.
+        for key in STEPPING {
+            base.remove(key);
+        }
+    }
     let mut written = keys_merged(saved, &base, mine);
     written.insert(MY_LOOKS.to_owned(), looks);
     written.insert(LAST_LOOK_ID.to_owned(), Value::from(last_look_id));
@@ -1155,6 +1165,33 @@ mod tests {
         assert_eq!(merged.theme, ThemeChoice::Dark);
         assert_eq!(merged.last_folder, Some(PathBuf::from(r"D:\Photos")));
         assert_eq!(merged.thumbnail_size, 224);
+    }
+
+    #[test]
+    fn how_the_viewer_steps_is_written_whole() {
+        // Another window went side by side since.
+        let saved = Settings {
+            side_by_side: true,
+            ..Settings::default()
+        };
+        // This one went to stepping by shot alone: side by side off, as it read it.
+        let mine = Settings {
+            step_by_shot: true,
+            ..Settings::default()
+        };
+
+        let merged = merge(&saved, &Settings::default(), &mine);
+
+        assert!(!merged.side_by_side, "the choice made last, whole");
+        assert!(merged.step_by_shot);
+        // A window that changed neither leaves the other's as it is.
+        let theme = Settings {
+            theme: ThemeChoice::Dark,
+            ..Settings::default()
+        };
+        let merged = merge(&saved, &Settings::default(), &theme);
+        assert!(merged.side_by_side);
+        assert_eq!(merged.theme, ThemeChoice::Dark);
     }
 
     #[test]

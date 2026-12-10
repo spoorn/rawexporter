@@ -46,8 +46,8 @@ shows the photo alone on black, filling the screen, until F11 or Esc.
 The viewer's toolbar shows how it steps, as three buttons in one, the one on in
 the app's accent color: Photo steps through every photo, Shot from one name to
 the next with the photo alone, and Side by side shows the photos of a name
-together. Each is a click from the others, and the viewer stays the way it was
-left for the photos opened later. In a narrow window the buttons show their
+together. Each is a click from the others, or Tab and Enter, and the viewer
+stays the way it was left for the photos opened later. In a narrow window the buttons show their
 icons alone.
 
 S, or Formats Side by Side in the View menu, shows the photo with the folder's

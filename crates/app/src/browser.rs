@@ -4299,6 +4299,56 @@ mod tests {
         .expect("read the window")
     }
 
+    /// Presses Tab until the element `id` has the keyboard.
+    fn tab_to(id: &'static str, window: AnyWindowHandle, cx: &mut TestAppContext) {
+        for _ in 0..30 {
+            act(window, cx, |window, cx| window.press("tab", cx));
+            let there = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.find(id).focused() == Some(true)
+                })
+                .expect("read the window");
+            if there {
+                return;
+            }
+        }
+        panic!("Tab never reached {id}");
+    }
+
+    /// The pictures the viewer's frames drew since this was last asked.
+    fn take_drawn(browser: &Entity<Browser>, cx: &mut TestAppContext) -> Vec<gpui_kit::ImageId> {
+        cx.update(|cx| {
+            let viewer = browser.read(cx).viewer.clone().expect("an open photo");
+            viewer.update(cx, |viewer, _| viewer.take_drawn())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_ways_of_stepping_switch_from_the_keyboard_too(cx: &mut TestAppContext) {
+        let dir = three_shots();
+        // Entries: DSC00001.jpg, DSC00001.png, DSC00002.png, DSC00003.jpg, DSC00003.png.
+        let (window, _) = open(dir.path(), cx);
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+
+        // Enter on Shot steps by shot, and the keyboard goes back to the photo.
+        tab_to("viewer-step-by-shot", window, cx);
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert!(pressed("viewer-step-by-shot", window, cx));
+        assert!(cx.read(|cx| AppSettings::get(cx).step_by_shot));
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
+
+        // Space on Side by side shows the shots side by side.
+        tab_to("viewer-side-by-side", window, cx);
+        act(window, cx, |window, cx| window.press("space", cx));
+        assert!(pressed("viewer-side-by-side", window, cx));
+        act(window, cx, |window, cx| window.press("left", cx));
+        assert_eq!(cell_names(window, cx), ["DSC00001.jpg", "DSC00001.png"]);
+    }
+
     /// A folder of three shots of small JPEGs and PNGs: two of both formats, and between them one
     /// of a PNG alone.
     fn three_shots() -> TempDir {
@@ -4517,6 +4567,64 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_name_on_the_photo_is_the_one_of_the_picture_on_screen(cx: &mut TestAppContext) {
+        let dir = three_shots();
+        let (window, browser) = open(dir.path(), cx);
+        // Entries: DSC00001.jpg, DSC00001.png, ... Photo by photo, from the JPEG.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+
+        // A step to the PNG, not made ahead, leaves the JPEG on screen meanwhile: stepping by
+        // shot from then, the name on it is the JPEG's, until the PNG's picture shows.
+        cx.update(|cx| {
+            let viewer = browser.read(cx).viewer.clone().expect("an open photo");
+            viewer.update(cx, |viewer, _| viewer.forget_made_ahead());
+        });
+        press_now("right", window, cx);
+        press_now("shift-s", window, cx);
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.png");
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.jpg");
+        settle(window, cx);
+        assert_eq!(says("viewer-shot-name", window, cx), "DSC00001.png");
+    }
+
+    #[gpui_kit::test]
+    fn below_half_a_format_switched_to_waits_for_its_copy_at_the_zoom(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        jpeg(&dir.path().join("wide.jpg"), 3000, 1950);
+        png(&dir.path().join("wide.png"), 3000, 1950);
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        let (window, browser) = open_window_sized(dir.path(), None, size(px(500.), px(350.)), cx);
+        // Entries: wide.jpg, wide.png. The JPEG is opened, alone, and zoomed in to a third, under
+        // half its size, where it's drawn from its full picture shrunk to the zoom once the zoom
+        // keeps still.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 0_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("ctrl-=", cx));
+        assert_eq!(label("viewer-zoom", window, cx), "33%");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        settle(window, cx);
+        let made_ahead = neighbors(&browser, cx)
+            .into_iter()
+            .find(|(name, _)| name == "wide.png")
+            .and_then(|(_, picture)| picture)
+            .expect("the PNG made ahead to fit");
+        take_drawn(&browser, cx);
+
+        // Switched to, the PNG is drawn there once its full picture is shrunk to the zoom: the
+        // JPEG stays on screen until then, never the PNG's picture made ahead, drawn larger.
+        act(window, cx, |window, cx| window.press("down", cx));
+        assert_eq!(label("viewer-name", window, cx), "wide.png");
+        assert_eq!(label("viewer-zoom", window, cx), "33%");
+        let drawn = take_drawn(&browser, cx);
+        assert!(!drawn.contains(&made_ahead.id));
+        assert_eq!(drawn.last(), Some(&viewer_picture(&browser, cx).id));
+    }
+
+    #[gpui_kit::test]
     fn a_format_switched_to_shows_at_once_and_zoomed_in_where_the_last_one_was(
         cx: &mut TestAppContext,
     ) {
@@ -4565,6 +4673,24 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(200));
         act(window, cx, |window, cx| window.press("up", cx));
         assert_eq!(label("viewer-zoom", window, cx), "100%");
+        assert_eq!(shown(&browser, cx)[0].1, Some(1800));
+
+        // Switched to the JPEG, not made ahead this time, and back before its size is read, the
+        // PNG comes back at 100% where it was, not fitted.
+        let before = bounds_in_cell(&browser, &path("large.png"), cx);
+        cx.update(|cx| {
+            let viewer = browser.read(cx).viewer.clone().expect("an open photo");
+            viewer.update(cx, |viewer, _| viewer.forget_made_ahead());
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        press_now("down", window, cx);
+        press_now("up", window, cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        settle(window, cx);
+        assert_eq!(label("viewer-name", window, cx), "large.png");
+        assert_eq!(label("viewer-zoom", window, cx), "100%");
+        let after = bounds_in_cell(&browser, &path("large.png"), cx);
+        assert!(close_to((before.0, before.1), (after.0, after.1)));
         assert_eq!(shown(&browser, cx)[0].1, Some(1800));
     }
 
@@ -7663,6 +7789,38 @@ mod tests {
         assert_eq!(label("viewer-name", window, cx), "b.png");
         assert_eq!(label("viewer-place", window, cx), "2 / 3");
         assert!(bin.recycled().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_format_back_with_the_one_steps_open_still_in_its_shot_isnt_said_missing(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = three_shots();
+        let bin = TestBin::new();
+        init(cx);
+        cx.update(|cx| AppSettings::update(cx, |settings| settings.step_by_shot = true));
+        let window_size = size(px(1000.), px(700.));
+        let (window, _) = open_window_with(dir.path(), None, bin.clone(), window_size, cx);
+        // Entries: DSC00001.jpg, DSC00001.png, ... The first PNG is opened, and the JPEG of its
+        // shot deleted alone, the PNG unticked.
+        act(window, cx, |window, cx| {
+            window.double_click(("tile", 1_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("delete", cx));
+        act(window, cx, |window, cx| {
+            window.click(("delete-file", 1_usize), cx)
+        });
+        act(window, cx, |window, cx| window.press("enter", cx));
+        assert_eq!(bin.recycled(), ["DSC00001.jpg"]);
+        assert_eq!(says("viewer-format", window, cx), "PNG");
+
+        // Undone, the JPEG back shows, steps still opening PNGs: the shot has one, so the
+        // toolbar doesn't say it hasn't.
+        act(window, cx, |window, cx| window.press("ctrl-z", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00001.jpg");
+        assert_eq!(says("viewer-format", window, cx), "JPG");
+        act(window, cx, |window, cx| window.press("right", cx));
+        assert_eq!(label("viewer-name", window, cx), "DSC00002.png");
     }
 
     #[gpui_kit::test]

@@ -83,9 +83,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{
-    Button, ButtonCustomVariant, ButtonVariants as _, Toggle, ToggleGroup, ToggleVariants as _,
-};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::tooltip::Tooltip;
@@ -814,8 +812,6 @@ struct Stale {
     pictures: Vec<PlacedPicture>,
     /// The names in the cells' corners, side by side.
     names: Vec<(Cell, SharedString)>,
-    /// The name in the pane's corner, stepping by shot alone.
-    tag: Option<SharedString>,
 }
 
 /// A photo shown, or one next to those shown with what's been made of it ahead of a step there or
@@ -993,6 +989,9 @@ pub struct Viewer {
     /// Every load started, with the photo it was for, for a test.
     #[cfg(test)]
     started: Vec<(PathBuf, Wanted)>,
+    /// Every picture each frame drew, for a test of what showed on the way.
+    #[cfg(test)]
+    drawn_log: Vec<ImageId>,
 }
 
 impl EventEmitter<ViewerEvent> for Viewer {}
@@ -1033,6 +1032,8 @@ impl Viewer {
             editing: None,
             #[cfg(test)]
             started: Vec::new(),
+            #[cfg(test)]
+            drawn_log: Vec::new(),
         };
         viewer.sync_shown();
         viewer.start_loading_notice(cx);
@@ -1453,9 +1454,11 @@ impl Viewer {
         if self.editing.is_some() {
             return;
         }
-        let zoomed = !self.is_fitted();
         let on_screen = self.on_screen();
         if self.state.open_format(path) {
+            // Zoomed in, or switched again before the last one's size was read, it's drawn
+            // where the photo was, once it has a picture as sharp as that needs.
+            let zoomed = self.state.keeps_view();
             self.moved_on(on_screen, zoomed, cx);
         }
     }
@@ -1561,13 +1564,13 @@ impl Viewer {
         }
     }
 
-    /// Whether a photo shown has a picture as sharp as the zoom needs: nothing else to make, or
-    /// only a copy of its full picture shrunk to the zoom.
+    /// Whether a photo shown has the picture its zoom needs: nothing more is wanted of it, or
+    /// what's wanted was made and came out no better, as a copy that couldn't be shrunk. Its full
+    /// picture alone isn't it while a copy at the zoom is wanted: below 50% `pictures::best`
+    /// draws the fitted picture until the copy is made, as the full one would shimmer.
     fn sharp(&self, photo: &Photo) -> bool {
-        matches!(
-            pictures::wanted(&self.state, &photo.path, photo.have()),
-            None | Some(Wanted::Scaled(_))
-        )
+        pictures::wanted(&self.state, &photo.path, photo.have())
+            .is_none_or(|wanted| photo.loaded == Some(wanted))
     }
 
     /// After photos joined those shown: "Loading…" shows in their cells if they take a while.
@@ -1606,6 +1609,12 @@ impl Viewer {
     #[cfg(test)]
     pub fn forget_made_ahead(&mut self) {
         self.neighbors.clear();
+    }
+
+    /// The pictures the frames drew since this was last asked, each frame's in turn, for a test.
+    #[cfg(test)]
+    pub fn take_drawn(&mut self) -> Vec<ImageId> {
+        mem::take(&mut self.drawn_log)
     }
 
     /// Lets go of what was made for photos no longer next to those shown.
@@ -4112,7 +4121,6 @@ impl Viewer {
         (!pictures.is_empty()).then(|| Stale {
             pictures,
             names: self.names(),
-            tag: self.shot_tag(),
         })
     }
 
@@ -4864,6 +4872,9 @@ impl Viewer {
     /// Notes the pictures this frame draws, and where, and gives back those the last frame drew
     /// that it doesn't: their copies on the GPU can go.
     fn swap_drawn(&mut self, now: &[PlacedPicture]) -> Vec<Arc<RenderImage>> {
+        #[cfg(test)]
+        self.drawn_log
+            .extend(now.iter().map(|placed| placed.image.id));
         self.last_drawing = now.to_vec();
         let now: Vec<Arc<RenderImage>> = now.iter().map(|picture| picture.image.clone()).collect();
         let before = mem::replace(&mut self.drawn, now);
@@ -5301,47 +5312,45 @@ impl Viewer {
     }
 
     /// How the viewer steps, as three buttons in one: photo by photo, by shot with the photo
-    /// alone, or side by side, the one on in the accent; with `narrow`, their icons alone. A
-    /// click on the one on changes nothing. Waits while editing, which doesn't step.
+    /// alone, or side by side, the one on filled with the accent; with `narrow`, their icons
+    /// alone. Each button has its click, which Enter and Space make too, as a group's own click
+    /// handler doesn't hear them; one on the way that's on changes nothing, but gives the keyboard
+    /// back to the photo. Waits while editing, which doesn't step, the way on faintly filled.
     fn render_stepping(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let on = self.state.stepping();
         let editing = self.editing.is_some();
-        let toggles = STEPPINGS.map(|(stepping, id, icon, label, command)| {
+        let buttons = STEPPINGS.map(|(stepping, id, icon, label, command)| {
             let checked = stepping == on;
-            Toggle::new(id)
+            Button::new(id)
                 .icon(icon)
-                .when(!narrow, |toggle| toggle.label(label))
-                .checked(checked)
+                .when(!narrow, |button| button.label(label))
+                .outline()
+                .small()
+                .selected(checked)
+                .disabled(editing)
                 .tooltip(commands::tooltip(command))
-                .gap_1()
-                .px_2()
-                .border_color(theme.input)
-                .when(checked && !editing, |toggle| {
-                    toggle
-                        .bg(theme.primary)
-                        .text_color(theme.primary_foreground)
+                .when(checked, |button| {
+                    if editing {
+                        button.bg(theme.primary.opacity(0.2))
+                    } else {
+                        button
+                            .bg(theme.primary)
+                            .border_color(theme.primary)
+                            .text_color(theme.primary_foreground)
+                    }
                 })
+                .on_click(cx.listener(move |viewer, _: &ClickEvent, window, cx| {
+                    viewer.set_stepping_from_toolbar(stepping, window, cx);
+                }))
         });
-        ToggleGroup::new("viewer-stepping")
-            .segmented()
-            .single()
-            .outline()
-            .small()
-            .disabled(editing)
-            .children(toggles)
-            .on_click(cx.listener(|viewer, checks: &Vec<bool>, window, cx| {
-                // A click on the one on clears every check: it stays on.
-                if let Some(at) = checks.iter().position(|checked| *checked) {
-                    viewer.set_stepping_from_toolbar(STEPPINGS[at].0, window, cx);
-                }
-            }))
+        ButtonGroup::new("viewer-stepping").children(buttons)
     }
 
     /// Stepping by shot alone, the format shown, named by its extension, with a menu of the
-    /// shot's photos to show in its place, the one shown checked; where the shot has none in the
-    /// format steps open, that it hasn't, as `no HIF`. Greyed out for a shot of one photo, and
-    /// while editing. A test reads it as `ARW, no HIF`.
+    /// shot's photos to show in its place, the one shown checked; where the shot has no photo in
+    /// the format steps open, that it hasn't, as `no HIF`. Greyed out for a shot of one photo,
+    /// and while editing. A test reads it as `ARW, no HIF`.
     fn render_format(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.state.stepping() != Stepping::Shot || self.state.position().is_none() {
             return None;
@@ -5354,10 +5363,16 @@ impl Viewer {
             .into_iter()
             .map(Path::to_path_buf)
             .collect();
+        // The shot has no photo in the format kept, not merely another one open, as after an
+        // undo opens the photo that came back.
         let missing = self
             .state
             .kept_format()
-            .filter(|kept| ImageFormat::from_path(&open) != Some(kept.format))
+            .filter(|kept| {
+                !formats
+                    .iter()
+                    .any(|photo| ImageFormat::from_path(photo) == Some(kept.format))
+            })
             .map(|kept| kept.extension.clone());
         let name = open
             .file_stem()
@@ -5649,8 +5664,13 @@ impl Viewer {
     /// picture until the next one's shows. A test reads it as its label.
     fn render_shot_name(&self) -> Option<AnyElement> {
         let now = self.shot_tag()?;
-        let name = match self.stale.as_ref().and_then(|stale| stale.tag.clone()) {
-            Some(last) => last,
+        // What's on screen is the last photos' picture: its photo's name, whichever way the
+        // viewer stepped then, and none over cells side by side, which have theirs.
+        let name = match &self.stale {
+            Some(stale) => match stale.pictures.as_slice() {
+                [alone] if stale.names.is_empty() => SharedString::from(file_name(&alone.photo)),
+                _ => return None,
+            },
             None => now,
         };
         let tag = name_chip(name.clone())

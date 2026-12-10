@@ -121,6 +121,17 @@ struct KeptView {
     pan: (f64, f64),
 }
 
+/// Where a run of format switches draws each format: the view the first of them kept, with the
+/// zoom and pan the last one gave, which tell whether the user zoomed or panned since. Each
+/// switch draws in that view's rectangle, not the last format's, which for formats of other
+/// shapes would come out smaller at every round trip.
+#[derive(Debug, Clone, Copy)]
+struct Compared {
+    view: KeptView,
+    zoom: Zoom,
+    pan: (f64, f64),
+}
+
 /// The whole picture's rectangle in its cell, before clipping to the cell.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageBounds {
@@ -205,6 +216,8 @@ pub struct ViewerState {
     /// Where the photo open was drawn before another format of its shot took its place, zoomed
     /// in, until that one's size is read.
     kept_view: Option<KeptView>,
+    /// Where the last format switched to was drawn, for the next switch to draw there too.
+    compared: Option<Compared>,
     /// The photo open stays the one open, gone or not: another of its name doesn't take its
     /// place, as while it's edited alone.
     held: bool,
@@ -246,6 +259,7 @@ impl ViewerState {
             by_shot: false,
             format: KeptFormat::of(path),
             kept_view: None,
+            compared: None,
             held: false,
             path: path.to_owned(),
             index: 0,
@@ -277,9 +291,16 @@ impl ViewerState {
         self.margin = margin;
         self.zoom = Zoom::Fit;
         self.pan = (0.0, 0.0);
-        self.kept_view = None;
+        self.forget_views();
         self.relayout();
         true
+    }
+
+    /// Forgets where the formats switched to were drawn, as the photo's place in the pane is
+    /// another now.
+    fn forget_views(&mut self) {
+        self.kept_view = None;
+        self.compared = None;
     }
 
     /// The frame of a photo of the upright size `size`: as it shows, turned and cropped.
@@ -386,7 +407,7 @@ impl ViewerState {
             None => self.shots.iter().filter(|shot| shot[0] < next).count(),
         };
         // A format switched to and not yet read stays fitted.
-        self.kept_view = None;
+        self.forget_views();
         self.forget_others();
         self.relayout();
     }
@@ -415,8 +436,13 @@ impl ViewerState {
     }
 
     /// The open photo's formats: the folder's photos of its name, itself included, in the
-    /// browser's order, side by side or not. None once it's no longer listed.
+    /// browser's order, side by side or not. None once it's no longer listed. Stepping by shot,
+    /// they're the shot open, which the toolbar reads at every frame; photo by photo, the folder
+    /// is looked through for them.
     pub fn formats(&self) -> Vec<&Path> {
+        if self.steps_by_shot() && self.position().is_some() {
+            return self.whole_shot();
+        }
         let Some(open) = self.photos.iter().position(|photo| *photo == self.path) else {
             return Vec::new();
         };
@@ -461,7 +487,8 @@ impl ViewerState {
     /// alone, as the format menu does: it's the photo open, and steps open its format from now
     /// on. Zoomed in, it's drawn where the photo was, as large as it fits there, with the same
     /// point of the shot in the middle, once its size is read; until then, and at Fit, it's
-    /// fitted. Says whether it did.
+    /// fitted. Switched to again before then, the next is drawn there too, and so is each of a
+    /// run of switches while the zoom and pan stay as the last left them. Says whether it did.
     pub fn open_format(&mut self, path: &Path) -> bool {
         if self.stepping() != Stepping::Shot
             || self.path == path
@@ -470,16 +497,12 @@ impl ViewerState {
         {
             return false;
         }
-        let view = match self.zoom {
-            Zoom::Fit => None,
-            Zoom::Scale(_) => self
-                .dimensions()
-                .zip(self.scale())
-                .map(|(frame, scale)| KeptView {
-                    frame,
-                    scale,
-                    pan: self.pan,
-                }),
+        let view = match (self.kept_view.take(), self.compared.take()) {
+            (Some(waiting), _) => Some(waiting),
+            (None, Some(compared)) if compared.zoom == self.zoom && compared.pan == self.pan => {
+                Some(compared.view)
+            }
+            _ => self.view_now(),
         };
         self.path = path.to_owned();
         self.format = KeptFormat::of(path);
@@ -489,6 +512,27 @@ impl ViewerState {
         self.kept_view = view;
         self.relayout();
         true
+    }
+
+    /// Where the photo open is drawn, zoomed in, for another format to be drawn there.
+    fn view_now(&self) -> Option<KeptView> {
+        match self.zoom {
+            Zoom::Fit => None,
+            Zoom::Scale(_) => self
+                .dimensions()
+                .zip(self.scale())
+                .map(|(frame, scale)| KeptView {
+                    frame,
+                    scale,
+                    pan: self.pan,
+                }),
+        }
+    }
+
+    /// Whether the photo open, a format switched to zoomed in, waits for its size to be drawn
+    /// where the photo before it was.
+    pub fn keeps_view(&self) -> bool {
+        self.kept_view.is_some()
     }
 
     /// The photo of the shot open after the one open, or before it, going round, as Next Format
@@ -616,7 +660,7 @@ impl ViewerState {
             self.path.clone_from(&self.photos[self.lead(index)]);
             self.zoom = Zoom::Fit;
             self.pan = (0.0, 0.0);
-            self.kept_view = None;
+            self.forget_views();
         } else {
             self.reset_picture();
         }
@@ -678,7 +722,7 @@ impl ViewerState {
         self.sizes.clear();
         self.zoom = Zoom::Fit;
         self.pan = (0.0, 0.0);
-        self.kept_view = None;
+        self.forget_views();
     }
 
     /// Lets go of the sizes of photos no longer shown.
@@ -703,7 +747,8 @@ impl ViewerState {
     }
 
     /// Draws the photo open where `view` says another was: as large as it fits in that
-    /// rectangle, within Fit and 1600%, with the same point of the shot in the middle.
+    /// rectangle, within Fit and 1600%, with the same point of the shot in the middle. The next
+    /// format switched to is drawn there too, while the zoom and pan stay as this leaves them.
     fn draw_where(&mut self, view: KeptView) {
         let Some(frame) = self.dimensions() else {
             return;
@@ -717,6 +762,11 @@ impl ViewerState {
             self.pan = (view.pan.0 * ratio, view.pan.1 * ratio);
         }
         self.clamp_pan();
+        self.compared = Some(Compared {
+            view,
+            zoom: self.zoom,
+            pan: self.pan,
+        });
     }
 
     /// Notes that a photo shown has no size that can be read. If it's the one open, the zoom
@@ -2299,6 +2349,9 @@ mod tests {
         state.set_unreadable(arw);
         assert_eq!(state.zoom(), Zoom::Fit);
 
+        // Stepping by shot, the formats are the shot open's own.
+        assert_eq!(state.formats(), state.whole_shot());
+
         // A step opens the next shot fitted, as always: nothing waits for its size.
         let listing = entries(&["DSC1.ARW", "DSC1.JPG", "DSC2.ARW"]);
         let mut state = ViewerState::open(&listing, arw, false).unwrap();
@@ -2310,5 +2363,78 @@ mod tests {
         assert!(state.step(Step::Next));
         state.set_dimensions(Path::new("DSC2.ARW"), 6000, 4000);
         assert_eq!(state.zoom(), Zoom::Fit);
+    }
+
+    /// A shot of `names` stepped by shot alone, the first open, 6000 by 4000, in a pane 1000 by
+    /// 600 at 100%, dragged off the middle.
+    fn zoomed_in_shot(names: &[&str]) -> ViewerState {
+        let open = Path::new(names[0]);
+        let mut state = ViewerState::open(&entries(names), open, false).unwrap();
+        state.set_stepping(Stepping::Shot);
+        state.set_dimensions(open, 6000, 4000);
+        state.resize(1000.0, 600.0, 1.0);
+        state.zoom_to(1.0, None);
+        state.pan_by(120.0, -65.0);
+        state
+    }
+
+    /// Whether two rectangles are the same, as far as floating point goes.
+    fn same_bounds(a: ImageBounds, b: ImageBounds) -> bool {
+        [
+            (a.left, b.left),
+            (a.top, b.top),
+            (a.width, b.width),
+            (a.height, b.height),
+        ]
+        .iter()
+        .all(|(a, b)| (a - b).abs() < 1e-6)
+    }
+
+    #[test]
+    fn switched_again_before_its_size_is_read_a_format_keeps_where_the_first_was() {
+        let (arw, hif) = (Path::new("DSC1.ARW"), Path::new("DSC1.HIF"));
+        let mut state = zoomed_in_shot(&["DSC1.ARW", "DSC1.HIF"]);
+        let drawn = state.bounds().unwrap();
+
+        // The HIF waits for its size, fitted meanwhile; switched back before it's read, the ARW
+        // waits too, for where it was.
+        assert!(state.open_format(hif));
+        assert!(state.keeps_view());
+        assert_eq!(state.zoom(), Zoom::Fit);
+        assert!(state.open_format(arw));
+        assert!(state.keeps_view());
+        state.set_dimensions(arw, 6000, 4000);
+        assert!(!state.keeps_view());
+        assert_eq!(state.zoom(), Zoom::Scale(1.0));
+        assert!(same_bounds(state.bounds().unwrap(), drawn));
+    }
+
+    #[test]
+    fn switching_between_formats_of_other_shapes_comes_back_where_it_started() {
+        let (arw, square) = (Path::new("DSC1.ARW"), Path::new("DSC1.PNG"));
+        let mut state = zoomed_in_shot(&["DSC1.ARW", "DSC1.PNG"]);
+        let drawn = state.bounds().unwrap();
+
+        // The square fits in the ARW's rectangle, and the ARW comes back as it was, round after
+        // round: drawn in the square's rectangle each time, it would shrink by a third.
+        for _ in 0..3 {
+            assert!(state.open_format(square));
+            state.set_dimensions(square, 4000, 4000);
+            assert_eq!(state.zoom(), Zoom::Scale(1.0));
+            assert!(state.open_format(arw));
+            state.set_dimensions(arw, 6000, 4000);
+            assert_eq!(state.zoom(), Zoom::Scale(1.0));
+            assert!(same_bounds(state.bounds().unwrap(), drawn));
+        }
+
+        // Zoomed or dragged since, a switch draws where the photo is now.
+        state.zoom_to(2.0, None);
+        let now = state.bounds().unwrap();
+        assert!(state.open_format(square));
+        state.set_dimensions(square, 4000, 4000);
+        assert_eq!(state.zoom(), Zoom::Scale(2.0));
+        assert!(state.open_format(arw));
+        state.set_dimensions(arw, 6000, 4000);
+        assert!(same_bounds(state.bounds().unwrap(), now));
     }
 }
